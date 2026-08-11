@@ -436,6 +436,22 @@ changing the source authority. Relocation clones the closed binary lease by
 source slot, so rollback and commit retain the same allocation and final drop
 authority without an opaque owner.
 
+The same exhaustive traversal now drives a private consuming stopped
+collection over the already admitted B5 universe. It marks exact young and old
+object starts and cold descriptor slots, validates every family, coordinate,
+generation, child, alias, and binary-window lease, and selects both direct and
+cold survivors from those marks. The replacement keeps the source young and
+old section identities and capacities while compacting each live prefix; it
+does not select promotion, remembered-set, resizing, or shrink policy. All
+fallible planning, descriptor-generation advance, layout, and reservation work
+precedes payload cloning where the current representation permits. A complete
+candidate is retraced before the sole handle swap. Success returns only the
+rewritten roots and replacement owner. Every typed failure returns the
+byte-identical original owner and roots. Candidate clones retire without
+touching the source; after commit, unreachable descriptor payloads and the old
+allocation retire exactly once. The binary-vheap projection uses this one
+traversal law rather than a second binary-only graph walker.
+
 The exhaustive family table now admits ordinary and native-resource binary
 windows and match contexts while retaining exact dependency rejections for
 magic refs, funs, resources, and complete HAMT family semantics. A dedicated
@@ -448,12 +464,14 @@ with one owner-handle replacement only after complete candidate validation. The
 source owner and original roots remain authoritative on every failure. The
 precursor remains unreachable from `ProcessHeap` and exposes no production
 constructor.
-Unrestricted valid-graph admission, collection, the remaining deferred
+Fresh arbitrary-input graph admission remains open: the current private build
+surface does not establish unrestricted graph closure, so collection success
+proves only the already admitted physical universe. The remaining deferred
 families, cross-owner destination-lease minting, Fragment and message transfer,
 production binary-vheap accounting, and final density, allocator, and workload
-evidence remain open. The maintained 64-byte policy baseline remains a layout
-obligation; the reusable policy kernel and private B5 scan do not yet close the
-five-word policy on the production holder.
+evidence also remain open. The maintained 64-byte policy baseline remains a
+layout obligation; the reusable policy kernel and private B5 trace do not yet
+close the five-word policy on the production holder.
 
 The policy result rejects an ADR 0009 representation fork because no safe
 physical fallback satisfies the production structural bounds. ADR 0049
@@ -1425,6 +1443,7 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_binary_match_context_only_root_retains_exact_lease \
   execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority \
   execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact \
+  execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners \
   execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout \
   execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \

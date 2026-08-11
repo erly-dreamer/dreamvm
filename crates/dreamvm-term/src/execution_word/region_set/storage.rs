@@ -797,6 +797,18 @@ struct B5RelocationFailure {
     rejection: B5RelocationRejection,
 }
 
+struct B5CollectionSuccess {
+    owner: B5Owner,
+    roots: Box<[ExecutionWord]>,
+    report: B5CollectionReport,
+}
+
+struct B5CollectionFailure {
+    owner: B5Owner,
+    roots: Box<[ExecutionWord]>,
+    rejection: B5RelocationRejection,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct B5RelocationReport {
     previous: CanonicalDescriptor,
@@ -805,6 +817,22 @@ struct B5RelocationReport {
     interior_words_rewritten: usize,
     direct_references_rewritten: usize,
     cold_references_validated: usize,
+    region_set_allocations_live_before_swap: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct B5CollectionReport {
+    previous: CanonicalDescriptor,
+    replacement: CanonicalDescriptor,
+    reachable_young_objects: usize,
+    reachable_young_words: usize,
+    reachable_old_objects: usize,
+    reachable_old_words: usize,
+    reachable_descriptors: usize,
+    roots_rewritten: usize,
+    interior_words_rewritten: usize,
+    direct_references_rewritten: usize,
+    cold_references_rewritten: usize,
     region_set_allocations_live_before_swap: usize,
 }
 
@@ -819,6 +847,29 @@ struct B5BinaryVHeapScan {
     old_leases: usize,
 }
 
+struct B5Reachability {
+    young_object_starts: Vec<u8>,
+    old_object_starts: Vec<u8>,
+    descriptors: Vec<u8>,
+    binary_vheap: B5BinaryVHeapScan,
+}
+
+impl B5Reachability {
+    fn object_marks_mut(&mut self, space: DirectSpace) -> &mut [u8] {
+        match space {
+            DirectSpace::Young => &mut self.young_object_starts,
+            DirectSpace::Old => &mut self.old_object_starts,
+        }
+    }
+
+    fn object_marks(&self, space: DirectSpace) -> &[u8] {
+        match space {
+            DirectSpace::Young => &self.young_object_starts,
+            DirectSpace::Old => &self.old_object_starts,
+        }
+    }
+}
+
 #[derive(Default)]
 struct B5RelocationWork {
     roots_rewritten: usize,
@@ -831,6 +882,33 @@ struct PreparedB5Relocation {
     draft: B5Draft,
     roots: Box<[ExecutionWord]>,
     report: B5RelocationReport,
+}
+
+struct PreparedB5Collection {
+    candidate: B5Owner,
+    roots: Box<[ExecutionWord]>,
+    report: B5CollectionReport,
+}
+
+const COLLECTION_UNMAPPED: usize = usize::MAX;
+
+struct DirectCollectionPlan {
+    destination_by_source_start: Vec<usize>,
+    destination_starts: Vec<DirectStartShape>,
+    live_words: usize,
+    live_objects: usize,
+}
+
+struct ColdCollectionPlan {
+    destination_by_source_slot: Vec<usize>,
+    destination_generations: Vec<DescriptorSlotGeneration>,
+    record_kinds: Vec<DescriptorRecordKind>,
+}
+
+struct B5CollectionPlan {
+    young: DirectCollectionPlan,
+    old: DirectCollectionPlan,
+    cold: ColdCollectionPlan,
 }
 
 const _: () = {
@@ -1854,29 +1932,8 @@ impl<'owner> LiveB5Source<'owner> {
         let rewritten = match decoded {
             DecodedExecutionWord::Direct(reference) => {
                 let (space, index, kind) = self.direct_coordinate(reference, location)?;
-                let words_offset = match space {
-                    DirectSpace::Young => destination.young_words_offset,
-                    DirectSpace::Old => destination.old_words_offset,
-                };
-                let byte_offset = words_offset
-                    .checked_add(
-                        index
-                            .checked_mul(size_of::<ObjectStorageWord>())
-                            .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?,
-                    )
-                    .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
-                // SAFETY: the replacement layout preserves both live lengths;
-                // the checked direct coordinate therefore remains inside the
-                // corresponding destination section. The pointer derives from
-                // the replacement allocation's live provenance.
-                let pointer = unsafe {
-                    NonNull::new_unchecked(
-                        destination_base
-                            .as_ptr()
-                            .add(byte_offset)
-                            .cast::<ObjectStorageWord>(),
-                    )
-                };
+                let pointer =
+                    destination_direct_pointer(destination_base, destination, space, index)?;
                 work.direct_references_rewritten = work
                     .direct_references_rewritten
                     .checked_add(1)
@@ -1900,6 +1957,114 @@ impl<'owner> LiveB5Source<'owner> {
         };
         Ok(rewritten)
     }
+
+    fn rewrite_collected_execution_word(
+        &self,
+        word: ExecutionWord,
+        location: RelocationWordLocation,
+        destination_base: NonNull<u8>,
+        destination: &DirectLayout,
+        collection: &B5CollectionPlan,
+        work: &mut B5RelocationWork,
+    ) -> Result<ExecutionWord, B5RelocationRejection> {
+        match word
+            .decode()
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+        {
+            DecodedExecutionWord::Direct(reference) => {
+                let (space, source_index, kind) = self.direct_coordinate(reference, location)?;
+                let destination_index = collection
+                    .direct(space)
+                    .destination_by_source_start
+                    .get(source_index)
+                    .copied()
+                    .filter(|index| *index != COLLECTION_UNMAPPED)
+                    .ok_or(
+                        B5RelocationRejection::ReachableDirectObjectMissingFromCollection {
+                            space,
+                            source_index,
+                        },
+                    )?;
+                let pointer = destination_direct_pointer(
+                    destination_base,
+                    destination,
+                    space,
+                    destination_index,
+                )?;
+                work.direct_references_rewritten = work
+                    .direct_references_rewritten
+                    .checked_add(1)
+                    .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                ExecutionWord::direct(pointer, kind).map_err(|error| {
+                    B5RelocationRejection::InvalidExecutionWord { location, error }
+                })
+            }
+            DecodedExecutionWord::External(reference) => {
+                self.validate_external(reference, location)?;
+                let source_index = usize::try_from(reference.owner_slot() - 1)
+                    .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+                let destination_index = collection
+                    .cold
+                    .destination_by_source_slot
+                    .get(source_index)
+                    .copied()
+                    .filter(|index| *index != COLLECTION_UNMAPPED)
+                    .ok_or(
+                        B5RelocationRejection::ReachableDescriptorMissingFromCollection {
+                            source_slot: source_index,
+                        },
+                    )?;
+                let one_based = u32::try_from(
+                    destination_index
+                        .checked_add(1)
+                        .ok_or(B5ProjectionRejection::SlotOutOfBounds)?,
+                )
+                .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
+                work.cold_references_validated = work
+                    .cold_references_validated
+                    .checked_add(1)
+                    .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                ExecutionWord::external(reference.kind(), one_based, reference.word_offset())
+                    .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                        location,
+                        error,
+                    })
+            }
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::NonValue => Ok(word),
+        }
+    }
+}
+
+fn destination_direct_pointer(
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+    space: DirectSpace,
+    index: usize,
+) -> Result<NonNull<ObjectStorageWord>, B5ProjectionRejection> {
+    let words_offset = match space {
+        DirectSpace::Young => destination.young_words_offset,
+        DirectSpace::Old => destination.old_words_offset,
+    };
+    let byte_offset = words_offset
+        .checked_add(
+            index
+                .checked_mul(size_of::<ObjectStorageWord>())
+                .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?,
+        )
+        .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
+    // SAFETY: callers use a checked destination layout and an index below its
+    // live direct extent. The pointer derives from the live allocation.
+    Ok(unsafe {
+        NonNull::new_unchecked(
+            destination_base
+                .as_ptr()
+                .add(byte_offset)
+                .cast::<ObjectStorageWord>(),
+        )
+    })
 }
 
 fn validate_direct_input(
@@ -2246,6 +2411,18 @@ enum B5RelocationRejection {
         generation: BinaryLeaseGeneration,
     },
     PersistentMapExternalLeaseClosureRequired,
+    DescriptorSlotGenerationExhausted {
+        source_slot: usize,
+        destination_slot: usize,
+    },
+    ReachableDirectObjectMissingFromCollection {
+        space: DirectSpace,
+        source_index: usize,
+    },
+    ReachableDescriptorMissingFromCollection {
+        source_slot: usize,
+    },
+    CandidateReachabilityMismatch,
     DirectFamilyRequiresDescriptor {
         space: DirectSpace,
         index: usize,
@@ -2337,6 +2514,7 @@ impl From<DescriptorPayloadRejection> for B5RelocationRejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelocationFaultPoint {
     BeforePlanning,
+    AfterReachability,
     BeforeAllocation,
     AfterHeader,
     AfterDescriptor,
@@ -2354,6 +2532,8 @@ enum RelocationFaultPoint {
     },
     AfterDescriptorRecord(usize),
     AfterDescriptorSlot(usize),
+    BeforeCandidateValidation,
+    AfterCandidateValidation,
     BeforeSwap,
 }
 
@@ -2870,6 +3050,55 @@ impl B5Owner {
         self.grow_stopped_inner(roots, growth, RelocationFaultSelector::default())
     }
 
+    fn collect_stopped(
+        self,
+        roots: Box<[ExecutionWord]>,
+    ) -> Result<B5CollectionSuccess, B5CollectionFailure> {
+        self.collect_stopped_inner(roots, RelocationFaultSelector::default())
+    }
+
+    #[cfg(test)]
+    fn collect_stopped_with_fault(
+        self,
+        roots: Box<[ExecutionWord]>,
+        fault: RelocationFaultPoint,
+    ) -> Result<B5CollectionSuccess, B5CollectionFailure> {
+        self.collect_stopped_inner(roots, RelocationFaultSelector::selected(fault))
+    }
+
+    fn collect_stopped_inner(
+        mut self,
+        roots: Box<[ExecutionWord]>,
+        faults: RelocationFaultSelector,
+    ) -> Result<B5CollectionSuccess, B5CollectionFailure> {
+        #[cfg(test)]
+        update_test_lifecycle(|snapshot| snapshot.relocation_attempts += 1);
+        let prepared = match self.prepare_stopped_collection(&roots, &faults) {
+            Ok(prepared) => prepared,
+            Err(rejection) => {
+                return Err(B5CollectionFailure {
+                    owner: self,
+                    roots,
+                    rejection,
+                });
+            }
+        };
+
+        let mut candidate = prepared.candidate;
+        self.commit_stopped_replacement(
+            &mut candidate,
+            "a validated collection candidate publishes one handle",
+        );
+        #[cfg(test)]
+        update_test_lifecycle(|snapshot| snapshot.relocation_commits += 1);
+
+        Ok(B5CollectionSuccess {
+            owner: self,
+            roots: prepared.roots,
+            report: prepared.report,
+        })
+    }
+
     #[cfg(test)]
     fn grow_stopped_with_fault(
         self,
@@ -2900,18 +3129,10 @@ impl B5Owner {
         };
 
         let mut candidate = prepared.draft.publish();
-        let replacement = candidate
-            .handle
-            .take()
-            .expect("a validated relocation draft publishes one handle");
-        let previous = self
-            .handle
-            .replace(replacement)
-            .expect("stopped relocation consumes one live owner");
-        // No fallible work follows the sole handle publication. The source was
-        // validated completely while it remained authoritative, so terminal
-        // retirement can use its private immutable control without recovery.
-        unsafe { retire_handle(previous) };
+        self.commit_stopped_replacement(
+            &mut candidate,
+            "a validated relocation draft publishes one handle",
+        );
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_commits += 1);
 
@@ -2920,6 +3141,18 @@ impl B5Owner {
             roots: prepared.roots,
             report: prepared.report,
         })
+    }
+
+    fn commit_stopped_replacement(&mut self, candidate: &mut Self, message: &str) {
+        let replacement = candidate.handle.take().expect(message);
+        let previous = self
+            .handle
+            .replace(replacement)
+            .expect("a stopped replacement consumes one live owner");
+        // SAFETY: all fallible validation precedes the sole handle swap. The
+        // replaced allocation retains its trusted layout and initialized
+        // records until this exact terminal retirement.
+        unsafe { retire_handle(previous) };
     }
 
     fn prepare_stopped_relocation(
@@ -2967,48 +3200,8 @@ impl B5Owner {
         record_kinds.extend(source.record_kinds());
         let plan = B5LayoutPlan::prepare_descriptor(Some(replacement_descriptor), &record_kinds)?;
 
-        faults.check(RelocationFaultPoint::BeforeAllocation)?;
-        #[cfg(test)]
-        update_test_lifecycle(|snapshot| snapshot.allocation_attempts += 1);
-        // SAFETY: checked planning always includes the nonzero leading header
-        // and fixes the supported eight-byte alignment. Null is typed failure.
-        let raw = unsafe { alloc(plan.allocation) };
-        let base = NonNull::new(raw).ok_or(B5BuildRejection::AllocationFailure)?;
-        #[cfg(test)]
-        update_test_lifecycle(|snapshot| snapshot.allocations += 1);
-        let mut draft = B5Draft::new(base, plan);
-
-        let layout_format = LayoutFormatWord::encode(draft.layout)?;
-        let marker = source.marker().clone_for_stopped_relocation();
-        // SAFETY: the checked allocation begins with one aligned header and
-        // that complete extent is still uninitialized.
-        unsafe {
-            draft.base().as_ptr().cast::<B5Header>().write(B5Header {
-                marker,
-                layout_format,
-            });
-        }
-        draft.header_initialized = true;
-        faults.check(RelocationFaultPoint::AfterHeader)?;
-
-        let descriptor_offset = draft
-            .plan
-            .descriptor_offset
-            .expect("positive growth always creates an inhabited allocation");
-        // SAFETY: the checked plan reserves this exact aligned descriptor and
-        // no earlier write touched it.
-        unsafe {
-            draft
-                .base()
-                .as_ptr()
-                .add(descriptor_offset)
-                .cast::<CanonicalDescriptor>()
-                .write(replacement_descriptor);
-        }
-        draft.descriptor_initialized = true;
-        faults.check(RelocationFaultPoint::AfterDescriptor)?;
-
-        let destination = DirectLayout::reconstruct(replacement_descriptor)?;
+        let (mut draft, destination) =
+            begin_stopped_replacement(&source, replacement_descriptor, plan, faults)?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
             &mut draft,
@@ -3037,7 +3230,14 @@ impl B5Owner {
             faults,
             &mut work,
         )?;
-        initialize_relocated_descriptors(&mut draft, &source, &destination, faults, &mut work)?;
+        initialize_relocated_descriptors(
+            &mut draft,
+            &source,
+            &destination,
+            None,
+            faults,
+            &mut work,
+        )?;
 
         draft.validate_before_publication(Some(replacement_descriptor))?;
         faults.check(RelocationFaultPoint::BeforeSwap)?;
@@ -3054,6 +3254,103 @@ impl B5Owner {
             draft,
             roots: rewritten_roots,
             report,
+        })
+    }
+
+    fn prepare_stopped_collection(
+        &self,
+        roots: &[ExecutionWord],
+        faults: &RelocationFaultSelector,
+    ) -> Result<PreparedB5Collection, B5RelocationRejection> {
+        faults.check(RelocationFaultPoint::BeforePlanning)?;
+        let source = LiveB5Source::open(self)?;
+        if source.allocation.size() == size_of::<B5Header>() {
+            return Err(B5ProjectionRejection::EmptyOwner.into());
+        }
+        let reachability = trace_b5_reachability(&source, roots)?;
+        faults.check(RelocationFaultPoint::AfterReachability)?;
+        let collection = B5CollectionPlan::prepare(&source, &reachability)?;
+
+        let replacement_descriptor = CanonicalDescriptor {
+            young_len: collection.young.live_words,
+            young_capacity: source.descriptor.young_capacity,
+            old_len: collection.old.live_words,
+            old_capacity: source.descriptor.old_capacity,
+            cold_len: collection.cold.record_kinds.len(),
+            cold_capacity: source.descriptor.cold_capacity,
+        };
+        let plan = B5LayoutPlan::prepare_descriptor(
+            Some(replacement_descriptor),
+            &collection.cold.record_kinds,
+        )?;
+
+        let (mut draft, destination) =
+            begin_stopped_replacement(&source, replacement_descriptor, plan, faults)?;
+        let mut work = B5RelocationWork::default();
+        initialize_collected_direct_space(
+            &mut draft,
+            &source,
+            &destination,
+            DirectSpace::Young,
+            &collection,
+            faults,
+            &mut work,
+        )?;
+        initialize_collected_direct_space(
+            &mut draft,
+            &source,
+            &destination,
+            DirectSpace::Old,
+            &collection,
+            faults,
+            &mut work,
+        )?;
+        let rewritten_roots = rewrite_collected_roots(
+            roots,
+            &source,
+            draft.base(),
+            &destination,
+            &collection,
+            faults,
+            &mut work,
+        )?;
+        initialize_relocated_descriptors(
+            &mut draft,
+            &source,
+            &destination,
+            Some(&collection),
+            faults,
+            &mut work,
+        )?;
+
+        draft.validate_before_publication(Some(replacement_descriptor))?;
+        faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;
+        let candidate = draft.publish();
+        let candidate_source = LiveB5Source::open(&candidate)?;
+        let candidate_reachability = trace_b5_reachability(&candidate_source, &rewritten_roots)?;
+        if !candidate_reachability.is_complete(&candidate_source)? {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        faults.check(RelocationFaultPoint::AfterCandidateValidation)?;
+        faults.check(RelocationFaultPoint::BeforeSwap)?;
+
+        Ok(PreparedB5Collection {
+            candidate,
+            roots: rewritten_roots,
+            report: B5CollectionReport {
+                previous: source.descriptor,
+                replacement: replacement_descriptor,
+                reachable_young_objects: collection.young.live_objects,
+                reachable_young_words: collection.young.live_words,
+                reachable_old_objects: collection.old.live_objects,
+                reachable_old_words: collection.old.live_words,
+                reachable_descriptors: collection.cold.record_kinds.len(),
+                roots_rewritten: work.roots_rewritten,
+                interior_words_rewritten: work.interior_words_rewritten,
+                direct_references_rewritten: work.direct_references_rewritten,
+                cold_references_rewritten: work.cold_references_validated,
+                region_set_allocations_live_before_swap: 2,
+            },
         })
     }
 
@@ -3686,6 +3983,56 @@ impl Drop for B5Owner {
     }
 }
 
+fn begin_stopped_replacement(
+    source: &LiveB5Source<'_>,
+    descriptor: CanonicalDescriptor,
+    plan: B5LayoutPlan,
+    faults: &RelocationFaultSelector,
+) -> Result<(B5Draft, DirectLayout), B5RelocationRejection> {
+    faults.check(RelocationFaultPoint::BeforeAllocation)?;
+    #[cfg(test)]
+    update_test_lifecycle(|snapshot| snapshot.allocation_attempts += 1);
+    // SAFETY: checked planning includes the nonzero leading header and fixes
+    // the supported eight-byte alignment. Null is a typed failure.
+    let raw = unsafe { alloc(plan.allocation) };
+    let base = NonNull::new(raw).ok_or(B5BuildRejection::AllocationFailure)?;
+    #[cfg(test)]
+    update_test_lifecycle(|snapshot| snapshot.allocations += 1);
+    let mut draft = B5Draft::new(base, plan);
+
+    let layout_format = LayoutFormatWord::encode(draft.layout)?;
+    let marker = source.marker().clone_for_stopped_relocation();
+    // SAFETY: the checked allocation begins with one aligned header and that
+    // complete extent is still uninitialized.
+    unsafe {
+        draft.base().as_ptr().cast::<B5Header>().write(B5Header {
+            marker,
+            layout_format,
+        });
+    }
+    draft.header_initialized = true;
+    faults.check(RelocationFaultPoint::AfterHeader)?;
+
+    let descriptor_offset = draft
+        .plan
+        .descriptor_offset
+        .expect("an inhabited stopped replacement owns one descriptor");
+    // SAFETY: the checked plan reserves this aligned descriptor and no prior
+    // write touched it.
+    unsafe {
+        draft
+            .base()
+            .as_ptr()
+            .add(descriptor_offset)
+            .cast::<CanonicalDescriptor>()
+            .write(descriptor);
+    }
+    draft.descriptor_initialized = true;
+    faults.check(RelocationFaultPoint::AfterDescriptor)?;
+    let destination = DirectLayout::reconstruct(descriptor)?;
+    Ok((draft, destination))
+}
+
 #[derive(Clone, Copy)]
 enum TerminalReason {
     Close,
@@ -3979,6 +4326,276 @@ fn initialize_relocated_direct_space(
     initialize_relocated_start_bytes(draft, source, space, destination_capacity, faults)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "collection keeps source, destination, marks, faults, and work explicit"
+)]
+fn initialize_collected_direct_space(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    destination: &DirectLayout,
+    space: DirectSpace,
+    collection: &B5CollectionPlan,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), B5RelocationRejection> {
+    let direct = collection.direct(space);
+    let mut source_index = 0_usize;
+    let mut destination_index = 0_usize;
+    while source_index < direct_live_len(source, space) {
+        let end = direct_object_end(source, space, source_index)?;
+        let mapped = direct.destination_by_source_start[source_index];
+        if mapped == COLLECTION_UNMAPPED {
+            source_index = end;
+            continue;
+        }
+        if mapped != destination_index {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        match source.start(space, source_index)? {
+            DirectStartShape::Cons => {
+                for field_index in source_index..end {
+                    let location = RelocationWordLocation::Direct {
+                        space,
+                        index: field_index,
+                    };
+                    let child = source
+                        .word(space, field_index)?
+                        .decode_execution()
+                        .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                            location,
+                            error,
+                        })?;
+                    let rewritten = source.rewrite_collected_execution_word(
+                        child,
+                        location,
+                        draft.base(),
+                        destination,
+                        collection,
+                        work,
+                    )?;
+                    write_relocated_direct_word(
+                        draft,
+                        space,
+                        destination_index,
+                        ObjectStorageWord::execution(rewritten),
+                        faults,
+                    )?;
+                    destination_index += 1;
+                    work.interior_words_rewritten = work
+                        .interior_words_rewritten
+                        .checked_add(1)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                }
+            }
+            DirectStartShape::Boxed => {
+                let stored = source.word(space, source_index)?;
+                let header = match stored.decode_control() {
+                    Ok(ObjectStorageControl::Header(header)) => header,
+                    Err(error) => {
+                        return Err(B5RelocationRejection::InvalidObjectStorage {
+                            space,
+                            index: source_index,
+                            error,
+                        });
+                    }
+                    Ok(_) => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+                };
+                let family = object_family(header.kind());
+                let binary = match b5_family_admission(family) {
+                    B5FamilyAdmission::DirectTuple => None,
+                    B5FamilyAdmission::DirectBinaryWindow => {
+                        Some(source.validate_binary_window(space, source_index, header)?)
+                    }
+                    B5FamilyAdmission::ResidentDescriptor(descriptor) => {
+                        return Err(B5RelocationRejection::DirectFamilyRequiresDescriptor {
+                            space,
+                            index: source_index,
+                            family,
+                            descriptor,
+                        });
+                    }
+                    B5FamilyAdmission::Deferred(dependency) => {
+                        return Err(B5RelocationRejection::DeferredFamily {
+                            space,
+                            index: source_index,
+                            family,
+                            dependency,
+                        });
+                    }
+                    B5FamilyAdmission::Immediate | B5FamilyAdmission::DirectCons => {
+                        unreachable!("a boxed object is neither immediate nor cons")
+                    }
+                };
+                write_relocated_direct_word(draft, space, destination_index, stored, faults)?;
+                destination_index += 1;
+                for field_index in source_index + 1..end {
+                    let destination_word = if let Some(window) = binary {
+                        collected_binary_window_word(
+                            source,
+                            space,
+                            source_index,
+                            field_index,
+                            window,
+                            collection,
+                        )?
+                    } else {
+                        let location = RelocationWordLocation::Direct {
+                            space,
+                            index: field_index,
+                        };
+                        let child = source
+                            .word(space, field_index)?
+                            .decode_execution()
+                            .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                                location,
+                                error,
+                            })?;
+                        ObjectStorageWord::execution(source.rewrite_collected_execution_word(
+                            child,
+                            location,
+                            draft.base(),
+                            destination,
+                            collection,
+                            work,
+                        )?)
+                    };
+                    write_relocated_direct_word(
+                        draft,
+                        space,
+                        destination_index,
+                        destination_word,
+                        faults,
+                    )?;
+                    destination_index += 1;
+                    work.interior_words_rewritten = work
+                        .interior_words_rewritten
+                        .checked_add(1)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                }
+                if binary.and_then(|window| window.lease).is_some() {
+                    work.cold_references_validated = work
+                        .cold_references_validated
+                        .checked_add(1)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                }
+            }
+            DirectStartShape::Vacant | DirectStartShape::Interior => {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+        }
+        source_index = end;
+    }
+    if destination_index != direct.live_words {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
+    for index in destination_index..direct_capacity(source, space) {
+        write_relocated_direct_word(
+            draft,
+            space,
+            index,
+            ObjectStorageWord::uninitialized(),
+            faults,
+        )?;
+    }
+    initialize_collected_start_bytes(draft, source, space, direct, faults)
+}
+
+fn collected_binary_window_word(
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+    object_index: usize,
+    field_index: usize,
+    window: ValidatedBinaryWindow,
+    collection: &B5CollectionPlan,
+) -> Result<ObjectStorageWord, B5RelocationRejection> {
+    let Some(lease) = window.lease else {
+        return source.word(space, field_index);
+    };
+    if field_index == object_index + 4 {
+        let destination_slot = collection
+            .cold
+            .destination_by_source_slot
+            .get(lease.slot_index)
+            .copied()
+            .filter(|slot| *slot != COLLECTION_UNMAPPED)
+            .ok_or(
+                B5RelocationRejection::ReachableDescriptorMissingFromCollection {
+                    source_slot: lease.slot_index,
+                },
+            )?;
+        let one_based = u32::try_from(
+            destination_slot
+                .checked_add(1)
+                .ok_or(B5ProjectionRejection::SlotOutOfBounds)?,
+        )
+        .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
+        return ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
+            .map(ObjectStorageWord::execution)
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                location: RelocationWordLocation::Direct {
+                    space,
+                    index: field_index,
+                },
+                error,
+            });
+    }
+    if field_index == object_index + 5 {
+        let destination_slot = collection.cold.destination_by_source_slot[lease.slot_index];
+        let generation = collection
+            .cold
+            .destination_generations
+            .get(destination_slot)
+            .ok_or(
+                B5RelocationRejection::ReachableDescriptorMissingFromCollection {
+                    source_slot: lease.slot_index,
+                },
+            )?;
+        return Ok(ObjectStorageWord::from_raw(generation.get()));
+    }
+    source.word(space, field_index)
+}
+
+fn initialize_collected_start_bytes(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+    direct: &DirectCollectionPlan,
+    faults: &RelocationFaultSelector,
+) -> Result<(), B5RelocationRejection> {
+    let (offset, bytes) = match space {
+        DirectSpace::Young => (draft.plan.young_starts_offset, draft.plan.young_start_bytes),
+        DirectSpace::Old => (draft.plan.old_starts_offset, draft.plan.old_start_bytes),
+    };
+    let Some(offset) = offset else {
+        if direct_capacity(source, space) == 0 {
+            return Ok(());
+        }
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    };
+    for byte_index in 0..bytes {
+        let mut packed = 0_u8;
+        for within_byte in 0..STARTS_PER_BYTE {
+            let index = byte_index * STARTS_PER_BYTE + within_byte;
+            if index >= direct_capacity(source, space) {
+                continue;
+            }
+            let shape = direct
+                .destination_starts
+                .get(index)
+                .copied()
+                .unwrap_or(DirectStartShape::Vacant);
+            packed |= (shape as u8) << (within_byte * 2);
+        }
+        write_relocated_start_byte(draft, space, offset, byte_index, packed)?;
+        faults.check(match space {
+            DirectSpace::Young => RelocationFaultPoint::AfterYoungStartByte(byte_index + 1),
+            DirectSpace::Old => RelocationFaultPoint::AfterOldStartByte(byte_index + 1),
+        })?;
+    }
+    Ok(())
+}
+
 fn write_relocated_direct_word(
     draft: &mut B5Draft,
     space: DirectSpace,
@@ -4052,17 +4669,35 @@ fn initialize_relocated_start_bytes(
                 packed |= (shape as u8) << (within_byte * 2);
             }
         }
-        // SAFETY: the checked packed-start section reserves this exact byte
-        // and the byte prefix is initialized sequentially once.
-        unsafe { draft.base().as_ptr().add(offset + byte_index).write(packed) };
-        match space {
-            DirectSpace::Young => draft.young_start_bytes_initialized += 1,
-            DirectSpace::Old => draft.old_start_bytes_initialized += 1,
-        }
+        write_relocated_start_byte(draft, space, offset, byte_index, packed)?;
         faults.check(match space {
             DirectSpace::Young => RelocationFaultPoint::AfterYoungStartByte(byte_index + 1),
             DirectSpace::Old => RelocationFaultPoint::AfterOldStartByte(byte_index + 1),
         })?;
+    }
+    Ok(())
+}
+
+fn write_relocated_start_byte(
+    draft: &mut B5Draft,
+    space: DirectSpace,
+    offset: usize,
+    byte_index: usize,
+    packed: u8,
+) -> Result<(), B5RelocationRejection> {
+    let initialized = match space {
+        DirectSpace::Young => draft.young_start_bytes_initialized,
+        DirectSpace::Old => draft.old_start_bytes_initialized,
+    };
+    if initialized != byte_index {
+        return Err(B5BuildRejection::InvalidAllocationLayout.into());
+    }
+    // SAFETY: the checked packed-start section reserves this exact byte and
+    // the initialized prefix advances sequentially once.
+    unsafe { draft.base().as_ptr().add(offset + byte_index).write(packed) };
+    match space {
+        DirectSpace::Young => draft.young_start_bytes_initialized += 1,
+        DirectSpace::Old => draft.old_start_bytes_initialized += 1,
     }
     Ok(())
 }
@@ -4098,20 +4733,73 @@ fn rewrite_stopped_roots(
     Ok(rewritten.into_boxed_slice())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "collection root rewriting keeps every authority explicit"
+)]
+fn rewrite_collected_roots(
+    roots: &[ExecutionWord],
+    source: &LiveB5Source<'_>,
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+    collection: &B5CollectionPlan,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<Box<[ExecutionWord]>, B5RelocationRejection> {
+    faults.check(RelocationFaultPoint::BeforeRootAllocation)?;
+    let mut rewritten = Vec::new();
+    rewritten
+        .try_reserve_exact(roots.len())
+        .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
+    for (index, word) in roots.iter().copied().enumerate() {
+        let location = RelocationWordLocation::Root(index);
+        rewritten.push(source.rewrite_collected_execution_word(
+            word,
+            location,
+            destination_base,
+            destination,
+            collection,
+            work,
+        )?);
+        work.roots_rewritten = work
+            .roots_rewritten
+            .checked_add(1)
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+        faults.check(RelocationFaultPoint::AfterRootRewrite(index + 1))?;
+    }
+    Ok(rewritten.into_boxed_slice())
+}
+
 fn initialize_relocated_descriptors(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
     destination: &DirectLayout,
+    collection: Option<&B5CollectionPlan>,
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), B5RelocationRejection> {
-    for index in 0..source.descriptor.cold_len {
+    for source_index in 0..source.descriptor.cold_len {
+        let destination_index = match collection {
+            Some(collection) => {
+                let mapped = collection.cold.destination_by_source_slot[source_index];
+                if mapped == COLLECTION_UNMAPPED {
+                    continue;
+                }
+                mapped
+            }
+            None => source_index,
+        };
         let one_based_slot = NonZeroU32::new(
-            u32::try_from(index + 1).map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?,
+            u32::try_from(source_index + 1).map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?,
         )
         .expect("a one-based descriptor slot is nonzero");
-        faults.check(RelocationFaultPoint::BeforeDescriptorAllocation(index + 1))?;
-        let (source_slot, source_plan, source_record) = source.record_pointer(index)?;
+        faults.check(RelocationFaultPoint::BeforeDescriptorAllocation(
+            destination_index + 1,
+        ))?;
+        let (source_slot, source_plan, source_record) = source.record_pointer(source_index)?;
+        let destination_generation = collection.map_or(source_slot.generation, |collection| {
+            collection.cold.destination_generations[destination_index]
+        });
         if source_plan.kind == DescriptorRecordKind::HamtMap {
             // SAFETY: the validated source plan selects this complete detached
             // store edge for the duration of the source borrow.
@@ -4120,18 +4808,22 @@ fn initialize_relocated_descriptors(
                 .validate_vm(source.marker())
                 .map_err(DescriptorPayloadRejection::HamtMap)?;
             let record = HamtDescriptor::new(Arc::clone(&source_descriptor.store));
-            faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(index + 1))?;
+            faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(
+                destination_index + 1,
+            ))?;
 
-            let destination_plan = draft.plan.records[index];
+            let destination_plan = draft.plan.records[destination_index];
             // SAFETY: the replacement plan reserves this exact detached record
             // and the initialized prefix excludes it so far.
             unsafe { write_hamt_descriptor_record(draft.base(), destination_plan, record) };
             draft.descriptor_records_initialized += 1;
-            faults.check(RelocationFaultPoint::AfterDescriptorRecord(index + 1))?;
+            faults.check(RelocationFaultPoint::AfterDescriptorRecord(
+                destination_index + 1,
+            ))?;
             initialize_relocated_descriptor_slot(
                 draft,
-                index,
-                source_slot,
+                destination_index,
+                destination_generation,
                 destination_plan,
                 faults,
             )?;
@@ -4204,6 +4896,7 @@ fn initialize_relocated_descriptors(
                     source,
                     draft.base(),
                     destination,
+                    collection,
                     faults,
                     work,
                 )?;
@@ -4254,13 +4947,23 @@ fn initialize_relocated_descriptors(
                     one_based_slot,
                     index: 0,
                 };
-                let rewritten = source.rewrite_execution_word(
-                    source_descriptor.source,
-                    location,
-                    draft.base(),
-                    destination,
-                    work,
-                )?;
+                let rewritten = match collection {
+                    Some(collection) => source.rewrite_collected_execution_word(
+                        source_descriptor.source,
+                        location,
+                        draft.base(),
+                        destination,
+                        collection,
+                        work,
+                    )?,
+                    None => source.rewrite_execution_word(
+                        source_descriptor.source,
+                        location,
+                        draft.base(),
+                        destination,
+                        work,
+                    )?,
+                };
                 work.interior_words_rewritten = work
                     .interior_words_rewritten
                     .checked_add(1)
@@ -4297,6 +5000,7 @@ fn initialize_relocated_descriptors(
                     source,
                     draft.base(),
                     destination,
+                    collection,
                     faults,
                     work,
                 )?;
@@ -4309,15 +5013,25 @@ fn initialize_relocated_descriptors(
                 })
             }
         };
-        faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(index + 1))?;
+        faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(
+            destination_index + 1,
+        ))?;
 
-        let destination_plan = draft.plan.records[index];
+        let destination_plan = draft.plan.records[destination_index];
         // SAFETY: the replacement plan reserves one exact concrete record at
         // this offset and the initialized-record prefix excludes it so far.
         unsafe { write_resident_descriptor_record(draft.base(), destination_plan, record) };
         draft.descriptor_records_initialized += 1;
-        faults.check(RelocationFaultPoint::AfterDescriptorRecord(index + 1))?;
-        initialize_relocated_descriptor_slot(draft, index, source_slot, destination_plan, faults)?;
+        faults.check(RelocationFaultPoint::AfterDescriptorRecord(
+            destination_index + 1,
+        ))?;
+        initialize_relocated_descriptor_slot(
+            draft,
+            destination_index,
+            destination_generation,
+            destination_plan,
+            faults,
+        )?;
     }
     Ok(())
 }
@@ -4325,12 +5039,12 @@ fn initialize_relocated_descriptors(
 fn initialize_relocated_descriptor_slot(
     draft: &mut B5Draft,
     index: usize,
-    source_slot: ColdDescriptorSlot,
+    generation: DescriptorSlotGeneration,
     destination_plan: DescriptorRecordPlan,
     faults: &RelocationFaultSelector,
 ) -> Result<(), B5RelocationRejection> {
     let slot = ColdDescriptorSlot {
-        generation: source_slot.generation,
+        generation,
         locator: PackedDescriptorRecordLocator::new(
             destination_plan.kind,
             destination_plan.offset,
@@ -4365,6 +5079,7 @@ fn rewrite_descriptor_children(
     source: &LiveB5Source<'_>,
     destination_base: NonNull<u8>,
     destination: &DirectLayout,
+    collection: Option<&B5CollectionPlan>,
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<Box<[ExecutionWord]>, B5RelocationRejection> {
@@ -4377,13 +5092,23 @@ fn rewrite_descriptor_children(
             one_based_slot,
             index,
         };
-        rewritten.push(source.rewrite_execution_word(
-            word,
-            location,
-            destination_base,
-            destination,
-            work,
-        )?);
+        rewritten.push(match collection {
+            Some(collection) => source.rewrite_collected_execution_word(
+                word,
+                location,
+                destination_base,
+                destination,
+                collection,
+                work,
+            )?,
+            None => source.rewrite_execution_word(
+                word,
+                location,
+                destination_base,
+                destination,
+                work,
+            )?,
+        });
         work.interior_words_rewritten = work
             .interior_words_rewritten
             .checked_add(1)
@@ -4396,27 +5121,29 @@ fn rewrite_descriptor_children(
     Ok(rewritten.into_boxed_slice())
 }
 
-fn scan_reachable_binary_leases(
+fn trace_b5_reachability(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
-) -> Result<B5BinaryVHeapScan, B5RelocationRejection> {
-    let traversal_bound = binary_scan_traversal_bound(source, roots.len())?;
+) -> Result<B5Reachability, B5RelocationRejection> {
+    let traversal_bound = b5_trace_traversal_bound(source, roots.len())?;
     let mut pending = Vec::new();
     pending
         .try_reserve_exact(traversal_bound)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
     for (index, word) in roots.iter().copied().enumerate() {
-        push_binary_scan_work(
+        push_b5_trace_work(
             &mut pending,
             traversal_bound,
             (word, RelocationWordLocation::Root(index)),
         )?;
     }
 
-    let mut young_visited = zeroed_scan_marks(source.descriptor.young_len)?;
-    let mut old_visited = zeroed_scan_marks(source.descriptor.old_len)?;
-    let mut descriptor_visited = zeroed_scan_marks(source.descriptor.cold_len)?;
-    let mut report = B5BinaryVHeapScan::default();
+    let mut reachability = B5Reachability {
+        young_object_starts: zeroed_trace_marks(source.descriptor.young_len)?,
+        old_object_starts: zeroed_trace_marks(source.descriptor.old_len)?,
+        descriptors: zeroed_trace_marks(source.descriptor.cold_len)?,
+        binary_vheap: B5BinaryVHeapScan::default(),
+    };
     let mut cursor = 0_usize;
 
     while cursor < pending.len() {
@@ -4432,10 +5159,7 @@ fn scan_reachable_binary_leases(
             | DecodedExecutionWord::NonValue => {}
             DecodedExecutionWord::Direct(reference) => {
                 let (space, index, kind) = source.direct_coordinate(reference, location)?;
-                let visited = match space {
-                    DirectSpace::Young => &mut young_visited,
-                    DirectSpace::Old => &mut old_visited,
-                };
+                let visited = reachability.object_marks_mut(space);
                 if std::mem::replace(&mut visited[index], 1) != 0 {
                     continue;
                 }
@@ -4477,7 +5201,7 @@ fn scan_reachable_binary_leases(
                                     location: field_location,
                                     error,
                                 })?;
-                            push_binary_scan_work(
+                            push_b5_trace_work(
                                 &mut pending,
                                 traversal_bound,
                                 (child, field_location),
@@ -4554,7 +5278,7 @@ fn scan_reachable_binary_leases(
                                                 error,
                                             }
                                         })?;
-                                    push_binary_scan_work(
+                                    push_b5_trace_work(
                                         &mut pending,
                                         traversal_bound,
                                         (child, field_location),
@@ -4566,8 +5290,8 @@ fn scan_reachable_binary_leases(
                                 if let Some(lease) = window.lease {
                                     mark_reachable_binary_lease(
                                         lease,
-                                        &mut descriptor_visited,
-                                        &mut report,
+                                        &mut reachability.descriptors,
+                                        &mut reachability.binary_vheap,
                                     )?;
                                 }
                             }
@@ -4615,7 +5339,7 @@ fn scan_reachable_binary_leases(
                 if plan.kind == DescriptorRecordKind::ResidentBinaryLease {
                     return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
                 }
-                if std::mem::replace(&mut descriptor_visited[index], 1) != 0 {
+                if std::mem::replace(&mut reachability.descriptors[index], 1) != 0 {
                     continue;
                 }
                 let one_based_slot = NonZeroU32::new(reference.owner_slot())
@@ -4645,7 +5369,7 @@ fn scan_reachable_binary_leases(
                         for (child_index, child) in
                             descriptor.children.slots.iter().copied().enumerate()
                         {
-                            push_binary_scan_work(
+                            push_b5_trace_work(
                                 &mut pending,
                                 traversal_bound,
                                 (
@@ -4683,7 +5407,7 @@ fn scan_reachable_binary_leases(
                             index: 0,
                         };
                         source.validate_match_context_source(descriptor, source_location)?;
-                        push_binary_scan_work(
+                        push_b5_trace_work(
                             &mut pending,
                             traversal_bound,
                             (descriptor.source, source_location),
@@ -4697,7 +5421,7 @@ fn scan_reachable_binary_leases(
                         for (child_index, child) in
                             descriptor.children.slots.iter().copied().enumerate()
                         {
-                            push_binary_scan_work(
+                            push_b5_trace_work(
                                 &mut pending,
                                 traversal_bound,
                                 (
@@ -4714,10 +5438,285 @@ fn scan_reachable_binary_leases(
             }
         }
     }
-    Ok(report)
+    Ok(reachability)
 }
 
-fn binary_scan_traversal_bound(
+fn scan_reachable_binary_leases(
+    source: &LiveB5Source<'_>,
+    roots: &[ExecutionWord],
+) -> Result<B5BinaryVHeapScan, B5RelocationRejection> {
+    Ok(trace_b5_reachability(source, roots)?.binary_vheap)
+}
+
+impl B5Reachability {
+    fn is_complete(&self, source: &LiveB5Source<'_>) -> Result<bool, B5RelocationRejection> {
+        for space in [DirectSpace::Young, DirectSpace::Old] {
+            let live_len = direct_live_len(source, space);
+            let marks = self.object_marks(space);
+            let mut index = 0_usize;
+            while index < live_len {
+                if marks.get(index).copied() != Some(1) {
+                    return Ok(false);
+                }
+                index = direct_object_end(source, space, index)?;
+            }
+        }
+        Ok(self.descriptors.iter().all(|mark| *mark == 1))
+    }
+}
+
+impl B5CollectionPlan {
+    fn prepare(
+        source: &LiveB5Source<'_>,
+        reachability: &B5Reachability,
+    ) -> Result<Self, B5RelocationRejection> {
+        let young = DirectCollectionPlan::prepare(
+            source,
+            DirectSpace::Young,
+            reachability.object_marks(DirectSpace::Young),
+        )?;
+        let old = DirectCollectionPlan::prepare(
+            source,
+            DirectSpace::Old,
+            reachability.object_marks(DirectSpace::Old),
+        )?;
+
+        let mut destination_by_source_slot = Vec::new();
+        destination_by_source_slot
+            .try_reserve_exact(source.descriptor.cold_len)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        destination_by_source_slot.resize(source.descriptor.cold_len, COLLECTION_UNMAPPED);
+        let survivor_count = reachability
+            .descriptors
+            .iter()
+            .filter(|mark| **mark != 0)
+            .count();
+        let mut destination_generations = Vec::new();
+        destination_generations
+            .try_reserve_exact(survivor_count)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let mut record_kinds = Vec::new();
+        record_kinds
+            .try_reserve_exact(survivor_count)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+
+        for (source_index, destination_entry) in
+            destination_by_source_slot.iter_mut().enumerate()
+        {
+            if reachability.descriptors[source_index] == 0 {
+                continue;
+            }
+            let destination_index = record_kinds.len();
+            *destination_entry = destination_index;
+            let source_generation = source.slot(source_index)?.generation;
+            let destination_generation = source.slot(destination_index)?.generation;
+            let generation = collected_descriptor_generation(
+                source_index,
+                destination_index,
+                source_generation,
+                destination_generation,
+            )?;
+            destination_generations.push(generation);
+            record_kinds.push(source.records[source_index].kind);
+        }
+
+        Ok(Self {
+            young,
+            old,
+            cold: ColdCollectionPlan {
+                destination_by_source_slot,
+                destination_generations,
+                record_kinds,
+            },
+        })
+    }
+
+    fn direct(&self, space: DirectSpace) -> &DirectCollectionPlan {
+        match space {
+            DirectSpace::Young => &self.young,
+            DirectSpace::Old => &self.old,
+        }
+    }
+}
+
+fn collected_descriptor_generation(
+    source_slot: usize,
+    destination_slot: usize,
+    source_generation: DescriptorSlotGeneration,
+    destination_generation: DescriptorSlotGeneration,
+) -> Result<DescriptorSlotGeneration, B5RelocationRejection> {
+    if source_slot == destination_slot {
+        return Ok(source_generation);
+    }
+    destination_generation.successor().map_err(|_| {
+        B5RelocationRejection::DescriptorSlotGenerationExhausted {
+            source_slot,
+            destination_slot,
+        }
+    })
+}
+
+impl DirectCollectionPlan {
+    fn prepare(
+        source: &LiveB5Source<'_>,
+        space: DirectSpace,
+        marks: &[u8],
+    ) -> Result<Self, B5RelocationRejection> {
+        let live_len = direct_live_len(source, space);
+        if marks.len() != live_len {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        let mut destination_by_source_start = Vec::new();
+        destination_by_source_start
+            .try_reserve_exact(live_len)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        destination_by_source_start.resize(live_len, COLLECTION_UNMAPPED);
+        let mut destination_starts = Vec::new();
+        destination_starts
+            .try_reserve_exact(live_len)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+
+        let mut source_index = 0_usize;
+        let mut live_objects = 0_usize;
+        while source_index < live_len {
+            let shape = source.start(space, source_index)?;
+            let end = direct_object_end(source, space, source_index)?;
+            let span = end
+                .checked_sub(source_index)
+                .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            if marks[source_index] != 0 {
+                let destination_index = destination_starts.len();
+                destination_by_source_start[source_index] = destination_index;
+                destination_starts.push(shape);
+                destination_starts.extend(std::iter::repeat_n(
+                    DirectStartShape::Interior,
+                    span.saturating_sub(1),
+                ));
+                live_objects = live_objects
+                    .checked_add(1)
+                    .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            }
+            source_index = end;
+        }
+        validate_direct_tail(source, space)?;
+        let live_words = destination_starts.len();
+        Ok(Self {
+            destination_by_source_start,
+            destination_starts,
+            live_words,
+            live_objects,
+        })
+    }
+}
+
+fn direct_live_len(source: &LiveB5Source<'_>, space: DirectSpace) -> usize {
+    match space {
+        DirectSpace::Young => source.descriptor.young_len,
+        DirectSpace::Old => source.descriptor.old_len,
+    }
+}
+
+fn direct_capacity(source: &LiveB5Source<'_>, space: DirectSpace) -> usize {
+    match space {
+        DirectSpace::Young => source.descriptor.young_capacity,
+        DirectSpace::Old => source.descriptor.old_capacity,
+    }
+}
+
+fn direct_object_end(
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+    index: usize,
+) -> Result<usize, B5RelocationRejection> {
+    let live_len = direct_live_len(source, space);
+    match source.start(space, index)? {
+        DirectStartShape::Cons => {
+            let end = index
+                .checked_add(2)
+                .filter(|end| *end <= live_len)
+                .ok_or(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
+            if source.start(space, index + 1)? != DirectStartShape::Interior {
+                return Err(B5RelocationRejection::InvalidDirectStart {
+                    space,
+                    index: index + 1,
+                    observed: source.start(space, index + 1)?,
+                });
+            }
+            Ok(end)
+        }
+        DirectStartShape::Boxed => {
+            let header = match source.word(space, index)?.decode_control() {
+                Ok(ObjectStorageControl::Header(header)) => header,
+                Err(error) => {
+                    return Err(B5RelocationRejection::InvalidObjectStorage {
+                        space,
+                        index,
+                        error,
+                    });
+                }
+                Ok(_) => {
+                    return Err(B5RelocationRejection::InvalidDirectStart {
+                        space,
+                        index,
+                        observed: DirectStartShape::Boxed,
+                    });
+                }
+            };
+            let end = usize::try_from(
+                header
+                    .checked_end_word(index as u64, live_len as u64)
+                    .map_err(|_| B5RelocationRejection::DirectObjectOutsideLiveExtent {
+                        space,
+                        index,
+                    })?,
+            )
+            .map_err(|_| B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
+            for interior in index + 1..end {
+                let observed = source.start(space, interior)?;
+                if observed != DirectStartShape::Interior {
+                    return Err(B5RelocationRejection::InvalidDirectStart {
+                        space,
+                        index: interior,
+                        observed,
+                    });
+                }
+            }
+            Ok(end)
+        }
+        observed @ (DirectStartShape::Vacant | DirectStartShape::Interior) => {
+            Err(B5RelocationRejection::InvalidDirectStart {
+                space,
+                index,
+                observed,
+            })
+        }
+    }
+}
+
+fn validate_direct_tail(
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+) -> Result<(), B5RelocationRejection> {
+    for index in direct_live_len(source, space)..direct_capacity(source, space) {
+        let observed = source.start(space, index)?;
+        if observed != DirectStartShape::Vacant {
+            return Err(B5RelocationRejection::InvalidDirectStart {
+                space,
+                index,
+                observed,
+            });
+        }
+        if !matches!(
+            source.word(space, index)?.decode_control(),
+            Ok(ObjectStorageControl::Uninitialized)
+        ) {
+            return Err(B5RelocationRejection::NoncanonicalDirectTail { space, index });
+        }
+    }
+    Ok(())
+}
+
+fn b5_trace_traversal_bound(
     source: &LiveB5Source<'_>,
     root_count: usize,
 ) -> Result<usize, B5RelocationRejection> {
@@ -4792,7 +5791,7 @@ fn binary_scan_traversal_bound(
     Ok(bound)
 }
 
-fn zeroed_scan_marks(len: usize) -> Result<Vec<u8>, B5RelocationRejection> {
+fn zeroed_trace_marks(len: usize) -> Result<Vec<u8>, B5RelocationRejection> {
     let mut marks = Vec::new();
     marks
         .try_reserve_exact(len)
@@ -4801,7 +5800,7 @@ fn zeroed_scan_marks(len: usize) -> Result<Vec<u8>, B5RelocationRejection> {
     Ok(marks)
 }
 
-fn push_binary_scan_work(
+fn push_b5_trace_work(
     pending: &mut Vec<(ExecutionWord, RelocationWordLocation)>,
     bound: usize,
     work: (ExecutionWord, RelocationWordLocation),
@@ -5817,6 +6816,95 @@ mod tests {
         ]
         .into_boxed_slice();
         (owner, roots)
+    }
+
+    struct CollectionFixture {
+        owner: B5Owner,
+        roots: Box<[ExecutionWord]>,
+        unreachable_store: Arc<PersistentMapStore>,
+    }
+
+    fn collection_fixture(domain: &Domain) -> CollectionFixture {
+        let unreachable_store = persistent_store(domain);
+        let input = FreshB5Input {
+            young: direct_input_with_capacity(6, 8, DirectStartShape::Cons),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(big_int(ResidentBigIntSign::Positive, &[u64::MAX])),
+                Some(flat_map(2)),
+                Some(native_record(2)),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: vec![hamt_descriptor_for_store(&unreachable_store, 2)]
+                .into_boxed_slice(),
+            descriptor_capacity: 6,
+        };
+        let mut owner = B5Owner::build(&domain.lease, input).unwrap();
+        let first = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let last = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Cons)
+            .unwrap();
+        let flat_map = external_word(2);
+        let native_record = external_word(4);
+
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 0, last)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 1, flat_map)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(
+                DirectSpace::Young,
+                2,
+                ExecutionWord::small(200).unwrap(),
+            )
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(
+                DirectSpace::Young,
+                3,
+                ExecutionWord::small(201).unwrap(),
+            )
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 4, first)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 5, native_record)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(2).unwrap(), 0, first)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(2).unwrap(), 1, last)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(2).unwrap(), 2, native_record)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(2).unwrap(), 3, flat_map)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(4).unwrap(), 0, flat_map)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(4).unwrap(), 1, last)
+            .unwrap();
+
+        CollectionFixture {
+            owner,
+            roots: vec![
+                last,
+                native_record,
+                last,
+                ExecutionWord::small(-17).unwrap(),
+            ]
+            .into_boxed_slice(),
+            unreachable_store,
+        }
     }
 
     fn all_admitted_relocation_fixture(domain: &Domain) -> (B5Owner, Box<[ExecutionWord]>) {
@@ -6991,6 +8079,367 @@ mod tests {
         assert_eq!(snapshot.deallocations, 2);
         assert_eq!(snapshot.initialized_records_dropped, 4);
         assert_eq!(snapshot.close_terminalizations, 1);
+    }
+
+    #[test]
+    fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
+        let domain = Domain::new();
+        let CollectionFixture {
+            owner,
+            roots,
+            unreachable_store,
+        } = collection_fixture(&domain);
+        let before = owner_projection_state(&owner);
+        let original_roots_address = roots.as_ptr().addr();
+        let stale_flat_map = owner
+            .descriptor_reference(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        assert_eq!(Arc::strong_count(&unreachable_store), 2);
+        reset_test_lifecycle();
+
+        let B5CollectionSuccess {
+            owner,
+            roots,
+            report,
+        } = owner
+            .collect_stopped(roots)
+            .ok()
+            .expect("the complete reachable graph collects");
+        let after = owner_projection_state(&owner);
+        assert_ne!(after.base_address, before.base_address);
+        assert_ne!(roots.as_ptr().addr(), original_roots_address);
+        assert_eq!(after.identity, before.identity);
+        assert_eq!(Arc::strong_count(&unreachable_store), 1);
+        assert_eq!(roots[0], roots[2]);
+        assert_eq!(roots[1], external_word(2));
+        assert_eq!(roots[3], ExecutionWord::small(-17).unwrap());
+        assert_eq!(after.descriptor.young_len, 4);
+        assert_eq!(after.descriptor.young_capacity, 8);
+        assert_eq!(after.descriptor.old_len, 0);
+        assert_eq!(after.descriptor.cold_len, 2);
+        assert_eq!(after.descriptor.cold_capacity, 6);
+        assert_eq!(after.direct_words[0].2, DirectStartShape::Cons);
+        assert_eq!(after.direct_words[1].2, DirectStartShape::Interior);
+        assert_eq!(after.direct_words[2].2, DirectStartShape::Cons);
+        assert_eq!(after.direct_words[3].2, DirectStartShape::Interior);
+        assert!(
+            after.direct_words[4..8]
+                .iter()
+                .all(|(_, _, shape, _)| *shape == DirectStartShape::Vacant)
+        );
+
+        let flat_map = owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        let native_record = owner
+            .descriptor_reference(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        assert_eq!(
+            flat_map.generation,
+            DescriptorSlotGeneration::INITIAL.successor().unwrap()
+        );
+        assert_eq!(
+            native_record.generation,
+            DescriptorSlotGeneration::INITIAL.successor().unwrap()
+        );
+        assert_eq!(flat_map.kind, DescriptorRecordKind::ResidentFlatMap);
+        assert_eq!(
+            native_record.kind,
+            DescriptorRecordKind::ResidentNativeRecord
+        );
+        assert!(matches!(
+            owner.project_descriptor(stale_flat_map),
+            Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
+                | Err(B5ProjectionRejection::RecordKindMismatch { .. })
+        ));
+        assert!(
+            trace_b5_reachability(&LiveB5Source::open(&owner).unwrap(), &roots)
+                .unwrap()
+                .is_complete(&LiveB5Source::open(&owner).unwrap())
+                .unwrap()
+        );
+        assert_eq!(
+            report,
+            B5CollectionReport {
+                previous: before.descriptor,
+                replacement: after.descriptor,
+                reachable_young_objects: 2,
+                reachable_young_words: 4,
+                reachable_old_objects: 0,
+                reachable_old_words: 0,
+                reachable_descriptors: 2,
+                roots_rewritten: 4,
+                interior_words_rewritten: 10,
+                direct_references_rewritten: 7,
+                cold_references_rewritten: 6,
+                region_set_allocations_live_before_swap: 2,
+            }
+        );
+        let snapshot = test_lifecycle();
+        assert_eq!(snapshot.allocations, 1);
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 4);
+        assert_eq!(snapshot.relocation_attempts, 1);
+        assert_eq!(snapshot.relocation_commits, 1);
+        owner.close();
+        assert_eq!(test_lifecycle().initialized_records_dropped, 6);
+    }
+
+    #[test]
+    fn b5_collection_faults_preserve_byte_exact_source_and_original_roots() {
+        let mut faults = vec![
+            RelocationFaultPoint::BeforePlanning,
+            RelocationFaultPoint::AfterReachability,
+            RelocationFaultPoint::BeforeAllocation,
+            RelocationFaultPoint::AfterHeader,
+            RelocationFaultPoint::AfterDescriptor,
+        ];
+        faults.extend((1..=8).map(RelocationFaultPoint::AfterYoungWord));
+        faults.extend((1..=2).map(RelocationFaultPoint::AfterYoungStartByte));
+        faults.push(RelocationFaultPoint::BeforeRootAllocation);
+        faults.extend((1..=4).map(RelocationFaultPoint::AfterRootRewrite));
+        faults.push(RelocationFaultPoint::BeforeDescriptorAllocation(1));
+        faults.extend((1..=4).map(
+            |completed| RelocationFaultPoint::AfterDescriptorChildRewrite {
+                one_based_slot: 2,
+                completed,
+            },
+        ));
+        faults.push(RelocationFaultPoint::AfterDescriptorPayloadClone(1));
+        faults.push(RelocationFaultPoint::AfterDescriptorRecord(1));
+        faults.push(RelocationFaultPoint::AfterDescriptorSlot(1));
+        faults.push(RelocationFaultPoint::BeforeDescriptorAllocation(2));
+        faults.extend((1..=2).map(
+            |completed| RelocationFaultPoint::AfterDescriptorChildRewrite {
+                one_based_slot: 4,
+                completed,
+            },
+        ));
+        faults.push(RelocationFaultPoint::AfterDescriptorPayloadClone(2));
+        faults.push(RelocationFaultPoint::AfterDescriptorRecord(2));
+        faults.push(RelocationFaultPoint::AfterDescriptorSlot(2));
+        faults.push(RelocationFaultPoint::BeforeCandidateValidation);
+        faults.push(RelocationFaultPoint::AfterCandidateValidation);
+        faults.push(RelocationFaultPoint::BeforeSwap);
+
+        for fault in faults {
+            let domain = Domain::new();
+            let CollectionFixture {
+                owner,
+                roots,
+                unreachable_store,
+            } = collection_fixture(&domain);
+            let before = owner_projection_state(&owner);
+            let before_roots = roots.clone();
+            assert_eq!(Arc::strong_count(&unreachable_store), 2);
+            reset_test_lifecycle();
+
+            let failure = owner
+                .collect_stopped_with_fault(roots, fault)
+                .err()
+                .expect("every selected collection boundary rejects");
+            assert!(matches!(
+                failure.rejection,
+                B5RelocationRejection::Injected(observed) if observed == fault
+            ));
+            assert_eq!(owner_projection_state(&failure.owner), before);
+            assert_eq!(failure.roots, before_roots);
+            assert_eq!(Arc::strong_count(&unreachable_store), 2);
+            assert_eq!(test_lifecycle().relocation_attempts, 1);
+            assert_eq!(test_lifecycle().relocation_commits, 0);
+            assert_eq!(
+                test_lifecycle().allocations,
+                test_lifecycle().deallocations,
+                "candidate allocation must retire at {fault:?}"
+            );
+            failure.owner.close();
+            assert_eq!(Arc::strong_count(&unreachable_store), 1);
+        }
+    }
+
+    #[test]
+    fn b5_collection_rejects_empty_owner_without_replacement() {
+        let domain = Domain::new();
+        let owner = B5Owner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+        let roots = vec![nil_word(), ExecutionWord::small(41).unwrap()].into_boxed_slice();
+        let original_roots = roots.clone();
+        reset_test_lifecycle();
+
+        let failure = owner
+            .collect_stopped(roots)
+            .err()
+            .expect("a header-only owner has no collection work");
+        assert!(matches!(
+            failure.rejection,
+            B5RelocationRejection::Source(B5ProjectionRejection::EmptyOwner)
+        ));
+        assert_eq!(failure.roots, original_roots);
+        assert!(failure.owner.is_empty().unwrap());
+        assert_eq!(test_lifecycle().allocation_attempts, 0);
+        assert_eq!(test_lifecycle().allocations, 0);
+        assert_eq!(test_lifecycle().deallocations, 0);
+        assert_eq!(test_lifecycle().relocation_attempts, 1);
+        assert_eq!(test_lifecycle().relocation_commits, 0);
+        failure.owner.close();
+    }
+
+    #[test]
+    fn b5_collection_preflights_generation_exhaustion_without_cloning() {
+        let maximum = DescriptorSlotGeneration::for_test(NonZeroU64::MAX);
+        assert_eq!(
+            collected_descriptor_generation(2, 2, maximum, DescriptorSlotGeneration::INITIAL)
+                .unwrap(),
+            maximum
+        );
+        assert!(matches!(
+            collected_descriptor_generation(2, 0, DescriptorSlotGeneration::INITIAL, maximum),
+            Err(B5RelocationRejection::DescriptorSlotGenerationExhausted {
+                source_slot: 2,
+                destination_slot: 0,
+            })
+        ));
+    }
+
+    #[test]
+    fn b5_collection_hamt_clone_rolls_back_and_dead_alias_retires() {
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+
+        let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 2, 4)).unwrap();
+        let roots = vec![external_word(2), external_word(2)].into_boxed_slice();
+        let original_roots = roots.clone();
+        assert_eq!(Arc::strong_count(&store), 3);
+        reset_test_lifecycle();
+        let failure = owner
+            .collect_stopped_with_fault(roots, RelocationFaultPoint::AfterDescriptorPayloadClone(1))
+            .err()
+            .expect("the cloned survivor rolls back before publication");
+        assert_eq!(failure.roots, original_roots);
+        assert_eq!(Arc::strong_count(&store), 3);
+        assert_eq!(test_lifecycle().relocation_commits, 0);
+        assert_eq!(test_lifecycle().allocations, test_lifecycle().deallocations);
+        failure.owner.close();
+        assert_eq!(Arc::strong_count(&store), 1);
+
+        let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 2, 4)).unwrap();
+        let roots = vec![external_word(2), external_word(2)].into_boxed_slice();
+        let stale = owner
+            .descriptor_reference(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        assert_eq!(Arc::strong_count(&store), 3);
+        reset_test_lifecycle();
+        let success = owner
+            .collect_stopped(roots)
+            .ok()
+            .expect("the sole reachable alias moves to the dense prefix");
+        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(success.roots.as_ref(), [external_word(1), external_word(1)]);
+        assert_eq!(success.report.reachable_descriptors, 1);
+        assert_eq!(success.report.replacement.cold_len, 1);
+        let survivor = success
+            .owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        assert_eq!(
+            survivor.generation,
+            DescriptorSlotGeneration::INITIAL.successor().unwrap()
+        );
+        assert!(Arc::ptr_eq(
+            &success
+                .owner
+                .project_hamt_descriptor(survivor)
+                .unwrap()
+                .store,
+            &store
+        ));
+        assert!(matches!(
+            success.owner.project_hamt_descriptor(stale),
+            Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
+                | Err(B5ProjectionRejection::SlotOutOfBounds)
+        ));
+        assert_eq!(test_lifecycle().initialized_records_dropped, 2);
+        assert_eq!(test_lifecycle().relocation_commits, 1);
+        success.owner.close();
+        assert_eq!(Arc::strong_count(&store), 1);
+        assert_eq!(test_lifecycle().initialized_records_dropped, 3);
+    }
+
+    #[test]
+    fn b5_collection_walks_every_direct_and_rooted_descriptor_family() {
+        let domain = Domain::new();
+        let (owner, roots) = all_admitted_relocation_fixture(&domain);
+        let source = LiveB5Source::open(&owner).unwrap();
+        let expected_kinds = source.record_kinds().collect::<Vec<_>>();
+        assert_eq!(expected_kinds.as_slice(), DescriptorRecordKind::ALL);
+        drop(source);
+        let mut roots = roots.into_vec();
+        roots.push(external_word(7));
+
+        let success = owner
+            .collect_stopped(roots.into_boxed_slice())
+            .ok()
+            .expect("the complete admitted family graph collects");
+        assert_eq!(success.report.reachable_young_objects, 2);
+        assert_eq!(success.report.reachable_young_words, 7);
+        assert_eq!(success.report.reachable_old_objects, 1);
+        assert_eq!(success.report.reachable_old_words, 2);
+        let expected_survivors = expected_kinds
+            .iter()
+            .copied()
+            .filter(|kind| *kind != DescriptorRecordKind::ResidentBinaryLease)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            success.report.reachable_descriptors,
+            expected_survivors.len()
+        );
+        let candidate = LiveB5Source::open(&success.owner).unwrap();
+        assert_eq!(
+            candidate.record_kinds().collect::<Vec<_>>(),
+            expected_survivors
+        );
+        let reachability = trace_b5_reachability(&candidate, &success.roots).unwrap();
+        assert!(reachability.is_complete(&candidate).unwrap());
+        assert_eq!(reachability.binary_vheap, B5BinaryVHeapScan::default());
+        drop(candidate);
+        success.owner.close();
+    }
+
+    #[test]
+    fn b5_collection_retains_support_lease_reached_only_by_binary_windows() {
+        let domain = Domain::new();
+        let BinaryGraphFixture {
+            owner,
+            roots,
+            payload,
+            ..
+        } = binary_graph_fixture(&domain);
+        assert_eq!(Arc::strong_count(&payload), 3);
+
+        let success = owner
+            .collect_stopped(roots)
+            .ok()
+            .expect("binary windows retain their support-only leases");
+        assert_eq!(success.report.reachable_young_objects, 4);
+        assert_eq!(success.report.reachable_young_words, 21);
+        assert_eq!(success.report.reachable_old_objects, 1);
+        assert_eq!(success.report.reachable_old_words, 6);
+        assert_eq!(success.report.reachable_descriptors, 4);
+        assert_eq!(Arc::strong_count(&payload), 3);
+        let candidate = LiveB5Source::open(&success.owner).unwrap();
+        let reachability = trace_b5_reachability(&candidate, &success.roots).unwrap();
+        assert!(reachability.is_complete(&candidate).unwrap());
+        assert_eq!(
+            reachability.binary_vheap,
+            B5BinaryVHeapScan {
+                young_words: 128,
+                old_words: 128,
+                young_leases: 1,
+                old_leases: 1,
+            }
+        );
+        drop(candidate);
+        success.owner.close();
+        assert_eq!(Arc::strong_count(&payload), 1);
     }
 
     #[test]
@@ -8736,6 +10185,152 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn b5_collection_matches_reference_reachability_for_cons_graphs(
+            object_count in 1_usize..24,
+            raw_edges in prop::collection::vec(prop::option::of(0_usize..64), 1..24),
+            raw_roots in prop::collection::vec(0_usize..64, 0..16),
+            spare_words in 0_usize..16,
+        ) {
+            let domain = Domain::new();
+            let live_words = object_count * 2;
+            let capacity = live_words + spare_words;
+            let mut owner = B5Owner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(
+                        live_words,
+                        capacity,
+                        DirectStartShape::Cons,
+                    ),
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: Box::new([]),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 0,
+                },
+            )
+            .unwrap();
+            let source_references = (0..object_count)
+                .map(|index| {
+                    owner
+                        .direct_execution_word_for_test(
+                            DirectSpace::Young,
+                            index * 2,
+                            DirectKind::Cons,
+                        )
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let edges = (0..object_count)
+                .map(|index| {
+                    raw_edges
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .map(|target| target % object_count)
+                })
+                .collect::<Vec<_>>();
+            for (index, edge) in edges.iter().copied().enumerate() {
+                owner
+                    .overwrite_direct_execution_for_test(
+                        DirectSpace::Young,
+                        index * 2,
+                        edge.map_or_else(nil_word, |target| source_references[target]),
+                    )
+                    .unwrap();
+                owner
+                    .overwrite_direct_execution_for_test(
+                        DirectSpace::Young,
+                        index * 2 + 1,
+                        ExecutionWord::small(i64::try_from(index).unwrap()).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let root_indices = raw_roots
+                .iter()
+                .map(|root| root % object_count)
+                .collect::<Vec<_>>();
+            let roots = root_indices
+                .iter()
+                .map(|index| source_references[*index])
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+
+            let mut reachable = vec![false; object_count];
+            let mut pending = root_indices.clone();
+            while let Some(index) = pending.pop() {
+                if std::mem::replace(&mut reachable[index], true) {
+                    continue;
+                }
+                if let Some(target) = edges[index] {
+                    pending.push(target);
+                }
+            }
+            let mut destination_by_source = vec![COLLECTION_UNMAPPED; object_count];
+            let mut reachable_count = 0_usize;
+            for (source_index, is_reachable) in reachable.iter().copied().enumerate() {
+                if is_reachable {
+                    destination_by_source[source_index] = reachable_count;
+                    reachable_count += 1;
+                }
+            }
+
+            let success = owner
+                .collect_stopped(roots)
+                .ok()
+                .expect("every canonical cons graph collects");
+            prop_assert_eq!(success.report.reachable_young_objects, reachable_count);
+            prop_assert_eq!(success.report.reachable_young_words, reachable_count * 2);
+            prop_assert_eq!(success.report.reachable_old_objects, 0);
+            prop_assert_eq!(success.report.reachable_descriptors, 0);
+            prop_assert_eq!(success.report.replacement.young_len, reachable_count * 2);
+            prop_assert_eq!(success.report.replacement.young_capacity, capacity);
+            prop_assert_eq!(success.report.replacement.old_len, 0);
+            prop_assert_eq!(success.report.replacement.cold_len, 0);
+
+            for (root_offset, source_index) in root_indices.iter().copied().enumerate() {
+                let expected = success
+                    .owner
+                    .direct_execution_word_for_test(
+                        DirectSpace::Young,
+                        destination_by_source[source_index] * 2,
+                        DirectKind::Cons,
+                    )
+                    .unwrap();
+                prop_assert_eq!(success.roots[root_offset], expected);
+            }
+            for source_index in 0..object_count {
+                if !reachable[source_index] {
+                    continue;
+                }
+                let destination = destination_by_source[source_index] * 2;
+                let expected_edge = edges[source_index].map_or_else(nil_word, |target| {
+                    success
+                        .owner
+                        .direct_execution_word_for_test(
+                            DirectSpace::Young,
+                            destination_by_source[target] * 2,
+                            DirectKind::Cons,
+                        )
+                        .unwrap()
+                });
+                prop_assert_eq!(
+                    execution_at(&success.owner, DirectSpace::Young, destination),
+                    expected_edge
+                );
+                prop_assert_eq!(
+                    execution_at(&success.owner, DirectSpace::Young, destination + 1),
+                    ExecutionWord::small(i64::try_from(source_index).unwrap()).unwrap()
+                );
+            }
+            let candidate = LiveB5Source::open(&success.owner).unwrap();
+            let reachability = trace_b5_reachability(&candidate, &success.roots).unwrap();
+            prop_assert!(reachability.is_complete(&candidate).unwrap());
+            prop_assert_eq!(reachability.binary_vheap, B5BinaryVHeapScan::default());
+            drop(candidate);
+            success.owner.close();
+        }
+
         #[test]
         fn b5_hamt_alias_patterns_preserve_exact_store_identity_across_growth(
             alias_pattern in prop::collection::vec(0_u8..3, 1..16),

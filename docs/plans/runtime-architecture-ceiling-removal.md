@@ -343,12 +343,25 @@ RegionSet convergence uses these review boundaries:
   treats that as a closed-universe result and rejects future nonzero lease
   reports until qualified enumeration exists. Broad HAMT family admission,
   production adapters, `ProcessHeap`, mailbox, and 5c usage remain open.
-- [ ] Complete unrestricted valid-graph and DAG admission, collection, the
-  callable-generation and code lease for funs, concrete magic and resource
-  manifest carriers, and the full map semantic adapters. Close the binary family
-  with cross-owner destination-lease minting, Fragment and message transfer,
-  alias-sensitive introspection, and authoritative B5-to-`ProcessHeap` usage
-  accounting for all five policy words. The maintained
+- [x] Add the private stopped full-reachability B5 collection transaction over
+  the already admitted physical universe. One bounded nonrecursive trace now
+  drives binary-vheap observation and transient young, old, and descriptor
+  survivor marks. Collection preserves section identities and capacities,
+  compacts live prefixes, advances moved descriptor-slot generations, rewrites
+  every admitted child and alias from candidate provenance, retraces the
+  complete candidate, and performs one handle swap. Every failure returns the
+  byte-identical source owner and roots; rollback clones and committed dead
+  descriptor payloads retire exactly once. Properties cover DAGs, cycles, and
+  islands, while strict-provenance Miri and fault matrices cover the lifecycle.
+  This is private stopped evidence only. It adds no production holder,
+  promotion, resizing, persistent mark, Fragment carrier, or family admission.
+- [ ] Complete unrestricted valid-graph and DAG admission and production
+  collector integration, the callable-generation and code lease for funs,
+  concrete magic and resource manifest carriers, and the full map semantic
+  adapters. Close the binary family with cross-owner destination-lease
+  minting, Fragment and message transfer, alias-sensitive introspection, and
+  authoritative B5-to-`ProcessHeap` usage accounting for all five policy
+  words. The maintained
   112-byte `ProcessHeap`, 824-byte `Process`, and 64-byte heap-policy model are
   current layout baselines, not a claim that production implements those laws.
   Rerun allocator, 10K, and 100K density after the laws and production owner

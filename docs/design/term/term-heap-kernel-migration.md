@@ -34,10 +34,11 @@ thread-bound. The proof-only consuming structural seal now implements nonempty
 typed roots, exact coverage, complete reachability, acyclicity, bounded
 iterative work, and exact temporary-memory evidence. The private term-only
 `RegionSetOwner` core now owns its publication marker, two prototype direct
-spaces, and an empty lazy cold directory, but has no installer or process-heap
-embedding. The production RegionSet join, root adapter, concrete owner
-descriptors, Fragment authority, and safe-backend joins named in this document
-remain unimplemented gates.
+spaces, qualified typed cold descriptors, stopped relocation, and a private
+full-reachability collection transaction over its admitted universe, but has
+no installer or process-heap embedding. Fresh unrestricted graph admission,
+the production RegionSet join, remaining concrete owner descriptors, and the
+safe-backend joins named in this document remain unimplemented gates.
 
 This closes the physical-direction adjudication needed to begin the RA-1 and
 RA-2 production vertical. It does not mark either plan lane complete.
@@ -649,12 +650,31 @@ context records. The cold resource path requests one 56-byte lease allocation
 and one 64-byte retained wrapper on the pinned toolchain, without changing
 `ProcessHeap` or production binary-vheap authority.
 
+One private consuming stopped transaction now uses the same exhaustive
+nonrecursive trace for binary-vheap observation and collection. Its transient
+marks select both direct objects and cold descriptors, including support-only
+binary leases reached from windows. It validates roots, exact starts, object
+tails, family admission, descriptor children, owner coordinates, and slot
+generations before constructing a compacted candidate. Young survivors remain
+young, old survivors remain old, and both section capacities are preserved;
+the transaction chooses no promotion, remembered-set, resizing, or shrink
+policy. Descriptor moves advance the generation of the destination slot, with
+exhaustion rejected during planning before allocation or payload cloning. The
+complete candidate is retraced before one handle swap. Success returns the
+rewritten roots and sole replacement owner. Every failure returns the original
+owner and roots byte-for-byte, and rollback clones retire without mutating the
+source. After commit, unreachable Arc-backed payloads and the replaced owner
+retire once.
+
 Fun remains deferred until the final callable-generation and code lease exists;
 magic refs and resources need concrete manifest carriers. HAMTs now have their
 physical B5 descriptor but still need full semantic adapters around
 `PersistentMapStore`. This is current private implementation evidence, not a
 production constructor, holder cutover, resource or magic-ref family carrier,
-or claim of unrestricted family closure. Production usage accounting,
+or claim of unrestricted fresh-input family closure. The current build path
+does not yet establish arbitrary graph admission, so a successful stopped
+collection proves closure only for the already admitted physical universe.
+Production usage accounting,
 cross-owner destination-lease minting, Fragment and message transfer,
 alias-sensitive introspection, and complete five-word binary-vheap adoption
 remain joined to the holder cut.

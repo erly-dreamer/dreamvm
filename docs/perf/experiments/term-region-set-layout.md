@@ -1,7 +1,8 @@
 # Term RegionSet contract and layout proof
 
 Status: selected C1 contract and private Slice 4 proof implemented; B5 selected
-by ADR 0049; no process storage change
+by ADR 0049 with private admitted-universe stopped collection; no process
+storage change
 
 ADR 0049 now selects coallocated B5 as the sole production RegionSet. This
 packet retains the historical safe semantic and placement evidence while its
@@ -189,6 +190,34 @@ selected B5 production kernel must now prove all of these:
 - measured descriptor and resident-mailbox sizes; and
 - acceptable linear requested-byte evidence at process density.
 
+## Current private B5 stopped collection
+
+The selected private B5 kernel now has one consuming stopped full-reachability
+transaction for its already admitted physical universe. The existing bounded
+nonrecursive trace is the only graph law: binary-vheap accounting projects its
+lease totals, while collection consumes its transient exact-start and
+descriptor-slot marks. No mark, bitmap, remembered-set, or policy field is
+added to the owner layout.
+
+The transaction preserves young and old section identity and their capacities,
+then compacts reachable objects and descriptors in stable source order. This
+proves physical reclamation and rewrite mechanics, not promotion, heap growth,
+post-peak shrink, or collection cadence. Descriptor-slot generation exhaustion,
+layout, and fallible reservations are checked before payload clones where the
+current record permits. The candidate is fully retraced before the sole owner
+swap. Rollback returns the byte-identical source owner and roots and retires
+candidate clones. Commit retires unreachable Arc-backed descriptor payloads
+and the replaced owner once.
+
+Cycle, DAG, alias, island, support-only binary lease, every current admitted
+family, and descriptor-generation properties cover the safe transaction. A
+strict-provenance Miri case covers direct relocation, cold compaction, stale
+references, rollback, and terminal retirement. This evidence does not close
+fresh arbitrary-input admission: the current build path still does not prove
+unrestricted graph closure. It also adds no `ProcessHeap` consumer, production
+root holder, public surface, Fragment carrier, deferred family, or density
+claim.
+
 Reproduce the load-independent ownership, allocation, geometry, direct-space,
 clock-exhaustion, movement, domain-isolation, and compile-fail boundaries with:
 
@@ -289,10 +318,13 @@ traversal without native recursion. The scan is not the typed complete
 semantic adapter assigned to 5a.
 
 This historical packet supplies neither production 5b descriptor retirement
-and reuse nor a 5c attachment proof. The B5 cut must prove complete 5b roots,
-interiors, descriptor children, native statepoints, and stale
-`DescriptorSlotGeneration` rejection. A later 5c selection additionally needs
-attached handles, manifests, typed quiescence, cleanup, retirement, and reuse.
+and reuse nor a 5c attachment proof. The selected private B5 kernel now proves
+roots, admitted interiors, admitted descriptor children, and stale
+`DescriptorSlotGeneration` rejection for its stopped precursor. The 5b cut
+still needs every production holder, native statepoint, unrestricted fresh
+admission, and authoritative policy integration. A later 5c selection
+additionally needs attached handles, manifests, typed quiescence, cleanup,
+retirement, and reuse.
 
 ## Historical ordered Slice 4 evidence
 
