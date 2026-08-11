@@ -113,3 +113,22 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 [[profile.default.overrides]]
 filter = 'test(closing_a_tls_socket_ends_its_receives_like_otp)'
 slow-timeout = { period = "60s", terminate-after = 4 }
+
+# Latency differentials measure a WAIT, so anything else running on the host is
+# part of what they measure. `dream_cross_scheduler_signals_arrive_at_event_latency`
+# bounds the 90th-percentile wait for a cross-scheduler `'DOWN'`, and its
+# ceiling separates a healthy engine (measured p90 540us) from the park-interval
+# plateau the defect produced (11 000us). That gap is wide, but it is not wide
+# enough to survive whole-workspace saturation: the test passes in isolation and
+# under package-level parallelism, and fails only in a 13 881-test sweep, where
+# what it reports is the host rather than the VM.
+#
+# Serialising it is the semantically correct answer rather than a workaround,
+# and it is why the ceiling is NOT simply raised: a looser bound would erode the
+# margin to the plateau, which is the one thing this test exists to detect.
+[test-groups.latency-differentials]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'test(dream_cross_scheduler_signals_arrive_at_event_latency) or test(dream_sibling_process_info_latency) or test(dream_code_queries_answer_at_event_latency)'
+test-group = 'latency-differentials'
