@@ -131,13 +131,40 @@ It does not expose, retain, or reconstruct mutable resident state. A route,
 scheduler index, cached local key, producer handle, wake token, or liveness
 snapshot cannot substitute for arrival admission or resident authority.
 
-The accepted and observed frontier, wake-claim encoding, notification
-coalescing, route restamping, and lazy N=1 installation remain open physical
-choices. The resident-store topology measurement does not exercise concurrent
-arrival, movement, park, wake loss, or close. Selection requires separate Loom,
-fault, route, density, and wake-cost evidence. The ordinary current-owner N=1
-path still bypasses `ArrivalCell` and shared wake state after validating the
-exact target under resident authority.
+The safe physical encoding is candidate A from the
+[ArrivalIngress physical choice](../perf/runs/arrival-ingress-choice-2026-08-11.md).
+The route mutex gates lifecycle and lazy ingress installation. The lazy
+ingress's one state mutex owns admission, the staged queue, accepted and
+observed frontiers, wake state, admitted NIF reservations, and begun owner
+batches. Its queued-count atomic is an optimistic hint only. A move-only
+`WakeClaim` and queued move-only `WakeNotice` are prompts, not accepted payload
+owners. Close waits admitted NIF reservations and begun owner batches, but it
+may terminalize accepted queued work without waiting a stalled prompt.
+Candidate B's packed wake word is rejected because it does not clear the two-
+percent performance threshold and provides no requested-byte density benefit.
+
+The ordinary current-owner N=1 path still bypasses `ArrivalCell` and shared
+wake state after validating the exact target under resident authority. The
+multi-scheduler ingress allocation remains lazy. Once external ingress installs
+it, park, movement, close, and transfer reconcile the same cohort. This physical
+selection does not implement production `ArrivalIngress`. Real mailbox fold
+and OTP signal semantics, owner-batch panic recovery, PID-directory weak-
+tombstone integration, generation exhaustion, and the join to the production
+`ResidentStore` remain cutover proof obligations.
+
+Each queued `WakeNotice` owns the exact old-cell lifetime pin and its route and
+wake stamp. Movement holds the episode. Finish installs the destination route
+and rearms the same wake generation under the route and ingress locks. The
+armed claim then captures and posts one current-route replacement before the
+eventual resident and runnable publication. An old stamp can act only on its
+pinned old cell and never target a fresh generation.
+
+Transport shutdown first terminalizes every cell. While the VM still retains
+the sole strong transport root, it calls `NoticeTransport::shutdown()`. That call
+returns typed notice batches, which the scheduler classifies outside lane
+locks. Only then may the VM drop the root. A notice for a terminal old cell is
+inert and releases only its own pin. A live `Posted` notice is never silently
+dropped. These are selected physical laws whose production join remains open.
 
 Cross-owner and off-thread producers reserve, publish a complete owned entry,
 and then notify. Publication is the work authority; notification is a
@@ -592,8 +619,8 @@ The following remain later optimization or policy work and do not preserve a
 core bridge:
 
 - physical directory segmentation, sharding, packing, and reclamation tuning;
-- sender-lane and ingress queue algorithms, batching, and notification
-  transport;
+- sender-lane and staged-payload queue algorithms, batching, and production
+  notification-transport integration over the selected mutex cohort;
 - resident hot and cold splits, variant packing, attachment representation,
   and mailbox placement or indexing;
 - attachment mobility beyond the safe pinned baseline;
@@ -642,3 +669,4 @@ quiescence proof, global ordering tax, or thief-selected movement does.
 - [PID-directory and resident-layout tournament](../perf/experiments/pid-directory-resident-layout-tournament.md)
 - [Owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md)
 - [Safe resident-store and run-lease physical choice](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
+- [ArrivalIngress physical choice](../perf/runs/arrival-ingress-choice-2026-08-11.md)

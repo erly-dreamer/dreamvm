@@ -586,11 +586,36 @@ An owner-local direct application under `RunLease` admits and observes the
 entry in one resident-local transition. It does not enter these shared staged
 frontiers. Its path-change fence still reconciles causally prior same-lane work.
 
-The exact atomics, frontier representation, queue storage, batching, and
-notification transport remain open. Loom models must cover producer versus
-drain, clear versus stage, park versus stage, migration versus stage, close
-versus stage, stale route retry, PID reuse, generation exhaustion, and
-destination takeover before a production change.
+The safe physical encoding is selected. The route mutex gates lifecycle and
+lazy ingress installation. Once installed, one ingress-state mutex owns the
+queue, admission state, accepted and observed frontiers, admitted NIF
+reservations, begun owner batches, and wake state. A queued-count atomic may be
+an optimistic hint only. Move-only wake claims and notices carry prompt
+authority and cannot recover admission or resident access. The packed-atomic
+wake challenger does not clear the two-percent performance threshold and is
+rejected.
+
+Each queued notice owns the exact old-cell lifetime pin plus its route and wake
+stamp. Movement holds the episode. Finish installs the destination route and
+rearms the same wake generation under the route and ingress locks. The armed
+claim then captures and posts one current-route replacement before eventual
+resident and runnable publication. A stale stamp cannot target a fresh cell.
+
+Transport shutdown first terminalizes every cell. While the VM retains the
+sole strong transport root, it calls `NoticeTransport::shutdown()`. That call
+returns typed batches, which the scheduler classifies after releasing every
+lane lock. Only then does the VM drop the root. A terminal old-cell notice is
+inert and drops only its exact pin. A live `Posted` notice cannot be discarded
+as transport cleanup.
+
+The production direct cut remains open. It must join owner take, real mailbox
+fold, drain and park, movement restamping, close and reuse, notice transport,
+and `ResidentStore` and `RunLease` authority in one transition rather than
+replacing `InboxProducer` alone. Production Loom and fault proof must cover
+producer versus drain, clear versus stage, park versus stage, migration versus
+stage, close versus stage, stale route retry, PID reuse, generation exhaustion,
+destination takeover, owner-batch panic recovery, and the PID directory's weak-
+tombstone lifecycle.
 
 ## Run lease, register publication, and migration
 
@@ -1080,7 +1105,8 @@ campaign rather than appending observations opportunistically.
 
 ## Open tournaments and decision gates
 
-The protocol is selected, but these physical choices remain open:
+The protocol is selected, but these physical choices and integration gates
+remain open:
 
 | Domain | Required candidates | Selection gate |
 | --- | --- | --- |
@@ -1090,7 +1116,7 @@ The protocol is selected, but these physical choices remain open:
 | Fragment placement | Retain attached, integrate on collection, eager copy, size and age hybrid | Send, receive, selective receive, escaped subterm, GC, drop, retained bytes, and tail work |
 | PID directory | Current sharded map, sparse segments, and slab or radix variants that preserve the exact `Arc` pin and weak-tombstone law | No-ABA lifecycle, exhaustion, lookup and admission work, sparse memory, close, reuse, and density |
 | Process residency | Scheduler-local boxed owner with local-map, sparse-index, pooled-allocation, and contract-preserving hot/cold variants | Short turns, migration, cross-NUMA first turn, remote frees, lookup count, and density |
-| Ingress | Sender-keyed stable staging, cell-backed scheduler batches, route-epoch retry variants | Sender-target FIFO, close, migration, wake proof, staged work, cache traffic, and memory slope |
+| Ingress payload and production integration | Sender-keyed staging and batching over the selected route mutex plus lazy one-mutex ingress cohort | Sender-target FIFO, real fold and OTP effects, owner-batch panic, weak-tombstone reuse, close, migration, wake proof, staged work, cache traffic, and memory slope |
 | Balancing | Owner-grant policy variants including no migration; direct lease claim as a counterfactual only | Fixed work, parallel gain, locality, fairness, residence, and transfer cost |
 | Running registers | Scheduler bank, small inline plus overflow, dirty cache | Live and dirty words, roots, spill work, continuation cost, and density |
 | Native roots | Explicit spills, stack maps, fixed homes, nonmoving trace maps | Forced GC, every exit class, register pressure, metadata, and generated work |

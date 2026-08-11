@@ -1,0 +1,31 @@
+[package]
+name = "arrival-ingress-choice"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["benchmark", "validation-observers"]
+benchmark = []
+validation-observers = []
+loom-model = ["dep:loom"]
+
+[dependencies]
+dreamvm-process = { path = "../../../../crates/dreamvm-process", default-features = false }
+loom = { version = "0.7", optional = true }
+
+[dev-dependencies]
+
+[[bin]]
+name = "arrival-bench"
+path = "src/bin/arrival_bench.rs"
+required-features = ["benchmark"]
+
+[profile.release]
+debug = 1
+lto = "thin"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[workspace]

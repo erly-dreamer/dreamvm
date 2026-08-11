@@ -733,6 +733,21 @@ shapes. The production hash-map precursor versus segmented target, allocator
 overhead, and RSS slopes remain an explicit open density packet. The added
 generation-safe reclamation fields are therefore recorded, not treated as free.
 
+The [ArrivalIngress physical choice](../perf/runs/arrival-ingress-choice-2026-08-11.md)
+selects a route mutex plus one lazy ingress-state mutex. The latter owns
+admission, staged work, accepted and observed frontiers, wake state, admitted
+NIF reservations, and begun owner batches. A move-only wake claim and queued
+notice are prompts, and a queued-count atomic is only an optimistic hint.
+Candidate B's packed wake word is rejected below the two-percent threshold and
+does not reduce requested representation bytes. This is an external physical
+decision, not production code. The current 72-byte `ArrivalCell` and lazy
+`InboxProducer` remain authoritative until the direct cut also proves real
+mailbox folding and OTP signal behavior, owner-batch panic recovery, the weak-
+tombstone lifecycle, nonwrapping generations, and the `ResidentStore` join.
+The N=1 owner-local path retains zero shared ingress work while an externally
+installed ingress allocation must be reconciled by park, movement, close, and
+transfer.
+
 Directory lookup synchronizes through the same pid shard as liveness. Its
 aggregate route count is a diagnostic sum across shard snapshots rather than a
 publication barrier. Scheduler-set assembly fills a route for a process created
@@ -1148,8 +1163,9 @@ snapshot merges. Precision loss makes the conservation query return no result
 instead of accepting clamped equality. The shared
 `CrossSchedulerActivity` counts generation advances at its own `record`
 authority because both process and host routes use it. The typed record carries
-a route epoch, but the runtime still has no final monotonic arrival-to-drain
-wake sequence. Tokio notification permits and pool queue membership provide
+a route epoch, but the runtime still has no production monotonic arrival-to-
+drain wake sequence. The selected future sequence lives in one mutex cohort;
+Tokio notification permits and pool queue membership still provide current
 idempotence above this layer.
 
 The local-delivery attempt contract covers `ProcessTable::send`, a terminal

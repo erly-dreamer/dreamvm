@@ -319,8 +319,11 @@ non-PID owner remains separate.
   arrival ownership remain split.
 - **C3 authority:** one generation-stamped directory slot and stable
   `ArrivalCell` own admission, lifecycle, exact owner, route epoch, wake
-  frontier, and reclamation pinning. The scheduler-local resident index is only
-  an exact-generation fast path.
+  frontier, and reclamation pinning. The selected safe physical ingress uses
+  the route mutex to gate lifecycle and lazy install, then one ingress-state
+  mutex for admission, staged work, accepted and observed frontiers, wake
+  state, reservations, and begun owner batches. The
+  scheduler-local resident index is only an exact-generation fast path.
 - **Required law:** lookup validates VM domain, PID serial, directory
   generation, lifecycle, and route epoch. `Moving` accepts only staging or
   retry. A scheduler index, resolver answer, signal target projection, or wake
@@ -329,8 +332,9 @@ non-PID owner remains separate.
   wrap.
 - **Bridge or deletion:** retain the generation-stamped current-key backing and
   route-epoch precursor, phases, pins, and reclamation law, then replace the
-  hash-map placement with the selected segmented slot and complete wake and
-  resident ownership. Delete the one-shot pre-wiring seed by enabling
+  hash-map placement with the selected segmented slot and directly install the
+  selected mutex cohort with complete wake and resident ownership. Delete the
+  one-shot pre-wiring seed by enabling
   topology before any resident birth. Delete `MigrationOverride`, directory
   home tuples, pure-home fallback as post-spawn authority, direct
   migration-by-home routing, and stale-home forwarding. Replace the remaining
@@ -350,7 +354,9 @@ non-PID owner remains separate.
   conservation counters;
   `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
   `loom_pid_directory_reclamation.rs`; the selected layout packet in
-  [PID-directory and resident-layout tournament](../../perf/experiments/pid-directory-resident-layout-tournament.md).
+  [PID-directory and resident-layout tournament](../../perf/experiments/pid-directory-resident-layout-tournament.md);
+  the selected safe physical packet in
+  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
 
 ## Message, signal, and cross-scheduler ingress
 
@@ -393,7 +399,9 @@ non-PID owner remains separate.
   publication frontiers or equivalent committed-work proof. The resident
   mailbox remains in `ResidentBody` and is drained only under `RunLease`. Wake
   publication follows successful stage publication and carries the accepted
-  generation and route.
+  generation and route. The selected physical encoding is one mutex cohort;
+  move-only wake claims and notices are prompts, while admitted NIF
+  reservations and begun owner batches are the responsibilities close waits.
 - **Required law:** ordinary messages and signals share arrival order; EEP-76
   priority and untrappable kill retain their defined exceptions. Close rejects
   later work and deterministically drains or retires accepted entries. Park
@@ -404,18 +412,22 @@ non-PID owner remains separate.
   overtake an accepted entry which the operation's BEAM semantics order before
   it. Payload ownership follows the separate V1a term inventory.
 - **Bridge or deletion:** replace the producer close bit and unstamped staged
-  queue with the stable cell lifecycle and committed-work proof. Make the
-  direct inbox and process push methods owner-private operations that require
-  the reconciled resident lease, and delete any call that cannot prove ordering
-  with same-lane entries which BEAM orders before it. Signal relationship
-  helpers may compute effects, but may not mint a second ingress path.
+  queue with the selected stable-cell mutex cohort and committed-work proof.
+  Make the direct inbox and process push methods owner-private operations that
+  require the reconciled resident lease, and delete any call that cannot prove
+  ordering with same-lane entries which BEAM orders before it. Signal
+  relationship helpers may compute effects, but may not mint a second ingress
+  path.
 - **VM and density risk:** retain lazy producer allocation, small empty inboxes,
   and O(1) pending counts. Do not add a mandatory mutex, `Arc`, or wake atomic to
   the one-scheduler local-send path.
 - **Evidence:** `inbox.rs`, `process.rs`, and `signals.rs`;
   `crates/dreamvm-process` inbox and signal unit tests, including producer
   close, NIF reservation, priority, FIFO, and selective-receive tests;
-  `crates/dreamvm-sched/tests/signal_message_arrival_order.rs`.
+  `crates/dreamvm-sched/tests/signal_message_arrival_order.rs`;
+  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md),
+  whose representative queue mechanics do not prove real fold or OTP signal
+  effects.
 
 ### P05. Process-table delivery, signal folding, and staged wakes (`MAPPED`)
 
@@ -459,8 +471,9 @@ non-PID owner remains separate.
   prior entries from the same sender-target lane. If that resident is already
   runnable, minting the lease consumes or withdraws its queue-membership token
   before mutation and republishes exactly one token afterward. Cross-owner
-  delivery uses `ArrivalCell`. One wake frontier changes resident status and
-  queue membership under owner authority.
+  delivery uses `ArrivalCell` and the selected one-mutex ingress cohort. One
+  wake frontier changes resident status and queue membership under owner
+  authority.
 - **Required law:** VM domain and exact PID generation are checked before local
   lookup. Stage precedes wake. A local shortcut cannot overtake earlier work
   from the same sender-target lane, including across a path or ownership
@@ -480,7 +493,8 @@ non-PID owner remains separate.
   multi-scheduler ingress allocation, not every N=1 process row.
 - **Evidence:** the named methods; `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
   `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs`;
-  `migration_mailbox_strand.rs`.
+  `migration_mailbox_strand.rs`;
+  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
 
 ### P06. Cross-scheduler records and reply cells (`MAPPED`)
 
@@ -1035,8 +1049,9 @@ non-PID owner remains separate.
   distinct statements. Crossbeam exposes no capacity reservation for that
   final push, so this precursor does not establish the final C3 queue flip.
 - **C3 authority:** one owner-local queue-membership field and one monotonic
-  arrival-to-drain frontier determine runnable publication. Notification is
-  only a prompt. `RunLease` is minted only after the owner has reconciled
+  arrival-to-drain frontier in the selected one-mutex ingress cohort determine
+  runnable publication. A move-only wake claim and queued notice are only
+  prompts. `RunLease` is minted only after the owner has reconciled
   ingress and consumed or withdrawn the one queue-membership token. Lease
   release parks, closes, transfers, or republishes one token.
 - **Required law:** stage-before-wake, drain-before-park, no double queue token,
@@ -1070,7 +1085,8 @@ non-PID owner remains separate.
   wake regressions; scheduler authority conservation counters; scheduler
   bare-receive wake and real-thread stress tests; the process-priority
   scheduling tests in `beam.rs` and
-  `crates/dreamvm-sched/tests/fairness_oracle.rs`.
+  `crates/dreamvm-sched/tests/fairness_oracle.rs`;
+  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
 
 ### P14. Demand and owner-granted transfer (`CONTRACT-CLOSED`)
 
@@ -1456,6 +1472,13 @@ non-PID owner remains separate.
 - **Required law:** close is idempotent, generation-aware, and ordered after
   accepted ingress. Link, monitor, name, alias, timer, port, ETS, socket,
   native-resource, fiber, trap, and admission terminals occur exactly once.
+  A queued wake notice owns its exact old-cell lifetime pin and route and wake
+  stamp. After close terminalizes that cell, the notice is inert and releases
+  only its own pin. Movement holds the episode. Finish installs the destination
+  route and rearms the same wake generation under the route and ingress locks.
+  The armed claim then captures and posts a current-route replacement before
+  eventual resident and runnable publication. A stale stamp cannot target a
+  fresh cell.
   Migration-close races select one terminal home. Construction rollback uses
   the same terminal ledger as ordinary exit, and every owned port closes before
   resident reclamation without duplicating monitor-down or exit delivery.
@@ -1469,7 +1492,8 @@ non-PID owner remains separate.
   per-subsystem owner records merely to simplify close.
 - **Evidence:** the named sources;
   `crates/dreamvm-sched/tests/kill_trap_parked_no_continuation.rs`,
-  `monitor_link_signal_battery.rs`, and `shutdown_drain.rs`.
+  `monitor_link_signal_battery.rs`, and `shutdown_drain.rs`;
+  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
 
 ### P20. Applied quiescence, scheduler shutdown, and VM teardown (`CONTRACT-CLOSED`)
 
@@ -1517,7 +1541,7 @@ non-PID owner remains separate.
   external ingress, drains the source and wake frontiers, consumes or recovers
   every outstanding resident-quiescence, owner-grant, flight, recovery, and
   terminal-close authority, and only then releases directories, registries,
-  schedulers, attachments, and the VM identity domain.
+  schedulers, attachments, notice transport, and the VM identity domain.
 - **Required law:** a quiescence acknowledgement covers work ordered before
   its marker and all routed consequences. Scheduler endpoint close does not
   imply process close for movable residents. Before a final thread exits, it
@@ -1531,6 +1555,11 @@ non-PID owner remains separate.
   silently substitutes thread detachment for VM reclamation. Abrupt OS-thread
   disappearance without its finalizer terminalizes the VM or host process; it
   is not recoverable in process.
+  Every cell terminalizes first. While the VM retains the sole strong transport
+  root, it calls `NoticeTransport::shutdown()`. That call returns typed notice
+  batches, which the scheduler classifies outside lane locks. Only then does
+  the VM drop the root. Terminal old-cell notices are inert and release only
+  their exact pins. A live `Posted` notice is never silently dropped.
 - **Bridge or deletion:** define one teardown ledger spanning native and BEAM
   runtimes and make `SchedulerRuntime`, both `Vm` facades, blocking stop, and
   CLI teardown consume it. Remove table-drop admission repair as an ordinary
@@ -1546,7 +1575,8 @@ non-PID owner remains separate.
   `crates/dreamvm-sched/tests/shutdown_drain.rs` and
   `shutdown_liveness_migration.rs`;
   `crates/dreamvm-host-runtime/src/scheduler_runtime/shutdown_order_tests.rs`;
-  host-runtime lifecycle tests and scheduler-set ownership documentation.
+  host-runtime lifecycle tests and scheduler-set ownership documentation;
+  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
 
 ## Unsafe and feature-gate ledger
 

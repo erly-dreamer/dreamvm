@@ -136,6 +136,33 @@ resident, slot, and lease generations, attachment recovery, and final-thread
 terminalization. Arena reservation and shrink policy remain an integrated
 density gate because measured growth left spare geometric capacity.
 
+The [ArrivalIngress physical choice](../perf/runs/arrival-ingress-choice-2026-08-11.md)
+also selects a route mutex plus one lazy ingress-state mutex. The latter owns
+admission, staged work, accepted and observed frontiers, wake state, admitted
+NIF reservations, and begun owner batches. Move-only wake claims and notices
+are coalescible prompts, and a queued-count atomic is only an optimistic hint.
+The packed-atomic challenger is rejected below the two-percent threshold with
+no requested-byte density benefit. No scheduler consumes this design yet.
+Production still must join it to the resident store, real mailbox folding and
+OTP signal effects, owner-batch panic recovery, the directory's weak-tombstone
+lifecycle, movement, park, close, transfer, and nonwrapping generations. The
+ordinary N=1 owner-local path retains zero shared ingress work; once external
+ingress installs the cohort, this layer must reconcile it before park or owner
+change.
+
+Each future queued notice owns an exact old-cell pin plus its route and wake
+stamp. Movement holds the episode. Finish installs the destination route and
+rearms the same wake generation under the route and ingress locks. The armed
+claim then captures and posts one current-route replacement before eventual
+resident and runnable publication. Stale stamps cannot target a fresh cell.
+
+The VM first terminalizes every cell. While it retains the sole strong
+transport root, it calls `NoticeTransport::shutdown()`. That call returns typed
+batches for scheduler classification outside lane locks. Only then does the VM
+drop the root. Terminal old-cell notices are inert and release only their own
+pins; no live `Posted` notice may disappear during transport cleanup. These
+laws remain production integration work.
+
 Before that storage flip, composition extracts `ProcessServices` from the
 current table, kernel, and scheduler aggregates. The first production packet is
 integrated. `ProcessKernel::from_table` captures the table's canonical VM
@@ -784,7 +811,9 @@ BEAM law as FIFO for each sender-target pair, not global wall-clock order.
 Owner-local direct arrival need not drain remote staging from unrelated
 senders. A consuming transfer fence orders causally prior same-lane work before
 a migrated sender runs or a migrated target exposes a path-changing direct
-arrival. The physical sender-lane and frontier algorithm remains open.
+arrival. The sender-lane algorithm remains open. The future arrival frontier
+uses the selected one-mutex cohort, but its production integration remains
+open.
 
 `Process::is_migratable()` is the lifecycle gate for both pull and push
 migration. System processes, explicitly pinned processes, trap-waiting
@@ -1469,7 +1498,8 @@ sums and return no result after either recorded or merge-time precision loss.
 
 These names are deliberately narrower than the candidate architecture nouns.
 The current runtime has a per-PID route epoch and an exact observation on
-staged-delivery wakes, but no final monotonic arrival-to-drain wake sequence.
+staged-delivery wakes, but no production monotonic arrival-to-drain wake
+sequence. The selected future sequence is not yet installed.
 It also has no scheduler-local dirty register bank copied into a process-owned
 bank at a statepoint. `Task::interp` owns the register file continuously; a
 schedule boundary exposes that resident state, and migration moves the whole
