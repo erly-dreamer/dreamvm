@@ -25,6 +25,15 @@ durable boundary, or places `AttachedFragment` in the 5b schema is superseded
 by ADR 0049. The remaining word, owner, Fragment, root, and holder contracts
 continue to apply.
 
+ADR 0051 amends the sequencing contract. The safe production collector,
+heap-copy-only Fragment installation, complete holder conversion, hard density
+gate, and deletion of incompatible old owners close the core term cut. Optional
+5c attachment, Fragment and heap policy, and a replacement unsafe collector
+belong to the post-checkpoint continuation plan. References below to C2 name
+that non-gating continuation handoff. Any section that requires an unsafe
+collector comparison or default flip before the safe production cut is
+superseded by ADR 0051.
+
 [ADR 0041](../../decisions/0041-separate-execution-words-from-term-ownership.md)
 closes the term, heap, and Fragment contract. Build authority, the process
 execution-word encoding, typed root inventory, external-manifest nucleus, and
@@ -1187,13 +1196,12 @@ term accessors, and drop its old owner set. It is slower and less dense than a
 bump region, but it neither restores per-`Term` ownership nor changes the word,
 public API, roots, or manifest semantics.
 
-The temporary representation A/B variant is mutually exclusive with the
-current `dreamvm-gc/unsafe-arena` implementation at first. Cargo feature checks
-must fail the build if both old heap authorities are selected. The new variant
-first uses the safe object-owner backend. The migration then replaces the
-implementation behind the existing `unsafe-arena` feature with the selected
-flat-region allocator and compacting collector. It does not introduce a second
-unsafe heap feature, and no build ever has two active process-heap authorities.
+The temporary representation variant is mutually exclusive with the current
+`dreamvm-gc/unsafe-arena` implementation. Cargo feature checks must fail the
+build if both old heap authorities are selected. The new variant uses the safe
+object-owner backend. The production cut deletes the old unsafe heap authority
+and the temporary representation selector. No build has two active
+process-heap authorities.
 
 The current `unsafe-arena` implementation remains useful evidence, but its
 fixed slabs, thread-local allocator, stable box ledger, and bit-48 ownership
@@ -1206,13 +1214,15 @@ it never mixes an owning `Term` slot with an `ExecutionWord` slot in one
 process. Once the word, root, and manifest contract passes the vertical, the
 new cons and tuple tags become unconditional and their representation feature
 plus old implementations are deleted. Owner-level descriptors remain only for
-families not yet migrated. After that flip, both collector builds have one
-identical word encoding and public API:
+families not yet migrated. The safe build uses `ProcessHeap`-owned stable
+objects or safe chunks as the production collection algorithm.
 
-- the safe build uses `ProcessHeap`-owned stable objects or safe chunks as the
-  reference collection algorithm; and
-- `unsafe-arena` swaps only allocation and collection mechanics after its ADR
-  0009 measurement gate.
+Continuation may later open a replacement unsafe allocator and collector only
+when attributed production cost supplies a named question and a fresh ADR 0009
+packet supplies a threshold, budget, stop condition, and safe peer. That
+algorithm must preserve the identical word encoding, roots, manifests, public
+API, and BEAM semantics. It cannot restore the deleted arena authority or add a
+second production heap owner.
 
 The fully relative tournament arm may remain test-only for rewrite diagnosis.
 It is not a supported runtime representation. A permanent old owning-word
@@ -1316,8 +1326,9 @@ dictionary, pending runtime state, deferred builders, I/O options, and resident
 inbox roots. Deferred families enter through owner-level descriptors. The
 slice initially uses the safe `ProcessHeap` object-owner backend. All generated
 native execution is disabled. The variant is mutually exclusive with the old
-`unsafe-arena` implementation until that implementation is replaced. It does
-not branch per process and does not admit a legacy tuple or cons descriptor.
+`unsafe-arena` implementation until that implementation is deleted in the
+production switch. It does not branch per process and does not admit a legacy
+tuple or cons descriptor.
 
 ### C1 RegionSet review slices
 
@@ -1576,32 +1587,29 @@ only after root, manifest, retention, and density counters select those
 policies. Heap-copy installation remains the V1a baseline. Attachment
 retention becomes a policy candidate only if 5c selects its schema.
 
-### V3: production proof and default decision
+### V3: safe production proof and deletion
 
-Run the proof matrix below with forced collection, real `.beam` fixtures, OTP
-differentials, process-density rows, and load-tolerant counters. Compare the
-feature-on kernel to the safe control and pinned OTP where the metric is
-meaningfully comparable.
+Run the proof matrix below against the safe replacement with forced collection,
+real `.beam` fixtures, OTP differentials, process-density rows, and
+load-tolerant counters. Compare the pre-cut production control, the safe
+replacement, and pinned OTP where the metric is meaningfully comparable.
 
-Before any default flip, replace the implementation behind `unsafe-arena` with
-the new flat-region authority and run a required density and full-collection
-packet. It includes 10K-process and 100K-process rows
+The required density and full-collection packet includes 10K-process and
+100K-process rows
 for empty, immediate-only, one-cons, one-tuple, mailbox-fragment, transient-peak,
 and post-shrink states. It records live, retained, reserved, and peak bytes for
 minor, major, and full collection, including simultaneous from-space, to-space,
-attachments, manifests, and external owners. The packet compares the old
-control, the new safe backend, the new arena backend, and pinned OTP where the
-host can run the row.
+manifests, and external owners. The packet compares the old control, the new
+safe backend, and pinned OTP where the host can run the row. Attachment bytes
+enter only if a later 5c packet opens that authority.
 
 If the vertical clears the gates, record its production status in the
-governing ADRs, delete the legacy cons and tuple paths, make their non-owning
-tags unconditional, and delete the temporary representation feature in the
-same migration series. Other families retain explicit owner descriptors. The
-safe object-owner backend remains as the identical-word algorithmic reference;
-`unsafe-arena` selects only the measured allocator and collector. If the
-vertical hits a stop condition, retain the fixtures and counters, revise the
-failed component only, and keep the current production representation until
-the revised vertical passes.
+governing ADRs, delete the legacy cons and tuple paths and old arena, make the
+non-owning tags unconditional, and delete the temporary representation feature
+in the same migration series. Other families retain explicit owner
+descriptors. If the vertical hits a stop condition, retain the fixtures and
+counters, revise the failed component only, and keep the current production
+representation until the revised safe vertical passes.
 
 ### V4: native admission
 
@@ -1912,12 +1920,12 @@ decides whether to open attachment plus its placement and tiny backing layout
 without weakening the semantic owner contract. It does not change the
 heap-only Slice 5b schema.
 
-The default-flip packet measures resident-memory slope for stopped processes at
+The production-cut packet measures resident-memory slope for stopped processes at
 empty, immediate-only, one-cons, one-tuple, shallow-mailbox, and post-peak-shrink
 states. It includes 10K and 100K process rows where the host permits them.
 Report physical capacity and external manifest bytes separately from logical
-live words. Compare current DREAM, the safe new-word backend, the new arena
-backend, and pinned OTP; do not infer density from `size_of` alone.
+live words. Compare current DREAM, the safe new-word backend, and pinned OTP;
+do not infer density from `size_of` alone.
 
 The packet also measures large and nested HAMTs and increasing signal and
 mailbox backlog depths. It reports descriptor-registry entries, capacity, and
@@ -2027,9 +2035,10 @@ baselines are checkpoints, not the inner development loop.
 
 ## Proof matrix
 
-Every row runs against both the new build variant and the safe control. Rows
-with BEAM-observable behavior also run against the `mise.toml`-pinned OTP using
-real `.beam` fixtures.
+During the cutover, every row runs against the new safe build and the current
+production control. Rows with BEAM-observable behavior also run against the
+`mise.toml`-pinned OTP using real `.beam` fixtures. A later unsafe continuation
+packet reruns applicable rows against this safe production oracle.
 
 | Area | Required cases | Proof |
 | --- | --- | --- |
@@ -2052,7 +2061,7 @@ real `.beam` fixtures.
 | Async and dirty work | Attempted borrowed escape, owned completion, plain-data or detached-resource resume recipe, dirty thread transfer, cancellation, process exit, result or exception return, mailbox message, timeout, interruption, await install failure, builder failure, and dynamic reentry with stale epochs | Compile-fail rejection of scoped handle and mutation-authority capture, repository proof that no completion interface accepts or projects an inert word, typed runtime rejection, exactly-once recipe and owned-graph retirement, zero process-word-root mailbox await with exact recipe ownership, builder rollback and lease conservation, exact yielding and builder root scans, ownership accounting, and scheduler liveness |
 | Cross-VM | Same semantic value in distinct VMs, local PID and reference, literal-backed term, detached term, shared binary, invalid destination, and stale VM identity | Equality and wire differentials, explicit classification, and copy/context counters |
 | Native boundary | All generated native execution rejected in the initial build; later arbitrary inputs, literals, helpers, exceptions, returns, live registers, spills, and side exits at every statepoint | VM admission assertions first, then RA-6 root-map verification and interpreter differential |
-| Density | Empty, immediate-only, one cons, one tuple, mailbox fragment, large and nested HAMTs, deep signal and mailbox backlogs, resume recipes, many small live objects, large transient peak, and shrink at 10K and 100K processes | PSS slope; descriptor, HAMT, Fragment, queue, recipe, heap, and manifest counters; the 5b heap-only mailbox-entry bound; any selected 5c attachment counters and entry-size or indirection bound; old control and safe new-word comparison; new arena comparison; and pinned OTP reference |
+| Density | Empty, immediate-only, one cons, one tuple, mailbox fragment, large and nested HAMTs, deep signal and mailbox backlogs, resume recipes, many small live objects, large transient peak, and shrink at 10K and 100K processes | PSS slope; descriptor, HAMT, Fragment, queue, recipe, heap, and manifest counters; the 5b heap-only mailbox-entry bound; old control and safe new-word comparison; and pinned OTP reference. Later 5c or unsafe packets add only their own selected comparison. |
 | Concurrency | Process migration, scheduler wake, message arrival during suspension, fragment publication, receiver exit, and resource finalization | Loom or deterministic schedule tests where possible, stress tests, and sanitizer runs |
 
 One pinned-OTP fixture must join these rows rather than testing them as isolated
@@ -2110,8 +2119,8 @@ Stop the vertical and revise the named component if any of these occurs:
   safe reference backend diverges in word encoding or public semantics;
 - generated code needs a helper or state materialization for every ordinary
   projection after statepoints are introduced; or
-- making the selected `unsafe-arena` algorithm the default cannot clear ADR
-  review and benchmark evidence.
+- the safe production collector cannot meet the hard correctness, density, or
+  resource bounds after reasonable implementation repair.
 
 A stop does not automatically select the old design. Preserve the failing real
 fixture and counters, identify which contract component failed, and compare the
@@ -2275,26 +2284,26 @@ smallest alternative that can satisfy it.
   live in the
   [build-authority packet](../../perf/experiments/term-heap-kernel-build-authority.md).
 
-### Facts that block the default flip
+### Facts that block the safe production cut
 
-- ADR 0041 now amends ADR 0013 and narrows ADR 0028. ADR 0009's algorithmic
-  measurement gate has not yet been cleared by the replacement `unsafe-arena`.
 - The required 10K and 100K process-density packet has not yet compared the old
-  control, safe new-word backend, new arena backend, and pinned OTP.
+  control, safe new-word backend, and pinned OTP.
 - Descriptor, persistent HAMT, Fragment backing, cache/cursor, `Arc`, queued
-  detached carrier, attachment-table, resume-recipe, large/nested-HAMT, and
-  complete drain and post-owner-death accounting is not yet complete. The old
-  resident-mailbox subpacket is historical 5c candidate evidence and must be
-  rerun against current main; no current schema or bound is accepted.
+  detached carrier, resume-recipe, large/nested-HAMT, and complete drain and
+  post-owner-death accounting is not yet complete. Fresh heap-only 5b mailbox
+  and current-holder accounting must prove that no attachment arm or table is
+  present. Attached layout and table measurement belongs only to an optional
+  5c continuation packet.
 - Major and full collection do not yet have accepted live, retained, reserved,
   simultaneous-space peak, and post-shrink accounting.
-- Safe-versus-arena property tests have not yet proved identical word, root,
-  manifest, public API, and BEAM behavior.
+- Safe collector property tests have not yet proved the word, root, manifest,
+  public API, and BEAM behavior selected by this design.
 - Every old cons and tuple constructor, owner, ledger, copier, and scanner seam
   has not yet been deleted.
 
-RA-6 is not a default-flip prerequisite while generated native execution stays
-disabled. It is a hard prerequisite for re-enabling any JIT or AOT entry.
+RA-6 is not a safe-production-cut prerequisite while generated native
+execution stays disabled. It is a hard prerequisite for re-enabling any JIT or
+AOT entry.
 
 ### Facts measured during the vertical
 
@@ -2327,11 +2336,12 @@ fragments, generated code sees direct process words plus explicit statepoints,
 and VM multiplicity stays in semantic and attachment contexts rather than the
 local projection hot path.
 
-The safe collector and measured `unsafe-arena` then differ only in allocation
-and collection mechanics. They use the same non-owning word, tags, headers,
-roots, manifests, public API, and BEAM semantics. Safe-versus-arena property
-tests are algorithmic differential coverage, not a permanent representation
-fork.
+The safe collector is then the sole production collection algorithm. If a
+later continuation packet admits a replacement unsafe peer, the two may differ
+only in allocation and collection mechanics. They use the same non-owning
+word, tags, headers, roots, manifests, public API, and BEAM semantics.
+Safe-versus-unsafe property tests are algorithmic differential coverage, not a
+permanent representation fork.
 
 At that point the old owning-word clone and drop machinery, stable-box ledgers,
 ambient allocation mode, bit-48 ownership flag, graph-shaped detached term,

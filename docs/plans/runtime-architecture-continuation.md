@@ -28,8 +28,10 @@ After the entry gate, select work from current
 [performance status](../perf/status.md) and the
 [OTP performance gap plan](otp-performance-gap-closure.md). Prefer the entry
 that removes the largest measured fixed-work, memory, or code-quality owner.
-Counter packets are the loaded-host iteration loop. Quiet-host baselines wait
-until retained improvements make a new comparison useful.
+First record the quiet-host baseline for the converged runtime and update that
+frontier. Counter packets are the loaded-host iteration loop after that point;
+later baselines wait until retained improvements make another comparison
+useful.
 
 Only one worker edits a term representation, heap and fragment policy,
 resident and placement kernel, registry identity, text store, or native
@@ -84,24 +86,29 @@ adjudication, cross-entry ordering, and bridge deletion.
 
 ## Heap and fragment policy
 
-- **Current and target representation:** The core gate supplies one compacting
-  generational heap and one canonical exact Fragment authority with complete
-  lifecycle, root-offset, manifest, and attachment-retention contracts. It does
-  not select chunking or segment policy. Compare exact-size and chunked
+- **Current and target representation:** The core gate supplies one safe
+  compacting generational heap, heap-copy-only mailbox ingress, and one
+  canonical exact Fragment authority with complete lifecycle, root-offset, and
+  manifest contracts. It does not open attachment or select chunking, segment,
+  growth, or unsafe collector policy. Compare exact-size and chunked
   construction, segment-relative layout and adoption, seal-time swizzling,
   fragment integration, tiny inline messages, block growth, promotion, major
   cadence, remembered sets, shrink, and allocator classes without multiplying
-  word formats or ownership authorities.
+  word formats or ownership authorities. An unsafe peer is not scheduled by
+  default.
 - **Authorities consumed and produced:** Consume `RegionSet`, `RunLease`,
   `RootInventory`, Fragment state, manifests, and external leases. Produce
   measured allocation, collection, adoption, integration, and retirement
   policies. Shared fragments remain immutable.
-- **Dependencies and schemas:** Word, object-header, attachment-table,
-  manifest, root-inventory, process-memory, and statepoint schemas are fixed.
-  Policy changes cannot alter public roots or generated root meaning.
-- **Oracle:** Safe-versus-arena property and behavior differentials, the
-  independent interpreter, pinned OTP for BEAM-visible results and ordering,
-  and manifest conservation under forced collection and failure.
+- **Dependencies and schemas:** Word, object-header, manifest, root-inventory,
+  process-memory, and statepoint schemas are fixed. An optional 5c opening adds
+  its attachment schema only with complete trace, quiescence, receiver-exit
+  cleanup, retirement, reuse, current-layout, and density proof. Policy changes
+  cannot alter public roots or generated root meaning.
+- **Oracle:** Policy property and behavior differentials, the independent
+  interpreter, pinned OTP for BEAM-visible results and ordering, and manifest
+  conservation under forced collection and failure. A fresh unsafe packet also
+  compares against the safe production collector.
 - **Counter and density packet:** Measure allocated, copied, promoted,
   remembered, scanned, adopted, integrated, retained, reserved, peak,
   simultaneous-space, post-shrink, and external bytes. Report pause
@@ -109,12 +116,14 @@ adjudication, cross-entry ordering, and bridge deletion.
   safe-capacity process rows.
 - **First consumer:** Use the highest-volume message or allocation shape from
   the active process/message, socket-list, binary-parsing, and Phoenix rows.
-  First test policy changes against attachment retention before adding segment
-  adoption or integration complexity.
+  Keep heap copy as the control. Open optional 5c only when retained-copy work
+  is a measured owner, before adding segment adoption or integration
+  complexity.
 - **Bridge and deletion gate:** Delete superseded growth tables, duplicate
   snapshot vectors, unused remembered-set forms, and unused fragment
-  construction or integration arms when a policy wins. The safe identical-word
-  backend remains an intentional oracle, not a bridge.
+  construction or integration arms when a policy wins. If 5c opens, its
+  heap-or-attached schema and complete lifecycle land atomically. The safe
+  identical-word backend remains an intentional oracle, not a bridge.
 - **Stop or reopen conditions:** Stop on pause-tail or process-density
   regression, mutable shared fragments, hidden whole-graph scans, or policy
   state added per process without a measured consumer. Reopen a rejected
@@ -124,11 +133,13 @@ adjudication, cross-entry ordering, and bridge deletion.
   fragment, density, and real protocol tests; ADRs 0009, 0013, and 0028; term
   migration, authority protocol, and performance documents.
 - **Evidence status and reprioritization:** Core convergence supplies the
-  canonical authority and attachment-retention control. Construction,
-  integration, segment, adoption, and heap policy evidence remains
-  workload-dependent.
-  Reprioritize when collection or fragment counters become a leading owner,
-  pause tails violate fairness, or density blocks process scaling.
+  canonical authority and heap-copy control. Attachment, construction,
+  integration, segment, adoption, unsafe collector, and heap policy evidence
+  remains workload-dependent. Reprioritize when collection or fragment
+  counters become a leading owner, pause tails violate fairness, or density
+  blocks process scaling. Open an unsafe collector tournament only when
+  attributed safe-collector cost is a leading owner and a fresh ADR 0009 packet
+  names the decision, threshold, budget, and stop condition.
 
 ## Broader native coverage
 
@@ -510,10 +521,10 @@ adjudication, cross-entry ordering, and bridge deletion.
 ## Placement, balancing, and NUMA policy
 
 - **Current and target representation:** Core convergence supplies owner-grant
-  transfer with exact locality counters and safe no-migration fallback.
-  Compare pull, push, fresh-child placement, recent-IPC pinning, same-NUMA
-  preference, evacuation, and no-migration policies without changing resident
-  authority.
+  transfer, one simple bounded resident-arena growth rule, exact locality
+  counters, and a safe no-migration fallback. Compare arena growth, pull, push,
+  fresh-child placement, recent-IPC pinning, same-NUMA preference, evacuation,
+  and no-migration policies without changing resident authority.
 - **Authorities consumed and produced:** Consume `DemandCell`, owner grants,
   route and resident generations, scheduler topology, `RunLease` quiescence,
   ingress ordering, and locality observations. Produce policy decisions only;

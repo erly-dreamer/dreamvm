@@ -617,6 +617,16 @@ stage, close versus stage, stale route retry, PID reuse, generation exhaustion,
 destination takeover, owner-batch panic recovery, and the PID directory's weak-
 tombstone lifecycle.
 
+ADR 0051 permits the resident, membership, attachment, lease, and
+owner-granted movement authority to switch first while `InboxProducer` remains
+the sole ingress and the routed wake remains only a prompt. Every resident-side
+fold, mutation, and close or transfer preparation then derives from
+`RunLease`. Park, close, or transfer consumes or disarms that lease into the
+exact disposition or quiescence authority before its terminal transaction. The
+later ingress transition still joins every operation named above and deletes
+the old producer and prompt atomically; it cannot replace ingress beside a
+table-owned consumer.
+
 ## Run lease, register publication, and migration
 
 One scheduler-local `ResidentStore` owns the complete process lifecycle as one

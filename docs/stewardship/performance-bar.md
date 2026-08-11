@@ -29,6 +29,29 @@ Wall time alone is noisy. Use repeated, interleaved measurements on a quiet host
 for decisions that depend on a small difference. Do not subtract a convenient
 boot estimate from an unrelated run or compare different workload variants.
 
+## Freeze the measured source
+
+This rule applies prospectively to decision-bearing runs opened after ADR
+0051. Earlier accepted records remain historical inputs under their stated
+limitations. They are not precedent for another external internal-authority
+experiment and gain no new production claim.
+
+Commit the source, scripts, lock and input identities, feature set, and
+environment recorder on a coherent branch revision before the first
+decision-bearing run. A source change ends that measurement boundary. Rebuild
+and rerun affected rows from a new revision rather than mixing results across
+two implementations.
+
+Preserve compact raw output and digests, and bind the evidence metadata to the
+frozen revision. The results and decision land after measurement; committing
+an experiment branch first does not make that experiment a production path.
+
+An external harness must explain why its question is inherently external and
+bind its repository inputs exactly. Otherwise keep the private harness beside
+the owning crate so it exercises the real types, invariants, features, and
+failure paths. Large generated artifacts may remain content-addressed outside
+Git, but the controlling source and replay commands remain in the repository.
+
 ## Use representative workloads
 
 Microbenchmarks are useful for isolating a mechanism. Application workloads

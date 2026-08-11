@@ -71,6 +71,20 @@ Miri, property, and fault CI, and mandatory deletion after rejection. ADR 0046
 is superseded and grants no reusable exception. No fabrication: verify against
 OTP source.
 
+Runtime convergence is production-first under ADR 0051. Once a safe selected
+authority can replace a complete producer and consumer boundary, prefer that
+cutover and deletion over another inactive precursor or policy experiment.
+Defer reversible layout, packing, growth, placement, batching, attachment, and
+engine policy to the continuation plan unless a hard correctness or resource
+gate makes the choice part of the current cut. A tournament must change one
+named unresolved decision and carry a bounded threshold and stop condition.
+Its source is committed on a coherent experiment branch before measurement,
+lives privately in the owning crate behind a direct default-off feature or
+test configuration, and is deleted after rejection while Git retains the
+evidence. Use an external harness only when the question is inherently
+external to the owning crate.
+See ADR 0051 and `docs/stewardship/performance-bar.md`.
+
 ### Trust model
 
 Per-crate-tier. Format crates trust user-supplied bytes from the user's own

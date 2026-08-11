@@ -1,6 +1,6 @@
 # 0048: Cut runtime authorities over directly
 
-Status: Accepted
+Status: Accepted (amended by ADR 0051)
 Date: 2026-08-09
 
 Relates to: ADR 0008 (differential testing), ADR 0009 (unsafe performance
