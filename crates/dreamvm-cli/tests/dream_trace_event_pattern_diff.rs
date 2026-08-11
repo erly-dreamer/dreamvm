@@ -1,0 +1,240 @@
+//! Differential test: `trace:send/3` and `trace:recv/3` must answer the same
+//! match count as OTP-29, and the session's message-event pattern must read
+//! back the same way through `trace:info/3`.
+//!
+//! # What it proves
+//!
+//! `trace:send(Session, MatchSpec, FlagList)` and its `'receive'` twin forward
+//! to `erts_internal:trace_pattern(Session, send | 'receive', MatchSpec,
+//! FlagList)` (`lib/kernel/src/trace.erl`). Inside ERTS, the `is_atom(MFA)`
+//! arm of `erl_bif_trace.c::trace_pattern` hands the call to
+//! `stage_trace_event_pattern`, which selects the session's `send_tracing` or
+//! `receive_tracing` slot, sets or clears it, and returns a literal `1`. It
+//! never walks the process table or the loaded-function table, because a
+//! session has exactly one slot per event class: the count is the number of
+//! entities the pattern matched, and there is always exactly one of them.
+//!
+//! That constant is load-bearing well beyond the return value.
+//! `trace_sessions:init_group/2` -- the shared group setup for eleven OTP
+//! trace suites (`erts/emulator/test/trace_sessions.erl`) -- asserts
+//!
+//! ```erlang
+//! 1 = trace:send(S, false, [])
+//! ```
+//!
+//! before installing the group's dummy sessions, so a VM that answers anything
+//! else fails `init_per_group` and loses every case in the group along with the
+//! `end_per_group` teardown that would have destroyed the sessions.
+//!
+//! # What is compared
+//!
+//! Counts, read-back shapes, and error classes -- all engine-independent.
+//! Nothing here prints a session handle, a pid, or a ref: those are identity
+//! values whose printed form is allowed to differ between a Rust VM and C BEAM.
+//!
+//! The probe covers, for both `send` and `'receive'` and for both a named
+//! session and the legacy default session:
+//!
+//! - the count for `false`, `true`, `[]`, and a real match-spec list;
+//! - the `trace:info/3` read-back before any pattern is set, which is `true`
+//!   rather than `false`: `erl_bif_trace.c` seeds every new session's slots
+//!   with `on = 1, match_spec = NULL`, so a session that never called
+//!   `trace:send/3` still reports an unconditional pattern;
+//! - the read-back after `false`, after `true`, and after a match-spec, the
+//!   last of which must come back verbatim rather than as `true`;
+//! - independence of the two slots: narrowing `send` must not move `'receive'`;
+//! - the rejected inputs -- the `global` scope option, every breakpoint option,
+//!   and the `restart` / `pause` match-spec atoms, which are call-breakpoint
+//!   operations sorting above `ERTS_BREAK_SET` (`beam_bp.h`) and are not
+//!   defined for an event slot.
+//!
+//! Skips (never fails the gate) when the mise-pinned OTP is not installed.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use support::{TempFile, executable_tempfile};
+
+/// The `mise`-pinned OTP install root. `None` when not installed.
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
+    root.is_dir().then_some(root)
+}
+
+fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
+    bin
+}
+
+/// The probe.
+///
+/// `err/1` collapses an exception to its class and reason so the comparison
+/// never depends on a stacktrace, a session handle, or an error-info map --
+/// all of which carry engine-specific identity.
+const PROBE_BODY: &str = r#"
+    %% A fresh session reports an unconditional pattern for both event
+    %% classes before anything sets one.
+    S = trace:session_create(diff, self(), []),
+    io:format("FRESH_SEND=~p~n", [trace:info(S, send, match_spec)]),
+    io:format("FRESH_RECV=~p~n", [trace:info(S, 'receive', match_spec)]),
+
+    %% The exact assertion `trace_sessions:init_group/2` makes.
+    io:format("SEND_FALSE=~p~n", [trace:send(S, false, [])]),
+    io:format("RECV_FALSE=~p~n", [trace:recv(S, false, [])]),
+    io:format("AFTER_FALSE_SEND=~p~n", [trace:info(S, send, match_spec)]),
+    io:format("AFTER_FALSE_RECV=~p~n", [trace:info(S, 'receive', match_spec)]),
+
+    io:format("SEND_TRUE=~p~n", [trace:send(S, true, [])]),
+    io:format("RECV_TRUE=~p~n", [trace:recv(S, true, [])]),
+    io:format("AFTER_TRUE_SEND=~p~n", [trace:info(S, send, match_spec)]),
+    io:format("AFTER_TRUE_RECV=~p~n", [trace:info(S, 'receive', match_spec)]),
+
+    %% The empty list is the documented short form of `[{'_',[],[]}]`, so it
+    %% enables rather than filtering everything out.
+    io:format("SEND_NIL=~p~n", [trace:send(S, [], [])]),
+    io:format("AFTER_NIL_SEND=~p~n", [trace:info(S, send, match_spec)]),
+
+    %% A real match-spec: counted the same, but read back verbatim.
+    MS = [{['_','_'],[],[]}],
+    io:format("SEND_MS=~p~n", [trace:send(S, MS, [])]),
+    io:format("AFTER_MS_SEND=~p~n", [trace:info(S, send, match_spec)]),
+    %% ... and narrowing `send` leaves `'receive'` where it was.
+    io:format("MS_RECV_UNTOUCHED=~p~n", [trace:info(S, 'receive', match_spec)]),
+
+    %% Turning it off again after a match-spec drops the spec, not just the
+    %% enable bit.
+    io:format("SEND_OFF=~p~n", [trace:send(S, false, [])]),
+    io:format("AFTER_OFF_SEND=~p~n", [trace:info(S, send, match_spec)]),
+
+    %% The scope option, the breakpoint options, and the two call-breakpoint
+    %% match-spec atoms are all undefined for an event slot.
+    io:format("ERR_GLOBAL=~p~n", [err(fun() -> trace:send(S, false, [global]) end)]),
+    io:format("ERR_LOCAL=~p~n", [err(fun() -> trace:send(S, false, [local]) end)]),
+    io:format("ERR_CALL_COUNT=~p~n",
+              [err(fun() -> trace:send(S, false, [call_count]) end)]),
+    io:format("ERR_CALL_TIME=~p~n",
+              [err(fun() -> trace:recv(S, false, [call_time]) end)]),
+    io:format("ERR_RESTART=~p~n", [err(fun() -> trace:send(S, restart, []) end)]),
+    io:format("ERR_PAUSE=~p~n", [err(fun() -> trace:recv(S, pause, []) end)]),
+    io:format("ERR_BAD_ITEM=~p~n", [err(fun() -> trace:info(S, send, traced) end)]),
+
+    trace:session_destroy(S),
+
+    %% The legacy default session behaves identically through the pre-session
+    %% API, and it too starts unconditional.
+    io:format("LEGACY_FRESH_SEND=~p~n", [erlang:trace_info(send, match_spec)]),
+    io:format("LEGACY_FRESH_RECV=~p~n", [erlang:trace_info('receive', match_spec)]),
+    io:format("LEGACY_SEND_FALSE=~p~n", [erlang:trace_pattern(send, false, [])]),
+    io:format("LEGACY_RECV_FALSE=~p~n", [erlang:trace_pattern('receive', false, [])]),
+    io:format("LEGACY_AFTER_SEND=~p~n", [erlang:trace_info(send, match_spec)]),
+    io:format("LEGACY_AFTER_RECV=~p~n", [erlang:trace_info('receive', match_spec)]),
+    io:format("LEGACY_SEND_TRUE=~p~n", [erlang:trace_pattern(send, true, [])]),
+    io:format("LEGACY_RESTORED=~p~n", [erlang:trace_info(send, match_spec)]),
+    io:format("LEGACY_ERR_PAUSE=~p~n",
+              [err(fun() -> erlang:trace_pattern(send, pause, []) end)]),
+
+    halt(0).
+
+err(F) ->
+    try F() of
+        V -> {ok, V}
+    catch
+        C:R -> {C, R}
+    end.
+"#;
+
+fn write_probe_escript() -> TempFile {
+    let src = format!(
+        "#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->{PROBE_BODY}\n"
+    );
+    executable_tempfile("trace-event-pattern", ".escript", src)
+}
+
+/// Keep the `KEY=value` probe lines, folding back the continuation lines that
+/// `~p` wraps a long term onto.
+fn probe_lines(stdout: &str) -> String {
+    let mut out = String::new();
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        match t.split_once('=') {
+            Some((key, _))
+                if !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') =>
+            {
+                out.push('\n');
+                out.push_str(t);
+            }
+            _ => out.push_str(t),
+        }
+    }
+    out.push('\n');
+    out.trim_start().to_owned()
+}
+
+fn run(cmd: &mut Command) -> String {
+    let out = cmd.output().expect("spawn probe");
+    probe_lines(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[test]
+fn trace_event_pattern_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let script = write_probe_escript();
+
+    let otp = run(Command::new(otp_root.join("bin/escript")).arg(&script));
+
+    // Sanity on the oracle. If OTP itself does not answer 1 and does not start
+    // both slots unconditional, the probe is not measuring what the module
+    // comment claims and an equal DREAM answer would prove nothing.
+    for expected in [
+        "FRESH_SEND={match_spec,true}",
+        "FRESH_RECV={match_spec,true}",
+        "SEND_FALSE=1",
+        "RECV_FALSE=1",
+        "AFTER_FALSE_SEND={match_spec,false}",
+        "SEND_TRUE=1",
+        "RECV_TRUE=1",
+        "AFTER_TRUE_SEND={match_spec,true}",
+        "SEND_NIL=1",
+        "SEND_MS=1",
+        "AFTER_MS_SEND={match_spec,[{['_','_'],[],[]}]}",
+        "MS_RECV_UNTOUCHED={match_spec,true}",
+        "AFTER_OFF_SEND={match_spec,false}",
+        "ERR_GLOBAL={error,badarg}",
+        "ERR_LOCAL={error,badarg}",
+        "ERR_RESTART={error,badarg}",
+        "ERR_PAUSE={error,badarg}",
+        "LEGACY_FRESH_SEND={match_spec,true}",
+        "LEGACY_SEND_FALSE=1",
+        "LEGACY_RECV_FALSE=1",
+        "LEGACY_RESTORED={match_spec,true}",
+    ] {
+        assert!(
+            otp.contains(expected),
+            "OTP sanity: expected {expected}; got:\n{otp}"
+        );
+    }
+
+    let dream = run(Command::new(dream_bin())
+        .arg("escript")
+        .arg(&script)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off"));
+
+    assert_eq!(
+        dream, otp,
+        "DREAM's send / 'receive' trace pattern diverged from OTP-29.\n\
+         --- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
+    );
+}

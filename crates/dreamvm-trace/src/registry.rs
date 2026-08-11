@@ -37,6 +37,42 @@ pub enum MatchSpecValue {
     MatchSpec(OffHeapTerm),
 }
 
+/// A session's trace pattern for one message-event class (`send` or
+/// `'receive'`).
+///
+/// Unlike a call pattern, which is keyed per MFA, a session holds exactly one
+/// send pattern and one `'receive'` pattern. `trace:send/3` and `trace:recv/3`
+/// (and the legacy `erlang:trace_pattern(send | 'receive', ...)`) replace the
+/// whole slot rather than adding a table entry.
+///
+/// A session starts with both slots enabled and unconditional, so a process
+/// that gains the `send` or `'receive'` trace flag reports every message until
+/// the pattern narrows it. Setting the pattern to `false` turns the slot off
+/// and reports nothing; a match-spec list keeps the slot on and filters.
+///
+/// OTP analog: `ErtsTracingEvent` (`erts/emulator/beam/erl_trace.h:99`), held
+/// per session as the `send_tracing[]` / `receive_tracing[]` arrays;
+/// `erl_bif_trace.c:139` seeds both with `on = 1, match_spec = NULL` for every
+/// session including the legacy one.
+#[derive(Debug, Clone)]
+pub struct EventTracing {
+    /// Whether the event class is reported at all. `false` suppresses every
+    /// event of the class for this session regardless of process trace flags.
+    pub on: bool,
+    /// The match-spec list filtering the reported events, or `None` for an
+    /// unconditional pattern. Only meaningful while `on` is `true`.
+    pub match_spec: Option<OffHeapTerm>,
+}
+
+impl Default for EventTracing {
+    fn default() -> Self {
+        Self {
+            on: true,
+            match_spec: None,
+        }
+    }
+}
+
 /// A per-pid call-time accumulator: how many times the MFA was entered in that
 /// pid, and the (exclusive) microseconds spent inside it.
 ///
@@ -145,6 +181,16 @@ pub struct TraceRegistry {
     pub name: Option<String>,
     /// Per-MFA call trace patterns.
     pub patterns: HashMap<MfaKey, MatchSpecValue>,
+    /// The session's `send` message-event pattern, set by `trace:send/3` and
+    /// by the legacy `erlang:trace_pattern(send, MatchSpec, [])`.
+    ///
+    /// OTP analog: `ErtsTraceSession`'s `send_tracing[]`.
+    pub send_tracing: EventTracing,
+    /// The session's `'receive'` message-event pattern, set by `trace:recv/3`
+    /// and by the legacy `erlang:trace_pattern('receive', MatchSpec, [])`.
+    ///
+    /// OTP analog: `ErtsTraceSession`'s `receive_tracing[]`.
+    pub recv_tracing: EventTracing,
     /// New-process trace flags (for `trace(new, true, FlagList)`).
     pub new_process_flags: u32,
     /// Tracer PID assigned to newly-spawned processes when `new_process_flags != 0`.

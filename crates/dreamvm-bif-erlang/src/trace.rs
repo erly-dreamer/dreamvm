@@ -25,8 +25,8 @@ use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term}
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
 use dreamvm_trace::registry::{
-    CallMemoryFrame, CallTimeFrame, MatchSpecValue, MfaKey, SESSION_DEFAULT, SessionMap,
-    TraceRegistry, TraceSessionHandle, monotonic_micros,
+    CallMemoryFrame, CallTimeFrame, EventTracing, MatchSpecValue, MfaKey, SESSION_DEFAULT,
+    SessionMap, TraceRegistry, TraceSessionHandle, monotonic_micros,
 };
 use erly_symbols::Atom;
 
@@ -1636,11 +1636,60 @@ fn apply_trace_pattern_body_with_exports(
     };
     let pflags = parse_pattern_flag_list(flag_list, session_has_tracer)?;
 
+    // `send` and `'receive'` name the session's message-event pattern, not a
+    // function. A session holds exactly one slot per event class, so setting
+    // or clearing it always matches exactly one entity and the answer is
+    // always 1. Nothing here enumerates processes or functions.
+    //
+    // OTP source: `erl_bif_trace.c::trace_pattern` routes the `is_atom(MFA)`
+    // case to `stage_trace_event_pattern`, which selects the session's
+    // `send_tracing` / `receive_tracing` slot, calls `set_event_trace` or
+    // `clear_event_trace` on it, and returns a literal `1`; the only other
+    // result is `-1`, which the caller reports as `badarg`.
+    //
+    // `trace_sessions:init_group/2` in the OTP test suites asserts
+    // `1 = trace:send(S, false, [])` before every trace group, so answering
+    // anything else loses the whole group.
+    //
+    // Rejections come from the same arm's guard
+    // (`if (is_global || flags.breakpoint || on > ERTS_BREAK_SET) goto error`):
+    // the `global` scope option, every breakpoint option (`local`, `meta`,
+    // `call_count`, `call_time`, `call_memory`, a `{meta, Tracer}` tuple), and
+    // the `restart` / `pause` match-spec atoms, whose break operations sort
+    // above `ERTS_BREAK_SET` (`beam_bp.h:104`).
     if m_opt.as_deref() == Some("$event$") {
         if pflags.global || pflags.breakpoint {
             return Err(Exception::badarg_no_interner());
         }
-        return Ok(Term::int(0));
+        if matches!(match_spec.view(), ReprView::Atom(a)
+            if matches!(a.atom().as_str(), "restart" | "pause"))
+        {
+            return Err(Exception::badarg_no_interner());
+        }
+        let is_receive = f_opt.as_deref() == Some("receive");
+        let slot = match msv {
+            MatchSpecValue::Disable => EventTracing {
+                on: false,
+                match_spec: None,
+            },
+            MatchSpecValue::Enable => EventTracing {
+                on: true,
+                match_spec: None,
+            },
+            MatchSpecValue::MatchSpec(ms) => EventTracing {
+                on: true,
+                match_spec: Some(ms),
+            },
+        };
+        let vm = trace_vm();
+        let mut map = vm.trace.write().unwrap();
+        let reg = trace_registry_mut(&mut map, session_id)?;
+        if is_receive {
+            reg.recv_tracing = slot;
+        } else {
+            reg.send_tracing = slot;
+        }
+        return Ok(Term::int(1));
     }
 
     // `on_load` sentinel: accepted without error so that callers such as
@@ -2204,30 +2253,40 @@ pub(crate) fn trace_info_body(
 
         ReprView::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
             // OTP: only `match_spec` is a valid item for send/receive event
-            // patterns (erl_bif_trace.c:2500 trace_info_event; any other key
-            // is badarg). Return `{match_spec, true|[MS]|false}` -- the atom
-            // `true` for an unconditional pattern (Enable), `false` for
-            // uninstalled, or the match-spec list for a custom MS.
+            // patterns (`erl_bif_trace.c::trace_info_event`; any other key is
+            // badarg). The answer reads the session's single event slot:
+            // `false` when the slot is off, the stored match-spec list when it
+            // carries one, and the atom `true` for an on slot with no
+            // match-spec -- which is also every session's starting state, so a
+            // session that never called `trace:send/3` answers `true`, not
+            // `false`.
             //
-            // Proved against OTP 29.0.5:
-            //   trace_info(send, match_spec) -> {match_spec,true}   (after true)
-            //   trace_info(send, match_spec) -> {match_spec,false}  (uninstalled)
+            // Measured against OTP 29.0.5 on a fresh session:
+            //   trace:info(S, send, match_spec)     -> {match_spec,true}
+            //   after trace:send(S, false, [])      -> {match_spec,false}
+            //   after trace:send(S, [{['_','_'],[],[]}], [])
+            //                                       -> {match_spec,[{['_','_'],[],[]}]}
             if item_name != "match_spec" {
                 return Err(Exception::badarg_no_interner());
             }
-            let event_fn = a.atom().as_str().to_string();
-            let event_key = MfaKey {
-                module: "$event$".to_string(),
-                function: event_fn,
-                arity: 0,
+            let is_receive = a.atom().as_str() == "receive";
+            let event = {
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                map.get(session_id)
+                    .map(|reg| {
+                        if is_receive {
+                            reg.recv_tracing.clone()
+                        } else {
+                            reg.send_tracing.clone()
+                        }
+                    })
+                    .unwrap_or_default()
             };
-            let ms_val = match resolve_mfa_pattern(&event_key, session_id) {
-                // `Enable` (trace_pattern(send|receive, true, [])): OTP returns
-                // the atom `true` -- not `[]` as it does for MFA patterns.
-                Some((MatchSpecValue::Enable, _)) => atom_named("true"),
-                Some((MatchSpecValue::MatchSpec(ms), _)) => ms.into_term(),
-                // Uninstalled or Disable.
-                Some((MatchSpecValue::Disable, _)) | None => atom_named("false"),
+            let ms_val = match (event.on, event.match_spec) {
+                (false, _) => atom_named("false"),
+                (true, Some(ms)) => ms.into_term(),
+                (true, None) => atom_named("true"),
             };
             Ok(Term::tuple(vec![atom_named("match_spec"), ms_val]))
         }
@@ -7512,106 +7571,165 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // trace_info(send|receive, match_spec) -- OTP 29.0.5 shape verification
+    // trace_pattern(send | 'receive', ...) + trace_info(send | 'receive',
+    // match_spec)
     //
-    // OTP: erlang:trace_info(send, match_spec) -> {match_spec, false} when no
-    // pattern installed; -> {match_spec, true} when trace_pattern(send, true, []);
-    // -> {match_spec, [MS]} when trace_pattern(send, [{...}], []).
+    // `send` and `'receive'` address the session's single message-event slot.
+    // Setting or clearing it always matches exactly one entity, so the return
+    // value is always 1 (`erl_bif_trace.c::stage_trace_event_pattern` returns a
+    // literal `1`), and both slots start on with no match-spec
+    // (`erl_bif_trace.c:139`), so a session that never set a pattern reads back
+    // `{match_spec, true}`.
     //
-    // Proved against OTP 29.0.5:
-    //   erlang:trace_info(send, match_spec) -> {match_spec,true}   (after true)
-    //   erlang:trace_info(send, match_spec) -> {match_spec,false}  (not installed)
-    // (erl_bif_trace.c:2500 trace_info_event -- only match_spec is a valid item)
+    // Measured on the pinned OTP 29.0.5, fresh session:
+    //   trace:info(S, send, match_spec)              -> {match_spec,true}
+    //   trace:send(S, false, [])                     -> 1
+    //   trace:info(S, send, match_spec)              -> {match_spec,false}
+    //   trace:send(S, true, [])                      -> 1
+    //   trace:info(S, send, match_spec)              -> {match_spec,true}
+    //   trace:send(S, [{['_','_'],[],[]}], [])       -> 1
+    //   trace:info(S, send, match_spec)
+    //                                  -> {match_spec,[{['_','_'],[],[]}]}
+    //   erlang:trace_pattern(send, restart, [])      -> badarg
+    //   erlang:trace_pattern(send, pause, [])        -> badarg
+    //   trace:send(S, false, [local | global | call_count]) -> badarg
     // ---------------------------------------------------------------------------
 
-    /// Before any pattern: `trace_info(send, match_spec)` -> `{match_spec, false}`.
-    ///
-    /// OTP 29.0.5: `erlang:trace_info(send, match_spec)` on a node with no
-    /// send pattern set returns `{match_spec, false}`.
-    #[test]
-    fn trace_info_send_match_spec_returns_false_when_unset() {
-        let _g = VmGuard::new();
-        let result = trace_info_body(None, &atom("send"), &atom("match_spec"), SESSION_DEFAULT)
-            .expect("trace_info(send, match_spec) must not error");
+    /// The `match_spec` value out of `trace_info(send | 'receive',
+    /// match_spec)`, panicking on any other shape.
+    fn event_match_spec(event: &str) -> Term {
+        let result = trace_info_body(None, &atom(event), &atom("match_spec"), SESSION_DEFAULT)
+            .unwrap_or_else(|_| panic!("trace_info({event}, match_spec) must not error"));
         match result.view() {
-            ReprView::Tuple(elems) => {
-                assert_eq!(elems.len(), 2, "must be a 2-tuple");
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
                     matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match_spec"),
                     "key must be match_spec, got {:?}",
                     elems[0]
                 );
-                assert!(
-                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-                    "value must be false when no pattern installed, got {:?}",
-                    elems[1]
-                );
+                elems[1].clone()
             }
-            _ => panic!("expected 2-tuple, got {:?}", result),
+            _ => panic!("expected a 2-tuple, got {result:?}"),
         }
     }
 
-    /// After `trace_pattern(send, true, [])`: `trace_info(send, match_spec)` ->
-    /// `{match_spec, true}`.
-    ///
-    /// OTP 29.0.5: `erlang:trace_pattern(send, true, [])`,
-    /// `erlang:trace_info(send, match_spec)` -> `{match_spec, true}`.
+    /// Assert the `match_spec` read-back is the given atom.
+    fn assert_event_match_spec_atom(event: &str, expected: &str) {
+        let value = event_match_spec(event);
+        assert!(
+            matches!(value.view(), ReprView::Atom(a) if a.atom().as_str() == expected),
+            "trace_info({event}, match_spec) must be {expected}, got {value:?}"
+        );
+    }
+
+    /// Set an event pattern through the real BIF body, answering the count.
+    fn set_event_pattern(event: &str, match_spec: Term) -> Result<i64, Exception> {
+        let count =
+            apply_trace_pattern_body(&atom(event), &match_spec, &nil(), SESSION_DEFAULT)?;
+        match count.view() {
+            ReprView::Int(n) => Ok(n),
+            _ => panic!("trace_pattern({event}, _, []) must answer an integer, got {count:?}"),
+        }
+    }
+
+    /// A session starts with both message-event slots on and unconditional, so
+    /// the read-back is `{match_spec, true}` before any pattern is set.
     #[test]
-    fn trace_info_send_match_spec_returns_true_after_pattern_true() {
+    fn trace_info_event_match_spec_starts_true() {
         let _g = VmGuard::new();
-        // Install the pattern (same path as bif_erts_internal_trace_pattern_3).
-        {
-            let vm = trace_vm();
-            let mut map = vm.trace.write().unwrap();
-            let reg = map.get_or_default_mut(SESSION_DEFAULT);
-            reg.patterns.insert(
-                MfaKey {
-                    module: "$event$".to_string(),
-                    function: "send".to_string(),
-                    arity: 0,
-                },
-                MatchSpecValue::Enable,
+        assert_event_match_spec_atom("send", "true");
+        assert_event_match_spec_atom("receive", "true");
+    }
+
+    /// `trace_pattern(send, false, [])` answers 1 and turns the slot off.
+    ///
+    /// This is the exact call `trace_sessions:init_group/2` asserts on
+    /// (`1 = trace:send(S, false, [])`) before every OTP trace-suite group.
+    #[test]
+    fn trace_pattern_send_false_answers_one_and_disables() {
+        let _g = VmGuard::new();
+        let count = set_event_pattern("send", atom("false")).expect("send pattern must not error");
+        assert_eq!(count, 1, "trace_pattern(send, false, []) must answer 1");
+        assert_event_match_spec_atom("send", "false");
+        // Disabling `send` must not touch the `'receive'` slot.
+        assert_event_match_spec_atom("receive", "true");
+    }
+
+    /// `trace_pattern('receive', false, [])` answers 1 and turns the slot off.
+    #[test]
+    fn trace_pattern_receive_false_answers_one_and_disables() {
+        let _g = VmGuard::new();
+        let count =
+            set_event_pattern("receive", atom("false")).expect("receive pattern must not error");
+        assert_eq!(count, 1, "trace_pattern('receive', false, []) must answer 1");
+        assert_event_match_spec_atom("receive", "false");
+        assert_event_match_spec_atom("send", "true");
+    }
+
+    /// Re-enabling with `true` answers 1 and restores the unconditional slot.
+    #[test]
+    fn trace_pattern_event_true_answers_one_and_reenables() {
+        let _g = VmGuard::new();
+        for event in ["send", "receive"] {
+            set_event_pattern(event, atom("false")).expect("disable must not error");
+            assert_event_match_spec_atom(event, "false");
+            let count = set_event_pattern(event, atom("true")).expect("enable must not error");
+            assert_eq!(count, 1, "trace_pattern({event}, true, []) must answer 1");
+            assert_event_match_spec_atom(event, "true");
+        }
+    }
+
+    /// A match-spec list answers 1 and reads back verbatim, not as `true`.
+    #[test]
+    fn trace_pattern_event_match_spec_reads_back_verbatim() {
+        let _g = VmGuard::new();
+        // `[{['_','_'],[],[]}]` -- the send match-spec shape (`[To, Msg]`).
+        let clause = Term::tuple(vec![list2(atom("_"), atom("_")), nil(), nil()]);
+        let count =
+            set_event_pattern("send", list1(clause)).expect("match-spec pattern must not error");
+        assert_eq!(count, 1, "a match-spec send pattern must answer 1");
+        let value = event_match_spec("send");
+        match value.view() {
+            ReprView::Cons(head, tail) => {
+                assert!(
+                    matches!(tail.view(), ReprView::Nil),
+                    "read-back must be a one-clause list, got {value:?}"
+                );
+                assert!(
+                    matches!(head.view(), ReprView::Tuple(e) if e.len() == 3),
+                    "the clause must survive as a 3-tuple, got {head:?}"
+                );
+            }
+            _ => panic!("read-back must be the match-spec list, got {value:?}"),
+        }
+    }
+
+    /// `restart` and `pause` are call-breakpoint operations; the event slot
+    /// rejects them (`on > ERTS_BREAK_SET` in OTP's `is_atom(MFA)` arm).
+    #[test]
+    fn trace_pattern_event_rejects_restart_and_pause() {
+        let _g = VmGuard::new();
+        for event in ["send", "receive"] {
+            for op in ["restart", "pause"] {
+                assert!(
+                    set_event_pattern(event, atom(op)).is_err(),
+                    "trace_pattern({event}, {op}, []) must be badarg"
+                );
+            }
+        }
+    }
+
+    /// The scope and breakpoint options are rejected for the event slot.
+    #[test]
+    fn trace_pattern_event_rejects_scope_and_breakpoint_flags() {
+        let _g = VmGuard::new();
+        for flag in ["global", "local", "call_count", "call_time", "call_memory"] {
+            let flags = list1(atom(flag));
+            assert!(
+                apply_trace_pattern_body(&atom("send"), &atom("false"), &flags, SESSION_DEFAULT)
+                    .is_err(),
+                "trace_pattern(send, false, [{flag}]) must be badarg"
             );
-        }
-        let result = trace_info_body(None, &atom("send"), &atom("match_spec"), SESSION_DEFAULT)
-            .expect("trace_info(send, match_spec) must not error");
-        match result.view() {
-            ReprView::Tuple(elems) => {
-                assert_eq!(elems.len(), 2, "must be a 2-tuple");
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match_spec"),
-                    "key must be match_spec, got {:?}",
-                    elems[0]
-                );
-                assert!(
-                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
-                    "value must be true when pattern is Enable, got {:?}",
-                    elems[1]
-                );
-            }
-            _ => panic!("expected 2-tuple, got {:?}", result),
-        }
-    }
-
-    /// `trace_info(receive, match_spec)` -> `{match_spec, false}` when unset.
-    #[test]
-    fn trace_info_receive_match_spec_returns_false_when_unset() {
-        let _g = VmGuard::new();
-        let result = trace_info_body(None, &atom("receive"), &atom("match_spec"), SESSION_DEFAULT)
-            .expect("trace_info(receive, match_spec) must not error");
-        match result.view() {
-            ReprView::Tuple(elems) => {
-                assert_eq!(elems.len(), 2);
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match_spec"),
-                    "key must be match_spec"
-                );
-                assert!(
-                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-                    "value must be false when no pattern installed"
-                );
-            }
-            _ => panic!("expected 2-tuple"),
         }
     }
 
