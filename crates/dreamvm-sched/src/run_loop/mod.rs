@@ -1653,9 +1653,12 @@ impl Scheduler {
                 // This is the trap-completion twin of the second
                 // `drain_table_signal_wakeups` below, and it has the same rule:
                 // the poll must run after the last reply-producing drain of the
-                // slot, not before it. Gated on the drain having applied
-                // something, so an idle scheduler keeps its single poll per slot.
-                if inbound_signal_applied {
+                // slot, not before it. Gated twice so the common slot pays
+                // nothing: the drain must have applied something, and some trap
+                // must actually be published. `has_pending_trap_candidates` is
+                // the no-drain form of that check, so a scheduler with no
+                // trapped process never builds the candidate list at all.
+                if inbound_signal_applied && self.kernel.table.has_pending_trap_candidates() {
                     self.resume_completed_traps();
                 }
 
