@@ -34,6 +34,12 @@ Three modules, all pure (no per-VM container, no I/O):
     dialect.
   - `MfaKey`: the `{module, function, arity}` pattern-table key (`arity =
     u32::MAX` is the wildcard).
+  - `EventTracing`: the session's `send` / `'receive'` message-event pattern,
+    mirroring OTP's `ErtsTracingEvent`. Not a table: a session holds exactly
+    one slot per event class, which is why `trace:send/3` and `trace:recv/3`
+    always answer `1`. Both slots default to on with no match spec, matching
+    the `on = 1, match_spec = NULL` seed every session gets in
+    `erl_bif_trace.c`.
   - `TraceRegistry`: a session's name (for the `trace:session_info/1`
     `{Name, Index}` read-back) + pattern table + new-process flags +
     session-level tracer + `call_count` accumulators (`call_count_enabled` +

@@ -63,6 +63,17 @@ lists have OTP's shorthand meaning of an unconditional match. Supported
 match-spec actions include messages, return and exception tracing, caller and
 process information, `silent`, and trace-flag enable or disable actions.
 
+The `send` and `'receive'` flags are gated the same way, but by a single
+per-session pattern rather than a per-MFA table. `trace:send/3` and
+`trace:recv/3` (and the legacy `erlang:trace_pattern(send | 'receive', ...)`)
+replace that one pattern and answer `1`, because a session has exactly one slot
+per event class and setting it always matches exactly that one. Both slots
+start on and unconditional, so a session that never sets a pattern reports
+every message the process flag admits, and `trace:info(S, send, match_spec)`
+answers `true` rather than `false` on a session that has never been narrowed.
+Turning a class off suppresses it for that session while the process flag stays
+set.
+
 Trace destinations can be:
 
 - a process, which receives ordinary trace messages in its mailbox;
@@ -215,6 +226,11 @@ backlog](../../process/backlog.md). The limits that affect this design are:
   `mix profile.fprof` entry points cannot attach yet.
 - `trace_pattern(on_load, ...)` is accepted but returns `0` without applying a
   deferred pattern to modules loaded later.
+- A `send` or `'receive'` pattern is honored as an on/off switch and read back
+  verbatim, but a match-spec list on it does not yet filter the events: every
+  message the process flag admits is reported. `trace:send(S, false, [])` and
+  `trace:send(S, true, [])` behave as on the pinned OTP; a narrowing match spec
+  currently behaves as `true`.
 - A concrete port trace target is accepted but does not install live port
   tracing. The `ports`, `running_procs`, `running_ports`, and `scheduler_id`
   flags are stored and read back without their corresponding event behavior.
