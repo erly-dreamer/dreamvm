@@ -20,9 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-190 suites, 8480 cases. **8480 actually compared**, of which 8386 agree with C BEAM. 152 suites are fully compared and fully agreeing.
-
-**Coverage: 190 of 191 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+191 suites, 8480 cases. **8480 actually compared**, of which 8386 agree with C BEAM. 152 suites are fully compared and fully agreeing.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -40,6 +38,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `naive_datetime_test.exs` | `lib/elixir/test/elixir/calendar/naive_datetime_test.exs` | 87 | 87 | 87 | 0 | 0 |
 | `time_test.exs` | `lib/elixir/test/elixir/calendar/time_test.exs` | 56 | 56 | 56 | 0 | 0 |
 | `calendar_test.exs` | `lib/elixir/test/elixir/calendar_test.exs` | 44 | 44 | 44 | 0 | 0 |
+| `changelog_test.exs` | `lib/elixir/test/elixir/changelog_test.exs` | 0 | 0 | 0 | 0 | 0 |
 | `calls_test.exs` | `lib/elixir/test/elixir/code_formatter/calls_test.exs` | 76 | 76 | 76 | 0 | 0 |
 | `comments_test.exs` | `lib/elixir/test/elixir/code_formatter/comments_test.exs` | 56 | 56 | 56 | 0 | 0 |
 | `containers_test.exs` | `lib/elixir/test/elixir/code_formatter/containers_test.exs` | 56 | 56 | 56 | 0 | 0 |
