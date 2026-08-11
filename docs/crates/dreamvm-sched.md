@@ -209,6 +209,12 @@ bind, then passes no raw table authority into the host callback. At the store
 switch, the lease-scoped constructor replaces that bind without changing the
 host contract.
 
+Boot-time native registration validation also obtains its one owned protected
+ETS caller through a scheduler semantic operation. Host runtime no longer
+binds resident storage for that cold snapshot. The current implementation
+preserves table iteration order; the resident-store switch replaces only the
+method body before atom and ETS observation begins.
+
 File-device delivery and both native-only and BEAM fiber receive-any use the
 same doc-hidden native-message semantic operation. Each production caller
 binds the current table-backed `ResidentOps` for exactly one owned message and

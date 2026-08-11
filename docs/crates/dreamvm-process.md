@@ -1112,11 +1112,12 @@ answer still performs one resident-map probe through the current table-backed
 implementation. The exact directory lifecycle observation, query generation,
 and reply terminal remain part of the later `ArrivalCell` cutover; this packet
 does not mint an inspection or run lease.
-Boot-time native registration validation also consumes the existing owned
-resident-PID snapshot to select a protected ETS caller, then ends resident
-authority before reading atom or ETS state. That one pre-readiness operation
-transiently clones one PID per local resident and retains none. `ResidentOps`
-adds no storage, cache, or shared lookup state.
+Boot-time native registration validation also consumes the scheduler's
+existing owned resident-PID snapshot to select a protected ETS caller. The
+scheduler ends its lexical `ResidentOps` bind before host runtime reads atom or
+ETS state. That one pre-readiness operation transiently clones one PID per
+local resident and retains none. `ResidentOps` adds no storage, cache, or
+shared lookup state.
 Live break-menu process listings use the same cold semantic capture. Each
 scheduler contribution binds `ResidentOps` once under exclusive scheduler
 ownership, captures the existing owned PID and `ProcessSnapshot` collections,

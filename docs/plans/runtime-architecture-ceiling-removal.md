@@ -710,6 +710,10 @@ join to the selected resident store without a parallel ingress owner.
   replacement, and stopped-scheduler behavior while deleting host runtime's
   raw setter access. The resident-store switch relocates that slot without a
   selector or parallel installation path.
+- [x] Route boot-time native registration validation through one layer-7
+  owned resident snapshot. End the scheduler's lexical `ResidentOps` bind
+  before host runtime borrows atom or protected ETS state, and retain no raw
+  resident-storage authority across that observation.
 - [x] Replace the bounded graceful-shutdown poll's raw local-table and
   cross-owner liveness reads with one call-scoped `ResidentOps` bind and an
   owned `ResidentExitWatch`. Complete controller and `ac_tab` reads first, and

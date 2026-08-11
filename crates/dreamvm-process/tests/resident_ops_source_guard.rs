@@ -443,22 +443,35 @@ fn raw_process_table_summary_is_not_cross_crate_authority() {
 
 #[test]
 fn native_boot_validation_uses_one_owned_resident_snapshot() {
-    let source =
-        read(workspace_root().join("crates/dreamvm-host-runtime/src/native_validation.rs"));
+    let root = workspace_root();
+    let source = read(root.join("crates/dreamvm-host-runtime/src/native_validation.rs"));
     let capture = function_body(&source, "fn validation_caller(scheduler: &mut Scheduler)");
     assert_eq!(
-        capture.matches("ResidentOps::bind").count(),
+        capture
+            .matches("scheduler.native_registration_validation_caller()")
+            .count(),
         1,
-        "boot validation must bind resident authority once"
+        "boot validation must use the scheduler-owned resident snapshot once"
     );
-    assert!(capture.contains("residents.resident_pids().into_iter().next()"));
-    let raw_capture = capture.replace(
-        "ResidentOps::bind(scheduler.process_table_mut(), None)",
+    assert!(
+        !capture.contains("ResidentOps") && !capture.contains("process_table"),
+        "host runtime must not bind or recover raw resident storage"
+    );
+
+    let scheduler = read(root.join("crates/dreamvm-sched/src/beam.rs"));
+    let scheduler_capture = function_body(
+        &scheduler,
+        "pub fn native_registration_validation_caller(&mut self)",
+    );
+    assert_eq!(scheduler_capture.matches("ResidentOps::bind").count(), 1);
+    assert!(scheduler_capture.contains("residents.resident_pids().into_iter().next()"));
+    let raw_capture = scheduler_capture.replace(
+        "ResidentOps::bind(&mut self.kernel.table, None)",
         "ResidentOps::bind(<resident-store>, None)",
     );
     assert!(
         !raw_capture.contains("process_table"),
-        "boot validation must not regain raw process-table authority"
+        "the scheduler capability must not expose raw process-table authority"
     );
 
     let validation = function_body(&source, "pub fn validate_native_registrations(");
@@ -475,4 +488,5 @@ fn native_boot_validation_uses_one_owned_resident_snapshot() {
         .expect("ETS state must follow resident capture");
     assert!(capture_end < atoms_start && atoms_start < ets_start);
     assert!(!source.contains("process_table().iter_pids().next()"));
+    assert!(!source.contains("ResidentOps::bind"));
 }

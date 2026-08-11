@@ -333,6 +333,12 @@ installed before the kernel enters its runtime thread and before `Node`
 publication. Host runtime does not acquire `ProcessTable` to configure either
 owner. BEAM startup retains its separate scheduler-seed assembly path.
 
+BEAM boot-time native registration validation asks the scheduler for one owned
+resident identity before it borrows atom or protected ETS state. Host runtime
+does not bind `ResidentOps` or reach through the scheduler to resident storage
+for this snapshot. The scheduler remains responsible for preserving the
+current resident iteration order until the store cut replaces that backing.
+
 BEAM-enabled startup assembles its scheduler from `dreamvm::SchedulerSeed`, a
 runtime-free code and registry image. The scheduler then runs with either the
 host's lent Tokio handle or the runtime this crate creates for the VM. Startup

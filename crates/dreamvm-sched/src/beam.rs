@@ -2908,6 +2908,18 @@ impl Scheduler {
         &self.kernel.table
     }
 
+    /// Capture one owned resident identity for boot-time native validation.
+    ///
+    /// The current table-backed implementation preserves resident iteration
+    /// order and deliberately ends resident authority before the host runtime
+    /// borrows atom or ETS state. The resident-store cut changes only this
+    /// method's backing owner.
+    #[doc(hidden)]
+    pub fn native_registration_validation_caller(&mut self) -> Option<DreamPid> {
+        let residents = ResidentOps::bind(&mut self.kernel.table, None);
+        residents.resident_pids().into_iter().next()
+    }
+
     /// Borrow the identity domain shared by every component of this VM.
     #[doc(hidden)]
     pub fn vm_identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {

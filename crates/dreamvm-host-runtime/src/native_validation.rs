@@ -2,7 +2,6 @@
 
 use dreamvm_nif::app_env::{AppEnvBootReport, AppEnvKeyStatus, validate_registered_app_env};
 use dreamvm_nif::imports::{ImportBootReport, ImportTargetStatus};
-use dreamvm_process::ResidentOps;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
@@ -61,8 +60,7 @@ pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootRep
 /// needs only the first identity. Validation runs once before readiness, so
 /// this bounded cold cost avoids adding a parallel first-resident operation.
 fn validation_caller(scheduler: &mut Scheduler) -> Option<DreamPid> {
-    let residents = ResidentOps::bind(scheduler.process_table_mut(), None);
-    residents.resident_pids().into_iter().next()
+    scheduler.native_registration_validation_caller()
 }
 
 fn app_env_status(
