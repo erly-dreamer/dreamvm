@@ -274,12 +274,16 @@ struct QuiescenceRequest {
     reply: std::sync::mpsc::SyncSender<RuntimeCancellationState>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RuntimeCancellationState {
     eval_pending: usize,
     channel_aliases: usize,
     eval_runners: usize,
 }
+
+#[cfg(not(test))]
+type RuntimeCancellationState = ();
 
 /// VM scheduler workers running on dedicated threads, with a [`Node`] handle for
 /// off-VM callers.
@@ -821,17 +825,22 @@ impl SchedulerRuntime {
                     }
                     if let Ok(request) = quiescence_rx.try_recv() {
                         drain_to_quiescence(&mut scheduler);
+                        #[cfg(test)]
                         let channel_aliases = scheduler
                             .process_table()
                             .alias_registry_handle()
                             .read()
                             .expect("alias registry poisoned")
                             .len();
-                        let _ = request.reply.send(RuntimeCancellationState {
+                        #[cfg(test)]
+                        let cancellation_state = RuntimeCancellationState {
                             eval_pending: scheduler.off_vm_eval_pending_count(),
                             channel_aliases,
                             eval_runners: scheduler.off_vm_eval_runner_count(),
-                        });
+                        };
+                        #[cfg(not(test))]
+                        let cancellation_state = ();
+                        let _ = request.reply.send(cancellation_state);
                         continue;
                     }
                     // Idle: park briefly so an arriving eval op wakes us within the
