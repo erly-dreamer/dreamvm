@@ -1040,6 +1040,13 @@ The scheduler installs the dependencies that require higher layers:
 - sibling-scheduler delivery and wake routing;
 - shared registries and the inbox directory.
 
+Native spawning support currently occupies one erased slot in `ProcessTable`,
+but only the layer-7 scheduler installs or replaces it. Higher runtime layers
+construct the concrete adapter and hand it to that scheduler boundary; they do
+not receive the table setter. `ResidentOps` remains the semantic lookup and
+request surface used by BIF dispatch. The resident-store switch relocates the
+sole backing slot rather than adding a second installation path.
+
 `ProcessBifRegistration` is the process-aware BIF inventory used by
 `#[bif(..., wants_process)]`. It gives a BIF the caller pid and one exclusive,
 call-scoped `ResidentOps` capability. That capability exposes semantic effects

@@ -3248,6 +3248,15 @@ impl Scheduler {
         self.kernel.off_vm_eval_pending_count()
     }
 
+    /// Install this scheduler's native child-spawn capability.
+    ///
+    /// Runtime assembly supplies the concrete host adapter through this
+    /// scheduler-owned boundary instead of reaching into resident storage.
+    #[doc(hidden)]
+    pub fn install_native_spawner(&mut self, spawner: Arc<dyn dreamvm_bif_traits::NativeSpawner>) {
+        self.kernel.install_native_spawner(spawner);
+    }
+
     /// Install a supervised native host so the scheduler drives its mailbox each
     /// slot.
     ///

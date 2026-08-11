@@ -352,18 +352,14 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
     // What the daemon does at boot.
     install_native_spawner(&mut sched, rt.handle());
 
-    // What the BIF does: reach the seam through the erased hook on ProcessTable.
-    let spawner = Arc::clone(
-        sched
-            .process_table()
-            .native_spawner()
-            .expect("install_native_spawner must install the hook the BIF reads through"),
-    );
+    // What the BIF does: reach the seam through call-scoped semantic process
+    // operations, without recovering the scheduler's storage slot.
+    let types = ResidentOps::bind(sched.process_table_mut(), None).native_types();
 
     assert!(
-        spawner.types().iter().any(|t| t == "planner"),
+        types.iter().any(|t| t == "planner"),
         "register_native_gen_server! must publish the type at link time; got {:?}",
-        spawner.types()
+        types
     );
 
     // An unknown type never reaches the scheduler -- it fails at the registry,
@@ -623,18 +619,13 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
 
-    let spawner = Arc::clone(
-        sched
-            .process_table()
-            .native_spawner()
-            .expect("the hook the BIF reads through"),
-    );
+    let types = ResidentOps::bind(sched.process_table_mut(), None).native_types();
     assert!(
-        spawner.types().iter().any(|t| t == "pinger"),
+        types.iter().any(|t| t == "pinger"),
         "register_native_fiber! must publish the fiber type into the SAME link-time \
          registry the gen_server arm uses -- that shared registry is what makes \
          dreamvm:spawn_native tier-agnostic. got {:?}",
-        spawner.types()
+        types
     );
 
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());

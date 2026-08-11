@@ -1260,6 +1260,17 @@ impl ProcessKernel {
     /// Native process homes do not consume Tokio's blocking pool directly.
     pub fn configure_blocking_pool_size(&self, _pool_size: Option<usize>) {}
 
+    /// Install this scheduler's native child-spawn capability.
+    ///
+    /// Runtime assembly supplies the concrete host adapter through the
+    /// scheduler boundary. The current process table remains the sole backing
+    /// slot until the resident-store switch, but callers cannot recover that
+    /// storage authority from this operation.
+    #[doc(hidden)]
+    pub fn install_native_spawner(&mut self, spawner: Arc<dyn dreamvm_bif_traits::NativeSpawner>) {
+        self.table.set_native_spawner(spawner);
+    }
+
     /// Add a native host to the kernel's drive set.
     pub fn install_rust_host(
         &mut self,

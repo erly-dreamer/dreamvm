@@ -1,8 +1,8 @@
 //! The native child-type registry and BEAM-to-Rust spawn bridge.
 //!
 //! `dreamvm:spawn_native/2,3` reaches the scheduler through the erased
-//! [`NativeSpawner`](dreamvm_bif_traits::NativeSpawner) hook installed on the
-//! per-scheduler `ProcessTable` by [`install_native_spawner`].
+//! [`NativeSpawner`](dreamvm_bif_traits::NativeSpawner) hook installed through
+//! the scheduler-owned capability boundary by [`install_native_spawner`].
 //!
 //! ## Registering a spawnable type
 //!
@@ -431,8 +431,8 @@ macro_rules! register_native_fiber {
 /// plus the runtime handle the spawned host's drive task rides.
 ///
 /// One per scheduler (the sender belongs to exactly one), which is why it is
-/// installed on `ProcessTable` rather than kept in a process-wide static: a BIF
-/// must push to the scheduler it is executing on.
+/// installed through `Scheduler` rather than kept in a process-wide static: a
+/// BIF must push to the scheduler it is executing on.
 pub struct SchedulerNativeSpawner {
     spawn_child: std::sync::mpsc::Sender<SpawnChildRequest>,
     runtime: Handle,
@@ -611,9 +611,7 @@ pub fn install_native_spawner(sched: &mut Scheduler, runtime: &Handle) {
         spawn_child: sched.spawn_child_sender(),
         runtime: runtime.clone(),
     });
-    sched
-        .process_table_mut()
-        .set_native_spawner(spawner as Arc<dyn NativeSpawner>);
+    sched.install_native_spawner(spawner as Arc<dyn NativeSpawner>);
 }
 
 #[cfg(test)]

@@ -3616,13 +3616,14 @@ impl ProcessTable {
     }
 
     /// Install this scheduler's native child-spawn seam (the reachability
-    /// unblock). Called at daemon boot by `dreamvm-host-runtime`'s
-    /// `install_native_spawner`, alongside the other native-host installs.
+    /// unblock). The layer-7 scheduler delegates here from its capability
+    /// installer; higher runtime layers do not receive this storage surface.
     ///
     /// Per-table (not a process-wide static) for the same reason the export hook
     /// is: the `SpawnChildRequest` sender belongs to ONE scheduler, and a BIF
     /// must push to the scheduler it is running on. It also keeps two VMs in one
     /// test process from spawning into each other.
+    #[doc(hidden)]
     pub fn set_native_spawner(&mut self, spawner: Arc<dyn NativeSpawner>) {
         self.native_spawner = Some(spawner);
     }

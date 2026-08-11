@@ -5,8 +5,9 @@
 //! a crate below the scheduler. The same erasure the
 //! [`ExportLookup`](crate::ExportLookup) hook uses closes the gap: the concrete
 //! spawner is built where the scheduler and the child-type registry are
-//! nameable, erased to `Arc<dyn NativeSpawner>`, and installed on the
-//! per-scheduler process table at daemon boot. The BIF reaches it through
+//! nameable, erased to `Arc<dyn NativeSpawner>`, and installed through the
+//! scheduler's capability boundary at daemon boot. The current scheduler then
+//! retains it in its sole process-store slot. The BIF reaches it through
 //! `Env`.
 //!
 //! ## Why the reply is an owned future and not a pid
@@ -89,8 +90,8 @@ impl NativeSpawnOrigin {
 
 /// The installed child-spawn seam. Implemented by `dreamvm-host-runtime`'s
 /// `SchedulerNativeSpawner` (which holds the scheduler's `SpawnChildRequest`
-/// sender and walks the `NativeChildType` inventory); installed on
-/// `ProcessTable` at daemon boot.
+/// sender and walks the `NativeChildType` inventory); installed through the
+/// scheduler-owned capability boundary at daemon boot.
 ///
 /// Object-safe by construction: the BIF surface holds it as
 /// `Arc<dyn NativeSpawner>`.

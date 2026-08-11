@@ -743,6 +743,14 @@ runtime-owned OTP services:
 | `install_erpc_host` | Supervised host endpoint for erpc spawn requests |
 | `PgHostHandle` | Optional pg compatibility host and peer-event bridge |
 
+Native child assembly builds one erased `SchedulerNativeSpawner` from the
+scheduler's exact child-request sender and runtime handle, then installs it
+through a scheduler-owned capability method. Host runtime does not reach
+through `Scheduler` to mutate the current process-table slot. The table remains
+the sole backing store until the boxed-resident switch; absence, replacement,
+and a stopped request lane retain their existing `NotSupported`, replacement,
+and `SchedulerGone` behavior.
+
 Each per-open file device carries its move-only fresh-PID reservation directly
 to the scheduler-owned `FileDeviceServiceDriver`. This driver is a nonresident
 service, separate from the `rust_hosts` execution-owner registry. It has no PID

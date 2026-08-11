@@ -693,6 +693,11 @@ join to the selected resident store without a parallel ingress owner.
   deferred-builder ordering, PID attribution, and wider scheduler exit cleanup
   unchanged. Preserve bare-table host adapters only for low-level composition;
   the production store switch replaces the sole semantic backend directly.
+- [x] Route native-child spawner installation through one layer-7 scheduler
+  capability. Keep the table's sole current slot and exact absence,
+  replacement, and stopped-scheduler behavior while deleting host runtime's
+  raw setter access. The resident-store switch relocates that slot without a
+  selector or parallel installation path.
 - [x] Replace the bounded graceful-shutdown poll's raw local-table and
   cross-owner liveness reads with one call-scoped `ResidentOps` bind and an
   owned `ResidentExitWatch`. Complete controller and `ac_tab` reads first, and

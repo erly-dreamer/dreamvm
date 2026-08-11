@@ -262,6 +262,39 @@ fn native_spawn_origin_is_minted_only_by_current_resident_ops() {
 }
 
 #[test]
+fn native_spawner_installation_stays_scheduler_owned() {
+    let root = workspace_root();
+    let host = read(root.join("crates/dreamvm-host-runtime/src/native_spawn_host.rs"));
+    let installer = rust_item(&host, "pub fn install_native_spawner(");
+    assert!(installer.contains("sched.install_native_spawner("));
+    assert!(!installer.contains("process_table"));
+    assert!(!installer.contains("set_native_spawner"));
+
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let kernel_installer = rust_item(&kernel, "pub fn install_native_spawner(");
+    assert!(kernel_installer.contains("self.table.set_native_spawner(spawner)"));
+    assert!(!kernel_installer.contains("ResidentOps"));
+
+    let mut sources = Vec::new();
+    collect_rust_sources(&root.join("crates"), &mut sources);
+    let raw_setter_callers: Vec<_> = sources
+        .into_iter()
+        .filter(|path| path.components().any(|part| part.as_os_str() == "src"))
+        .filter(|path| read(path).contains(".set_native_spawner("))
+        .collect();
+    assert_eq!(
+        raw_setter_callers,
+        vec![root.join("crates/dreamvm-sched/src/process_kernel.rs")],
+        "only the scheduler kernel may populate the current table slot"
+    );
+
+    let beam = read(root.join("crates/dreamvm-sched/src/beam.rs"));
+    let beam_installer = rust_item(&beam, "pub fn install_native_spawner(");
+    assert!(beam_installer.contains("self.kernel.install_native_spawner(spawner)"));
+    assert!(!beam_installer.contains("process_table"));
+}
+
+#[test]
 fn resident_effect_generation_survives_the_owner_queue() {
     let root = workspace_root();
     let source = read(root.join("crates/dreamvm-node-substrate/src/host_op.rs"));

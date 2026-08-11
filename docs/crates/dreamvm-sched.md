@@ -207,7 +207,17 @@ The scheduler-facing `DriveRustProcess::drive` signature now receives concrete
 the deferred-builder barrier, and PID attribution before one lexical semantic
 bind, then passes no raw table authority into the host callback. At the store
 switch, the lease-scoped constructor replaces that bind without changing the
-host contract. The unsafe-JIT fast-resume cut still moves membership and
+host contract.
+
+Runtime assembly also installs the erased native-child spawner through one
+doc-hidden `Scheduler` method. The common process kernel delegates that
+capability into the current table's sole slot; host runtime cannot acquire the
+table merely to configure it. Reinstalling replaces the prior value exactly as
+before, and no per-slot lookup, allocation, or resident state is added. The
+boxed-resident switch moves the backing slot without changing this layer-7
+installation boundary.
+
+The unsafe-JIT fast-resume cut still moves membership and
 attachment-quiet facts into lease-owned `ProcessBifCtx` state, deletes raw
 `Pool::in_queue` and native-host registry reads, and narrows any retained probe
 to disjoint I/O and immutable environment facts.
