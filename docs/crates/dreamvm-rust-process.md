@@ -29,10 +29,11 @@ APIs and by DREAM's Rust implementations of OTP services.
 - `DriveRustProcess` is the object-safe scheduler view used to store and drive
   heterogeneous native hosts. Its drive call receives only `ResidentOps`, not
   raw process storage.
-- `take_native_message` is the shared mailbox-consumption seam. It applies the
-  same sequential-trace token transition as bytecode `remove_message`. The
-  exported bare-table form is a low-level adapter over the private semantic
-  core used by `DriveRustProcess`.
+- `take_native_message_with_residents` is the doc-hidden semantic
+  mailbox-consumption seam. It applies the same sequential-trace token
+  transition as bytecode `remove_message`. The bare-table
+  `take_native_message` form remains a low-level composition adapter over the
+  same operation.
 
 ## Runtime contract
 
@@ -54,7 +55,10 @@ call-scoped `ResidentOps` bind then supplies the only mailbox authority. It
 returns an owned term plus the exact inline trace-token state, adds no cache or
 allocation, and cannot escape the callback. Bare-table `drive`,
 `drive_counted`, and `take_native_message` remain lower-level composition
-adapters; none is used by the scheduler's object-safe host path.
+adapters. Scheduler host driving, file-device delivery, and both native-only
+and BEAM fiber receive-any paths instead bind `ResidentOps` once for the take.
+Those callers retain only the owned term after the bind ends, before they
+inspect deadlines or mutate wake and park state.
 
 Channel-backed implementations publish a generation-local pending-message
 tracker when they are spawned. Each forwarded envelope retains that count

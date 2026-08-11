@@ -1087,10 +1087,12 @@ needed by that facade, not a raw lifecycle or storage escape.
 
 The current table-backed operation atomically takes one native mailbox message
 and its inline three-state sequential-trace token under one resident borrow.
-The layer-7 host adapter applies preserve, reset, or install semantics and any
-BEAM receive event through that same capability. The scheduler binds once per
-host drive with no current-resident cache or allocation; exact lease provenance
-remains part of the boxed-resident switch.
+The native host semantic adapter applies preserve, reset, or install semantics
+and any BEAM receive event through that same capability. Scheduler host
+driving, file-device delivery, and native-only and BEAM fiber receive-any each
+bind once with no current-resident cache or allocation. The latter callers end
+the bind before deadline inspection or wake and park mutation. Exact lease
+provenance remains part of the boxed-resident switch.
 
 Its owned `ProcessSummary` operation is the only cross-crate live per-process
 summary surface. Both off-VM query consumers bind that operation after routing

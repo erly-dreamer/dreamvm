@@ -7250,8 +7250,14 @@ impl Scheduler {
                 // BEAM plain receive-any: take the HEAD of the queue (any
                 // shape), delivering the bare term. The reference-selective
                 // mailbox scan cannot express this receive-any operation.
-                match dreamvm_rust_process::take_native_message(&mut self.kernel.table, &dream_pid)
-                {
+                let message = {
+                    let mut residents = ResidentOps::bind(&mut self.kernel.table, None);
+                    dreamvm_rust_process::take_native_message_with_residents(
+                        &mut residents,
+                        &dream_pid,
+                    )
+                };
+                match message {
                     Some(term) => {
                         self.kernel.table.clear_fiber_wake(pid);
                         if let Some(proc) = self.kernel.table.get_mut(pid) {

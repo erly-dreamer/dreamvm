@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::{ProcessStatus, ProcessTable, Signal, SpawnOpts};
+use dreamvm_process::{
+    MsgToken, ProcessStatus, ProcessTable, ResidentOps, SeqTraceToken, Signal, SpawnOpts,
+};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 use crate::{RustProcess, RustProcessHost, spawn_rust_process as try_spawn_rust_process};
@@ -167,6 +169,90 @@ fn native_message_take_rejects_foreign_and_external_same_visible_pids() {
     assert_eq!(
         crate::take_native_message(&mut table, &local),
         Some(Term::from(73_i64))
+    );
+}
+
+#[test]
+fn resident_native_message_take_preserves_resets_and_installs_trace_tokens() {
+    let mut table = make_table();
+    let (pid, _host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    let active = SeqTraceToken {
+        label: Term::from(11_i64),
+        serial_curr: 3,
+        ..SeqTraceToken::default()
+    };
+    table
+        .get_mut(&pid)
+        .expect("native resident")
+        .flags
+        .seq_trace_token = Some(active.clone());
+    table
+        .get_mut(&pid)
+        .expect("native resident")
+        .push_msg_token(Term::from(1_i64), MsgToken::Undefined);
+
+    let first = {
+        let mut residents = ResidentOps::bind(&mut table, None);
+        crate::take_native_message_with_residents(&mut residents, &pid)
+    };
+    assert_eq!(first, Some(Term::from(1_i64)));
+    assert_eq!(
+        table
+            .get(&pid)
+            .expect("native resident")
+            .flags
+            .seq_trace_token
+            .as_ref(),
+        Some(&active),
+        "undefined preserves the receiver token"
+    );
+
+    table
+        .get_mut(&pid)
+        .expect("native resident")
+        .push_msg_token(Term::from(2_i64), MsgToken::Nil);
+    let second = {
+        let mut residents = ResidentOps::bind(&mut table, None);
+        crate::take_native_message_with_residents(&mut residents, &pid)
+    };
+    assert_eq!(second, Some(Term::from(2_i64)));
+    assert_eq!(
+        table
+            .get(&pid)
+            .expect("native resident")
+            .flags
+            .seq_trace_token,
+        None,
+        "nil resets the receiver token"
+    );
+
+    let incoming = SeqTraceToken {
+        label: Term::from(19_i64),
+        serial_prev: 5,
+        serial_curr: 8,
+        ..SeqTraceToken::default()
+    };
+    table
+        .get_mut(&pid)
+        .expect("native resident")
+        .push_msg_token(
+            Term::from(3_i64),
+            MsgToken::Token(Box::new(incoming.clone())),
+        );
+    let third = {
+        let mut residents = ResidentOps::bind(&mut table, None);
+        crate::take_native_message_with_residents(&mut residents, &pid)
+    };
+    assert_eq!(third, Some(Term::from(3_i64)));
+    assert_eq!(
+        table
+            .get(&pid)
+            .expect("native resident")
+            .flags
+            .seq_trace_token
+            .as_ref(),
+        Some(&incoming),
+        "a carried token replaces the receiver token"
     );
 }
 

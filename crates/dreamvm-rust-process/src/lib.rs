@@ -117,6 +117,9 @@ mod tests;
 // use it without introducing an upward dependency on this host adapter.
 pub use dreamvm_gc::ForceCloseResourceDropHook;
 
-pub use host::{DriveOutcome, DriveRustProcess, RustProcessHost, take_native_message};
+pub use host::{
+    DriveOutcome, DriveRustProcess, RustProcessHost, take_native_message,
+    take_native_message_with_residents,
+};
 pub use spawn::{prepare_reserved_rust_process, spawn_rust_process};
 pub use trait_def::{ExitDisposition, RustProcess};

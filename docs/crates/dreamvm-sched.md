@@ -209,6 +209,14 @@ bind, then passes no raw table authority into the host callback. At the store
 switch, the lease-scoped constructor replaces that bind without changing the
 host contract.
 
+File-device delivery and both native-only and BEAM fiber receive-any use the
+same doc-hidden native-message semantic operation. Each production caller
+binds the current table-backed `ResidentOps` for exactly one owned message and
+token transition, then ends that borrow before deadline inspection or wake and
+park mutation. No scheduler production path calls the retained bare-table
+adapter; that adapter remains low-level composition until the resident-store
+switch deletes the table backend.
+
 Runtime assembly also installs the erased native-child spawner through one
 doc-hidden `Scheduler` method. The common process kernel delegates that
 capability into the current table's sole slot; host runtime cannot acquire the

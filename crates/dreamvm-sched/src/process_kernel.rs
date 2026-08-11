@@ -109,7 +109,8 @@ impl FileDeviceServiceContext<'_> {
 
     /// Consume one device message with the native receive trace semantics.
     pub fn take_mailbox_message(&mut self, pid: &DreamPid) -> Option<Term> {
-        dreamvm_rust_process::take_native_message(self.table, pid)
+        let mut residents = ResidentOps::bind(self.table, None);
+        dreamvm_rust_process::take_native_message_with_residents(&mut residents, pid)
     }
 }
 
@@ -3647,9 +3648,11 @@ impl ProcessKernel {
                 None
             }
             NativeFiberPark::RecvAny(deadline) => {
-                if let Some(message) =
-                    dreamvm_rust_process::take_native_message(&mut self.table, pid)
-                {
+                let message = {
+                    let mut residents = ResidentOps::bind(&mut self.table, None);
+                    dreamvm_rust_process::take_native_message_with_residents(&mut residents, pid)
+                };
+                if let Some(message) = message {
                     Some(Some(Resume::Message(message)))
                 } else if deadline.is_some_and(|deadline| now >= deadline) {
                     Some(Some(Resume::TimedOut))

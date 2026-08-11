@@ -32,7 +32,8 @@ pub fn take_native_message(table: &mut ProcessTable, pid: &DreamPid) -> Option<T
     take_native_message_with_residents(&mut ResidentOps::bind(table, None), pid)
 }
 
-fn take_native_message_with_residents(
+#[doc(hidden)]
+pub fn take_native_message_with_residents(
     residents: &mut ResidentOps<'_>,
     pid: &DreamPid,
 ) -> Option<Term> {

@@ -1,0 +1,149 @@
+//! Source guards for native mailbox semantic authority.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn read(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path.as_ref())
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.as_ref().display()))
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("dreamvm-sched must remain under <workspace>/crates")
+        .to_path_buf()
+}
+
+fn collect_rust_sources(path: &Path, sources: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
+    {
+        let path = entry.expect("workspace directory entry").path();
+        if path.is_dir() {
+            collect_rust_sources(&path, sources);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            sources.push(path);
+        }
+    }
+}
+
+fn rust_item<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing Rust item: {marker}"));
+    let body = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("missing Rust item body: {marker}"));
+    let mut depth = 0usize;
+    for (offset, byte) in source[body..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .unwrap_or_else(|| panic!("unbalanced Rust item: {marker}"));
+                if depth == 0 {
+                    return &source[start..=body + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated Rust item: {marker}")
+}
+
+#[test]
+fn scheduler_native_mailbox_callers_use_only_resident_ops() {
+    let root = workspace_root();
+    let sched_src = root.join("crates/dreamvm-sched/src");
+    let mut sources = Vec::new();
+    collect_rust_sources(&sched_src, &mut sources);
+
+    let raw_callers: Vec<_> = sources
+        .iter()
+        .filter(|path| read(path).contains("dreamvm_rust_process::take_native_message("))
+        .collect();
+    assert!(
+        raw_callers.is_empty(),
+        "scheduler production code regained the bare-table adapter: {raw_callers:?}"
+    );
+
+    let mut semantic_callers: Vec<_> = sources
+        .iter()
+        .filter_map(|path| {
+            let count = read(path)
+                .matches("dreamvm_rust_process::take_native_message_with_residents(")
+                .count();
+            (count != 0).then(|| (path.strip_prefix(&root).unwrap().to_path_buf(), count))
+        })
+        .collect();
+    semantic_callers.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        semantic_callers,
+        vec![
+            (
+                PathBuf::from("crates/dreamvm-sched/src/process_kernel.rs"),
+                2,
+            ),
+            (
+                PathBuf::from("crates/dreamvm-sched/src/run_loop/drain.rs"),
+                1,
+            ),
+        ],
+        "only the device context and two fiber receive-any arms consume this semantic"
+    );
+}
+
+#[test]
+fn native_mailbox_semantic_helper_never_rebinds_storage() {
+    let root = workspace_root();
+    let source = read(root.join("crates/dreamvm-rust-process/src/host.rs"));
+    let semantic = rust_item(&source, "pub fn take_native_message_with_residents(");
+    assert!(semantic.contains("residents.take_native_mailbox_message(pid)?"));
+    assert!(semantic.contains("apply_native_receive_semantics(residents"));
+    assert!(!semantic.contains("ProcessTable"));
+    assert!(!semantic.contains("ResidentOps::bind"));
+    assert!(
+        semantic.find("take_native_mailbox_message").unwrap()
+            < semantic.find("apply_native_receive_semantics").unwrap(),
+        "the owned message and token must be removed before receive semantics apply"
+    );
+
+    let adapter = rust_item(&source, "pub fn take_native_message(");
+    assert!(adapter.contains("ResidentOps::bind(table, None)"));
+    assert!(adapter.contains("take_native_message_with_residents"));
+}
+
+#[test]
+fn receive_any_ends_the_resident_borrow_before_park_mutation() {
+    let root = workspace_root();
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let native = rust_item(&kernel, "fn resolve_fiber_wake(");
+    let native_recv = &native[native.find("NativeFiberPark::RecvAny(deadline)").unwrap()..];
+    let take = native_recv
+        .find("take_native_message_with_residents")
+        .unwrap();
+    assert!(take < native_recv.find("deadline.is_some_and").unwrap());
+    assert!(
+        take < native_recv
+            .find("restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline))")
+            .unwrap()
+    );
+
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    let beam = rust_item(&drain, "fn resolve_fiber_wake(");
+    let beam_recv = &beam[beam.find("FiberPark::RecvAny { deadline_ms }").unwrap()..];
+    let take = beam_recv
+        .find("take_native_message_with_residents")
+        .unwrap();
+    assert!(take < beam_recv.find("clear_fiber_wake").unwrap());
+    assert!(take < beam_recv.find("set_fiber_park(FiberPark::RecvAny").unwrap());
+
+    let context = rust_item(&kernel, "impl FileDeviceServiceContext<'_>");
+    assert!(context.contains("ResidentOps::bind(self.table, None)"));
+    assert!(context.contains("take_native_message_with_residents"));
+    assert!(!context.contains("dreamvm_rust_process::take_native_message("));
+}

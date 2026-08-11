@@ -621,11 +621,14 @@ facade or lease-derived reference escapes, and the mechanism adds no public
 backend trait, selector, unsafe erased pointer, or per-call allocation. The
 scheduler-facing `DriveRustProcess::drive` contract has already direct-cut to
 concrete `&mut ResidentOps`; its sole current backend is one lexical table bind
-per host drive. The switch deletes that production adapter and populates the
-same host capability from `RunLease`. Fast resume moves membership and
-attachment-quiet facts into its lease-owned context, deletes the raw queue and
-native-host projections, and retains at most a probe over disjoint I/O and
-immutable environment facts.
+per host drive. File-device delivery and native-only and BEAM fiber receive-any
+have also direct-cut to the same semantic native-message take, with their
+lexical bind ending before deadline, wake, or park mutation. The retained bare
+table form is low-level composition only. The switch deletes those production
+binds and populates the same capability from `RunLease`. Fast resume moves
+membership and attachment-quiet facts into its lease-owned context, deletes
+the raw queue and native-host projections, and retains at most a probe over
+disjoint I/O and immutable environment facts.
 
 The topology prototype does not prove production VM, PID, directory, route,
 lifecycle, resident or attachment generations, active attachment extraction,
