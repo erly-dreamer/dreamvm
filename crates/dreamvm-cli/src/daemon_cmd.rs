@@ -4657,7 +4657,8 @@ async fn run_node(
 
     // K-C C-4 (b): install the global_name_server local-registry host as an
     // ADDITIVE presence. The query hatch is wired (the global host's liveness
-    // gate reads the authoritative ProcessTable). See `install_native_global_host`.
+    // gate reads the rooted ProcessServices name registry). See
+    // `install_native_global_host`.
     install_native_global_host(&mut scheduler);
 
     // The linked Rust inventory is complete before main, but its targets are not
@@ -9809,9 +9810,10 @@ fn custom_user_mod(scheduler: &Scheduler) -> Option<String> {
 ///
 /// Called after `run_start_apps` (kernel/AC boot is complete) and
 /// `run_erl_shim_flags`, so any `kernel_sup` `file_server` registration has
-/// already drained into the `ProcessTable` and `whereis_name` sees it. It runs
-/// inside the boot-SIGTERM-watchdog window (before the orderly-drain handoff),
-/// which is correct: a SIGTERM here exits immediately, the boot-phase semantics.
+/// already drained into the shared name registry and `ProcessServices` sees
+/// it. This runs inside the boot-SIGTERM-watchdog window (before the
+/// orderly-drain handoff), which is correct: a SIGTERM here exits immediately,
+/// the boot-phase semantics.
 ///
 /// # Root + write surface
 ///
@@ -9835,9 +9837,9 @@ fn install_native_file_server_2(scheduler: &mut Scheduler) {
     let name_index = AtomIndex::pack(name, 0, 0);
 
     // No-collide guard: if OTP's kernel_sup file_server (or any process)
-    // already holds `file_server_2`, it is the front door -- do not install.
+    // already holds `file_server_2`, it is the front door, so do not install.
     if scheduler
-        .process_table()
+        .process_services()
         .whereis_name(&name_index)
         .is_some()
     {
@@ -9977,10 +9979,10 @@ fn install_native_code_host(scheduler: &mut Scheduler) {
     let name_index = AtomIndex::pack(name, 0, 0);
 
     // No-collide guard: skip if OTP's code_server (or any prior install) holds
-    // the name -- installing twice would double-register and destabilise a
+    // the name. Installing twice would double-register and destabilise a
     // working boot.
     if scheduler
-        .process_table()
+        .process_services()
         .whereis_name(&name_index)
         .is_some()
     {
@@ -10012,10 +10014,11 @@ fn install_native_code_host(scheduler: &mut Scheduler) {
 /// registry protocol (`register` / `unregister` / `whereis_name` / `send`).
 /// The cluster-wide distributed-lock protocol is not served (the erly core
 /// defers it; see `global_host.rs` module doc). Wiring the query hatch gives
-/// the host's `where/1` liveness gate an authoritative `ProcessTable` read.
+/// the host's `where/1` liveness gate an authoritative registered-name read.
 ///
 /// No-collide guard: if `global_name_server` is already registered (e.g. by a
-/// real OTP `global` application), skip -- installing twice is destabilising.
+/// real OTP `global` application), skip because installing twice is
+/// destabilising.
 ///
 /// # Why this point in boot
 ///
@@ -10035,7 +10038,7 @@ fn install_native_global_host(scheduler: &mut Scheduler) {
     // No-collide guard: skip if a prior install or OTP's global application
     // already registered the name.
     if scheduler
-        .process_table()
+        .process_services()
         .whereis_name(&name_index)
         .is_some()
     {
@@ -10071,7 +10074,7 @@ fn install_native_global_host(scheduler: &mut Scheduler) {
 /// which registers `net_kernel`. In that case the Rust host is NOT installed
 /// (the shim answers `{is_auth, ...}` and the host would be a redundant second
 /// process). If `boot_script_ran` (real OTP `.boot`), OTP's real `net_kernel`
-/// gen_server is registered instead -- same guard.
+/// gen_server is registered instead. The same guard applies.
 ///
 /// On boot paths where neither ran (non-distributed bare-VM, tests with no
 /// kernel), `net_kernel` is unregistered and we install the Rust host.
@@ -10093,10 +10096,10 @@ fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str
     let name_index = AtomIndex::pack(name.clone(), 0, 0);
 
     // No-collide guard: if the dreamvm_net_kernel BEAM shim (or OTP's real
-    // net_kernel) already registered the name, skip -- the shim is the
+    // net_kernel) already registered the name. The shim is the
     // authoritative front door for `{is_auth, ...}` on the distributed path.
     if scheduler
-        .process_table()
+        .process_services()
         .whereis_name(&name_index)
         .is_some()
     {

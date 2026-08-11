@@ -695,7 +695,9 @@ join to the selected resident store without a parallel ingress owner.
   not add a second arrival queue or selector.
 - [x] Extract the first narrow `ProcessServices` boundary for VM identity and
   registered-name operations before flipping resident storage. It cannot mint
-  resident, ingress, close, or transfer authority.
+  resident, ingress, close, or transfer authority. Named-node boot and the
+  CLI's native-host collision checks now borrow that rooted service instead of
+  raw resident storage.
 - [x] Replace raw process-table authority in process-aware BIF and interpreter
   dispatch with exclusive call-scoped `ResidentOps`. Keep the current table as
   its sole implementation, return owned observations, validate exact

@@ -219,7 +219,7 @@ fn build_named_node(
 
     let net_kernel = Atom::from_utf8(b"net_kernel").expect("net_kernel is a valid atom");
     if scheduler
-        .process_table()
+        .process_services()
         .whereis_name(&AtomIndex::pack(net_kernel, 0, 0))
         .is_some()
     {

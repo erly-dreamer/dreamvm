@@ -342,6 +342,12 @@ memory advisory; without `+t`, the advisory may choose a smaller checked
 default. The scheduler and every worker then share that exact table. Atom
 capacity cannot be corrected after boot by mutating another runtime setting.
 
+Before installing the native `file_server_2`, `code_server`,
+`global_name_server`, or `net_kernel` host, the CLI checks the rooted
+`ProcessServices` name registry. Occupancy alone decides the no-collide rule;
+the composition layer neither borrows resident storage nor treats the lookup
+as a liveness proof.
+
 `--epmd-mode auto` uses an external EPMD when one answers and otherwise starts
 the embedded host at the configured address. `embedded` requires the in-process
 host, while `external` requires a separately managed EPMD. `ERL_DIST_PORT`

@@ -162,7 +162,9 @@ One VM may own only one named-distribution service. Attaching
 `VmConfig::named_node` twice is accepted by the infallible builder, then fails
 startup with the typed `NamedNodeBootError::NetKernelAlreadyRegistered`
 conflict. The first service is aborted and releases its listener and EPMD
-lease before the error returns.
+lease before the error returns. That collision probe reads the VM's rooted
+`ProcessServices` name registry. Registry occupancy is the authority for this
+decision; the node service does not borrow resident storage or infer liveness.
 
 The implementation attaches this service through host-runtime's doc-hidden
 assembly seam. That seam is not re-exported by `dreamvm-native`; application

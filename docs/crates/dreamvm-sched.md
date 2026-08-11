@@ -181,8 +181,11 @@ identity and node-global name registry once and roots the resulting handle
 beside the table. Each production `ProcessBifCtx` borrows that handle, while
 scheduler, interpreter, native-host, and port paths use it for reference
 minting, node identity, local-PID canonicalization, and registered-name reads or
-removals. The handle cannot perform resident lookup, liveness, arrival
-admission, routing, wake, queue membership, close, or transfer.
+removals. Named-node boot and the CLI's native-host collision checks borrow the
+same rooted handle instead of resident storage. The scheduler's VM-identity
+projection is backed by it as well. The handle cannot perform resident lookup,
+liveness, arrival admission, routing, wake, queue membership, close, or
+transfer.
 
 Each interpreter slot also binds one non-cloneable, thread-bound `ResidentOps`
 to the scheduler's current table and exact current pid/key. Process-aware BIFs

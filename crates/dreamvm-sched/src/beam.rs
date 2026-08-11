@@ -2972,6 +2972,12 @@ impl Scheduler {
         &self.kernel.table
     }
 
+    /// Borrow the VM services that do not require resident authority.
+    #[doc(hidden)]
+    pub fn process_services(&self) -> &dreamvm_process::ProcessServices {
+        &self.kernel.services
+    }
+
     /// Capture one owned resident identity for boot-time native validation.
     ///
     /// The current table-backed implementation preserves resident iteration
@@ -2987,7 +2993,7 @@ impl Scheduler {
     /// Borrow the identity domain shared by every component of this VM.
     #[doc(hidden)]
     pub fn vm_identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
-        self.kernel.table.identity_domain()
+        self.kernel.services.identity_domain()
     }
 
     /// Capture a VM-scoped resource owner for a live process homed on this
