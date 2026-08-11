@@ -1,7 +1,7 @@
-use dreamvm_term::TupleConsFragmentBuilding;
+use dreamvm_term::LocalFragmentBuilding;
 
 fn assert_transferable<T: Send + Sync>() {}
 
 fn main() {
-    assert_transferable::<TupleConsFragmentBuilding>();
+    assert_transferable::<LocalFragmentBuilding>();
 }

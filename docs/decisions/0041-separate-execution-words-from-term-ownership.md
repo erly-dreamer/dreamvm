@@ -276,15 +276,15 @@ Nested projection carries the already validated backing and segment origin and
 continues through that local directory. It does not recover an owner through a
 process-global or VM-global registry.
 
-The first `CompactTupleConsBackingV1` narrows its private directory to segment
-indices `0..=511`, with local word offsets `0..=2^24 - 1`. Packing a coordinate
-as `(segment_index << 24) | local_word_offset` gives adjacent, nonoverlapping
-intervals across all 512 segments, exactly `2^33` words, and a maximum packed
-coordinate of exactly `2^33 - 1`. That is an exact fit for the external offset
-field. Pinned OTP 29.0.5 defines maximum tuple arity as `(1 << 24) - 1`; adding
-the tuple header occupies exactly one stride. This arithmetic certifies the
-first compact tuple and cons backing only. It is not a universal Fragment,
-segment, binary, or large-object bound.
+`FragmentBackingV1` uses the full checked `SegmentId` plus `WordOffset` as its
+correctness identity. Its dense directory therefore does not impose the
+historical 512-segment or `2^24`-word stride on Fragment ownership, root
+resolution, sharing, or retirement. The old packed coordinate remains only a
+fallible view for the proof-only 5c attachment experiment. That view admits
+segment indices `0..=511` and local offsets `0..=2^24 - 1`, so
+`(segment_index << 24) | local_word_offset` still fits the external offset
+field exactly. Failure to fit that view rejects only the historical attachment
+transition, never canonical Fragment publication or shared ownership.
 
 #### Proof-only structural seal precursor
 
@@ -329,11 +329,16 @@ either removes abandoned initialized storage, compacts it into the reachable
 graph, or rejects before publication; the structural seal does not retain
 graph garbage.
 
-The precursor admits only headerless two-word cons cells and canonical tuple
-headers whose payload words are all term-bearing fields. Structural decoding
-of another `ObjectKind` is not scanner authority. Every other kind remains
-rejected until its exact immutable field and descriptor layout joins the seal
-contract.
+The precursor admits headerless two-word cons cells, canonical tuples, finite
+IEEE-754 floats, and canonical signed-magnitude bignums. Tuple payloads are
+term-bearing fields. A float header has exactly one scanner-owned raw payload
+word, preserves signed-zero bits, and rejects infinities and NaNs. A bignum
+header is followed by a closed positive-or-negative sign word and one or more
+little-endian `u64` limbs. It rejects an invalid sign, zero or high-zero
+magnitude, and every value representable in the canonical i61 arm. Numeric
+payload words are never decoded as term edges. Every other `ObjectKind`
+remains rejected until its exact immutable field and descriptor layout joins
+the seal contract.
 
 Validation is safe, iterative, and bounded by `O(S + W + E + R)` for segments,
 published words, local edges, and roots. Candidate segment IDs form the dense
@@ -345,17 +350,16 @@ checked work counts, worklist peaks, and temporary bytes for the validation
 lookup, color, and traversal state. Those temporary structures are discarded.
 
 Slice 2 retains a compact O(1) exact-start and boxed-or-cons shape index in each
-private `SealedFragmentSegment`. Its selected
-tuple-and-cons encoding uses two bits per published word for none, tuple, cons,
-or reserved. A lookup admits the start kind before it inspects tuple header and
-arity or cons extent, so payload bits cannot manufacture a start. The 16-byte
-index owner requests exactly `ceil(W / 4)` bytes per segment, and the complete
-sealed segment record is 56 bytes on the supported 64-bit target.
-`ValidatedFragmentStorageProof` is consumed into a named
-`CompactTupleConsBackingV1` without copying or swizzling payload words. The
-conversion enforces the 512-segment and `2^24`-word stride bounds, preserves the
-normalized O(1) segment directory, and revalidates every root against retained
-exact-start metadata before lifecycle registration.
+private `SealedFragmentSegment`. Its selected encoding uses two bits per
+published word for none, boxed, cons, or reserved. After the index admits a
+boxed start, the exact canonical header is the sole family discriminator. A
+payload bit pattern therefore cannot manufacture a start or select a boxed
+family. The 16-byte index owner requests exactly `ceil(W / 4)` bytes per
+segment, and the complete sealed segment record is 56 bytes on the supported
+64-bit target. `ValidatedFragmentStorageProof` is consumed into
+`FragmentBackingV1` without copying or swizzling payload words. The conversion
+preserves the full normalized segment directory and revalidates every root
+against retained exact-start metadata before lifecycle registration.
 
 After the VM-wide nonwrapping Fragment generation is selected, but before the
 lifecycle registration becomes live, the join moves the complete nonempty root
@@ -679,8 +683,8 @@ The RegionSet work crosses review boundaries in this exact order:
 
 1. `Contracts and layout proof` freezes the semantic and arithmetic packet
    without a production constructor or `AttachedUnique` mint.
-2. `Compact backing and root identity` introduces
-   `CompactTupleConsBackingV1`, `SealedFragmentSegment` with its retained
+2. `Fragment backing and root identity` introduces
+   `FragmentBackingV1`, `SealedFragmentSegment` with its retained
    exact-start and shape index, and opaque `RootId` values owned by one
    move-only `RootGroup`. It still cannot mint `AttachedUnique`.
 3. `VM domain and publication ownership` adds `TermDomainState` to
@@ -837,7 +841,7 @@ A Fragment owns:
 - one or more flat word segments using `fragment-word-v1` and
   `object-header-v1`;
 - at least one exported root through one move-only `RootGroup` of opaque
-  `RootId` values, each resolving to an exact packed segment, word-offset, and
+  `RootId` values, each resolving to an exact segment, word-offset, and
   boxed-or-cons location in the same backing;
 - one `external-manifest-v1`; and
 - one state in the consuming lifecycle below.
@@ -871,8 +875,9 @@ sender heap, receiver heap, unrelated Fragment, or unpinned literal
 generation. A sealed shared backing is immutable and `Send + Sync`; the sealed
 carrier set must satisfy the same transfer law. Every
 `SealedFragmentSegment` retains the compact exact-start and shape index used by
-projection. A root group cannot cross backing identity or split its retirement
-unit.
+projection. The index is compact metadata, not the historical packed 5c view
+or a Fragment size bound. A root group cannot cross backing identity or split
+its retirement unit.
 
 The production seal consumes the structural precursor's nonempty typed-root,
 complete root-union reachability, cycle-rejection, exact object coverage, and

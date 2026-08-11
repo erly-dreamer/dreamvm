@@ -1,15 +1,17 @@
 # Fragment structural seal evidence
 
-Status: implemented proof-only C1 packet, consumed into compact backing and
-root identity by the minimum unique-owner lifecycle precursor
+Status: implemented proof-only C1 packet, consumed into canonical
+`FragmentBackingV1` and full-locus shared root identity by the local Fragment
+lifecycle
 
 ## Outcome
 
 The term-kernel precursor proves that unpublished Fragment words form one
-finite self-contained tuple-and-cons DAG. It consumes the candidate, normalizes
-dense segment identity, freezes typed root locations and segment buffers, and
-retains compact exact-start metadata on success. Rejection consumes storage. It
-does not create a production Fragment owner.
+finite self-contained DAG over the admitted cons, tuple, finite-float, and
+canonical-bignum layouts. It consumes the candidate, normalizes dense segment
+identity, freezes typed root locations and segment buffers, and retains packed
+exact-start metadata on success. Rejection consumes storage. It does not create
+a production Fragment owner.
 
 [ADR 0041](../../decisions/0041-separate-execution-words-from-term-ownership.md)
 owns the structural laws. The
@@ -38,11 +40,11 @@ value or transferable Fragment carrier. The production join must still bind VM
 identity, owner generation, exact descriptors and manifest, and the
 `fragment-v1` consuming lifecycle.
 
-The first such join is now implemented for the exact tuple and cons family in
-the [unique Fragment lifecycle packet](term-fragment-unique-lifecycle.md). It
-consumes this proof without adding a storage projection. It stops at a
-pre-RegionSet `UniqueAttachmentCandidate`, so this structural packet still
-does not claim attachment or projection authority.
+The first such join is now implemented for the descriptor-free local families
+in the [unique Fragment lifecycle packet](term-fragment-unique-lifecycle.md).
+It consumes this proof without adding a storage projection. It stops at a
+pre-RegionSet `UniqueAttachmentCandidate`, so this structural packet still does
+not claim attachment or projection authority.
 
 ## Root contract
 
@@ -59,12 +61,13 @@ ordinary code and no conversion to or from `FragmentStorageWord`. Reusing a
 compatible bit allocation internally does not change that type separation. A
 root is metadata and never consumes a word in a segment.
 
-A boxed root targets the exact header word of an admitted tuple. A cons root
-targets the first word of an exact two-word cons cell. Segment zero, a missing
-segment, an offset past the published extent, an interior word, and a shape
-mismatch fail seal. The immutable root table retains exactly `8 * R` requested
-bytes before allocator overhead. Repeated root locations are allowed because
-two exported results may intentionally name the same object.
+A boxed root targets the exact header word of an admitted tuple, finite float,
+or canonical bignum. A cons root targets the first word of an exact two-word
+cons cell. Segment zero, a missing segment, an offset past the published
+extent, an interior word, and a shape mismatch fail seal. The immutable root
+table retains exactly `8 * R` requested bytes before allocator overhead.
+Repeated root locations are allowed because two exported results may
+intentionally name the same object.
 
 Candidate IDs must form the one-based dense set `1..=S`. Seal accepts any input
 order and normalizes it in place with at most one placement per segment. A
@@ -80,11 +83,16 @@ objects.
 
 ## Object and extent contract
 
-The first scanner set admits exactly two shapes:
+The current scanner set admits exactly four shapes:
 
 - a cons cell is two headerless term-bearing words; and
 - a tuple is one canonical `ObjectKind::Tuple` header followed by exactly its
-  payload count of term-bearing words.
+  payload count of term-bearing words;
+- a finite float is one `ObjectKind::Float` header plus one exact raw IEEE-754
+  word, preserving signed-zero bits and rejecting infinities and NaNs; and
+- a canonical bignum is one `ObjectKind::BigInt` header, one closed sign word,
+  and one or more little-endian `u64` limbs with a nonzero high limb and a
+  value outside the canonical i61 arm.
 
 All other `ObjectKind` values remain structurally decodable schema values but
 fail this seal as `UnsupportedObjectKind`. A kind joins only when its immutable
@@ -105,11 +113,11 @@ or initialized word may remain in that capacity. Inside the published extent:
 - every initialized object is reachable from the union of exported roots.
 
 Every sealed segment retains one two-bit start kind for each published word.
-The closed codes are none, tuple, cons, and reserved. Query first admits tuple
-or cons through that table. Only then does it decode the tuple header and arity
-or validate the two-word cons extent. A tuple-looking bit pattern at an
-unmarked payload position and the second word of a cons therefore remain
-interiors rather than forged starts.
+The closed codes are none, boxed, cons, and reserved. Query first admits boxed
+or cons through that table. Only then does the header become the sole tuple,
+float, or bignum discriminator, or the scanner validates the two-word cons
+extent. A header-looking bit pattern at an unmarked payload position and the
+second word of a cons therefore remain interiors rather than forged starts.
 
 An abandoned builder object is not retained slack. The builder must remove it
 from initialized storage, compact it into the reachable graph before this
@@ -132,8 +140,9 @@ The first implementation follows these logical passes:
 1. Normalize segments into their dense identity positions in O(S), then
    validate capacities, published extents, sorted object records, non-overlap,
    and complete published-word coverage.
-2. Run the exact cons or tuple scanner over each object. Decode every field and
-   validate each local target's segment, bound, exact start, and shape.
+2. Run the exact admitted scanner over each object. Decode every term field and
+   scalar payload, then validate each local target's segment, bound, exact
+   start, and shape.
 3. Validate every packed root location through the same object-start index.
 4. Traverse depth-first and iteratively from one root at a time with white,
    gray, and black object state. An explicit frame retains the next field to
@@ -173,9 +182,9 @@ On the supported 64-bit target, the packed index owner is 16 bytes and the
 complete sealed segment record is 56 bytes. One segment with `W` published
 words requests exactly `ceil(W / 4)` index bytes and represents
 `4 * ceil(W / 4)` positions, so capacity padding is at most three positions.
-The full-stride ratio is 3.125 percent of payload bytes. The dense choice is the
-first tuple-and-cons correctness baseline, not completion of the later compact
-external directory or evidence that tiny fragments should retain this encoding
+The full-stride ratio is 3.125 percent of payload bytes. The dense choice is a
+local Fragment correctness baseline, not completion of the later compact
+external view or evidence that tiny fragments should retain this encoding
 forever.
 
 ## Cycle and sharing law
@@ -294,6 +303,11 @@ unreachable_words = 0
 
 ## Evidence matrix
 
+The original tuple-and-cons measurements established the retained index,
+report, and zero-rewrite baselines. The rows below now state the superseding
+current scanner and backing behavior. Historical counter values remain valid
+because the numeric extension preserves those layouts and accounting fields.
+
 | Case | Required observation |
 | --- | --- |
 | One empty tuple root | One boxed root, one tuple object, no edge, zero copy and swizzle |
@@ -309,10 +323,12 @@ unreachable_words = 0
 | Orphan tuple or cons | Exact unreachable object and word counts, followed by one consuming cleanup |
 | Self and multi-object cycles | One gray edge rejection for each isolated fixture |
 | Cross-segment cycle | One gray edge rejection with no native recursion or partial success |
-| Every non-tuple `ObjectKind` | One unsupported-kind rejection until that kind gains an exact scanner |
+| Every non-admitted `ObjectKind` | One unsupported-kind rejection until that kind gains an exact scanner |
+| Finite float and canonical bignum | Exact payload bits and limbs survive seal, projection, sharing, and final retirement without copy or swizzle |
+| Noncanonical boxed numeric | Nonfinite float, invalid sign, zero limb set, high-zero limb, and bignum values in the i61 arm fail before publication |
 | Malformed coverage and word states | Object beyond the published extent, overlap, interior gap, unclaimed word, direct process reference, non-value, forwarding, free, uninitialized, reserved, and noncanonical values fail closed |
 | Forged payload header and cons interior | Start-kind lookup rejects the unmarked word before header or extent validation |
-| Compact backing envelope | Proof conversion rejects 513 segments, an extent above `2^24` words, or a root that no longer resolves exactly |
+| Full backing locus | Segment 513 resolves, shares, and retires through full `SegmentId` plus `WordOffset`; only the historical compact 5c view rejects its coordinate |
 | Report separation | The 592-byte report leaves scope while the proof and lifecycle still retain backing, and no owner projects it later |
 | Deep chain beyond native-stack tolerance | Worklist peak is reported and the seal completes without stack overflow |
 | Wide tuple and many roots | Work, root bytes, and temporary capacity scale with the named dimensions |
@@ -353,13 +369,14 @@ They reject a tuple header placed at an unmarked cons interior and reject a
 tuple whose forged arity crosses the exact extent. Seal copies and swizzles zero
 payload words.
 
-The lifecycle consumes that proof into the named
-`CompactTupleConsBackingV1`. Conversion moves the existing segment and root
-allocations, enforces at most 512 dense segments and at most `2^24` words per
-segment, and revalidates each root against the retained exact-start and shape
-index. It introduces no payload copy, swizzle, public coordinate projection, or
-second root allocation. Oversized and internally forged proof fixtures fail
-with one typed compact-backing rejection before lifecycle registration.
+The lifecycle consumes that proof into `FragmentBackingV1`. Conversion moves
+the existing segment and root allocations, retains full checked `SegmentId`
+plus `WordOffset` identity, and revalidates each root against the retained
+exact-start and shape index. It introduces no payload copy, swizzle, public
+coordinate projection, or second root allocation. Internally forged proof
+fixtures fail before lifecycle registration. The old 512-segment and
+`2^24`-word coordinate is only a fallible historical 5c attachment view; it is
+not a Fragment publication, sharing, or retirement bound.
 
 Focused unit, property, and compile-fail evidence covers the matrix above. The
 deep-chain case exercises an explicit heap worklist. A separate small graph
@@ -384,7 +401,7 @@ Panic containment, if the owning caller provides it, observes the same storage
 drop law. The report can leave scope before the proof joins the lifecycle; the
 backing remains live until that proof or its unique owner retires. The
 structural candidate contains no external carrier whose destructor could be
-mistaken for lease retirement. The tuple and cons unique-owner join repeats
+mistaken for lease retirement. The local descriptor-free owner join repeats
 failure injection after the report is gone, with its exact statically empty
 manifest, and proves separate exactly-once retirement. Descriptor-bearing
 families must repeat that evidence after concrete carrier acquisition.
@@ -402,16 +419,20 @@ mise exec -- cargo test -p dreamvm-term \
 mise exec -- cargo test -p dreamvm-term \
   --no-default-features --features term-heap-kernel-migration \
   --test execution_word_ui
+MIRIFLAGS=-Zmiri-strict-provenance \
+  cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+    --no-default-features --features term-heap-kernel-migration \
+    execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout \
+    -- --exact
 ```
 
-Passing those commands authorized the tuple and cons manifest and owner join,
-not a production constructor. That join now:
+Passing those commands originally authorized the tuple and cons manifest and
+owner join, not a production constructor. The superseding local join now:
 
 1. receives the report separately and consumes only the structural
    proof without weakening its root or graph laws;
-2. moves its storage into `CompactTupleConsBackingV1`, enforces the compact
-   coordinate envelope, and adds exact VM identity and nonzero owner
-   generation;
+2. moves its storage into `FragmentBackingV1`, retains full local coordinate
+   identity, and adds exact VM identity and nonzero owner generation;
 3. proves that the admitted scanner has zero descriptor edges and pairs it
    with an exact statically empty manifest;
 4. proves real `Building` failure and terminal manifest conservation; and

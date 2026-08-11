@@ -30,8 +30,8 @@ use super::fragment_lifecycle::{
     UniqueFragmentIdentity,
 };
 use super::structural_fragment::{
-    CompactTupleConsBackingV1, CompactTupleConsProjectionRejection, FragmentObjectShape,
-    ResolvedCompactTupleConsRoot,
+    FragmentBackingV1, FragmentObjectShape, FragmentProjectionRejection, FragmentRootShape,
+    ResolvedFragmentRoot,
 };
 use super::term_domain::{
     PublicationTargetClaim, PublicationTargetMarker, PublicationTargetReceipt, SchedulerTermLease,
@@ -512,7 +512,9 @@ impl RegionSetOwner {
         ExecutionWord::external(
             external_kind(resolved.shape()),
             attached.receipt.slot.get().get(),
-            resolved.packed_coordinate(),
+            resolved
+                .compact_coordinate()
+                .map_err(AttachedProjectionRejection::Compact)?,
         )
         .map_err(AttachedProjectionRejection::ExecutionWord)
     }
@@ -533,15 +535,15 @@ impl RegionSetOwner {
             return Err(AttachedProjectionRejection::WrongWordSlot);
         }
         let shape = match reference.kind() {
-            ExternalKind::Boxed => FragmentObjectShape::Tuple,
-            ExternalKind::Cons => FragmentObjectShape::Cons,
+            ExternalKind::Boxed => FragmentRootShape::Boxed,
+            ExternalKind::Cons => FragmentRootShape::Cons,
         };
         let resolved = payload
             .backing
-            .compact_backing()
+            .fragment_storage()
             .resolve_packed_coordinate(reference.word_offset(), shape)
             .map_err(AttachedProjectionRejection::Compact)?;
-        AttachedProjection::new(payload.backing.compact_backing(), resolved)
+        AttachedProjection::new(payload.backing.fragment_storage(), resolved)
     }
 
     fn validate_attachment<'owner>(
@@ -604,12 +606,12 @@ impl RegionSetOwner {
         };
         let RegionAttachment::Fragment(payload) = &occupied.payload;
         let shape = match reference.kind() {
-            ExternalKind::Boxed => FragmentObjectShape::Tuple,
-            ExternalKind::Cons => FragmentObjectShape::Cons,
+            ExternalKind::Boxed => FragmentRootShape::Boxed,
+            ExternalKind::Cons => FragmentRootShape::Cons,
         };
         payload
             .backing
-            .compact_backing()
+            .fragment_storage()
             .resolve_packed_coordinate(reference.word_offset(), shape)
             .map(|_| ())
             .map_err(map_external_root_rejection)
@@ -671,19 +673,23 @@ fn map_direct_root_rejection(
 }
 
 fn map_external_root_rejection(
-    rejection: CompactTupleConsProjectionRejection,
+    rejection: FragmentProjectionRejection,
 ) -> RegionRootValidationRejection {
     match rejection {
-        CompactTupleConsProjectionRejection::CoordinateOutsideBacking => {
+        FragmentProjectionRejection::CoordinateOutsideBacking => {
             RegionRootValidationRejection::ExternalCoordinateOutsideBacking
         }
-        CompactTupleConsProjectionRejection::NotObjectStart => {
+        FragmentProjectionRejection::NotObjectStart => {
             RegionRootValidationRejection::ExternalNotObjectStart
         }
-        CompactTupleConsProjectionRejection::ShapeMismatch => {
+        FragmentProjectionRejection::ShapeMismatch => {
             RegionRootValidationRejection::ExternalShapeMismatch
         }
-        CompactTupleConsProjectionRejection::MalformedObject => {
+        FragmentProjectionRejection::MalformedObject => {
+            RegionRootValidationRejection::ExternalMalformedObject
+        }
+        FragmentProjectionRejection::NotTermContainer
+        | FragmentProjectionRejection::NotBoxedNumeric => {
             RegionRootValidationRejection::ExternalMalformedObject
         }
     }
@@ -796,7 +802,9 @@ impl ExecutionWordProof {
 
 const fn external_kind(shape: FragmentObjectShape) -> ExternalKind {
     match shape {
-        FragmentObjectShape::Tuple => ExternalKind::Boxed,
+        FragmentObjectShape::Tuple | FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+            ExternalKind::Boxed
+        }
         FragmentObjectShape::Cons => ExternalKind::Cons,
     }
 }
@@ -827,16 +835,16 @@ struct AttachedPublicationReceipt {
 /// backing, while its thread-bound marker prevents cross-thread escape.
 #[doc(hidden)]
 pub struct AttachedProjection<'owner> {
-    backing: &'owner CompactTupleConsBackingV1,
+    backing: &'owner FragmentBackingV1,
     fields: &'owner [FragmentStorageWord],
-    resolved: ResolvedCompactTupleConsRoot,
+    resolved: ResolvedFragmentRoot,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl<'owner> AttachedProjection<'owner> {
     fn new(
-        backing: &'owner CompactTupleConsBackingV1,
-        resolved: ResolvedCompactTupleConsRoot,
+        backing: &'owner FragmentBackingV1,
+        resolved: ResolvedFragmentRoot,
     ) -> Result<Self, AttachedProjectionRejection> {
         let fields = backing
             .object_fields(resolved)
@@ -858,7 +866,7 @@ impl<'owner> AttachedProjection<'owner> {
 }
 
 struct AttachedFieldScan<'owner> {
-    backing: &'owner CompactTupleConsBackingV1,
+    backing: &'owner FragmentBackingV1,
     words: core::slice::Iter<'owner, FragmentStorageWord>,
 }
 
@@ -916,7 +924,7 @@ enum AttachedProjectionRejection {
     Root(RootResolutionRejection),
     NotExternal,
     WrongWordSlot,
-    Compact(CompactTupleConsProjectionRejection),
+    Compact(FragmentProjectionRejection),
     ExecutionWord(ExecutionWordError),
     FragmentWord(FragmentStorageWordError),
     UnexpectedFieldWord,
@@ -1815,10 +1823,10 @@ mod tests {
             let weak = Arc::downgrade(&probe);
             structural.install_drop_probe(probe);
             let (storage, _report) = structural.seal().unwrap().into_parts();
-            let manifest = self.fragment_domain.empty_tuple_cons_manifest().unwrap();
+            let manifest = self.fragment_domain.empty_local_manifest().unwrap();
             let sealed = self
                 .fragment_domain
-                .begin_tuple_cons(storage, manifest)
+                .begin_local(storage, manifest)
                 .unwrap()
                 .seal()
                 .unwrap();
@@ -2575,9 +2583,12 @@ mod tests {
         let cons_word = owner.project_root_word(&attached, &cons_root).unwrap();
         let outer = owner.project_attached(&attached, outer_word).unwrap();
         let cons_root_projection = owner.project_attached(&attached, cons_word).unwrap();
-        assert_eq!(outer.resolved.packed_coordinate(), 0);
+        assert_eq!(outer.resolved.compact_coordinate().unwrap(), 0);
         assert_eq!(outer.resolved.shape(), FragmentObjectShape::Tuple);
-        assert_eq!(cons_root_projection.resolved.packed_coordinate(), 1 << 24);
+        assert_eq!(
+            cons_root_projection.resolved.compact_coordinate().unwrap(),
+            1 << 24
+        );
         assert_eq!(
             cons_root_projection.resolved.shape(),
             FragmentObjectShape::Cons
@@ -2691,21 +2702,21 @@ mod tests {
         assert!(matches!(
             owner.project_attached(&attached, outside),
             Err(AttachedProjectionRejection::Compact(
-                CompactTupleConsProjectionRejection::CoordinateOutsideBacking
+                FragmentProjectionRejection::CoordinateOutsideBacking
             ))
         ));
         let interior = ExecutionWord::external(ExternalKind::Boxed, 1, 1).unwrap();
         assert!(matches!(
             owner.project_attached(&attached, interior),
             Err(AttachedProjectionRejection::Compact(
-                CompactTupleConsProjectionRejection::NotObjectStart
+                FragmentProjectionRejection::NotObjectStart
             ))
         ));
         let wrong_shape = ExecutionWord::external(ExternalKind::Cons, 1, 0).unwrap();
         assert!(matches!(
             owner.project_attached(&attached, wrong_shape),
             Err(AttachedProjectionRejection::Compact(
-                CompactTupleConsProjectionRejection::ShapeMismatch
+                FragmentProjectionRejection::ShapeMismatch
             ))
         ));
 
@@ -3014,7 +3025,7 @@ mod tests {
         assert_eq!(size_of::<RegionAttachment>(), 8);
         assert_eq!(size_of::<AttachedUniquePayload>(), 128);
         assert_eq!(size_of::<SealedFragmentBacking>(), 128);
-        assert_eq!(size_of::<crate::TupleConsFragmentManifest>(), 48);
+        assert_eq!(size_of::<crate::LocalFragmentManifest>(), 48);
         assert_eq!(size_of::<AttachedPublicationReceipt>(), 56);
         assert_eq!(size_of::<AttachedUnique>(), 56);
         assert_eq!(size_of::<AttachedProjection<'static>>(), 40);
@@ -3052,7 +3063,7 @@ mod tests {
             inhabited.cold.directory_requested_bytes,
             inhabited.cold.page_storage_requested_bytes,
             inhabited.cold.payload_requested_bytes,
-            size_of::<crate::TupleConsFragmentManifest>(),
+            size_of::<crate::LocalFragmentManifest>(),
             inhabited.cold.fragment_backing_requested_bytes,
             inhabited.cold_requested_bytes,
             inhabited.requested_allocations,

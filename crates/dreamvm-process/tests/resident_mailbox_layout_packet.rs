@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use dreamvm_process::{InboxEntry, MsgToken, Signal, StagedEntry};
-use dreamvm_term::{AttachedUnique, ExecutionWord, RootId, TupleConsFragmentManifest};
+use dreamvm_term::{AttachedUnique, ExecutionWord, LocalFragmentManifest, RootId};
 
 const TEN_THOUSAND: usize = 10_000;
 const ONE_HUNDRED_THOUSAND: usize = 100_000;
@@ -328,8 +328,8 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
     assert_eq!(layouts[4].entry_bytes, 24);
     assert!(layouts.iter().all(|layout| layout.entry_alignment == 8));
 
-    assert_eq!(size_of::<TupleConsFragmentManifest>(), 48);
-    assert_eq!(align_of::<TupleConsFragmentManifest>(), 8);
+    assert_eq!(size_of::<LocalFragmentManifest>(), 48);
+    assert_eq!(align_of::<LocalFragmentManifest>(), 8);
     assert_eq!(size_of::<RootId>(), 24);
     assert_eq!(align_of::<RootId>(), 8);
     assert_eq!(size_of::<AttachedUnique>(), 56);
@@ -347,7 +347,7 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
         size_of::<ExecutionWord>(),
         size_of::<AttachedFragmentRoot>(),
         size_of::<DirectResidentValue>(),
-        size_of::<TupleConsFragmentManifest>(),
+        size_of::<LocalFragmentManifest>(),
         size_of::<RootId>(),
         size_of::<AttachedUnique>(),
         size_of::<ArcBackingLowerBound<DirectResidentValue>>(),

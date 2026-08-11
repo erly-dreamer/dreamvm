@@ -184,9 +184,10 @@ temporary `Vec<Term>`.
 
 Slice 4 and Slice 5a are necessary but insufficient:
 
-- `TupleConsFragmentBuilding`, `SealedUniqueFragment`,
-  `InTransitUniqueFragment`, and `SharedImmutableFragment` prove the tuple and
-  cons lifecycle precursor. The shared branch is one-way safe `Arc` ownership,
+- `LocalFragmentBuilding`, `SealedUniqueFragment`,
+  `InTransitUniqueFragment`, and `SharedImmutableFragment` prove the local
+  tuple, cons, finite-float, and canonical-bignum lifecycle precursor. The
+  shared branch is one-way safe `Arc` ownership,
   publishes complete root-capability batches pairing the exact owner with each
   `RootId`, rolls back partial preparation, and gives final-owner drop the sole
   retirement authority. The unique transfer path still ends at an attachment

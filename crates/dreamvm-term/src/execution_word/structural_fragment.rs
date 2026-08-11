@@ -1,4 +1,4 @@
-//! Consuming proof of one immutable Fragment-local tuple and cons DAG.
+//! Consuming proof of one immutable Fragment-local DAG.
 //!
 //! This module deliberately stops below production Fragment ownership. The
 //! candidate owns unpublished structural storage and is thread-bound. A
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use super::{
     DecodedFragmentStorageWord, ExecutionWordProof, FragmentReferenceKind, FragmentStorageWord,
-    ObjectKind, SegmentId, WordCount, WordOffset,
+    MAX_FRAGMENT_SEGMENT_ID, ObjectKind, SMALL_MAX, SMALL_MIN, SegmentId, WordCount, WordOffset,
 };
 
 const ROOT_SHAPE_BITS: u32 = 1;
@@ -46,10 +46,10 @@ pub enum FragmentRootShape {
 }
 
 impl FragmentRootShape {
-    const fn object_shape(self) -> FragmentObjectShape {
+    const fn matches(self, shape: FragmentObjectShape) -> bool {
         match self {
-            Self::Boxed => FragmentObjectShape::Tuple,
-            Self::Cons => FragmentObjectShape::Cons,
+            Self::Boxed => shape.is_boxed(),
+            Self::Cons => matches!(shape, FragmentObjectShape::Cons),
         }
     }
 }
@@ -60,7 +60,7 @@ impl FragmentRootShape {
 /// conversion to a Fragment storage word. The proof facade is its only
 /// constructor.
 #[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct FragmentRootLocation(u64);
 
@@ -108,6 +108,10 @@ impl fmt::Debug for FragmentRootLocation {
 pub enum FragmentObjectShape {
     /// Canonical tuple header followed by term-bearing fields.
     Tuple,
+    /// Canonical finite IEEE-754 payload.
+    Float,
+    /// Canonical signed magnitude outside the i61 immediate range.
+    BigInt,
     /// Two headerless term-bearing words.
     Cons,
 }
@@ -115,10 +119,33 @@ pub enum FragmentObjectShape {
 impl FragmentObjectShape {
     const fn root_shape(self) -> FragmentRootShape {
         match self {
-            Self::Tuple => FragmentRootShape::Boxed,
+            Self::Tuple | Self::Float | Self::BigInt => FragmentRootShape::Boxed,
             Self::Cons => FragmentRootShape::Cons,
         }
     }
+
+    const fn is_boxed(self) -> bool {
+        !matches!(self, Self::Cons)
+    }
+}
+
+/// Closed sign code in one immutable Fragment bignum payload.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum FragmentBigIntSign {
+    /// Strictly positive magnitude.
+    Positive = 0,
+    /// Strictly negative magnitude.
+    Negative = 1,
+}
+
+/// Why a proof builder could not encode one numeric Fragment payload.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FragmentNumericPayloadRejection {
+    /// Nonfinite floats are not valid BEAM terms.
+    NonFiniteFloat,
 }
 
 /// One exact object start in an unpublished segment ledger.
@@ -448,7 +475,7 @@ impl StructuralFragmentSealError {
 )]
 enum PackedFragmentStartKind {
     None = 0,
-    Tuple = 1,
+    Boxed = 1,
     Cons = 2,
     Reserved = 3,
 }
@@ -456,7 +483,9 @@ enum PackedFragmentStartKind {
 impl PackedFragmentStartKind {
     const fn from_shape(shape: FragmentObjectShape) -> Self {
         match shape {
-            FragmentObjectShape::Tuple => Self::Tuple,
+            FragmentObjectShape::Tuple
+            | FragmentObjectShape::Float
+            | FragmentObjectShape::BigInt => Self::Boxed,
             FragmentObjectShape::Cons => Self::Cons,
         }
     }
@@ -468,7 +497,7 @@ impl PackedFragmentStartKind {
     const fn decode(bits: u8) -> Self {
         match bits & START_KIND_MASK {
             0 => Self::None,
-            1 => Self::Tuple,
+            1 => Self::Boxed,
             2 => Self::Cons,
             _ => Self::Reserved,
         }
@@ -561,7 +590,7 @@ impl PackedFragmentStartIndex {
     }
 }
 
-/// One immutable tuple-and-cons segment with dense identity and exact starts.
+/// One immutable Fragment segment with dense identity and exact starts.
 struct SealedFragmentSegment {
     _id: SegmentId,
     _extent: WordCount,
@@ -579,18 +608,8 @@ impl SealedFragmentSegment {
         let offset = usize::try_from(offset.get()).ok()?;
         match self.start_index.kind(extent, offset) {
             PackedFragmentStartKind::None | PackedFragmentStartKind::Reserved => None,
-            PackedFragmentStartKind::Tuple => {
-                let header = match self.words.get(offset)?.decode().ok()? {
-                    DecodedFragmentStorageWord::Header(header)
-                        if header.kind() == ObjectKind::Tuple =>
-                    {
-                        header
-                    }
-                    _ => return None,
-                };
-                let payload_words = usize::try_from(header.payload_words()).ok()?;
-                let end = offset.checked_add(1)?.checked_add(payload_words)?;
-                (end <= extent && end <= self.words.len()).then_some(FragmentObjectShape::Tuple)
+            PackedFragmentStartKind::Boxed => {
+                exact_boxed_shape_and_span(&self.words, offset, extent).map(|(shape, _)| shape)
             }
             PackedFragmentStartKind::Cons => offset
                 .checked_add(2)
@@ -600,66 +619,141 @@ impl SealedFragmentSegment {
     }
 }
 
-/// Why a structurally valid tuple-and-cons proof cannot enter compact backing V1.
+fn exact_boxed_shape_and_span(
+    words: &[FragmentStorageWord],
+    offset: usize,
+    extent: usize,
+) -> Option<(FragmentObjectShape, usize)> {
+    let header = match words.get(offset)?.decode().ok()? {
+        DecodedFragmentStorageWord::Header(header) => header,
+        _ => return None,
+    };
+    let payload_words = usize::try_from(header.payload_words()).ok()?;
+    let first = offset.checked_add(1)?;
+    let end = first.checked_add(payload_words)?;
+    if end > extent || end > words.len() {
+        return None;
+    }
+    let payload = words.get(first..end)?;
+    let shape = match header.kind() {
+        ObjectKind::Tuple => FragmentObjectShape::Tuple,
+        ObjectKind::Float if payload.len() == 1 => f64::from_bits(payload[0].scalar_payload_bits())
+            .is_finite()
+            .then_some(FragmentObjectShape::Float)?,
+        ObjectKind::BigInt if canonical_bigint_payload(payload) => FragmentObjectShape::BigInt,
+        _ => return None,
+    };
+    Some((shape, payload_words.checked_add(1)?))
+}
+
+fn canonical_bigint_payload(payload: &[FragmentStorageWord]) -> bool {
+    let Some((sign, limbs)) = payload.split_first() else {
+        return false;
+    };
+    let negative = match sign.scalar_payload_bits() {
+        value if value == FragmentBigIntSign::Positive as u64 => false,
+        value if value == FragmentBigIntSign::Negative as u64 => true,
+        _ => return false,
+    };
+    let Some(high) = limbs.last().map(|limb| limb.scalar_payload_bits()) else {
+        return false;
+    };
+    if high == 0 {
+        return false;
+    }
+    if limbs.len() != 1 {
+        return true;
+    }
+    let magnitude = limbs[0].scalar_payload_bits();
+    let canonical_limit = if negative {
+        SMALL_MIN.unsigned_abs()
+    } else {
+        SMALL_MAX as u64
+    };
+    magnitude > canonical_limit
+}
+
+/// Why a structurally valid proof cannot enter canonical Fragment backing V1.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompactTupleConsBackingRejection {
-    /// The dense segment directory is empty or exceeds 512 entries.
+pub enum FragmentBackingRejection {
+    /// The dense segment directory is empty or exceeds the coordinate schema.
     SegmentCount,
-    /// A segment lost dense identity or exceeds the `2^24`-word stride.
+    /// A segment lost dense identity or no longer matches its sealed extent.
     SegmentDirectory,
-    /// The nonempty root table cannot use compact one-based ordinals.
+    /// The nonempty root table cannot use one-based ordinals.
     RootCount,
     /// A retained root no longer resolves to its exact start and shape.
     RootTarget,
 }
 
-impl fmt::Display for CompactTupleConsBackingRejection {
+impl fmt::Display for FragmentBackingRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::SegmentCount => "compact tuple/cons segment count is outside 1..=512",
-            Self::SegmentDirectory => {
-                "compact tuple/cons segment identity or extent exceeds its directory"
-            }
-            Self::RootCount => "compact tuple/cons root count is outside 1..=u32::MAX",
-            Self::RootTarget => "compact tuple/cons root target is no longer exact",
+            Self::SegmentCount => "Fragment segment count is outside the coordinate schema",
+            Self::SegmentDirectory => "Fragment segment identity or extent is no longer exact",
+            Self::RootCount => "Fragment root count is outside 1..=u32::MAX",
+            Self::RootTarget => "Fragment root target is no longer exact",
         };
         formatter.write_str(message)
     }
 }
 
-impl std::error::Error for CompactTupleConsBackingRejection {}
+impl std::error::Error for FragmentBackingRejection {}
 
-/// Immutable first-version tuple-and-cons backing with a compact directory.
+/// Immutable first-version Fragment backing with one dense local directory.
 ///
 /// Its fields, segment directory, words, start indexes, coordinate resolution,
-/// and mutation remain private. The lifecycle consumes a structural proof to
-/// construct this owner without copying or rewriting payload words.
+/// and mutation remain private. Full `SegmentId` plus `WordOffset` coordinates
+/// are its correctness identity. A fallible compact view exists only for the
+/// historical 5c attachment proof. The lifecycle consumes a structural proof
+/// without copying or rewriting payload words.
 #[doc(hidden)]
-pub struct CompactTupleConsBackingV1 {
+pub struct FragmentBackingV1 {
     segments: Box<[SealedFragmentSegment]>,
     #[cfg(test)]
     _drop_probe: Option<Arc<()>>,
 }
 
-impl fmt::Debug for CompactTupleConsBackingV1 {
+impl fmt::Debug for FragmentBackingV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("CompactTupleConsBackingV1")
+            .debug_struct("FragmentBackingV1")
             .finish_non_exhaustive()
     }
 }
 
-impl CompactTupleConsBackingV1 {
+impl FragmentBackingV1 {
     pub(super) fn retained_requested_allocations(&self) -> u64 {
         segment_backing_allocation_count(&self.segments)
+    }
+
+    pub(super) fn contains_boxed_numeric(&self) -> bool {
+        self.segments.iter().any(|segment| {
+            let extent = segment.words.len();
+            (0..extent).any(|offset_index| {
+                let Ok(offset) = u64::try_from(offset_index) else {
+                    return false;
+                };
+                let Ok(offset) = WordOffset::new(offset) else {
+                    return false;
+                };
+                matches!(
+                    segment.start_index.kind(extent, offset_index),
+                    PackedFragmentStartKind::Boxed
+                ) && matches!(
+                    segment.exact_start_shape(offset),
+                    Some(FragmentObjectShape::Float | FragmentObjectShape::BigInt)
+                )
+            })
+        })
     }
 }
 
 #[cfg(test)]
-pub(super) fn cyclic_compact_tuple_test_projection(
+pub(super) fn cyclic_tuple_fragment_test_projection(
     drop_probe: Arc<()>,
-) -> (CompactTupleConsBackingV1, ResolvedCompactTupleConsRoot) {
+) -> (FragmentBackingV1, ResolvedFragmentRoot) {
     let proof = super::execution_word_proof();
     let segment_id = SegmentId::new(1).expect("one is a valid test segment");
     let offset = WordOffset::new(0).expect("zero is a valid test offset");
@@ -681,30 +775,42 @@ pub(super) fn cyclic_compact_tuple_test_projection(
         start_index,
     };
     (
-        CompactTupleConsBackingV1 {
+        FragmentBackingV1 {
             segments: vec![segment].into_boxed_slice(),
             _drop_probe: Some(drop_probe),
         },
-        ResolvedCompactTupleConsRoot {
-            packed_coordinate: 0,
+        ResolvedFragmentRoot {
+            location: FragmentRootLocation::new(FragmentRootShape::Boxed, segment_id, offset),
             shape: FragmentObjectShape::Tuple,
         },
     )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ResolvedCompactTupleConsRoot {
-    packed_coordinate: u64,
+pub(super) struct ResolvedFragmentRoot {
+    location: FragmentRootLocation,
     shape: FragmentObjectShape,
 }
 
-impl ResolvedCompactTupleConsRoot {
+impl ResolvedFragmentRoot {
     #[allow(
         dead_code,
         reason = "slice 2 proves resolution before RegionSet projection consumes it"
     )]
-    pub(super) const fn packed_coordinate(self) -> u64 {
-        self.packed_coordinate
+    pub(super) fn compact_coordinate(self) -> Result<u64, FragmentProjectionRejection> {
+        let segment_index = self
+            .location
+            .segment()
+            .checked_sub(1)
+            .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        if usize::try_from(segment_index)
+            .ok()
+            .is_none_or(|index| index >= COMPACT_SEGMENT_LIMIT)
+            || self.location.offset() >= COMPACT_SEGMENT_WORDS
+        {
+            return Err(FragmentProjectionRejection::CoordinateOutsideBacking);
+        }
+        Ok((u64::from(segment_index) << 24) | self.location.offset())
     }
 
     #[allow(
@@ -714,97 +820,126 @@ impl ResolvedCompactTupleConsRoot {
     pub(super) const fn shape(self) -> FragmentObjectShape {
         self.shape
     }
+
+    pub(super) const fn segment(self) -> u32 {
+        self.location.segment()
+    }
+
+    pub(super) const fn word_offset(self) -> u64 {
+        self.location.offset()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CompactTupleConsProjectionRejection {
+pub(super) enum FragmentProjectionRejection {
     CoordinateOutsideBacking,
     NotObjectStart,
     ShapeMismatch,
     MalformedObject,
+    NotTermContainer,
+    NotBoxedNumeric,
 }
 
-impl CompactTupleConsBackingV1 {
+#[allow(
+    dead_code,
+    reason = "boxed numeric projection is consumed by the next persistent adapter packet"
+)]
+pub(super) enum FragmentNumericProjection<'backing> {
+    FloatBits(u64),
+    BigInt {
+        sign: FragmentBigIntSign,
+        limbs: FragmentBigIntLimbs<'backing>,
+    },
+}
+
+pub(super) struct FragmentBigIntLimbs<'backing> {
+    words: &'backing [FragmentStorageWord],
+}
+
+#[allow(
+    dead_code,
+    reason = "boxed numeric projection is consumed by the next persistent adapter packet"
+)]
+impl FragmentBigIntLimbs<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<u64> {
+        self.words.get(index).map(|word| word.scalar_payload_bits())
+    }
+}
+
+impl FragmentBackingV1 {
     pub(super) fn resolve_location(
         &self,
         location: FragmentRootLocation,
-    ) -> Option<ResolvedCompactTupleConsRoot> {
+    ) -> Option<ResolvedFragmentRoot> {
         let segment_index = location.segment().checked_sub(1)?;
         let segment_index = usize::try_from(segment_index).ok()?;
-        if segment_index >= COMPACT_SEGMENT_LIMIT {
-            return None;
-        }
         let local_word_offset = location.offset();
-        if local_word_offset >= COMPACT_SEGMENT_WORDS {
-            return None;
-        }
-
         let segment = self.segments.get(segment_index)?;
         let expected_segment = u32::try_from(segment_index.checked_add(1)?).ok()?;
         if segment._id.get() != expected_segment {
             return None;
         }
         let offset = WordOffset::new(local_word_offset).ok()?;
-        let shape = location.shape().object_shape();
-        if segment.exact_start_shape(offset) != Some(shape) {
+        let shape = segment.exact_start_shape(offset)?;
+        if !location.shape().matches(shape) {
             return None;
         }
-        let packed_coordinate = (u64::try_from(segment_index).ok()? << 24) | local_word_offset;
-        if packed_coordinate > COMPACT_COORDINATE_MAX {
-            return None;
-        }
-        Some(ResolvedCompactTupleConsRoot {
-            packed_coordinate,
-            shape,
-        })
+        Some(ResolvedFragmentRoot { location, shape })
     }
 
     pub(super) fn resolve_packed_coordinate(
         &self,
         packed_coordinate: u64,
-        shape: FragmentObjectShape,
-    ) -> Result<ResolvedCompactTupleConsRoot, CompactTupleConsProjectionRejection> {
+        expected_shape: FragmentRootShape,
+    ) -> Result<ResolvedFragmentRoot, FragmentProjectionRejection> {
         if packed_coordinate > COMPACT_COORDINATE_MAX {
-            return Err(CompactTupleConsProjectionRejection::CoordinateOutsideBacking);
+            return Err(FragmentProjectionRejection::CoordinateOutsideBacking);
         }
         let segment_index = usize::try_from(packed_coordinate >> 24)
-            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
         let local_word_offset = packed_coordinate & (COMPACT_SEGMENT_WORDS - 1);
         let segment = self
             .segments
             .get(segment_index)
-            .ok_or(CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+            .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
         let expected_segment = u32::try_from(
             segment_index
                 .checked_add(1)
-                .ok_or(CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?,
+                .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?,
         )
-        .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
         if segment._id.get() != expected_segment
             || local_word_offset >= segment._extent.get()
             || local_word_offset >= u64::try_from(segment.words.len()).unwrap_or(u64::MAX)
         {
-            return Err(CompactTupleConsProjectionRejection::CoordinateOutsideBacking);
+            return Err(FragmentProjectionRejection::CoordinateOutsideBacking);
         }
         let offset = usize::try_from(local_word_offset)
-            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
         let indexed_shape = match segment.start_index.kind(segment.words.len(), offset) {
             PackedFragmentStartKind::None | PackedFragmentStartKind::Reserved => {
-                return Err(CompactTupleConsProjectionRejection::NotObjectStart);
+                return Err(FragmentProjectionRejection::NotObjectStart);
             }
-            PackedFragmentStartKind::Tuple => FragmentObjectShape::Tuple,
-            PackedFragmentStartKind::Cons => FragmentObjectShape::Cons,
+            PackedFragmentStartKind::Boxed => FragmentRootShape::Boxed,
+            PackedFragmentStartKind::Cons => FragmentRootShape::Cons,
         };
-        if indexed_shape != shape {
-            return Err(CompactTupleConsProjectionRejection::ShapeMismatch);
+        if indexed_shape != expected_shape {
+            return Err(FragmentProjectionRejection::ShapeMismatch);
         }
         let offset = WordOffset::new(local_word_offset)
-            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
-        if segment.exact_start_shape(offset) != Some(shape) {
-            return Err(CompactTupleConsProjectionRejection::MalformedObject);
-        }
-        Ok(ResolvedCompactTupleConsRoot {
-            packed_coordinate,
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let shape = segment
+            .exact_start_shape(offset)
+            .filter(|shape| expected_shape.matches(*shape))
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let segment = SegmentId::new(expected_segment)
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        Ok(ResolvedFragmentRoot {
+            location: FragmentRootLocation::new(expected_shape, segment, offset),
             shape,
         })
     }
@@ -812,41 +947,40 @@ impl CompactTupleConsBackingV1 {
     pub(super) fn resolve_reference(
         &self,
         reference: super::FragmentReference,
-    ) -> Result<ResolvedCompactTupleConsRoot, CompactTupleConsProjectionRejection> {
-        let segment_index = reference
-            .segment()
-            .get()
-            .checked_sub(1)
-            .ok_or(CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
-        if usize::try_from(segment_index)
-            .ok()
-            .is_none_or(|index| index >= COMPACT_SEGMENT_LIMIT)
-            || reference.word_offset().get() >= COMPACT_SEGMENT_WORDS
-        {
-            return Err(CompactTupleConsProjectionRejection::CoordinateOutsideBacking);
-        }
-        let packed_coordinate = (u64::from(segment_index) << 24) | reference.word_offset().get();
+    ) -> Result<ResolvedFragmentRoot, FragmentProjectionRejection> {
         let shape = match reference.kind() {
-            super::FragmentReferenceKind::Boxed => FragmentObjectShape::Tuple,
-            super::FragmentReferenceKind::Cons => FragmentObjectShape::Cons,
+            super::FragmentReferenceKind::Boxed => FragmentRootShape::Boxed,
+            super::FragmentReferenceKind::Cons => FragmentRootShape::Cons,
         };
-        self.resolve_packed_coordinate(packed_coordinate, shape)
+        self.resolve_location(FragmentRootLocation::new(
+            shape,
+            reference.segment(),
+            reference.word_offset(),
+        ))
+        .ok_or(FragmentProjectionRejection::MalformedObject)
     }
 
     pub(super) fn object_fields(
         &self,
-        resolved: ResolvedCompactTupleConsRoot,
-    ) -> Result<&[FragmentStorageWord], CompactTupleConsProjectionRejection> {
-        let resolved =
-            self.resolve_packed_coordinate(resolved.packed_coordinate, resolved.shape)?;
-        let segment_index = usize::try_from(resolved.packed_coordinate >> 24)
-            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
-        let offset = usize::try_from(resolved.packed_coordinate & (COMPACT_SEGMENT_WORDS - 1))
-            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<&[FragmentStorageWord], FragmentProjectionRejection> {
+        let resolved = self
+            .resolve_location(resolved.location)
+            .filter(|current| current.shape == resolved.shape)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let segment_index = usize::try_from(
+            resolved
+                .segment()
+                .checked_sub(1)
+                .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?,
+        )
+        .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let offset = usize::try_from(resolved.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
         let segment = self
             .segments
             .get(segment_index)
-            .ok_or(CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+            .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
         match resolved.shape {
             FragmentObjectShape::Tuple => {
                 let header = match segment.words.get(offset).copied().and_then(|word| {
@@ -860,21 +994,21 @@ impl CompactTupleConsBackingV1 {
                     }
                 }) {
                     Some(header) => header,
-                    None => return Err(CompactTupleConsProjectionRejection::MalformedObject),
+                    None => return Err(FragmentProjectionRejection::MalformedObject),
                 };
                 let first = offset
                     .checked_add(1)
-                    .ok_or(CompactTupleConsProjectionRejection::MalformedObject)?;
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
                 let end = first
                     .checked_add(
                         usize::try_from(header.payload_words())
-                            .map_err(|_| CompactTupleConsProjectionRejection::MalformedObject)?,
+                            .map_err(|_| FragmentProjectionRejection::MalformedObject)?,
                     )
-                    .ok_or(CompactTupleConsProjectionRejection::MalformedObject)?;
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
                 segment
                     .words
                     .get(first..end)
-                    .ok_or(CompactTupleConsProjectionRejection::MalformedObject)
+                    .ok_or(FragmentProjectionRejection::MalformedObject)
             }
             FragmentObjectShape::Cons => segment
                 .words
@@ -882,19 +1016,98 @@ impl CompactTupleConsBackingV1 {
                     offset
                         ..offset
                             .checked_add(2)
-                            .ok_or(CompactTupleConsProjectionRejection::MalformedObject)?,
+                            .ok_or(FragmentProjectionRejection::MalformedObject)?,
                 )
-                .ok_or(CompactTupleConsProjectionRejection::MalformedObject),
+                .ok_or(FragmentProjectionRejection::MalformedObject),
+            FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                Err(FragmentProjectionRejection::NotTermContainer)
+            }
+        }
+    }
+
+    pub(super) fn numeric_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<FragmentNumericProjection<'_>, FragmentProjectionRejection> {
+        let resolved = self
+            .resolve_location(resolved.location)
+            .filter(|current| current.shape == resolved.shape)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let segment_index = usize::try_from(
+            resolved
+                .segment()
+                .checked_sub(1)
+                .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?,
+        )
+        .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let offset = usize::try_from(resolved.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let segment = self
+            .segments
+            .get(segment_index)
+            .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let header =
+            match segment
+                .words
+                .get(offset)
+                .copied()
+                .and_then(|word| match word.decode().ok()? {
+                    DecodedFragmentStorageWord::Header(header) => Some(header),
+                    _ => None,
+                }) {
+                Some(header) => header,
+                None => return Err(FragmentProjectionRejection::MalformedObject),
+            };
+        let first = offset
+            .checked_add(1)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let end = first
+            .checked_add(
+                usize::try_from(header.payload_words())
+                    .map_err(|_| FragmentProjectionRejection::MalformedObject)?,
+            )
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let payload = segment
+            .words
+            .get(first..end)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        match resolved.shape {
+            FragmentObjectShape::Float if payload.len() == 1 => Ok(
+                FragmentNumericProjection::FloatBits(payload[0].scalar_payload_bits()),
+            ),
+            FragmentObjectShape::BigInt if canonical_bigint_payload(payload) => {
+                let sign = match payload[0].scalar_payload_bits() {
+                    value if value == FragmentBigIntSign::Positive as u64 => {
+                        FragmentBigIntSign::Positive
+                    }
+                    value if value == FragmentBigIntSign::Negative as u64 => {
+                        FragmentBigIntSign::Negative
+                    }
+                    _ => return Err(FragmentProjectionRejection::MalformedObject),
+                };
+                Ok(FragmentNumericProjection::BigInt {
+                    sign,
+                    limbs: FragmentBigIntLimbs {
+                        words: &payload[1..],
+                    },
+                })
+            }
+            FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+                Err(FragmentProjectionRejection::NotBoxedNumeric)
+            }
+            FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                Err(FragmentProjectionRejection::MalformedObject)
+            }
         }
     }
 }
 
-pub(super) struct ValidatedCompactRootTable {
+pub(super) struct ValidatedFragmentRootTable {
     roots: Box<[FragmentRootLocation]>,
     count: NonZeroU32,
 }
 
-impl ValidatedCompactRootTable {
+impl ValidatedFragmentRootTable {
     pub(super) const fn count(&self) -> NonZeroU32 {
         self.count
     }
@@ -920,9 +1133,9 @@ impl ValidatedCompactRootTable {
     }
 }
 
-pub(super) struct CompactTupleConsProofParts {
-    backing: CompactTupleConsBackingV1,
-    roots: ValidatedCompactRootTable,
+pub(super) struct FragmentProofParts {
+    backing: FragmentBackingV1,
+    roots: ValidatedFragmentRootTable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -941,7 +1154,7 @@ impl RetainedFragmentBackingReport {
     }
 }
 
-impl CompactTupleConsProofParts {
+impl FragmentProofParts {
     pub(super) fn retained_backing_report(&self) -> Option<RetainedFragmentBackingReport> {
         retained_backing_report(&self.backing.segments, &self.roots.roots).ok()
     }
@@ -958,7 +1171,7 @@ impl CompactTupleConsProofParts {
             .map(RetainedFragmentBackingReport::requested_allocations)
     }
 
-    pub(super) fn into_parts(self) -> (CompactTupleConsBackingV1, ValidatedCompactRootTable) {
+    pub(super) fn into_parts(self) -> (FragmentBackingV1, ValidatedFragmentRootTable) {
         (self.backing, self.roots)
     }
 }
@@ -990,9 +1203,9 @@ impl ValidatedFragmentStorageProof {
             .ok()
     }
 
-    pub(super) fn into_compact_tuple_cons_backing(
+    pub(super) fn into_fragment_backing(
         self,
-    ) -> Result<CompactTupleConsProofParts, CompactTupleConsBackingRejection> {
+    ) -> Result<FragmentProofParts, FragmentBackingRejection> {
         let Self {
             _segments: segments,
             _roots: roots,
@@ -1000,34 +1213,34 @@ impl ValidatedFragmentStorageProof {
                 _drop_probe: drop_probe,
         } = self;
 
-        if segments.is_empty() || segments.len() > COMPACT_SEGMENT_LIMIT {
-            return Err(CompactTupleConsBackingRejection::SegmentCount);
+        if segments.is_empty()
+            || u32::try_from(segments.len())
+                .ok()
+                .is_none_or(|count| count > MAX_FRAGMENT_SEGMENT_ID)
+        {
+            return Err(FragmentBackingRejection::SegmentCount);
         }
         for (index, segment) in segments.iter().enumerate() {
             let expected = u32::try_from(
                 index
                     .checked_add(1)
-                    .ok_or(CompactTupleConsBackingRejection::SegmentDirectory)?,
+                    .ok_or(FragmentBackingRejection::SegmentDirectory)?,
             )
-            .map_err(|_| CompactTupleConsBackingRejection::SegmentDirectory)?;
+            .map_err(|_| FragmentBackingRejection::SegmentDirectory)?;
             let extent = segment._extent.get();
             let extent_matches_words = usize::try_from(extent)
                 .ok()
                 .is_some_and(|extent| extent == segment.words.len());
-            if segment._id.get() != expected
-                || extent == 0
-                || extent > COMPACT_SEGMENT_WORDS
-                || !extent_matches_words
-            {
-                return Err(CompactTupleConsBackingRejection::SegmentDirectory);
+            if segment._id.get() != expected || extent == 0 || !extent_matches_words {
+                return Err(FragmentBackingRejection::SegmentDirectory);
             }
         }
 
         let count = u32::try_from(roots.len())
             .ok()
             .and_then(NonZeroU32::new)
-            .ok_or(CompactTupleConsBackingRejection::RootCount)?;
-        let backing = CompactTupleConsBackingV1 {
+            .ok_or(FragmentBackingRejection::RootCount)?;
+        let backing = FragmentBackingV1 {
             segments,
             #[cfg(test)]
             _drop_probe: drop_probe,
@@ -1036,11 +1249,11 @@ impl ValidatedFragmentStorageProof {
             .iter()
             .any(|root| backing.resolve_location(*root).is_none())
         {
-            return Err(CompactTupleConsBackingRejection::RootTarget);
+            return Err(FragmentBackingRejection::RootTarget);
         }
-        Ok(CompactTupleConsProofParts {
+        Ok(FragmentProofParts {
             backing,
-            roots: ValidatedCompactRootTable { roots, count },
+            roots: ValidatedFragmentRootTable { roots, count },
         })
     }
 
@@ -1097,6 +1310,36 @@ impl fmt::Debug for StructuralFragmentSealSuccess {
 }
 
 impl ExecutionWordProof {
+    /// Encode one exact finite float payload for a Fragment float object.
+    ///
+    /// # Errors
+    ///
+    /// Rejects infinities and NaNs before unpublished storage is formed.
+    pub fn fragment_float_payload(
+        &self,
+        value: f64,
+    ) -> Result<FragmentStorageWord, FragmentNumericPayloadRejection> {
+        if !value.is_finite() {
+            return Err(FragmentNumericPayloadRejection::NonFiniteFloat);
+        }
+        Ok(FragmentStorageWord::scalar_payload(value.to_bits()))
+    }
+
+    /// Encode the closed sign word for a Fragment bignum object.
+    #[must_use]
+    pub const fn fragment_bigint_sign(&self, sign: FragmentBigIntSign) -> FragmentStorageWord {
+        FragmentStorageWord::scalar_payload(sign as u64)
+    }
+
+    /// Encode one little-endian magnitude limb for a Fragment bignum object.
+    ///
+    /// The consuming structural scanner checks that the complete limb slice
+    /// is nonempty, has a nonzero high limb, and lies outside canonical i61.
+    #[must_use]
+    pub const fn fragment_bigint_limb(&self, limb: u64) -> FragmentStorageWord {
+        FragmentStorageWord::scalar_payload(limb)
+    }
+
     /// Pack one proof-only typed Fragment root location.
     #[must_use]
     pub const fn fragment_root_location(
@@ -1881,6 +2124,41 @@ fn scan_object_layout(
                 .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
             (start + 1, field_count, span)
         }
+        FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+            let header_word = segment
+                .words
+                .get(start)
+                .copied()
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            add(&mut report.published_words_scanned, 1)?;
+            let header = match header_word.decode() {
+                Ok(DecodedFragmentStorageWord::Header(header)) => header,
+                _ => return Err(StructuralFragmentSealRejection::MalformedWord),
+            };
+            let admitted_shape = match header.kind() {
+                ObjectKind::Float => FragmentObjectShape::Float,
+                ObjectKind::BigInt => FragmentObjectShape::BigInt,
+                ObjectKind::Tuple => FragmentObjectShape::Tuple,
+                _ => {
+                    add(&mut report.unsupported_objects, 1)?;
+                    return Err(StructuralFragmentSealRejection::UnsupportedObjectKind);
+                }
+            };
+            if admitted_shape != object.shape {
+                return Err(StructuralFragmentSealRejection::MalformedWord);
+            }
+            let (_, span) = exact_boxed_shape_and_span(&segment.words, start, published)
+                .filter(|(shape, _)| *shape == object.shape)
+                .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+            add(
+                &mut report.published_words_scanned,
+                usize_u64(
+                    span.checked_sub(1)
+                        .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?,
+                )?,
+            )?;
+            (start + 1, 0, span)
+        }
     };
 
     let field_end = field_start
@@ -2207,6 +2485,7 @@ mod tests {
         assert_eq!(align_of::<FragmentRootLocation>(), 8);
         assert_eq!(size_of::<PackedFragmentStartIndex>(), 16);
         assert_eq!(size_of::<SealedFragmentSegment>(), 56);
+        assert_eq!(size_of::<FragmentBackingV1>(), 24);
         assert_eq!(size_of::<StructuralFragmentSealReport>(), 592);
         assert!(
             size_of::<ValidatedFragmentStorageProof>() < size_of::<StructuralFragmentSealReport>()
@@ -2215,10 +2494,10 @@ mod tests {
     }
 
     #[test]
-    fn compact_backing_consumes_proof_and_resolves_multiple_exact_roots() {
+    fn fragment_storage_consumes_proof_and_resolves_multiple_exact_roots() {
         fn assert_immutable_backing<T: Send + Sync>() {}
 
-        assert_immutable_backing::<CompactTupleConsBackingV1>();
+        assert_immutable_backing::<FragmentBackingV1>();
         assert_eq!(COMPACT_SEGMENT_LIMIT, 512);
         assert_eq!(COMPACT_SEGMENT_WORDS, 1_u64 << 24);
         assert_eq!(COMPACT_COORDINATE_MAX, (1_u64 << 33) - 1);
@@ -2253,29 +2532,223 @@ mod tests {
         let expected_bytes = storage_proof.retained_requested_bytes().unwrap();
         let expected_allocations = storage_proof.retained_requested_allocations().unwrap();
         assert_eq!(expected_allocations, 4);
-        let compact = storage_proof.into_compact_tuple_cons_backing().unwrap();
-        assert_eq!(compact.retained_requested_bytes().unwrap(), expected_bytes);
+        let backing_parts = storage_proof.into_fragment_backing().unwrap();
         assert_eq!(
-            compact.retained_requested_allocations().unwrap(),
+            backing_parts.retained_requested_bytes().unwrap(),
+            expected_bytes
+        );
+        assert_eq!(
+            backing_parts.retained_requested_allocations().unwrap(),
             expected_allocations
         );
-        let (backing, roots) = compact.into_parts();
+        let (backing, roots) = backing_parts.into_parts();
         assert_eq!(roots.count(), NonZeroU32::new(2).unwrap());
 
         let boxed = backing
             .resolve_location(roots.location(NonZeroU32::new(1).unwrap()).unwrap())
             .unwrap();
-        assert_eq!(boxed.packed_coordinate(), 0);
+        assert_eq!(boxed.compact_coordinate().unwrap(), 0);
         assert_eq!(boxed.shape(), FragmentObjectShape::Tuple);
         let cons = backing
             .resolve_location(roots.location(NonZeroU32::new(2).unwrap()).unwrap())
             .unwrap();
-        assert_eq!(cons.packed_coordinate(), 1);
+        assert_eq!(cons.compact_coordinate().unwrap(), 1);
         assert_eq!(cons.shape(), FragmentObjectShape::Cons);
     }
 
     #[test]
-    fn compact_backing_rejects_oversized_or_forged_proof_parts() {
+    fn boxed_numeric_scanners_preserve_exact_payloads_in_one_mixed_dag() {
+        let proof = super::super::execution_word_proof();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+            local(&proof, 1, 3, FragmentRootShape::Boxed),
+            local(&proof, 1, 5, FragmentRootShape::Boxed),
+            proof.fragment_header(ObjectKind::Float, 1).unwrap(),
+            proof.fragment_float_payload(-0.0).unwrap(),
+            proof.fragment_header(ObjectKind::BigInt, 3).unwrap(),
+            proof.fragment_bigint_sign(FragmentBigIntSign::Positive),
+            proof.fragment_bigint_limb(5),
+            proof.fragment_bigint_limb(1),
+        ];
+        let starts = vec![
+            object(&proof, 0, FragmentObjectShape::Tuple),
+            object(&proof, 3, FragmentObjectShape::Float),
+            object(&proof, 5, FragmentObjectShape::BigInt),
+        ];
+        let success = candidate(
+            &proof,
+            vec![segment(&proof, 1, words, starts, 0)],
+            vec![
+                root(&proof, 1, 0, FragmentRootShape::Boxed),
+                root(&proof, 1, 3, FragmentRootShape::Boxed),
+                root(&proof, 1, 5, FragmentRootShape::Boxed),
+            ],
+        )
+        .seal()
+        .unwrap();
+        assert_eq!(success.report().objects_indexed, 3);
+        assert_eq!(success.report().layout_edges_examined, 2);
+        assert_eq!(success.report().local_edges_validated, 2);
+        assert_eq!(success.report().payload_words_copied, 0);
+        assert_eq!(success.report().references_swizzled, 0);
+
+        let (backing, roots) = success
+            .into_parts()
+            .0
+            .into_fragment_backing()
+            .unwrap()
+            .into_parts();
+        let float = backing
+            .resolve_location(roots.location(NonZeroU32::new(2).unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(float.shape(), FragmentObjectShape::Float);
+        match backing.numeric_projection(float).unwrap() {
+            FragmentNumericProjection::FloatBits(bits) => {
+                assert_eq!(bits, (-0.0_f64).to_bits());
+            }
+            FragmentNumericProjection::BigInt { .. } => panic!("expected exact float bits"),
+        }
+
+        let bigint = backing
+            .resolve_location(roots.location(NonZeroU32::new(3).unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(bigint.shape(), FragmentObjectShape::BigInt);
+        match backing.numeric_projection(bigint).unwrap() {
+            FragmentNumericProjection::BigInt { sign, limbs } => {
+                assert_eq!(sign, FragmentBigIntSign::Positive);
+                assert_eq!(limbs.len(), 2);
+                assert_eq!(limbs.get(0), Some(5));
+                assert_eq!(limbs.get(1), Some(1));
+            }
+            FragmentNumericProjection::FloatBits(_) => panic!("expected exact bignum limbs"),
+        }
+    }
+
+    #[test]
+    fn boxed_numeric_scanners_reject_every_noncanonical_layout() {
+        let proof = super::super::execution_word_proof();
+        assert_eq!(
+            proof.fragment_float_payload(f64::INFINITY),
+            Err(FragmentNumericPayloadRejection::NonFiniteFloat)
+        );
+        assert_eq!(
+            proof.fragment_float_payload(f64::NAN),
+            Err(FragmentNumericPayloadRejection::NonFiniteFloat)
+        );
+
+        let malformed_float = |payload: Vec<FragmentStorageWord>, payload_words: u64| {
+            let mut words = vec![
+                proof
+                    .fragment_header(ObjectKind::Float, payload_words)
+                    .unwrap(),
+            ];
+            words.extend(payload);
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    words,
+                    vec![object(&proof, 0, FragmentObjectShape::Float)],
+                    0,
+                )],
+                vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+            )
+        };
+        assert_rejection(
+            malformed_float(vec![], 0),
+            StructuralFragmentSealRejection::MalformedWord,
+        );
+        assert_rejection(
+            malformed_float(
+                vec![FragmentStorageWord::from_test_bits(
+                    f64::NEG_INFINITY.to_bits(),
+                )],
+                1,
+            ),
+            StructuralFragmentSealRejection::MalformedWord,
+        );
+        assert_rejection(
+            malformed_float(
+                vec![FragmentStorageWord::from_test_bits(f64::NAN.to_bits())],
+                1,
+            ),
+            StructuralFragmentSealRejection::MalformedWord,
+        );
+
+        let malformed_bigint = |payload: Vec<FragmentStorageWord>| {
+            let mut words = vec![
+                proof
+                    .fragment_header(ObjectKind::BigInt, payload.len() as u64)
+                    .unwrap(),
+            ];
+            words.extend(payload);
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    words,
+                    vec![object(&proof, 0, FragmentObjectShape::BigInt)],
+                    0,
+                )],
+                vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+            )
+        };
+        for payload in [
+            vec![],
+            vec![proof.fragment_bigint_sign(FragmentBigIntSign::Positive)],
+            vec![
+                proof.fragment_bigint_sign(FragmentBigIntSign::Positive),
+                proof.fragment_bigint_limb(0),
+            ],
+            vec![
+                FragmentStorageWord::from_test_bits(2),
+                proof.fragment_bigint_limb(1_u64 << 61),
+            ],
+            vec![
+                proof.fragment_bigint_sign(FragmentBigIntSign::Positive),
+                proof.fragment_bigint_limb(SMALL_MAX as u64),
+            ],
+            vec![
+                proof.fragment_bigint_sign(FragmentBigIntSign::Negative),
+                proof.fragment_bigint_limb(SMALL_MIN.unsigned_abs()),
+            ],
+            vec![
+                proof.fragment_bigint_sign(FragmentBigIntSign::Positive),
+                proof.fragment_bigint_limb(1_u64 << 61),
+                proof.fragment_bigint_limb(0),
+            ],
+        ] {
+            assert_rejection(
+                malformed_bigint(payload),
+                StructuralFragmentSealRejection::MalformedWord,
+            );
+        }
+
+        let ambiguous = vec![
+            proof.fragment_header(ObjectKind::BigInt, 2).unwrap(),
+            proof.fragment_bigint_sign(FragmentBigIntSign::Positive),
+            proof.fragment_bigint_limb(1_u64 << 61),
+        ];
+        assert_rejection(
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    ambiguous,
+                    vec![object(&proof, 0, FragmentObjectShape::Float)],
+                    0,
+                )],
+                vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+            ),
+            StructuralFragmentSealRejection::MalformedWord,
+        );
+    }
+
+    #[test]
+    fn fragment_storage_preserves_full_locus_and_rejects_forged_proof_parts() {
         fn sealed_segment(
             proof: &ExecutionWordProof,
             id: u32,
@@ -2294,19 +2767,27 @@ mod tests {
         }
 
         let proof = super::super::execution_word_proof();
-        let root = root(&proof, 1, 0, FragmentRootShape::Boxed);
+        let first_root = root(&proof, 1, 0, FragmentRootShape::Boxed);
+        let far_root = root(&proof, 513, 0, FragmentRootShape::Boxed);
         let segments = (1..=513)
             .map(|id| sealed_segment(&proof, id, count(1)))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let storage_proof = ValidatedFragmentStorageProof {
             _segments: segments,
-            _roots: vec![root].into_boxed_slice(),
+            _roots: vec![first_root, far_root].into_boxed_slice(),
             _drop_probe: None,
         };
+        let (backing, roots) = storage_proof.into_fragment_backing().unwrap().into_parts();
+        let resolved = backing
+            .resolve_location(roots.location(NonZeroU32::new(2).unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(resolved.segment(), 513);
+        assert_eq!(resolved.word_offset(), 0);
+        assert_eq!(resolved.shape(), FragmentObjectShape::Tuple);
         assert_eq!(
-            storage_proof.into_compact_tuple_cons_backing().err(),
-            Some(CompactTupleConsBackingRejection::SegmentCount)
+            resolved.compact_coordinate(),
+            Err(FragmentProjectionRejection::CoordinateOutsideBacking)
         );
 
         let storage_proof = ValidatedFragmentStorageProof {
@@ -2316,24 +2797,24 @@ mod tests {
                 WordCount::new(COMPACT_SEGMENT_WORDS + 1).unwrap(),
             )]
             .into_boxed_slice(),
-            _roots: vec![root].into_boxed_slice(),
+            _roots: vec![first_root].into_boxed_slice(),
             _drop_probe: None,
         };
         assert_eq!(
-            storage_proof.into_compact_tuple_cons_backing().err(),
-            Some(CompactTupleConsBackingRejection::SegmentDirectory)
+            storage_proof.into_fragment_backing().err(),
+            Some(FragmentBackingRejection::SegmentDirectory)
         );
 
         let mut forged = sealed_segment(&proof, 1, count(1));
         forged.words[0] = proof.fragment_nil();
         let storage_proof = ValidatedFragmentStorageProof {
             _segments: vec![forged].into_boxed_slice(),
-            _roots: vec![root].into_boxed_slice(),
+            _roots: vec![first_root].into_boxed_slice(),
             _drop_probe: None,
         };
         assert_eq!(
-            storage_proof.into_compact_tuple_cons_backing().err(),
-            Some(CompactTupleConsBackingRejection::RootTarget)
+            storage_proof.into_fragment_backing().err(),
+            Some(FragmentBackingRejection::RootTarget)
         );
     }
 
@@ -2693,7 +3174,7 @@ mod tests {
     }
 
     #[test]
-    fn every_non_tuple_header_kind_remains_unsupported() {
+    fn tuple_ledger_rejects_every_other_header_kind() {
         let proof = super::super::execution_word_proof();
         for kind in ObjectKind::ALL
             .into_iter()
@@ -3130,6 +3611,72 @@ mod tests {
                     StructuralFragmentSealRejection::Cycle
                         | StructuralFragmentSealRejection::UnreachableObject
                 ));
+            }
+        }
+
+        #[test]
+        fn canonical_bignum_limb_vectors_round_trip_without_owner_surrogates(
+            negative in any::<bool>(),
+            mut limbs in prop::collection::vec(any::<u64>(), 1..8),
+        ) {
+            let proof = super::super::execution_word_proof();
+            *limbs.last_mut().unwrap() |= 1;
+            if limbs.len() == 1 {
+                let limit = if negative {
+                    SMALL_MIN.unsigned_abs()
+                } else {
+                    SMALL_MAX as u64
+                };
+                limbs[0] = limbs[0].max(limit + 1);
+            }
+            let sign = if negative {
+                FragmentBigIntSign::Negative
+            } else {
+                FragmentBigIntSign::Positive
+            };
+            let payload_words = u64::try_from(limbs.len() + 1).unwrap();
+            let mut words = Vec::with_capacity(limbs.len() + 2);
+            words.push(proof.fragment_header(ObjectKind::BigInt, payload_words).unwrap());
+            words.push(proof.fragment_bigint_sign(sign));
+            words.extend(
+                limbs
+                    .iter()
+                    .copied()
+                    .map(|limb| proof.fragment_bigint_limb(limb)),
+            );
+            let success = candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    words,
+                    vec![object(&proof, 0, FragmentObjectShape::BigInt)],
+                    0,
+                )],
+                vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+            )
+            .seal()
+            .unwrap();
+            let (backing, roots) = success
+                .into_parts()
+                .0
+                .into_fragment_backing()
+                .unwrap()
+                .into_parts();
+            let resolved = backing
+                .resolve_location(roots.location(NonZeroU32::new(1).unwrap()).unwrap())
+                .unwrap();
+            let FragmentNumericProjection::BigInt {
+                sign: projected_sign,
+                limbs: projected_limbs,
+            } = backing.numeric_projection(resolved).unwrap()
+            else {
+                return Err(TestCaseError::fail("bignum projected as float"));
+            };
+            prop_assert_eq!(projected_sign, sign);
+            prop_assert_eq!(projected_limbs.len(), limbs.len());
+            for (index, limb) in limbs.iter().copied().enumerate() {
+                prop_assert_eq!(projected_limbs.get(index), Some(limb));
             }
         }
     }

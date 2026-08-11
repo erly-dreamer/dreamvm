@@ -335,6 +335,16 @@ impl FragmentStorageWord {
         ))
     }
 
+    /// Retain one scanner-owned scalar payload word.
+    ///
+    /// The enclosing object's exact immutable scanner, not the low tag bits,
+    /// assigns meaning to this word. This constructor remains private to the
+    /// Fragment implementation so a term-bearing field cannot acquire scalar
+    /// payload authority accidentally.
+    pub(super) const fn scalar_payload(raw: u64) -> Self {
+        Self::from_bits(raw)
+    }
+
     fn decode_raw(raw: u64) -> Result<DecodedFragmentStorageWord, FragmentStorageWordError> {
         match raw & TAG_MASK {
             tag if tag == ExecutionPrimaryTag::DirectBoxed.bits() => Err(
@@ -398,6 +408,12 @@ impl FragmentStorageWord {
     }
 
     const fn raw(self) -> u64 {
+        self.raw
+    }
+
+    /// Read one word only after an exact object scanner classified its field
+    /// as scalar payload rather than term-bearing storage.
+    pub(super) const fn scalar_payload_bits(self) -> u64 {
         self.raw
     }
 

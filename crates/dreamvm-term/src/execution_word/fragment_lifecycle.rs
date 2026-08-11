@@ -1,12 +1,12 @@
-//! Tuple and cons `fragment-v1` ownership joined to the structural proof.
+//! Local immutable `fragment-v1` ownership joined to the structural proof.
 //!
-//! This packet admits only the tuple and cons scanner family. That family has
-//! no external descriptor positions, so its exact manifest is statically
-//! empty. Unique ownership can either enter the existing transfer precursor or
-//! irreversibly become immutable shared ownership. A shared root capability
-//! always carries both the exact shared owner and its opaque [`RootId`]. The
-//! last shared capability is the sole authority that retires the backing,
-//! root group, manifest, and lifecycle registration.
+//! This packet admits tuple, cons, finite-float, and canonical boxed-bignum
+//! scanners. None has an external descriptor position, so the exact manifest
+//! is statically empty. Unique ownership can either enter the existing
+//! transfer precursor or irreversibly become immutable shared ownership. A
+//! shared root capability always carries both the exact shared owner and its
+//! opaque [`RootId`]. The last shared capability is the sole authority that
+//! retires the backing, root group, manifest, and lifecycle registration.
 //!
 //! The transfer lifecycle still stops at [`UniqueAttachmentCandidate`]. That
 //! value is destination admission evidence, not an attached Fragment: it
@@ -35,11 +35,12 @@ use crate::vm_identity::FragmentGenerationMintError;
 
 #[cfg(test)]
 use super::StructuralFragmentSealReport;
-use super::structural_fragment::{ResolvedCompactTupleConsRoot, ValidatedCompactRootTable};
-use super::term_domain::{PublicationTargetClaim, RegionOwnerGeneration, TermScopeEpoch};
-use super::{
-    CompactTupleConsBackingRejection, CompactTupleConsBackingV1, ValidatedFragmentStorageProof,
+use super::structural_fragment::{
+    FragmentNumericProjection, FragmentProjectionRejection, ResolvedFragmentRoot,
+    ValidatedFragmentRootTable,
 };
+use super::term_domain::{PublicationTargetClaim, RegionOwnerGeneration, TermScopeEpoch};
+use super::{FragmentBackingRejection, FragmentBackingV1, ValidatedFragmentStorageProof};
 
 fn increment(counter: &AtomicU64, name: &str) {
     counter
@@ -107,12 +108,12 @@ fn inject_shared_root_publication_fault(published: usize) -> bool {
     })
 }
 
-/// Exact empty manifest for the tuple and cons Fragment family.
+/// Exact empty manifest for the admitted local Fragment families.
 ///
 /// `Infallible` makes acquiring a carrier impossible in safe Rust. The
 /// lifecycle still owns and retires a real manifest generation.
 #[doc(hidden)]
-pub type TupleConsFragmentManifest = ExternalManifest<Infallible>;
+pub type LocalFragmentManifest = ExternalManifest<Infallible>;
 
 /// Nonzero owner generation unique within one VM identity domain.
 #[doc(hidden)]
@@ -154,7 +155,7 @@ impl fmt::Debug for RootId {
 pub struct RootGroup {
     domain: Weak<FragmentDomainState>,
     generation: FragmentOwnerGeneration,
-    roots: ValidatedCompactRootTable,
+    roots: ValidatedFragmentRootTable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,7 +174,7 @@ impl RootGroup {
     fn mint(
         domain: &FragmentVmDomain,
         generation: FragmentOwnerGeneration,
-        roots: ValidatedCompactRootTable,
+        roots: ValidatedFragmentRootTable,
     ) -> Self {
         debug_assert_ne!(roots.count().get(), 0);
         Self {
@@ -353,7 +354,7 @@ pub enum FragmentBuildRejection {
     ManifestVmMismatch,
     /// The supplied manifest came from another protocol domain.
     ManifestDomainMismatch,
-    /// Tuple and cons storage was paired with a nonempty manifest.
+    /// Local storage was paired with a nonempty manifest.
     NonEmptyManifest,
     /// The VM-lifetime Fragment owner has closed admission.
     DomainClosed,
@@ -363,8 +364,8 @@ pub enum FragmentBuildRejection {
     GenerationExhausted,
     /// Requested-byte accounting overflowed.
     AccountingOverflow,
-    /// A structural proof did not fit the first compact tuple-and-cons backing.
-    CompactBacking(CompactTupleConsBackingRejection),
+    /// A structural proof could not enter canonical Fragment backing.
+    Backing(FragmentBackingRejection),
     /// The external-manifest domain could not mint an empty manifest.
     ManifestDomain(ManifestDomainError),
 }
@@ -376,10 +377,10 @@ impl fmt::Display for FragmentBuildRejection {
                 formatter.write_str("external-manifest domain belongs to another VM")
             }
             Self::ManifestDomainMismatch => {
-                formatter.write_str("tuple/cons manifest belongs to another protocol domain")
+                formatter.write_str("local Fragment manifest belongs to another protocol domain")
             }
             Self::NonEmptyManifest => {
-                formatter.write_str("tuple/cons Fragment manifest must be exactly empty")
+                formatter.write_str("local Fragment manifest must be exactly empty")
             }
             Self::DomainClosed => formatter.write_str("Fragment VM domain is closed"),
             Self::VmTerminal => formatter.write_str("Fragment VM identity is terminal"),
@@ -389,7 +390,7 @@ impl fmt::Display for FragmentBuildRejection {
             Self::AccountingOverflow => {
                 formatter.write_str("Fragment requested-byte accounting overflowed")
             }
-            Self::CompactBacking(error) => write!(formatter, "{error}"),
+            Self::Backing(error) => write!(formatter, "{error}"),
             Self::ManifestDomain(error) => write!(formatter, "{error}"),
         }
     }
@@ -405,6 +406,8 @@ pub enum UniqueFragmentTransferRejection {
     DestinationVmMismatch,
     /// The intended destination VM is terminal.
     DestinationVmTerminal,
+    /// The historical 5c attachment proof cannot encode an exported root.
+    CompactAttachmentRootRequired,
 }
 
 impl fmt::Display for UniqueFragmentTransferRejection {
@@ -416,6 +419,8 @@ impl fmt::Display for UniqueFragmentTransferRejection {
             Self::DestinationVmTerminal => {
                 formatter.write_str("unique Fragment transfer targets a terminal VM")
             }
+            Self::CompactAttachmentRootRequired => formatter
+                .write_str("unique Fragment attachment requires compact exported-root coordinates"),
         }
     }
 }
@@ -610,7 +615,7 @@ struct FragmentDomainCounters {
 pub struct FragmentVmDomain(Arc<FragmentDomainState>);
 
 impl FragmentVmDomain {
-    /// Mint the exact empty manifest required by tuple and cons storage.
+    /// Mint the exact empty manifest required by admitted local storage.
     ///
     /// # Errors
     ///
@@ -618,9 +623,7 @@ impl FragmentVmDomain {
     /// [`FragmentBuildRejection::VmTerminal`] after VM teardown, or
     /// [`FragmentBuildRejection::ManifestDomain`] when the bound manifest
     /// domain is terminal or its generation space is exhausted.
-    pub fn empty_tuple_cons_manifest(
-        &self,
-    ) -> Result<TupleConsFragmentManifest, FragmentBuildRejection> {
+    pub fn empty_local_manifest(&self) -> Result<LocalFragmentManifest, FragmentBuildRejection> {
         let admission_open = self
             .0
             .admission_open
@@ -641,8 +644,8 @@ impl FragmentVmDomain {
 
     /// Consume a structural proof and exact manifest into real Building state.
     ///
-    /// The tuple and cons scanner has no descriptor positions. Safe code
-    /// cannot populate `TupleConsFragmentManifest`, and this join also checks
+    /// The admitted local scanners have no descriptor positions. Safe code
+    /// cannot populate `LocalFragmentManifest`, and this join also checks
     /// the exact bound manifest domain before registering storage. The
     /// structural attempt report remains with the caller and never enters this
     /// lifecycle.
@@ -650,14 +653,14 @@ impl FragmentVmDomain {
     /// # Errors
     ///
     /// Consumes and retires the supplied proof and manifest when their domain
-    /// binding is wrong, the proof exceeds compact tuple-and-cons bounds,
-    /// Fragment admission is closed or terminal, or generation or accounting
-    /// space is exhausted.
-    pub fn begin_tuple_cons(
+    /// binding is wrong, canonical backing validation fails, Fragment
+    /// admission is closed or terminal, or generation or accounting space is
+    /// exhausted.
+    pub fn begin_local(
         &self,
         proof: ValidatedFragmentStorageProof,
-        manifest: TupleConsFragmentManifest,
-    ) -> Result<TupleConsFragmentBuilding, FragmentBuildRejection> {
+        manifest: LocalFragmentManifest,
+    ) -> Result<LocalFragmentBuilding, FragmentBuildRejection> {
         if !manifest.domain().same_domain(&self.0.manifest) {
             manifest.retire();
             return Err(FragmentBuildRejection::ManifestDomainMismatch);
@@ -666,14 +669,14 @@ impl FragmentVmDomain {
             manifest.retire();
             return Err(FragmentBuildRejection::NonEmptyManifest);
         }
-        let compact_parts = match proof.into_compact_tuple_cons_backing() {
+        let backing_parts = match proof.into_fragment_backing() {
             Ok(parts) => parts,
             Err(error) => {
                 manifest.retire();
-                return Err(FragmentBuildRejection::CompactBacking(error));
+                return Err(FragmentBuildRejection::Backing(error));
             }
         };
-        let Some(backing_report) = compact_parts.retained_backing_report() else {
+        let Some(backing_report) = backing_parts.retained_backing_report() else {
             manifest.retire();
             return Err(FragmentBuildRejection::AccountingOverflow);
         };
@@ -700,7 +703,7 @@ impl FragmentVmDomain {
                 return Err(FragmentBuildRejection::GenerationExhausted);
             }
         };
-        let (compact_backing, roots) = compact_parts.into_parts();
+        let (fragment_storage, roots) = backing_parts.into_parts();
         let root_group = RootGroup::mint(self, generation, roots);
         if !try_add(
             &self.0.counters.live_backing_requested_allocations,
@@ -729,9 +732,9 @@ impl FragmentVmDomain {
             domain: self.clone(),
             backing_requested_bytes,
         };
-        let building = TupleConsFragmentBuilding {
+        let building = LocalFragmentBuilding {
             backing: SealedFragmentBacking {
-                compact_backing,
+                fragment_storage,
                 root_group,
                 manifest: Some(manifest),
                 registration,
@@ -900,9 +903,9 @@ impl FragmentRegistration {
 }
 
 pub(super) struct SealedFragmentBacking {
-    compact_backing: CompactTupleConsBackingV1,
+    fragment_storage: FragmentBackingV1,
     root_group: RootGroup,
-    manifest: Option<TupleConsFragmentManifest>,
+    manifest: Option<LocalFragmentManifest>,
     registration: FragmentRegistration,
 }
 
@@ -942,9 +945,9 @@ impl SealedFragmentBacking {
     pub(super) fn resolve_root(
         &self,
         root: &RootId,
-    ) -> Result<ResolvedCompactTupleConsRoot, RootResolutionRejection> {
+    ) -> Result<ResolvedFragmentRoot, RootResolutionRejection> {
         let location = self.root_group.location_for(root)?;
-        self.compact_backing
+        self.fragment_storage
             .resolve_location(location)
             .ok_or(RootResolutionRejection::InvalidTarget)
     }
@@ -958,13 +961,28 @@ impl SealedFragmentBacking {
     }
 
     pub(super) fn retained_requested_allocations(&self) -> u64 {
-        self.compact_backing
+        self.fragment_storage
             .retained_requested_allocations()
             .saturating_add(self.root_group.retained_requested_allocations())
     }
 
-    pub(super) const fn compact_backing(&self) -> &CompactTupleConsBackingV1 {
-        &self.compact_backing
+    pub(super) const fn fragment_storage(&self) -> &FragmentBackingV1 {
+        &self.fragment_storage
+    }
+
+    fn roots_fit_compact_attachment_view(&self) -> bool {
+        (0..self.root_group.roots.count().get()).all(|index| {
+            let Ok(index) = usize::try_from(index) else {
+                return false;
+            };
+            let Some(root) = self.root_group.root_id(index) else {
+                return false;
+            };
+            self.resolve_root(&root)
+                .ok()
+                .and_then(|resolved| resolved.compact_coordinate().ok())
+                .is_some()
+        })
     }
 
     pub(super) fn prepare_unique_attachment(
@@ -995,18 +1013,18 @@ impl Drop for SealedFragmentBacking {
     }
 }
 
-/// Private mutable Building state for the admitted tuple and cons family.
+/// Private mutable Building state for the admitted local families.
 ///
 /// This state is thread-bound and move-only. Sealing consumes it without
 /// reconstructing or projecting the structural proof.
 #[doc(hidden)]
 #[must_use = "a Building Fragment must seal or retire"]
-pub struct TupleConsFragmentBuilding {
+pub struct LocalFragmentBuilding {
     backing: SealedFragmentBacking,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
-impl TupleConsFragmentBuilding {
+impl LocalFragmentBuilding {
     /// Consume Building state into immutable unique authority.
     ///
     /// # Errors
@@ -1035,10 +1053,10 @@ impl TupleConsFragmentBuilding {
     }
 }
 
-impl fmt::Debug for TupleConsFragmentBuilding {
+impl fmt::Debug for LocalFragmentBuilding {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("TupleConsFragmentBuilding")
+            .debug_struct("LocalFragmentBuilding")
             .field("identity", &self.backing.identity())
             .finish_non_exhaustive()
     }
@@ -1112,6 +1130,9 @@ impl SealedUniqueFragment {
                 "terminal Fragment transfer rejection",
             );
             return Err(UniqueFragmentTransferRejection::DestinationVmTerminal);
+        }
+        if !backing.roots_fit_compact_attachment_view() {
+            return Err(UniqueFragmentTransferRejection::CompactAttachmentRootRequired);
         }
         let ticket = UniqueFragmentTransferTicket {
             source_vm: backing.vm().clone(),
@@ -1263,7 +1284,7 @@ impl SharedFragmentRoot {
         dead_code,
         reason = "shared root projection remains private until the 5b scoped facade cut"
     )]
-    pub(super) fn resolve(&self) -> Result<ResolvedCompactTupleConsRoot, RootResolutionRejection> {
+    pub(super) fn resolve(&self) -> Result<ResolvedFragmentRoot, RootResolutionRejection> {
         self.fragment.backing.resolve_root(&self.root)
     }
 
@@ -1273,10 +1294,25 @@ impl SharedFragmentRoot {
     )]
     pub(super) fn projection(
         &self,
-    ) -> Result<(&CompactTupleConsBackingV1, ResolvedCompactTupleConsRoot), RootResolutionRejection>
-    {
+    ) -> Result<(&FragmentBackingV1, ResolvedFragmentRoot), RootResolutionRejection> {
         let resolved = self.resolve()?;
-        Ok((&self.fragment.backing.compact_backing, resolved))
+        Ok((&self.fragment.backing.fragment_storage, resolved))
+    }
+
+    #[allow(
+        dead_code,
+        reason = "boxed numeric projection is the carrier prerequisite for the next persistent adapter packet"
+    )]
+    pub(super) fn numeric_projection(
+        &self,
+    ) -> Result<FragmentNumericProjection<'_>, FragmentProjectionRejection> {
+        let resolved = self
+            .resolve()
+            .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+        self.fragment
+            .backing
+            .fragment_storage
+            .numeric_projection(resolved)
     }
 
     #[allow(
@@ -1289,6 +1325,13 @@ impl SharedFragmentRoot {
 
     pub(super) fn shares_backing_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.fragment.backing, &other.fragment.backing)
+    }
+
+    pub(super) fn backing_contains_boxed_numeric(&self) -> bool {
+        self.fragment
+            .backing
+            .fragment_storage
+            .contains_boxed_numeric()
     }
 
     #[allow(
@@ -1603,12 +1646,13 @@ mod tests {
 
     use proptest::prelude::*;
 
+    use super::super::structural_fragment::FragmentNumericProjection;
     use super::super::term_domain::{PublicationTargetMarker, SchedulerTermLease, TermDomainOwner};
     use crate::external_manifest::ExternalManifestVmOwner;
     use crate::{
-        FragmentObjectShape, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
-        ObjectKind, SegmentId, StructuralFragmentSegment, VmIdentityRuntimeOwner, WordCount,
-        WordOffset, execution_word_proof,
+        FragmentBigIntSign, FragmentObjectShape, FragmentRootLocation, FragmentRootShape,
+        FragmentStorageSealCandidate, ObjectKind, SegmentId, StructuralFragmentSegment,
+        VmIdentityRuntimeOwner, WordCount, WordOffset, execution_word_proof,
     };
 
     use super::*;
@@ -1753,8 +1797,8 @@ mod tests {
 
     fn sealed(domain: &FragmentVmDomain) -> (SealedUniqueFragment, Weak<()>) {
         let (proof, _report, weak) = structural_proof();
-        let manifest = domain.empty_tuple_cons_manifest().unwrap();
-        let building = domain.begin_tuple_cons(proof, manifest).unwrap();
+        let manifest = domain.empty_local_manifest().unwrap();
+        let building = domain.begin_local(proof, manifest).unwrap();
         (building.seal().unwrap(), weak)
     }
 
@@ -1775,7 +1819,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_root_group_resolves_after_owner_moves_and_retires_as_one_unit() {
+    fn fragment_root_group_resolves_after_owner_moves_and_retires_as_one_unit() {
         fn assert_durable_root<T: Clone + Send + Sync>() {}
         fn assert_transferable_group<T: Send + Sync>() {}
         fn move_owner(owner: SealedUniqueFragment) -> SealedUniqueFragment {
@@ -1792,9 +1836,9 @@ mod tests {
         assert_eq!(report.root_count, 2);
         let expected_bytes = proof.retained_requested_bytes().unwrap();
         let expected_allocations = proof.retained_requested_allocations().unwrap();
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
         let sealed = fragment_domain
-            .begin_tuple_cons(proof, manifest)
+            .begin_local(proof, manifest)
             .unwrap()
             .seal()
             .unwrap();
@@ -1804,10 +1848,10 @@ mod tests {
 
         let sealed = move_owner(sealed);
         let boxed = sealed.backing.resolve_root(&boxed_id).unwrap();
-        assert_eq!(boxed.packed_coordinate(), 0);
+        assert_eq!(boxed.compact_coordinate().unwrap(), 0);
         assert_eq!(boxed.shape(), FragmentObjectShape::Tuple);
         let cons = sealed.backing.resolve_root(&cons_id).unwrap();
-        assert_eq!(cons.packed_coordinate(), 1);
+        assert_eq!(cons.compact_coordinate().unwrap(), 1);
         assert_eq!(cons.shape(), FragmentObjectShape::Cons);
         assert_eq!(
             fragment_domain
@@ -1875,13 +1919,13 @@ mod tests {
     }
 
     #[test]
-    fn compact_resolution_rechecks_retained_exact_start_and_shape() {
+    fn retained_resolution_rechecks_exact_start_and_shape() {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, _manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
         let (proof, _report, _) = multi_root_structural_proof();
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
         let mut sealed = fragment_domain
-            .begin_tuple_cons(proof, manifest)
+            .begin_local(proof, manifest)
             .unwrap()
             .seal()
             .unwrap();
@@ -1924,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_backing_rejection_consumes_proof_and_manifest_before_registration() {
+    fn full_locus_shared_lifecycle_does_not_depend_on_compact_attachment_view() {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
         let word_proof = execution_word_proof();
@@ -1952,19 +1996,150 @@ mod tests {
         let (proof, report) = candidate.seal().unwrap().into_parts();
         assert_eq!(report.segments_checked, 513);
         assert_eq!(report.roots_checked, 513);
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
 
+        let shared = fragment_domain
+            .begin_local(proof, manifest)
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        let roots = shared.publish_roots().unwrap();
+        let far = roots.get(512).unwrap().resolve().unwrap();
+        assert_eq!(far.segment(), 513);
+        assert_eq!(far.word_offset(), 0);
+        assert_eq!(far.shape(), FragmentObjectShape::Tuple);
         assert_eq!(
-            fragment_domain
-                .begin_tuple_cons(proof, manifest)
-                .unwrap_err(),
-            FragmentBuildRejection::CompactBacking(CompactTupleConsBackingRejection::SegmentCount)
+            far.compact_coordinate(),
+            Err(FragmentProjectionRejection::CoordinateOutsideBacking)
         );
+        assert!(weak.upgrade().is_some());
+        assert_eq!(fragment_domain.lifecycle_snapshot().builds, 1);
+        assert_eq!(fragment_domain.lifecycle_snapshot().seals, 1);
+        assert_eq!(fragment_domain.lifecycle_snapshot().shares, 1);
+        drop(roots);
+        drop(shared);
         assert!(weak.upgrade().is_none());
+        assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(fragment_domain.lifecycle_snapshot().live_registrations, 0);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+    }
+
+    #[test]
+    fn full_locus_unique_owner_rejects_only_the_compact_5c_transfer_view() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
+            protocol(vm.clone());
+        let publication_domain = TestPublicationDomain::new(vm);
+        let target = publication_domain.target();
+        let proof = execution_word_proof();
+        let mut segments = Vec::new();
+        let mut roots = Vec::new();
+        for raw_id in 1..=513 {
+            let segment_id = SegmentId::new(raw_id).unwrap();
+            let offset = WordOffset::new(0).unwrap();
+            segments.push(proof.structural_fragment_segment(
+                segment_id,
+                WordCount::new(1).unwrap(),
+                vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()],
+                vec![proof.fragment_object_start(offset, FragmentObjectShape::Tuple)],
+            ));
+            roots.push(proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset));
+        }
+        let storage = proof
+            .fragment_storage_seal_candidate(segments, roots)
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0;
+        let sealed = fragment_domain
+            .begin_local(storage, fragment_domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap();
         assert_eq!(
-            fragment_domain.lifecycle_snapshot(),
-            FragmentLifecycleSnapshot::default()
+            sealed.into_transit(target.claim()).unwrap_err(),
+            UniqueFragmentTransferRejection::CompactAttachmentRootRequired
         );
+        assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(fragment_domain.lifecycle_snapshot().live_registrations, 0);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+    }
+
+    #[test]
+    fn boxed_numerics_use_the_existing_shared_owner_and_final_terminal() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Float, 1).unwrap(),
+            proof.fragment_float_payload(-0.0).unwrap(),
+            proof.fragment_header(ObjectKind::BigInt, 3).unwrap(),
+            proof.fragment_bigint_sign(FragmentBigIntSign::Negative),
+            proof.fragment_bigint_limb(9),
+            proof.fragment_bigint_limb(1),
+        ];
+        let starts = vec![
+            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Float),
+            proof.fragment_object_start(WordOffset::new(2).unwrap(), FragmentObjectShape::BigInt),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
+            words,
+            starts,
+        );
+        let roots = vec![
+            proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment_id,
+                WordOffset::new(0).unwrap(),
+            ),
+            proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment_id,
+                WordOffset::new(2).unwrap(),
+            ),
+        ];
+        let (storage, report) = proof
+            .fragment_storage_seal_candidate(vec![segment], roots)
+            .seal()
+            .unwrap()
+            .into_parts();
+        assert_eq!(report.objects_indexed, 2);
+        assert_eq!(report.fields_decoded, 0);
+        assert_eq!(report.local_edges_validated, 0);
+
+        let shared = fragment_domain
+            .begin_local(storage, fragment_domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        let roots = shared.publish_roots().unwrap();
+        match roots.get(0).unwrap().numeric_projection().unwrap() {
+            FragmentNumericProjection::FloatBits(bits) => {
+                assert_eq!(bits, (-0.0_f64).to_bits());
+            }
+            FragmentNumericProjection::BigInt { .. } => panic!("expected float root"),
+        }
+        match roots.get(1).unwrap().numeric_projection().unwrap() {
+            FragmentNumericProjection::BigInt { sign, limbs } => {
+                assert_eq!(sign, FragmentBigIntSign::Negative);
+                assert_eq!(limbs.len(), 2);
+                assert_eq!(limbs.get(0), Some(9));
+                assert_eq!(limbs.get(1), Some(1));
+            }
+            FragmentNumericProjection::FloatBits(_) => panic!("expected bignum root"),
+        }
+        assert_eq!(fragment_domain.lifecycle_snapshot().live_registrations, 1);
+        drop(roots);
+        drop(shared);
+        assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(fragment_domain.lifecycle_snapshot().live_registrations, 0);
         assert_eq!(manifest_domain.conservation().retired_manifests, 1);
     }
 
@@ -1994,11 +2169,11 @@ mod tests {
                 weak,
             )
         };
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
         assert!(manifest.is_empty());
         let manifest_generation = manifest.generation();
 
-        let building = fragment_domain.begin_tuple_cons(proof, manifest).unwrap();
+        let building = fragment_domain.begin_local(proof, manifest).unwrap();
         let snapshot = fragment_domain.lifecycle_snapshot();
         assert_eq!(snapshot.builds, 1);
         assert_eq!(snapshot.live_registrations, 1);
@@ -2059,9 +2234,9 @@ mod tests {
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
         let (proof, report, weak) = multi_root_structural_proof();
         assert_eq!(report.root_count, 2);
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
         let sealed = fragment_domain
-            .begin_tuple_cons(proof, manifest)
+            .begin_local(proof, manifest)
             .unwrap()
             .seal()
             .unwrap();
@@ -2083,7 +2258,7 @@ mod tests {
             &shared.backing.root_group.domain
         ));
         assert_eq!(boxed.root.ordinal.get(), 1);
-        assert_eq!(boxed.resolve().unwrap().packed_coordinate(), 0);
+        assert_eq!(boxed.resolve().unwrap().compact_coordinate().unwrap(), 0);
         assert_eq!(boxed.resolve().unwrap().shape(), FragmentObjectShape::Tuple);
         let cons = roots.get(1).unwrap();
         assert_eq!(cons.fragment_identity(), identity);
@@ -2093,7 +2268,7 @@ mod tests {
             &shared.backing.root_group.domain
         ));
         assert_eq!(cons.root.ordinal.get(), 2);
-        assert_eq!(cons.resolve().unwrap().packed_coordinate(), 1);
+        assert_eq!(cons.resolve().unwrap().compact_coordinate().unwrap(), 1);
         assert_eq!(cons.resolve().unwrap().shape(), FragmentObjectShape::Cons);
 
         let boxed_clone = boxed.clone();
@@ -2121,9 +2296,9 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
         let (proof, _report, weak) = multi_root_structural_proof();
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
         let shared = fragment_domain
-            .begin_tuple_cons(proof, manifest)
+            .begin_local(proof, manifest)
             .unwrap()
             .seal()
             .unwrap()
@@ -2161,7 +2336,7 @@ mod tests {
 
         // Holding the admission mutex across final release proves that the
         // final backing and manifest Drop chain invokes no callback under, or
-        // attempts to reacquire, that internal lock. The tuple/cons manifest
+        // attempts to reacquire, that internal lock. The local manifest
         // is statically empty, so no carrier callback exists on this path.
         let admission = fragment_domain
             .0
@@ -2191,9 +2366,9 @@ mod tests {
             let vm = VmIdentityDomain::new();
             let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
             let (proof, _report, weak) = multi_root_structural_proof();
-            let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+            let manifest = fragment_domain.empty_local_manifest().unwrap();
             let shared = fragment_domain
-                .begin_tuple_cons(proof, manifest)
+                .begin_local(proof, manifest)
                 .unwrap()
                 .seal()
                 .unwrap()
@@ -2261,13 +2436,13 @@ mod tests {
             assert_eq!(std::mem::size_of_val(&report), 592);
             (proof, weak)
         };
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
         assert!(weak.upgrade().is_some());
 
         arm_post_join_lifecycle_fault();
         let unwind = catch_unwind(AssertUnwindSafe(|| {
             let _building = fragment_domain
-                .begin_tuple_cons(proof, manifest)
+                .begin_local(proof, manifest)
                 .expect("valid owner join reaches the armed fault");
         }));
         assert!(unwind.is_err());
@@ -2329,7 +2504,7 @@ mod tests {
         let (proof, _report, weak) = structural_proof();
         assert_eq!(
             fragment_domain
-                .begin_tuple_cons(proof, foreign_empty)
+                .begin_local(proof, foreign_empty)
                 .unwrap_err(),
             FragmentBuildRejection::ManifestDomainMismatch
         );
@@ -2372,12 +2547,8 @@ mod tests {
                 let domain = fragment_domain.clone();
                 std::thread::spawn(move || {
                     let (proof, _report, weak) = structural_proof();
-                    let manifest = domain.empty_tuple_cons_manifest().unwrap();
-                    let sealed = domain
-                        .begin_tuple_cons(proof, manifest)
-                        .unwrap()
-                        .seal()
-                        .unwrap();
+                    let manifest = domain.empty_local_manifest().unwrap();
+                    let sealed = domain.begin_local(proof, manifest).unwrap().seal().unwrap();
                     (sealed, weak)
                 })
             })
@@ -2409,13 +2580,11 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (manifest_owner, manifest_domain, fragment_owner, fragment_domain) =
             protocol(vm.clone());
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
         fragment_owner.close();
         let (proof, _report, weak) = structural_proof();
         assert_eq!(
-            fragment_domain
-                .begin_tuple_cons(proof, manifest)
-                .unwrap_err(),
+            fragment_domain.begin_local(proof, manifest).unwrap_err(),
             FragmentBuildRejection::DomainClosed
         );
         assert!(weak.upgrade().is_none());
@@ -2426,13 +2595,11 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
         drop(runtime_owner);
         let (proof, _report, weak) = structural_proof();
         assert_eq!(
-            fragment_domain
-                .begin_tuple_cons(proof, manifest)
-                .unwrap_err(),
+            fragment_domain.begin_local(proof, manifest).unwrap_err(),
             FragmentBuildRejection::VmTerminal
         );
         assert!(weak.upgrade().is_none());
@@ -2487,11 +2654,11 @@ mod tests {
         let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
         let (proof, _report, weak) = structural_proof();
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
-        let building = fragment_domain.begin_tuple_cons(proof, manifest).unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
+        let building = fragment_domain.begin_local(proof, manifest).unwrap();
         drop(runtime_owner);
         assert_eq!(
-            fragment_domain.empty_tuple_cons_manifest().unwrap_err(),
+            fragment_domain.empty_local_manifest().unwrap_err(),
             FragmentBuildRejection::VmTerminal
         );
         assert_eq!(
@@ -2547,8 +2714,8 @@ mod tests {
         let target = publication_domain.target();
 
         let (proof, _report, building_probe) = structural_proof();
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
-        let building = fragment_domain.begin_tuple_cons(proof, manifest).unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
+        let building = fragment_domain.begin_local(proof, manifest).unwrap();
         drop(building);
         assert!(building_probe.upgrade().is_none());
 
@@ -2636,7 +2803,7 @@ mod tests {
         );
         assert!(weak.upgrade().is_none());
 
-        let other_manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let other_manifest = fragment_domain.empty_local_manifest().unwrap();
         let other_manifest_generation = other_manifest.generation();
         other_manifest.retire();
         let (in_transit, mut ticket, destination, weak) = transit(&fragment_domain, &target);
@@ -2675,9 +2842,9 @@ mod tests {
             let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
                 protocol(vm);
             let (proof, _report, weak) = multi_root_structural_proof();
-            let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+            let manifest = fragment_domain.empty_local_manifest().unwrap();
             let shared = fragment_domain
-                .begin_tuple_cons(proof, manifest)
+                .begin_local(proof, manifest)
                 .unwrap()
                 .seal()
                 .unwrap()

@@ -6,5 +6,5 @@ error[E0624]: method `resolve` is private
   |
  ::: src/execution_word/fragment_lifecycle.rs
   |
-  |     pub(super) fn resolve(&self) -> Result<ResolvedCompactTupleConsRoot, RootResolutionRejection> {
-  |     --------------------------------------------------------------------------------------------- private method defined here
+  |     pub(super) fn resolve(&self) -> Result<ResolvedFragmentRoot, RootResolutionRejection> {
+  |     ------------------------------------------------------------------------------------- private method defined here

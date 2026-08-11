@@ -31,11 +31,10 @@ use std::rc::Rc;
 pub use fragment_lifecycle::{
     FragmentAttachmentDestinationClaim, FragmentBuildRejection, FragmentLifecycleSnapshot,
     FragmentOwnerGeneration, FragmentShareRejection, FragmentVmDomain, FragmentVmOwner,
-    InTransitUniqueFragment, RootGroup, RootId, SealedUniqueFragment, SharedFragmentRoot,
-    SharedFragmentRootGroup, SharedImmutableFragment, SharedRootPublicationRejection,
-    TupleConsFragmentBuilding, TupleConsFragmentManifest, UniqueAttachmentCandidate,
-    UniqueFragmentAdmissionRejection, UniqueFragmentIdentity, UniqueFragmentTransferRejection,
-    UniqueFragmentTransferTicket,
+    InTransitUniqueFragment, LocalFragmentBuilding, LocalFragmentManifest, RootGroup, RootId,
+    SealedUniqueFragment, SharedFragmentRoot, SharedFragmentRootGroup, SharedImmutableFragment,
+    SharedRootPublicationRejection, UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection,
+    UniqueFragmentIdentity, UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
 };
 pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
@@ -52,8 +51,9 @@ pub use region_set::{
     RegionSetPlacementCandidateReport, RegionSetPlacementSemanticStatus,
 };
 pub use structural_fragment::{
-    CompactTupleConsBackingRejection, CompactTupleConsBackingV1, FragmentObjectShape,
-    FragmentObjectStart, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
+    FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign,
+    FragmentNumericPayloadRejection, FragmentObjectShape, FragmentObjectStart,
+    FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
     StructuralFragmentSealError, StructuralFragmentSealRejection, StructuralFragmentSealReport,
     StructuralFragmentSealSuccess, StructuralFragmentSegment, ValidatedFragmentStorageProof,
 };

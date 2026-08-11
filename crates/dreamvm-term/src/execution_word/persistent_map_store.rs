@@ -25,7 +25,7 @@ use crate::atom_registry;
 use super::fragment_lifecycle::RootResolutionRejection;
 use super::persistent_map::{PersistentRoot, PersistentRootProjection, PortableImmediate};
 use super::structural_fragment::{
-    CompactTupleConsBackingV1, CompactTupleConsProjectionRejection, ResolvedCompactTupleConsRoot,
+    FragmentBackingV1, FragmentProjectionRejection, ResolvedFragmentRoot,
 };
 use super::{DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWordError};
 
@@ -98,7 +98,7 @@ enum PersistentMapFamilyAdmission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapDeferredFamily {
     InternalSentinel,
-    BoxedScalarFragmentCarrier,
+    BoxedScalarPersistentAdapter,
     IdentityLease,
     MagicManifest,
     CallableLease,
@@ -124,7 +124,7 @@ const fn persistent_map_family_admission(
         }
         PersistentMapTermFamily::BigInt | PersistentMapTermFamily::Float => {
             PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::BoxedScalarFragmentCarrier,
+                PersistentMapDeferredFamily::BoxedScalarPersistentAdapter,
             )
         }
         PersistentMapTermFamily::Ref
@@ -245,8 +245,8 @@ impl From<RootResolutionRejection> for PersistentMapRejection {
     }
 }
 
-impl From<CompactTupleConsProjectionRejection> for PersistentMapRejection {
-    fn from(_: CompactTupleConsProjectionRejection) -> Self {
+impl From<FragmentProjectionRejection> for PersistentMapRejection {
+    fn from(_: FragmentProjectionRejection) -> Self {
         Self::InvalidFragmentProjection
     }
 }
@@ -473,9 +473,7 @@ trait ExactMapKeySemanticSource {
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection>;
 }
 
-fn immediate_value(
-    immediate: &PortableImmediate,
-) -> SemanticValue<'_, ResolvedCompactTupleConsRoot> {
+fn immediate_value(immediate: &PortableImmediate) -> SemanticValue<'_, ResolvedFragmentRoot> {
     if let Some(value) = immediate.as_small() {
         SemanticValue::Scalar(SemanticScalar::Small(
             CanonicalSmall::new(value).expect("PortableImmediate small is canonical i61"),
@@ -491,8 +489,8 @@ fn immediate_value(
 enum PersistentSemanticProjection<'root> {
     Inline(&'root PortableImmediate),
     Fragment {
-        backing: &'root CompactTupleConsBackingV1,
-        root: ResolvedCompactTupleConsRoot,
+        backing: &'root FragmentBackingV1,
+        root: ResolvedFragmentRoot,
     },
 }
 
@@ -517,16 +515,13 @@ impl<'root> PersistentRootSemanticSource<'root> {
     }
 
     #[cfg(test)]
-    fn fragment_projection(
-        backing: &'root CompactTupleConsBackingV1,
-        root: ResolvedCompactTupleConsRoot,
-    ) -> Self {
+    fn fragment_projection(backing: &'root FragmentBackingV1, root: ResolvedFragmentRoot) -> Self {
         Self {
             projection: PersistentSemanticProjection::Fragment { backing, root },
         }
     }
 
-    fn backing(&self) -> Result<&CompactTupleConsBackingV1, PersistentMapRejection> {
+    fn backing(&self) -> Result<&FragmentBackingV1, PersistentMapRejection> {
         match self.projection {
             PersistentSemanticProjection::Fragment { backing, .. } => Ok(backing),
             PersistentSemanticProjection::Inline(_) => {
@@ -537,7 +532,7 @@ impl<'root> PersistentRootSemanticSource<'root> {
 }
 
 impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
-    type Object = ResolvedCompactTupleConsRoot;
+    type Object = ResolvedFragmentRoot;
 
     fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         match self.projection {
@@ -796,6 +791,8 @@ where
                 match shape {
                     FragmentObjectShape::Tuple => 5_u8.hash(&mut hasher),
                     FragmentObjectShape::Cons => 6_u8.hash(&mut hasher),
+                    FragmentObjectShape::Float => 7_u8.hash(&mut hasher),
+                    FragmentObjectShape::BigInt => 8_u8.hash(&mut hasher),
                 }
                 arity.hash(&mut hasher);
                 for digest in children {
@@ -1403,7 +1400,7 @@ impl PersistentMapStore {
     /// External leases reachable through the currently closed root universe.
     ///
     /// `PersistentRoot` can currently contain only portable immediates or the
-    /// exact compact tuple and cons Fragment backing. Neither form has a
+    /// exact canonical Fragment backing. Neither admitted form has a
     /// binary-vheap lease. This explicit result is the seam the B5 scanner
     /// consumes; admitting another root form must update this proof before the
     /// broad HAMT family can leave typed deferral.
@@ -2051,7 +2048,7 @@ mod tests {
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{ReprView, Term};
 
-    use super::super::structural_fragment::cyclic_compact_tuple_test_projection;
+    use super::super::structural_fragment::cyclic_tuple_fragment_test_projection;
     use super::super::{
         FragmentObjectShape, FragmentObjectStart, FragmentReferenceKind, FragmentRootLocation,
         FragmentRootShape, FragmentStorageWord, FragmentVmDomain, FragmentVmOwner, ObjectKind,
@@ -2316,10 +2313,10 @@ mod tests {
             let weak = Arc::downgrade(&drop_probe);
             candidate.install_drop_probe(drop_probe);
             let (storage, _) = candidate.seal().unwrap().into_parts();
-            let manifest = self.fragment_domain.empty_tuple_cons_manifest().unwrap();
+            let manifest = self.fragment_domain.empty_local_manifest().unwrap();
             let shared = self
                 .fragment_domain
-                .begin_tuple_cons(storage, manifest)
+                .begin_local(storage, manifest)
                 .unwrap()
                 .seal()
                 .unwrap()
@@ -2519,13 +2516,13 @@ mod tests {
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::BigInt),
             PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::BoxedScalarFragmentCarrier
+                PersistentMapDeferredFamily::BoxedScalarPersistentAdapter
             )
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::Float),
             PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::BoxedScalarFragmentCarrier
+                PersistentMapDeferredFamily::BoxedScalarPersistentAdapter
             )
         );
         assert_eq!(
@@ -3227,7 +3224,7 @@ mod tests {
         // violated, without publishing a store or leaking its backing.
         let backing_probe = Arc::new(());
         let backing_weak = Arc::downgrade(&backing_probe);
-        let (backing, resolved) = cyclic_compact_tuple_test_projection(backing_probe);
+        let (backing, resolved) = cyclic_tuple_fragment_test_projection(backing_probe);
         {
             let source = PersistentRootSemanticSource::fragment_projection(&backing, resolved);
             assert_eq!(

@@ -171,14 +171,16 @@ RegionSet convergence uses these review boundaries:
   replacement arithmetic. It changes no production path and cannot mint
   `AttachedUnique`. The reproducible packet is
   [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md).
-- [x] Slice 2, `Compact backing and root identity`, implements
-  `CompactTupleConsBackingV1`, a retained O(1) exact-start and shape index in
+- [x] Slice 2, `Fragment backing and root identity`, implements
+  `FragmentBackingV1`, a retained O(1) exact-start and shape index in
   `SealedFragmentSegment`, and opaque `RootId` values within one move-only
   `RootGroup`. It cannot mint `AttachedUnique`. Structural seal normalizes
   dense one-based segment IDs, retains a two-bit start-kind index, and returns
   its 592-byte report outside the proof and lifecycle. The lifecycle consumes
-  the proof into the bounded 512-segment, `2^24`-word-stride backing without
-  copying or swizzling payload words. It mints the complete nonempty group
+  the proof into full checked `SegmentId` plus `WordOffset` backing without
+  copying or swizzling payload words. The 512-segment, `2^24`-word stride is
+  only a fallible historical 5c attachment view, not Fragment correctness
+  identity. The lifecycle mints the complete nonempty group
   after the VM-wide Fragment generation and before registration. Owned root
   IDs bind a weak protocol-domain stamp, that generation, and a nonzero
   ordinal. Private resolution rejects cross-domain and cross-generation IDs
@@ -326,7 +328,7 @@ RegionSet convergence uses these review boundaries:
   tuple, and cons semantics. It rejects non-i61 values exposed through a small
   arm, i61 values exposed through a boxed bignum arm, and nonfinite floats
   before equality or routing. Boxed numerics remain outside `PersistentRoot`
-  admission until their canonical Fragment carrier exists. Pinned OTP behavior,
+  admission until its exact Fragment semantic adapter exists. Pinned OTP behavior,
   properties, faults, strict-provenance Miri, layout, ownership, and truthful
   scratch observations cover the private precursor. Full-family production
   adapters, observable ordering, public hashes, cross-VM rebuilding,
@@ -369,7 +371,7 @@ RegionSet convergence uses these review boundaries:
   state, code-server values, and every inventory-named durable boundary. Each
   location holds `ExecutionWord`, canonical Fragment, or an exact named owner
   with complete scanner and manifest.
-- [x] Close the tuple-and-cons shared-owner prerequisite: consume
+- [x] Close the local Fragment shared-owner prerequisite: consume
   `SealedUnique` into `SharedImmutable` authority with ordinary safe `Arc`
   ownership. Publish only complete batches that pair the exact owner with every
   `RootId`,
@@ -386,8 +388,18 @@ RegionSet convergence uses these review boundaries:
   and transactional fault, property, Miri, and UI evidence. Do not add HAMT
   nodes, semantic equality or hash, cursors, descriptors, process holders, or
   global entry-placement rules in this packet.
+- [x] Extend the canonical Fragment carrier and existing lifecycle to finite
+  floats and canonical signed-magnitude bignums. Keep the boxed header as the
+  sole family discriminator after the retained start index admits Boxed,
+  preserve exact signed-zero bits, and reject nonfinite floats, invalid signs,
+  zero or high-zero limbs, and bignums in the i61 range before seal. Root and
+  shared-owner correctness uses full `SegmentId` plus `WordOffset`; the compact
+  5c coordinate is fallible only at the attachment transition. Preserve one
+  backing, root group, manifest, and final retirement terminal. Keep boxed
+  numerics typed-rejected from `PersistentRoot` until the semantic adapter
+  lands.
 - [ ] Close the canonical Fragment correctness lifecycle needed by those
-  boundaries. Extend the proven tuple-and-cons shared terminal to every
+  boundaries. Extend the proven local shared terminal to every remaining
   admitted family, then complete fallible build, seal, unique transfer,
   heap-copy installation, cancellation, external-manifest release, and
   retirement for every durable holder. Later policy work may optimize this

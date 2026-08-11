@@ -1,7 +1,7 @@
-use dreamvm_term::TupleConsFragmentManifest;
+use dreamvm_term::LocalFragmentManifest;
 use dreamvm_term::external_manifest::ExternalManifest;
 
-fn smuggle_carrier(manifest: ExternalManifest<()>) -> TupleConsFragmentManifest {
+fn smuggle_carrier(manifest: ExternalManifest<()>) -> LocalFragmentManifest {
     manifest
 }
 

@@ -1,7 +1,7 @@
-use dreamvm_term::CompactTupleConsBackingV1;
+use dreamvm_term::FragmentBackingV1;
 
 fn reconstruct() {
-    let _backing = CompactTupleConsBackingV1 {
+    let _backing = FragmentBackingV1 {
         segments: Vec::new().into_boxed_slice(),
     };
 }

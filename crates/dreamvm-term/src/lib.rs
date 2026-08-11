@@ -66,7 +66,7 @@
 //!   authority and every native entry that still consumes the owning `Term`
 //!   ABI. On 64-bit targets it exposes the private `ExecutionWord`,
 //!   `FragmentStorageWord`, storage-coordinate, and `object-header-v1` proof
-//!   facade, the compact tuple-and-cons Fragment lifecycle, and the private VM
+//!   facade, the canonical local Fragment lifecycle, and the private VM
 //!   term-publication lifetime and the private term-only RegionSet attachment
 //!   and projection core.
 //!   The doc-hidden proof facade exposes structural word mints plus one
@@ -218,14 +218,15 @@ pub use bit_binary::{BitBinary, BitstringBoundsError};
 #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 pub use execution_word::{
-    AttachedProjection, AttachedUnique, CompactTupleConsBackingRejection,
-    CompactTupleConsBackingV1, DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind,
-    DirectReference, ExecutionPrimaryTag, ExecutionWord, ExecutionWordError, ExecutionWordProof,
-    ExternalKind, ExternalReference, FragmentAttachmentDestinationClaim, FragmentBuildRejection,
-    FragmentLifecycleSnapshot, FragmentObjectShape, FragmentObjectStart, FragmentOwnerGeneration,
-    FragmentReference, FragmentReferenceKind, FragmentRootLocation, FragmentRootShape,
-    FragmentShareRejection, FragmentStorageSealCandidate, FragmentStorageWord,
-    FragmentStorageWordError, FragmentVmDomain, FragmentVmOwner, InTransitUniqueFragment,
+    AttachedProjection, AttachedUnique, DecodedExecutionWord, DecodedFragmentStorageWord,
+    DirectKind, DirectReference, ExecutionPrimaryTag, ExecutionWord, ExecutionWordError,
+    ExecutionWordProof, ExternalKind, ExternalReference, FragmentAttachmentDestinationClaim,
+    FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign, FragmentBuildRejection,
+    FragmentLifecycleSnapshot, FragmentNumericPayloadRejection, FragmentObjectShape,
+    FragmentObjectStart, FragmentOwnerGeneration, FragmentReference, FragmentReferenceKind,
+    FragmentRootLocation, FragmentRootShape, FragmentShareRejection, FragmentStorageSealCandidate,
+    FragmentStorageWord, FragmentStorageWordError, FragmentVmDomain, FragmentVmOwner,
+    InTransitUniqueFragment, LocalFragmentBuilding, LocalFragmentManifest,
     MAX_EXECUTION_EXTERNAL_OFFSET_WORDS, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
     MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS, MAX_FRAGMENT_WORD_OFFSET,
     MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind, ObjectStorageControl,
@@ -239,10 +240,10 @@ pub use execution_word::{
     StructuralFragmentSealRejection, StructuralFragmentSealReport, StructuralFragmentSealSuccess,
     StructuralFragmentSegment, TermDomainClockRejection, TermDomainLifecycleSnapshot,
     TermDomainOwner, TermGuardAccountingPrecision, TermPublicationGuard,
-    TermPublicationGuardRejection, TermPublicationPhase, TermScopeEpoch, TupleConsFragmentBuilding,
-    TupleConsFragmentManifest, UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection,
-    UniqueFragmentIdentity, UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
-    ValidatedFragmentStorageProof, WordCount, WordOffset, execution_word_proof,
+    TermPublicationGuardRejection, TermPublicationPhase, TermScopeEpoch, UniqueAttachmentCandidate,
+    UniqueFragmentAdmissionRejection, UniqueFragmentIdentity, UniqueFragmentTransferRejection,
+    UniqueFragmentTransferTicket, ValidatedFragmentStorageProof, WordCount, WordOffset,
+    execution_word_proof,
 };
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{

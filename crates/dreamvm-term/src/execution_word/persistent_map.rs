@@ -24,7 +24,7 @@ use std::cell::Cell;
 use erly_symbols::Atom;
 
 use super::fragment_lifecycle::RootResolutionRejection;
-use super::structural_fragment::{CompactTupleConsBackingV1, ResolvedCompactTupleConsRoot};
+use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
 use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
 use crate::VmIdentityDomain;
 
@@ -168,6 +168,8 @@ pub enum PersistentRootPublicationRejection {
         /// Zero-based root index whose owner differed.
         index: usize,
     },
+    /// The backing contains boxed numerics whose semantic adapter is deferred.
+    BoxedNumericAdapterDeferred,
     /// Deterministic evidence failure after a validation progress boundary.
     FaultInjected {
         /// Number of roots validated before the injected failure.
@@ -193,6 +195,9 @@ impl fmt::Display for PersistentRootPublicationRejection {
                 formatter,
                 "persistent cohort root {index} belongs to a different Fragment backing"
             ),
+            Self::BoxedNumericAdapterDeferred => {
+                formatter.write_str("persistent cohort retains a boxed numeric Fragment")
+            }
             Self::FaultInjected { validated } => write!(
                 formatter,
                 "persistent cohort publication fault after {validated} validated roots"
@@ -243,8 +248,8 @@ enum PersistentRootRepr {
 pub(super) enum PersistentRootProjection<'root> {
     Inline(&'root PortableImmediate),
     Fragment {
-        backing: &'root CompactTupleConsBackingV1,
-        resolved: ResolvedCompactTupleConsRoot,
+        backing: &'root FragmentBackingV1,
+        resolved: ResolvedFragmentRoot,
     },
 }
 
@@ -331,6 +336,10 @@ impl PersistentRoot {
             }
         }
 
+        if canonical.backing_contains_boxed_numeric() {
+            return Err(PersistentRootPublicationRejection::BoxedNumericAdapterDeferred);
+        }
+
         let selected_root = group.into_selected_root(selected).ok_or(
             PersistentRootPublicationRejection::UnknownSemanticRoot {
                 selected,
@@ -370,7 +379,7 @@ impl PersistentRoot {
     )]
     pub(super) fn resolve_fragment(
         &self,
-    ) -> Option<Result<ResolvedCompactTupleConsRoot, RootResolutionRejection>> {
+    ) -> Option<Result<ResolvedFragmentRoot, RootResolutionRejection>> {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.resolve()),
@@ -477,9 +486,9 @@ mod tests {
     };
 
     use super::super::{
-        FragmentObjectShape, FragmentRootLocation, FragmentRootShape, FragmentVmDomain,
-        FragmentVmOwner, ObjectKind, SegmentId, StructuralFragmentSegment, WordCount, WordOffset,
-        execution_word_proof,
+        FragmentBigIntSign, FragmentObjectShape, FragmentReferenceKind, FragmentRootLocation,
+        FragmentRootShape, FragmentVmDomain, FragmentVmOwner, ObjectKind, SegmentId,
+        StructuralFragmentSegment, WordCount, WordOffset, execution_word_proof,
     };
     use super::*;
 
@@ -539,9 +548,61 @@ mod tests {
         let backing_probe = Arc::downgrade(&drop_probe);
         candidate.install_drop_probe(drop_probe);
         let (storage, _report) = candidate.seal().unwrap().into_parts();
-        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let manifest = fragment_domain.empty_local_manifest().unwrap();
         let shared = fragment_domain
-            .begin_tuple_cons(storage, manifest)
+            .begin_local(storage, manifest)
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        let group = shared.publish_roots().unwrap();
+        drop(shared);
+        TestCohort {
+            _manifest_owner: manifest_owner,
+            manifest_domain,
+            _fragment_owner: fragment_owner,
+            fragment_domain,
+            group: Some(group),
+            backing_probe,
+        }
+    }
+
+    fn boxed_numeric_descendant_cohort() -> TestCohort {
+        let vm = VmIdentityDomain::new();
+        let (manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (fragment_owner, fragment_domain) =
+            FragmentVmOwner::new(vm, manifest_domain.clone()).unwrap();
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let tuple_offset = WordOffset::new(0).unwrap();
+        let bigint_offset = WordOffset::new(2).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+            proof.fragment_local(FragmentReferenceKind::Boxed, segment_id, bigint_offset),
+            proof.fragment_header(ObjectKind::BigInt, 2).unwrap(),
+            proof.fragment_bigint_sign(FragmentBigIntSign::Positive),
+            proof.fragment_bigint_limb(1_u64 << 61),
+        ];
+        let starts = vec![
+            proof.fragment_object_start(tuple_offset, FragmentObjectShape::Tuple),
+            proof.fragment_object_start(bigint_offset, FragmentObjectShape::BigInt),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
+            words,
+            starts,
+        );
+        let roots =
+            vec![proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, tuple_offset)];
+        let mut candidate = proof.fragment_storage_seal_candidate(vec![segment], roots);
+        let drop_probe = Arc::new(());
+        let backing_probe = Arc::downgrade(&drop_probe);
+        candidate.install_drop_probe(drop_probe);
+        let (storage, _report) = candidate.seal().unwrap().into_parts();
+        let shared = fragment_domain
+            .begin_local(storage, fragment_domain.empty_local_manifest().unwrap())
             .unwrap()
             .seal()
             .unwrap()
@@ -671,6 +732,16 @@ mod tests {
         assert_retired(&cohort);
         drop(foreign.take_group());
         assert_retired(&foreign);
+    }
+
+    #[test]
+    fn publication_keeps_boxed_numeric_semantics_deferred_after_carrier_lands() {
+        let mut cohort = boxed_numeric_descendant_cohort();
+        assert_eq!(
+            PersistentRoot::from_fragment_group(cohort.take_group(), 0).unwrap_err(),
+            PersistentRootPublicationRejection::BoxedNumericAdapterDeferred
+        );
+        assert_retired(&cohort);
     }
 
     #[test]

@@ -230,12 +230,12 @@ The proof-only coordinate substrate fixes `SegmentId` to
 requires `first + len <= segment_words <= 2^33` before any later directory or
 seal authority may use the coordinates.
 
-`CompactTupleConsBackingV1` narrows its private directory to at most 512
-segments with a `2^24`-word stride. Its flattened compact locus covers exactly
-`2^33` words and ends at `2^33 - 1`. Pinned OTP 29.0.5 permits tuple arity
-`(1 << 24) - 1`, so the maximum tuple plus one header exactly fills a stride.
-This is a tuple and cons backing proof, not a universal Fragment or large-object
-limit.
+`FragmentBackingV1` resolves roots and local edges through the full checked
+`SegmentId` plus `WordOffset`. Fragment ownership, sharing, and retirement do
+not depend on the old 512-segment, `2^24`-word stride. That smaller flattened
+coordinate remains only a fallible historical 5c attachment view. A root that
+does not fit it still resolves through canonical backing and can use the shared
+lifecycle, while the attachment transition rejects it with a typed error.
 
 The implemented C1 structural precursor is a consuming seal below the
 production Fragment lifecycle. It accepts one or more unpublished segment
@@ -251,10 +251,15 @@ Structural seal requires every initialized object to be reachable from the
 root union. It preserves shared DAGs and rejects self, same-segment, and
 cross-segment cycles. Capacity after a segment's published extent may remain
 unused, but no initialized word or object may remain there. Initialized orphan
-objects and gaps inside the published extent also fail seal. The initial scanner
-set contains only two-word cons cells and tuples with term-bearing payload
-fields. Every other `ObjectKind` remains inadmissible until its exact immutable
-layout is implemented.
+objects and gaps inside the published extent also fail seal. The scanner set
+contains two-word cons cells, tuples with term-bearing payload fields, finite
+IEEE-754 floats, and canonical signed-magnitude bignums. Float payloads preserve
+exact bits, including the distinction between positive and negative zero, and
+reject infinities and NaNs. Bignums use one closed sign word and nonempty
+little-endian `u64` limbs with a nonzero high limb. Zero and values in the i61
+range are rejected rather than admitted through a noncanonical boxed arm.
+Every other `ObjectKind` remains inadmissible until its exact immutable layout
+is implemented.
 
 The validation walk is iterative `O(S + W + E + R)`, reports exact worklist and
 temporary-memory use, and copies or swizzles zero payload words. Candidate
@@ -267,17 +272,18 @@ successful proof.
 Slice 2 retains one private
 `SealedFragmentSegment` per normalized segment. It preserves the exact extent
 and original word allocation and adds a two-bit-per-word start-kind table with
-the closed values none, tuple, cons, and reserved. Exact-start lookup checks
-that table before inspecting tuple header and arity or cons extent, so an
-interior payload bit pattern cannot forge an object start. Lookup and shape
-validation are O(1). On the supported 64-bit target, the packed index owner is
+the closed values none, boxed, cons, and reserved. Exact-start lookup checks
+that table before the boxed header becomes the sole tuple, float, or bignum
+discriminator, so an interior payload bit pattern cannot forge an object
+start. Lookup and shape validation are O(1). On the supported 64-bit target,
+the packed index owner is
 16 bytes, one sealed segment record is 56 bytes, and index storage is exactly
 `ceil(W / 4)` requested bytes per segment, including at most three padding
-positions. The lifecycle consumes the proof into the named
-`CompactTupleConsBackingV1`, enforces the 512-segment and `2^24`-word stride,
-and revalidates every root against that retained metadata without copying or
-swizzling payload words. This chooses the dense encoding for tuple and cons;
-it does not prevent a future measured sparse, paged, or hybrid replacement.
+positions. The lifecycle consumes the proof into `FragmentBackingV1` and
+revalidates every root against that retained metadata without copying or
+swizzling payload words. This chooses a dense directory and compact start
+index; it does not prevent a future measured sparse, paged, or hybrid
+replacement.
 
 Successful seal returns `StructuralFragmentSealSuccess`, which separates the
 immutable proof from its exact 592-byte `StructuralFragmentSealReport`. The
@@ -290,7 +296,7 @@ graph structure only. It is not a real
 authority. The focused contract and evidence matrix live in the
 [structural seal packet](../perf/experiments/term-fragment-structural-seal.md).
 
-The tuple-and-cons lifecycle now consumes only that proof without publicly
+The local Fragment lifecycle now consumes only that proof without publicly
 projecting or reconstructing its storage or retaining the structural report.
 It joins one
 exact VM identity, one VM-wide nonwrapping Fragment owner generation, and one
@@ -318,7 +324,7 @@ before ordinal lookup. Private resolution borrows an ID and rechecks the exact
 retained start and shape without a weak upgrade, allocation, lock, registry
 lookup, atomic operation, or counter update. A stale ID keeps neither domain
 state nor backing alive, and an ID alone grants no backing, coordinate, word,
-projection, or retirement authority. The compact backing, complete group,
+projection, or retirement authority. The canonical backing, complete group,
 manifest, and lifecycle registration retire as one private unit.
 
 The shared owner publishes root capabilities only as a complete nonempty
@@ -521,8 +527,8 @@ requested bytes exclude the detached store allocation; descriptor observation
 reports the one known 40-byte store payload and one `Arc` edge separately while
 leaving the `Arc` header, allocator header, and RSS typed unavailable.
 
-The current closed root universe contains only portable immediates and compact
-tuple or cons Fragment cohorts, so a HAMT record contributes no binary-vheap
+The current closed root universe contains only portable immediates and tuple or
+cons Fragment cohorts, so a HAMT record contributes no binary-vheap
 lease and exposes no execution-word child. That zero result is a current
 admission proof, not a promise about future root families. The B5 scanner
 returns a typed closure requirement if the store reports a nonzero external
@@ -549,13 +555,15 @@ boundary. Signed-zero bits remain distinct. The routing hash does not reuse
 `phash` or `phash2`, whose portable float hash intentionally canonicalizes
 signed zero.
 
-`PersistentRoot` is the sole production adapter. Boxed numerics remain rejected
-until a canonical Fragment carrier can project them, so this semantic-kernel
-extension does not widen the store's admitted root universe. A test-only
+`PersistentRoot` is the sole production adapter. Canonical Fragment backing can
+now carry and privately project finite floats and canonical bignums, but
+`PersistentRoot` rejects any backing containing either family until the exact
+semantic adapter lands. This carrier extension therefore does not widen the
+store's admitted root universe. A test-only
 current-`Term` adapter and an independent typed adapter prove the walker is
 representation-neutral over the implemented scalar and compound families. The
-production current-`Term` and scoped-execution adapters, boxed-numeric Fragment
-carrier and admission, identities, nested maps, observable ordering, public
+production current-`Term` and scoped-execution adapters, boxed-numeric
+PersistentRoot admission, identities, nested maps, observable ordering, public
 hashes, and cross-VM rebuilding remain open. Routing hash seeds and node layout
 are store-private and rebuildable. Every hash collision exact-compares keys.
 
@@ -675,8 +683,8 @@ removes or pins thread-affine attachments. The resulting safe-by-type `Send`
 resident core and destination installation belong to C3; this crate does not
 claim that integration or use an aggregate unsafe auto-trait implementation.
 
-C1 crosses five ordered review slices: contracts and layout proof; compact
-tuple and cons backing plus root identity; VM term-domain and publication
+C1 crosses five ordered review slices: contracts and layout proof; canonical
+Fragment backing plus root identity; VM term-domain and publication
 ownership; focused internal append-only attachment, projection, and read scan;
 then
 production scan and reuse convergence. The final slice is reviewed as 5a typed
@@ -1416,6 +1424,8 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_binary_match_context_only_root_retains_exact_lease \
   execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority \
   execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact \
+  execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout \
+  execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch \
   execution_word::persistent_map::tests::persistent_root_miri_fault_matrix_retires_complete_cohort_once \

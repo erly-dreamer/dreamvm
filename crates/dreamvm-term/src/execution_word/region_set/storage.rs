@@ -5438,10 +5438,10 @@ mod tests {
             let weak = Arc::downgrade(&drop_probe);
             candidate.install_drop_probe(drop_probe);
             let (storage, _) = candidate.seal().unwrap().into_parts();
-            let manifest = self.fragment_domain.empty_tuple_cons_manifest().unwrap();
+            let manifest = self.fragment_domain.empty_local_manifest().unwrap();
             let shared = self
                 .fragment_domain
-                .begin_tuple_cons(storage, manifest)
+                .begin_local(storage, manifest)
                 .unwrap()
                 .seal()
                 .unwrap()

@@ -308,8 +308,8 @@ spills, and side exits can carry any family.
 
 1. `Contracts and layout proof` changes only contracts, reproducible layout
    assertions, and compact arithmetic. It does not mint `AttachedUnique`.
-2. `Compact backing and root identity` introduces
-   `CompactTupleConsBackingV1`, retained exact-start metadata on
+2. `Fragment backing and root identity` introduces
+   `FragmentBackingV1`, retained exact-start metadata on
    `SealedFragmentSegment`, and opaque `RootId` values inside one move-only
    `RootGroup`. A group cannot cross backing or split retirement. It does not
    mint `AttachedUnique`.

@@ -2,15 +2,16 @@
 
 Status: implemented C1 production-owner precursor through destination
 admission; the precursor remains candidate-only and the private Slice 4
-RegionSet consumer is implemented in its own packet; tuple-and-cons immutable
-sharing and exact shared root capabilities are also implemented
+RegionSet consumer is implemented in its own packet; immutable sharing and
+exact full-locus shared root capabilities cover local cons, tuple,
+finite-float, and canonical-bignum storage
 
 ## Outcome
 
-The tuple and cons structural proof now moves into
-`CompactTupleConsBackingV1` and joins an exact VM identity, one VM-wide nonzero
+The admitted local structural proof now moves into `FragmentBackingV1` and
+joins an exact VM identity, one VM-wide nonzero
 Fragment owner generation, one complete nonempty root group, and one real
-external manifest.
+statically empty external manifest.
 The resulting owner follows one of these consuming paths:
 
 ```text
@@ -38,14 +39,22 @@ check, and it has no transfer, attachment, mutation, or raw projection method.
 Its root publication returns only a complete batch whose entries pair that
 exact owner with one opaque `RootId`.
 
+The byte and counter values below were first recorded for the tuple-and-cons
+precursor. They remain historical baseline measurements. The current numeric
+extension preserves those layouts and accounting fields; the full-locus and
+numeric tests described below supersede the old family and compact-envelope
+acceptance claims.
+
 ## Owner and generation boundary
 
 The successful structural proof remains non-projecting. The Fragment owner
 consumes it into private named backing storage. The conversion moves the
-original segment and root allocations, enforces at most 512 dense segments and
-at most `2^24` words per segment, and revalidates every root against the
-retained exact-start and shape index. No join operation exposes a segment
-vector, packed root, raw coordinate, start index, or mutable word.
+original segment and root allocations, retains full checked `SegmentId` plus
+`WordOffset` identity, and revalidates every root against the retained
+exact-start and shape index. No join operation exposes a segment vector,
+packed root, raw coordinate, start index, or mutable word. The old 512-segment
+and `2^24`-word coordinate remains only a fallible historical 5c attachment
+view.
 Structural seal returns its exact 592-byte report beside the proof. The caller
 may record or discard that report before this join; no `Building`,
 `SealedUnique`, `InTransit`, `UniqueAttachmentCandidate`, or
@@ -69,12 +78,12 @@ move-only. An explicitly shared backing is retained only by its ordinary safe
 owner drop retires both exactly once. There is no live-generation registry,
 hash table, or lookup path; VM-wide cursor uniqueness makes one unnecessary.
 
-## Compact root identity
+## Full-locus root identity
 
 After the VM-wide Fragment generation is selected and before the lifecycle
 registration becomes live, the join moves the complete nonempty root table
-into one move-only `RootGroup`. The group and
-`CompactTupleConsBackingV1` remain fields of the same private lifecycle owner
+into one move-only `RootGroup`. The group and `FragmentBackingV1` remain fields
+of the same private lifecycle owner
 through Building, SealedUnique, InTransit, and
 `UniqueAttachmentCandidate`. `SharedImmutableFragment` retains that same owner
 behind one `Arc`. Neither branch can split publication from retirement.
@@ -85,8 +94,8 @@ stamp prevents control-block address reuse while an ID remains, but keeps
 neither `FragmentDomainState` nor backing data alive. A same-domain ID from
 another generation and an equal-generation ID from another domain both fail
 before ordinal lookup. A forged ordinal fails before backing access. After
-identity resolution, the compact backing rechecks the exact retained start and
-boxed-or-cons shape, so an interior or forged header cannot become a root.
+identity resolution, the canonical backing rechecks the exact retained start
+and boxed-or-cons shape, so an interior or forged header cannot become a root.
 
 Resolution borrows the durable ID and performs no weak upgrade, allocation,
 lock, registry lookup, atomic operation, counter update, or reference-count
@@ -108,11 +117,12 @@ splitting backing or manifest authority.
 
 ## Exact empty manifest
 
-The admitted scanner set contains only two-word cons cells and tuples whose
-payload is entirely term-bearing Fragment words. `fragment-word-v1` uses its
-boxed and cons reference classes for Fragment-local segment and word offsets.
-This family has no owner-descriptor position and therefore no external lease
-edge.
+The admitted scanner set contains two-word cons cells, tuples whose payload is
+entirely term-bearing Fragment words, exact finite floats, and canonical
+signed-magnitude bignums. `fragment-word-v1` uses its boxed and cons reference
+classes for Fragment-local segment and word offsets. Numeric payload words are
+scanner-owned scalar data rather than term edges. None of these families has an
+owner-descriptor position or external lease edge.
 
 The exact manifest is still present. Its carrier type is
 `ExternalManifest<Infallible>`, which cannot acquire an entry in safe Rust.
@@ -122,10 +132,10 @@ protocol domain is retired and rejected before a Fragment generation or live
 registration is created. Compile-time evidence rejects substituting a
 carrier-capable manifest.
 
-This zero-entry contract is limited to the tuple and cons scanner family. It
-does not authorize binary, resource, magic, identity, literal, deferred, or
-other object layouts. Each such family still needs its descriptor location,
-closed concrete lease carrier, and one-to-one manifest seal check.
+This zero-entry contract is limited to the admitted local descriptor-free
+families. It does not authorize binary, resource, magic, identity, literal,
+deferred, or other object layouts. Each such family still needs its descriptor
+location, closed concrete lease carrier, and one-to-one manifest seal check.
 
 ## Destination admission
 
@@ -163,7 +173,7 @@ capacity, packed two-bit start indexes, and the complete root group's retained
 packed-root bytes. The matching live allocation count covers the nonempty
 segment-directory box, root-table box, word `Vec` allocations, and packed-index
 boxes. The group and weak stamp add no requested heap allocation. The join
-derives both totals from the immutable compact owners before it creates the
+derives both totals from the immutable canonical owners before it creates the
 lifecycle registration. It does not retain the structural work report or
 fabricate allocator metadata.
 
@@ -206,21 +216,22 @@ three exactly once after the separate report is gone, without a production
 branch or field. Negative cases cover manifest-domain mismatch, VM
 mismatch, Fragment-generation mismatch, manifest-generation mismatch,
 destination-generation mismatch, destination-epoch mismatch, closed domains,
-and terminal VMs. Multi-root evidence resolves tuple and cons roots after the
-unique owner moves, rejects same-domain cross-generation and different-domain
-equal-generation IDs before ordinal lookup, rejects internal ordinal and target
-forgery, and proves that a stale root ID keeps neither domain state nor backing
-alive. Shared-owner evidence proves every published root carries the same exact
-backing plus its qualified ID, partial publication restores the original
-strong-owner count, both accounting-exhaustion branches roll back the batch,
-and arbitrary root clone and drop order reaches one final retirement. The
-final-root test holds the Fragment admission mutex while retirement runs,
-proving that teardown does not reacquire that lock; the statically empty
-manifest has no carrier callback to invoke. A 513-segment structurally valid
-proof consumes both proof and manifest with no lifecycle registration.
-Compile-fail evidence prevents safe root-ID or compact-backing reconstruction,
-keeps `RootGroup` and shared root batches move-only, consumes unique sharing,
-and rejects transfer or projection from shared authority.
+and terminal VMs. Multi-root evidence resolves tuple, cons, finite-float, and
+canonical-bignum roots after the unique owner moves, rejects same-domain
+cross-generation and different-domain equal-generation IDs before ordinal
+lookup, rejects internal ordinal and target forgery, and proves that a stale
+root ID keeps neither domain state nor backing alive. Shared-owner evidence
+proves every published root carries the same exact backing plus its qualified
+ID, partial publication restores the original strong-owner count, both
+accounting-exhaustion branches roll back the batch, and arbitrary root clone
+and drop order reaches one final retirement. The final-root test holds the
+Fragment admission mutex while retirement runs, proving that teardown does not
+reacquire that lock; the statically empty manifest has no carrier callback to
+invoke. A valid 513-segment proof shares and retires through the full locus;
+only its historical compact 5c attachment view rejects. Compile-fail evidence
+prevents safe root-ID or backing reconstruction, keeps `RootGroup` and shared
+root batches move-only, consumes unique sharing, and rejects transfer or
+projection from shared authority.
 
 ## Remaining production boundary
 
@@ -230,8 +241,8 @@ This precursor packet does not itself implement or claim:
 - `AttachedUnique`, attached root projection, retention, or integration;
 - descriptor-bearing external references or the production `ExternalLease`
   enum;
-- shared Fragment authority for families beyond tuple and cons, a generic
-  owning-term facade, or a public projection surface;
+- shared Fragment authority for remaining families, a generic owning-term
+  facade, or a public projection surface;
 - process mailbox, signal, `DetachedTerm`, or `OwnedTerm` conversion;
 - arbitrary detached graphs, persistent maps, carrier placement, or GC policy;
   or
@@ -260,6 +271,11 @@ mise exec -- cargo clippy -p dreamvm-term \
 mise exec -- cargo test -p dreamvm-term --release \
   --no-default-features --features term-heap-kernel-migration \
   --lib fragment_lifecycle
+MIRIFLAGS=-Zmiri-strict-provenance \
+  cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+    --no-default-features --features term-heap-kernel-migration \
+    execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal \
+    -- --exact
 MIRIFLAGS=-Zmiri-strict-provenance \
   cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
     --no-default-features --features term-heap-kernel-migration \
