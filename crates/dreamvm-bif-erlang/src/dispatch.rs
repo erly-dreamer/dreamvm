@@ -263,8 +263,9 @@ struct RustlerDirtySideState {
 
 /// Nested module -> function -> arity index over the registered BIFs.
 ///
-/// Keys are the registrations' own `&'static str` names, so a probe from
-/// borrowed name views costs three hashes and no allocation.
+/// Keys are the registrations' own `&'static str` names, so probes from
+/// borrowed name views allocate nothing. A hit costs three hashes; a miss
+/// stops after the first absent module, function, or arity component.
 type MfaIndex = HashMap<&'static str, HashMap<&'static str, HashMap<u32, BifRef>>>;
 
 /// Insert one MFA, returning the previous handle when the triple was already

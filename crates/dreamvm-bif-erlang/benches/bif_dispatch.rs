@@ -17,10 +17,11 @@
 // All workloads use pre-resolved BifRef values where possible to keep the
 // timed region focused on the cost being measured.
 //
-// Performance budget (from `docs/crates/dreamvm-bif-erlang.md`):
-//   Arith BIF dispatch: O(10 ns) per call at v0.2 baseline.
-//   Lookup: O(100 ns) per call (HashMap with owned-String keys; acceptable
-//   at v0.1; a future rewrite to static str keys may improve this).
+// Current release anchors (see the BIF and IR name-resolution run record):
+//   Arith BIF dispatch: O(10 ns) per call.
+//   Registered BIF lookup: O(9 ns) per call.
+//   Registered-module miss: O(6 ns) per call.
+//   Ordinary-module miss: O(5 ns) per call.
 
 #![allow(missing_docs)]
 
@@ -93,11 +94,44 @@ fn bench_mul_throughput(c: &mut Criterion) {
 fn bench_lookup(c: &mut Criterion) {
     let bif_table = BifTable::new();
 
+    assert!(
+        bif_table
+            .lookup("erlang", "not_a_registered_bif", 0)
+            .is_none()
+    );
+    assert!(
+        bif_table
+            .lookup("ordinary_user_module", "loop", 1)
+            .is_none()
+    );
+
     let mut group = c.benchmark_group("bif_dispatch");
 
     group.bench_function("lookup_add", |b| {
         b.iter(|| {
             let r = bif_table.lookup(black_box("erlang"), black_box("+"), black_box(2_u32));
+            black_box(r);
+        });
+    });
+
+    group.bench_function("lookup_registered_module_miss", |b| {
+        b.iter(|| {
+            let r = bif_table.lookup(
+                black_box("erlang"),
+                black_box("not_a_registered_bif"),
+                black_box(0_u32),
+            );
+            black_box(r);
+        });
+    });
+
+    group.bench_function("lookup_ordinary_module_miss", |b| {
+        b.iter(|| {
+            let r = bif_table.lookup(
+                black_box("ordinary_user_module"),
+                black_box("loop"),
+                black_box(1_u32),
+            );
             black_box(r);
         });
     });

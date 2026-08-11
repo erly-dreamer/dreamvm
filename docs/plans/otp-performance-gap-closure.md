@@ -200,6 +200,16 @@ AOT startup work.
 
 ### Compiler and native boundary attribution
 
+Further owner-local micro-optimization of the static BIF registry and
+`DreamModule::resolve_function` name-and-arity index is closed until
+representative counters show a new material share. Their measured lookups are
+single-digit nanoseconds, and no candidate confined to either index has a
+credible path to the 2% integrated floor. This decision does not cover
+`function_at_ip` or its separate entry-IP index. Keep the measured rows as
+regression anchors and route new work through the scaled compiler and
+native-boundary counters below. See the
+[frontier audit](../perf/runs/bif-ir-resolution-frontier-2026-08-11.md).
+
 - [ ] Run scaled EEx and Plug with JIT on and off and record admission,
   re-entry, helpers, terms, maps, roots, allocation, and GC.
 - [ ] Count read-only native shim hits and term clone/drop work before adding a

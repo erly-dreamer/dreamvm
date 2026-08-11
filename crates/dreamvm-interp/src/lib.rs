@@ -23814,11 +23814,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// `static_bif_hint` is the cached static-table resolution from the
     /// [`dreamvm_ir::ExtFunc::bif_ref`] operand field (populated at IR-lowering
-    /// time). When present it replaces the per-call `BifTable::lookup` (two
-    /// `String` allocations + a `HashMap` probe) at the static-BIF point below;
-    /// when `None` the lookup runs as before unless `process_bif_hint` proves
-    /// the direct call site is a process BIF. Dynamic sites (apply / call_fun)
-    /// have no `ExtFunc` and pass `None`.
+    /// time). When present it replaces the per-call `BifTable::lookup` at the
+    /// static-BIF point below. When `None`, the allocation-free nested lookup
+    /// stops after the first absent module, function, or arity component unless
+    /// `process_bif_hint` proves the direct call site is a process BIF. Dynamic
+    /// sites (apply / call_fun) have no `ExtFunc` and pass `None`.
     ///
     /// `process_bif_hint` is the cached process-BIF table index from
     /// [`dreamvm_ir::ExtFunc::process_bif_index`]. It is consumed only after
