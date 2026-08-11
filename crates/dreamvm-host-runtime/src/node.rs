@@ -67,8 +67,10 @@ pub use dreamvm_process::RegName as RegisteredNameOwner;
 use dreamvm_sched::{
     ActiveChildReceipt as ChildReceipt, ChildFactoryPanic, ChildPlan, ChildReadyClaim,
     ChildReceipt as PendingChildReceipt, ChildRequestSendError, ChildSpawnError,
-    ProcessLinkWitness, ResidentChildSpawner, ResidentRuntime, SpawnChildRequest,
+    ProcessLinkWitness, SpawnChildRequest,
 };
+#[cfg(feature = "beam")]
+use dreamvm_sched::{ResidentChildSpawner, ResidentRuntime};
 use dreamvm_term::{
     AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term, TermTransferError,
     next_ref_counter, ref_counter_words,
@@ -339,6 +341,7 @@ pub struct Node {
 #[derive(Clone)]
 enum ChildSpawnLane {
     External(StdSender<SpawnChildRequest>),
+    #[cfg(feature = "beam")]
     Resident(ResidentChildSpawner),
 }
 
@@ -348,6 +351,7 @@ impl ChildSpawnLane {
             Self::External(sender) => sender
                 .send(request)
                 .map_err(|_| ChildRequestSendError::SchedulerGone),
+            #[cfg(feature = "beam")]
             Self::Resident(sender) => sender.send(request),
         }
     }
@@ -1587,6 +1591,7 @@ impl Node {
         }
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn assemble_resident(
         runtime: &ResidentRuntime,
         thread_pool: Arc<ThreadTierPool>,
