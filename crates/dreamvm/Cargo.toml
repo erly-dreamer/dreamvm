@@ -28,6 +28,10 @@ term-heap-kernel-migration = ["dreamvm-sched/term-heap-kernel-migration"]
 # dev-deps; the runtime graph is unchanged). Enabling it forwards to the interp
 # `unsafe-jit` seam transitively via the JIT crate's own feature.
 unsafe-jit = ["dreamvm-jit-cranelift/unsafe-jit", "dreamvm-sched/unsafe-jit"]
+# Test-only forwarding for crates that exercise the facade through a dev
+# dependency while selecting the interpreter observer directly. This keeps the
+# scheduler and interpreter sides of ProcessBifCtx on one cfg boundary.
+test-observability = ["dreamvm-sched/test-observability"]
 # Curated default-off C backends (ADRs 0026, 0027; forwarded per ADR 0041).
 # Purely additive: each fills only the sites that would otherwise answer
 # `notsup`, and capability reporting stays truthful per build. Requires OpenSSL

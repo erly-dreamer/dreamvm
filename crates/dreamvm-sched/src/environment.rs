@@ -543,6 +543,10 @@ pub struct Environment {
     pub(crate) code_operations: Arc<Mutex<crate::code_service::CodeOperationQueue>>,
     /// Cheap slot-boundary gate for [`Self::code_operations`].
     pub(crate) code_operation_pending: Arc<AtomicBool>,
+    /// VM-local explicit code-service aggregate, absent from ordinary builds.
+    #[cfg(feature = "test-observability")]
+    pub(crate) code_service_observation:
+        Arc<dreamvm_interp::code_service_observation::CodeServiceObservation>,
 
     /// Per-VM persistent-term store.
     pub persistent_term_table: Arc<PtTable>,
@@ -865,6 +869,10 @@ impl Environment {
             None => CodeServer::new(),
         };
 
+        #[cfg(feature = "test-observability")]
+        let code_service_observation =
+            Arc::new(dreamvm_interp::code_service_observation::CodeServiceObservation::default());
+
         Self {
             native_code_service: NativeCodeServiceShutdown::new(native_code_service),
             atom_table,
@@ -876,8 +884,13 @@ impl Environment {
             code_server: Arc::new(Mutex::new(code_server)),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             autoload: Mutex::new(AutoloadCoordinator::new(identity_domain.clone())),
-            code_operations: Arc::new(Mutex::new(crate::code_service::CodeOperationQueue::new())),
+            code_operations: Arc::new(Mutex::new(crate::code_service::CodeOperationQueue::new(
+                #[cfg(feature = "test-observability")]
+                Arc::clone(&code_service_observation),
+            ))),
             code_operation_pending: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "test-observability")]
+            code_service_observation,
             persistent_term_table: Arc::new(PtTable::new()),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,

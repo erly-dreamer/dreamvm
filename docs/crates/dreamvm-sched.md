@@ -1328,6 +1328,23 @@ same-process or switch-to-receiver gate, followed by one acceptance or its exact
 first decline reason. Reasons distinguish an idle registered socket from
 native-message, port-message, and other I/O work.
 
+The same feature creates one VM-local explicit code-service aggregate and
+shares it with every scheduler service end. Its closed rows distinguish the
+operation, concurrent query or serialized path, requested and prepared module
+batch, worker start and completion, preparation failure or contained panic,
+code-server mutex acquisition, synchronous compatibility fallback, and final
+reply, dropped reply, cancellation, or query-worker start failure. Worker
+reservations begin before executor submission, so the stopped owner also
+waits for queued worker bodies before consuming and resetting the single
+snapshot. An accepted executor closure dropped before it starts selects one
+`cancelled_active` terminal through its reservation guard. An explicit thread
+spawn rejection keeps the query-worker failure or serialized error-reply path
+distinct, without a second terminal from the dropped closure. Queue wait,
+preparation, apply, whole-operation, and mutex-wait
+durations are monotonic elapsed wall time. Concurrent sums can overlap and are
+not CPU time, retired instructions, or task-clock shares. Every type, field,
+timer, and recording branch is absent from ordinary builds.
+
 Running-process GC-root counters classify the exact mutable heap-bearing slots
 assembled by the ordinary slot-boundary collection path. They accumulate
 X-register slots, Y-stack slots, and every other root slot, plus collection

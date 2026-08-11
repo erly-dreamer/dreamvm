@@ -294,7 +294,19 @@ scheduler-index order as well as the merged totals, so load, movement, and
 cross-home work remain visible. If
 `DREAMVM_PERF_RUNTIME_JSON` names an absolute path, completed shutdown writes a
 deterministic `dreamvm-runtime-observation-v1` JSON report there. Missing
-scheduler snapshots, inconsistent accounting, and output failures fail loudly.
+scheduler snapshots mean a bounded join detached. That shutdown warns and
+skips both the VM-global consume/reset and the report rather than racing a live
+producer or publishing partial data. Inconsistent accounting and output
+failures fail loudly after a complete stop.
+
+The report also carries one VM-global explicit code-service aggregate rather
+than one row set per scheduler. Each daemon path retains one observer handle,
+proves that the primary and every sibling scheduler returned a stopped
+snapshot, waits for every reserved service worker, then consumes and resets
+that handle once. The JSON states terminal
+conservation and saturation alongside fixed operation, fallback, worker,
+module-batch, lock, and elapsed-wall-time fields. Duration sums may overlap
+across concurrent work and are not CPU or integrated-share measurements.
 
 Map-update rows are fixed by backend, assoc versus exact operation, and flat,
 HAMT, or non-map source. Each attempt records exactly one completed,
@@ -876,8 +888,8 @@ The composition features are:
   and all generated native entries;
 - `test-observability`, which forwards maintainer-only scheduler, process,
   collection, running-process root composition, trap-result ownership,
-  map-update, and socket-builder counters plus deterministic non-distributed
-  daemon output;
+  map-update, explicit code-service, and socket-builder counters plus
+  deterministic non-distributed daemon output;
 - `alloc-jemalloc` and `alloc-mimalloc`, which are mutually exclusive global
   allocator choices; and
 - `oom-hook`, an off-by-default hook that still requires Rust's unstable

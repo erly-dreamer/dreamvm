@@ -54,6 +54,7 @@ test-observability = [
     "beam",
     "dreamvm-bif-inet/test-observability",
     "dreamvm-gc/test-observability",
+    "dreamvm-interp/test-observability",
     "dreamvm-process/test-observability",
 ]
 # Private RA-3 shadow kernel. It compares balancing protocols over synthetic

@@ -7,6 +7,10 @@ use dreamvm_code_server::{
     CodePath, CodeServer, LoadedFilename, StageModuleError, StagedModuleToken,
 };
 use dreamvm_error::{Exception, OffHeapException};
+#[cfg(feature = "test-observability")]
+use dreamvm_interp::code_service_observation::{
+    CodeServiceObservation, CodeServiceObservationTicket, CodeServiceTerminal,
+};
 use dreamvm_interp::{
     AtomicLoadInput, CodeService, CodeServiceOperation, ModuleStatusRequest,
     RELEASE_INSTALL_CHECK_MARKER, RELEASE_INSTALL_CONTINUE, RELEASE_INSTALL_MISMATCH,
@@ -21,6 +25,26 @@ use crate::run_loop::helpers::SchedAtomLowerer;
 use dreamvm_process::{ExitReason, SpawnOpts};
 
 use crate::{EntryPoint, RunResult, Scheduler, SchedulerId};
+
+macro_rules! code_server_lock {
+    ($server:expr, $observation:expr, $kind:expr) => {{
+        #[cfg(feature = "test-observability")]
+        {
+            let timer = $observation.start_timer();
+            let guard = $server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            $observation.record_code_server_lock($kind, timer);
+            guard
+        }
+        #[cfg(not(feature = "test-observability"))]
+        {
+            $server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }};
+}
 
 pub(crate) type OperationId = u64;
 
@@ -45,6 +69,8 @@ struct QueuedOperation {
     operation: CodeServiceOperation,
     reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
     origin_notify: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "test-observability")]
+    observation: CodeServiceObservationTicket,
 }
 
 struct ActiveClaim {
@@ -60,14 +86,20 @@ pub(crate) struct CodeOperationQueue {
     next_id: OperationId,
     waiting: VecDeque<QueuedOperation>,
     active: Option<ActiveClaim>,
+    #[cfg(feature = "test-observability")]
+    observation: Arc<CodeServiceObservation>,
 }
 
 impl CodeOperationQueue {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(
+        #[cfg(feature = "test-observability")] observation: Arc<CodeServiceObservation>,
+    ) -> Self {
         Self {
             next_id: 1,
             waiting: VecDeque::new(),
             active: None,
+            #[cfg(feature = "test-observability")]
+            observation,
         }
     }
 
@@ -78,6 +110,7 @@ impl CodeOperationQueue {
         operation: CodeServiceOperation,
         reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
         origin_notify: Arc<tokio::sync::Notify>,
+        #[cfg(feature = "test-observability")] observation: CodeServiceObservationTicket,
     ) {
         let id = self.next_id;
         self.next_id = self
@@ -91,6 +124,8 @@ impl CodeOperationQueue {
             operation,
             reply,
             origin_notify,
+            #[cfg(feature = "test-observability")]
+            observation,
         });
     }
 
@@ -113,11 +148,14 @@ impl CodeOperationQueue {
                 && !self.waiting[index].reply.is_closed()
                 && is_concurrent_query(&self.waiting[index].operation);
             if take {
-                claimed.push(
-                    self.waiting
-                        .remove(index)
-                        .expect("index checked against len while the queue was locked"),
-                );
+                let operation = self
+                    .waiting
+                    .remove(index)
+                    .expect("index checked against len while the queue was locked");
+                #[cfg(feature = "test-observability")]
+                self.observation
+                    .record_concurrent_query_claim(operation.observation);
+                claimed.push(operation);
             } else {
                 index += 1;
             }
@@ -138,7 +176,17 @@ impl CodeOperationQueue {
             .front()
             .is_some_and(|operation| operation.reply.is_closed())
         {
-            self.waiting.pop_front();
+            #[cfg(feature = "test-observability")]
+            {
+                let cancelled = self.waiting.pop_front().expect("front checked");
+                self.observation.record_terminal(
+                    cancelled.observation,
+                    CodeServiceTerminal::CancelledQueued,
+                    None,
+                );
+            }
+            #[cfg(not(feature = "test-observability"))]
+            let _ = self.waiting.pop_front();
         }
         let operation = self.waiting.front()?;
         if operation.origin != owner {
@@ -148,6 +196,9 @@ impl CodeOperationQueue {
             .waiting
             .pop_front()
             .expect("front operation disappeared while queue was locked");
+        #[cfg(feature = "test-observability")]
+        self.observation
+            .record_serialized_claim(operation.observation);
         self.active = Some(ActiveClaim {
             id: operation.id,
             caller: operation.caller.clone(),
@@ -179,6 +230,23 @@ impl CodeOperationQueue {
     }
 
     pub(crate) fn cancel_caller(&mut self, caller: &DreamPid) {
+        #[cfg(feature = "test-observability")]
+        {
+            let mut retained = VecDeque::with_capacity(self.waiting.len());
+            while let Some(queued) = self.waiting.pop_front() {
+                if &queued.caller == caller {
+                    self.observation.record_terminal(
+                        queued.observation,
+                        CodeServiceTerminal::CancelledQueued,
+                        None,
+                    );
+                } else {
+                    retained.push_back(queued);
+                }
+            }
+            self.waiting = retained;
+        }
+        #[cfg(not(feature = "test-observability"))]
         self.waiting.retain(|queued| &queued.caller != caller);
         if let Some(active) = self.active.as_mut()
             && &active.caller == caller
@@ -191,7 +259,10 @@ impl CodeOperationQueue {
 
 impl Default for CodeOperationQueue {
     fn default() -> Self {
-        Self::new()
+        Self::new(
+            #[cfg(feature = "test-observability")]
+            Arc::new(CodeServiceObservation::default()),
+        )
     }
 }
 
@@ -201,6 +272,8 @@ pub(crate) struct SchedulerCodeService {
     queue: Arc<Mutex<CodeOperationQueue>>,
     pending: Arc<std::sync::atomic::AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "test-observability")]
+    observation: Arc<CodeServiceObservation>,
 }
 
 impl SchedulerCodeService {
@@ -209,18 +282,23 @@ impl SchedulerCodeService {
         queue: Arc<Mutex<CodeOperationQueue>>,
         pending: Arc<std::sync::atomic::AtomicBool>,
         notify: Arc<tokio::sync::Notify>,
+        #[cfg(feature = "test-observability")] observation: Arc<CodeServiceObservation>,
     ) -> Self {
         Self {
             owner,
             queue,
             pending,
             notify,
+            #[cfg(feature = "test-observability")]
+            observation,
         }
     }
 }
 
 impl CodeService for SchedulerCodeService {
     fn submit(&self, caller: DreamPid, operation: CodeServiceOperation) -> TrapFuture {
+        #[cfg(feature = "test-observability")]
+        let observation = self.observation.begin_submission(&operation);
         let (reply, receive) = tokio::sync::oneshot::channel();
         {
             let mut queue = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -230,6 +308,8 @@ impl CodeService for SchedulerCodeService {
                 operation,
                 reply,
                 Arc::clone(&self.notify),
+                #[cfg(feature = "test-observability")]
+                observation,
             );
             self.pending
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -314,6 +394,23 @@ pub(crate) enum PreparedCodeOperation {
     },
 }
 
+#[cfg(feature = "test-observability")]
+fn prepared_module_count(operation: &Result<PreparedCodeOperation, String>) -> usize {
+    match operation {
+        Ok(PreparedCodeOperation::Single { .. }) => 1,
+        Ok(PreparedCodeOperation::EnsureMany { candidates, .. })
+        | Ok(PreparedCodeOperation::Atomic { candidates, .. })
+        | Ok(PreparedCodeOperation::Finish { candidates, .. }) => candidates.len(),
+        Ok(
+            PreparedCodeOperation::Reply(_)
+            | PreparedCodeOperation::StickDir { .. }
+            | PreparedCodeOperation::AddPath { .. }
+            | PreparedCodeOperation::ReplacePath { .. },
+        )
+        | Err(_) => 0,
+    }
+}
+
 pub(crate) struct CodeOperationPrepared {
     pub(crate) id: OperationId,
     pub(crate) result: Result<PreparedCodeOperation, String>,
@@ -324,6 +421,10 @@ struct ActiveOperation {
     reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
     origin_notify: Arc<tokio::sync::Notify>,
     phase: ActivePhase,
+    #[cfg(feature = "test-observability")]
+    observation: CodeServiceObservationTicket,
+    #[cfg(feature = "test-observability")]
+    apply_timer: Option<dreamvm_interp::code_service_observation::CodeServiceTimer>,
 }
 
 enum ActivePhase {
@@ -536,10 +637,13 @@ fn prepare_query(
     operation: CodeServiceOperation,
     code_server: &Arc<Mutex<CodeServer>>,
     path: &CodePath,
+    #[cfg(feature = "test-observability")] observation: &CodeServiceObservation,
+    #[cfg(feature = "test-observability")]
+    observation_kind: dreamvm_interp::code_service_observation::CodeServiceOperationKind,
 ) -> Option<PreparedCodeOperation> {
     match operation {
         CodeServiceOperation::AllAvailable => {
-            let server = code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let server = code_server_lock!(code_server, observation, observation_kind);
             let mut entries = Vec::new();
             let mut covered = HashSet::new();
             let mut reductions = 0u32;
@@ -594,7 +698,12 @@ fn prepare_query(
             )))
         }
         CodeServiceOperation::ModuleStatus(request) => {
-            let records = status_records(&code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let server = code_server_lock!(
+                code_server,
+                observation,
+                observation_kind
+            );
+            let records = status_records(&server);
             let mut reductions = 0u32;
             let status = |module: &Atom, reductions: &mut u32| {
                 *reductions = reductions.saturating_add(1);
@@ -625,7 +734,12 @@ fn prepare_query(
             )))
         }
         CodeServiceOperation::ModifiedModules => {
-            let records = status_records(&code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let server = code_server_lock!(
+                code_server,
+                observation,
+                observation_kind
+            );
+            let records = status_records(&server);
             let mut reductions = 0u32;
             let modified = records
                 .values()
@@ -733,7 +847,7 @@ fn prepare_query(
         }
         CodeServiceOperation::Which(module) => {
             let loaded = {
-                let server = code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let server = code_server_lock!(code_server, observation, observation_kind);
                 server.is_loaded(&module).then(|| {
                     server
                         .source_path(&module)
@@ -791,6 +905,9 @@ fn prepare_operation(
     path: CodePath,
     atom_table: Arc<dreamvm_atom_table::AtomTable>,
     bif_table: Arc<dreamvm_bif_erlang::BifTable>,
+    #[cfg(feature = "test-observability")] observation: &CodeServiceObservation,
+    #[cfg(feature = "test-observability")]
+    observation_kind: dreamvm_interp::code_service_observation::CodeServiceOperationKind,
 ) -> Result<PreparedCodeOperation, String> {
     if matches!(
         operation,
@@ -804,15 +921,23 @@ fn prepare_operation(
             | CodeServiceOperation::WhereIsFile(_)
             | CodeServiceOperation::ReleaseInstallCheck { .. }
     ) {
-        return prepare_query(operation, &code_server, &path)
-            .ok_or_else(|| "unrecognized code query".to_string());
+        return prepare_query(
+            operation,
+            &code_server,
+            &path,
+            #[cfg(feature = "test-observability")]
+            observation,
+            #[cfg(feature = "test-observability")]
+            observation_kind,
+        )
+        .ok_or_else(|| "unrecognized code query".to_string());
     }
 
     let mut reductions = 0u32;
     match operation {
         CodeServiceOperation::EnsureLoaded(module) => {
             reductions = reductions.saturating_add(1);
-            if code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_loaded(&module) {
+            if code_server_lock!(code_server, observation, observation_kind).is_loaded(&module) {
                 return Ok(PreparedCodeOperation::Reply(code_reply(
                     Ok(tuple(vec![atom("module"), Term::atom(module)])),
                     reductions,
@@ -898,7 +1023,8 @@ fn prepare_operation(
             modules.dedup();
             for module in modules {
                 reductions = reductions.saturating_add(1);
-                if code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_loaded(&module) {
+                if code_server_lock!(code_server, observation, observation_kind).is_loaded(&module)
+                {
                     continue;
                 }
                 match resolved_candidate(module.clone(), &path, &atom_table, &bif_table) {
@@ -1053,6 +1179,18 @@ impl Default for CodeOperationState {
 }
 
 impl Scheduler {
+    #[cfg(feature = "test-observability")]
+    fn active_code_service_observation_kind(
+        &self,
+    ) -> dreamvm_interp::code_service_observation::CodeServiceOperationKind {
+        self.code_operations
+            .active
+            .as_ref()
+            .expect("code-server lock belongs to an active code operation")
+            .observation
+            .kind()
+    }
+
     fn check_code_candidate(
         &self,
         module: &Arc<DreamModule>,
@@ -1106,6 +1244,12 @@ impl Scheduler {
             return;
         };
         if !self.kernel.table.is_alive(&queued.caller) || queued.reply.is_closed() {
+            #[cfg(feature = "test-observability")]
+            self.env.code_service_observation.record_terminal(
+                queued.observation,
+                CodeServiceTerminal::CancelledActive,
+                None,
+            );
             self.env
                 .code_operations
                 .lock()
@@ -1119,6 +1263,10 @@ impl Scheduler {
             reply: queued.reply,
             origin_notify: queued.origin_notify,
             phase: ActivePhase::Preparing,
+            #[cfg(feature = "test-observability")]
+            observation: queued.observation,
+            #[cfg(feature = "test-observability")]
+            apply_timer: None,
         });
         self.submit_code_operation(id, queued.operation);
     }
@@ -1151,12 +1299,48 @@ impl Scheduler {
                 operation,
                 reply,
                 origin_notify,
+                #[cfg(feature = "test-observability")]
+                observation,
                 ..
             } = queued;
+            #[cfg(feature = "test-observability")]
+            let spawn_timer = self.env.code_service_observation.start_timer();
+            #[cfg(feature = "test-observability")]
+            let worker_observation = Arc::clone(&self.env.code_service_observation);
+            #[cfg(feature = "test-observability")]
+            let (worker_submission, worker_reservation) =
+                worker_observation.reserve_worker(observation);
             let work = move || {
+                #[cfg(feature = "test-observability")]
+                let _worker = worker_reservation.start();
+                #[cfg(feature = "test-observability")]
+                let preparation_timer = worker_observation.start_timer();
                 let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    accounting.run_tracked(|| prepare_query(operation, &code_server, &path))
+                    accounting.run_tracked(|| {
+                        prepare_query(
+                            operation,
+                            &code_server,
+                            &path,
+                            #[cfg(feature = "test-observability")]
+                            &worker_observation,
+                            #[cfg(feature = "test-observability")]
+                            observation.kind(),
+                        )
+                    })
                 }));
+                #[cfg(feature = "test-observability")]
+                {
+                    if prepared.is_err() {
+                        worker_observation.record_worker_panic(observation);
+                    }
+                    let failed = !matches!(&prepared, Ok(Some(PreparedCodeOperation::Reply(_))));
+                    worker_observation.record_preparation(
+                        observation,
+                        preparation_timer,
+                        0,
+                        failed,
+                    );
+                }
                 let answer = match prepared {
                     Ok(Some(PreparedCodeOperation::Reply(reply))) => reply,
                     // `is_concurrent_query` admits only arms that
@@ -1171,16 +1355,55 @@ impl Scheduler {
                         0,
                     ),
                 };
+                #[cfg(feature = "test-observability")]
+                {
+                    let delivered = reply.send(answer).is_ok();
+                    worker_observation.record_terminal(
+                        observation,
+                        if delivered {
+                            CodeServiceTerminal::Reply
+                        } else {
+                            CodeServiceTerminal::ReplyDropped
+                        },
+                        None,
+                    );
+                }
+                #[cfg(not(feature = "test-observability"))]
                 let _ = reply.send(answer);
                 origin_notify.notify_one();
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn_blocking(work);
-            } else if let Err(error) = std::thread::Builder::new()
-                .name("dreamvm-code-query".to_string())
-                .spawn(work)
-            {
-                tracing::warn!(%error, "could not start code-query worker");
+                #[cfg(feature = "test-observability")]
+                worker_submission.accepted();
+            } else {
+                match std::thread::Builder::new()
+                    .name("dreamvm-code-query".to_string())
+                    .spawn(work)
+                {
+                    Ok(_) => {
+                        #[cfg(feature = "test-observability")]
+                        worker_submission.accepted();
+                    }
+                    Err(error) => {
+                        #[cfg(feature = "test-observability")]
+                        {
+                            worker_submission.spawn_failed();
+                            self.env.code_service_observation.record_preparation(
+                                observation,
+                                spawn_timer,
+                                0,
+                                true,
+                            );
+                            self.env.code_service_observation.record_terminal(
+                                observation,
+                                CodeServiceTerminal::QueryWorkerSpawnFailed,
+                                None,
+                            );
+                        }
+                        tracing::warn!(%error, "could not start code-query worker");
+                    }
+                }
             }
         }
     }
@@ -1193,28 +1416,87 @@ impl Scheduler {
         let tx = self.io.code_operation_tx.clone();
         let notify = Arc::clone(&self.io.sched_inbox_notify);
         let accounting = Arc::clone(&self.env.vm_registries.blocking_pool);
+        #[cfg(feature = "test-observability")]
+        let observation = self
+            .code_operations
+            .active
+            .as_ref()
+            .expect("submitted work belongs to the active operation")
+            .observation;
+        #[cfg(feature = "test-observability")]
+        let worker_observation = Arc::clone(&self.env.code_service_observation);
+        #[cfg(feature = "test-observability")]
+        let spawn_timer = worker_observation.start_timer();
+        #[cfg(feature = "test-observability")]
+        let (worker_submission, worker_reservation) =
+            worker_observation.reserve_worker(observation);
         let work = move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(feature = "test-observability")]
+            let _worker = worker_reservation.start();
+            #[cfg(feature = "test-observability")]
+            let preparation_timer = worker_observation.start_timer();
+            let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 accounting.run_tracked(|| {
-                    prepare_operation(operation, code_server, path, atom_table, bif_table)
+                    prepare_operation(
+                        operation,
+                        code_server,
+                        path,
+                        atom_table,
+                        bif_table,
+                        #[cfg(feature = "test-observability")]
+                        &worker_observation,
+                        #[cfg(feature = "test-observability")]
+                        observation.kind(),
+                    )
                 })
-            }))
-            .unwrap_or_else(|_| Err("code operation worker panicked".to_string()));
+            }));
+            #[cfg(feature = "test-observability")]
+            if prepared.is_err() {
+                worker_observation.record_worker_panic(observation);
+            }
+            let result =
+                prepared.unwrap_or_else(|_| Err("code operation worker panicked".to_string()));
+            #[cfg(feature = "test-observability")]
+            worker_observation.record_preparation(
+                observation,
+                preparation_timer,
+                prepared_module_count(&result),
+                result.is_err(),
+            );
             tx.send(CodeOperationPrepared { id, result });
             notify.notify_one();
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(work);
-        } else if std::thread::Builder::new()
-            .name("dreamvm-code-service".to_string())
-            .spawn(work)
-            .is_err()
-        {
-            self.io.code_operation_tx.send(CodeOperationPrepared {
-                id,
-                result: Err("could not start code-operation worker".to_string()),
-            });
-            self.io.sched_inbox_notify.notify_one();
+            #[cfg(feature = "test-observability")]
+            worker_submission.accepted();
+        } else {
+            match std::thread::Builder::new()
+                .name("dreamvm-code-service".to_string())
+                .spawn(work)
+            {
+                Ok(_) => {
+                    #[cfg(feature = "test-observability")]
+                    worker_submission.accepted();
+                }
+                Err(_) => {
+                    #[cfg(feature = "test-observability")]
+                    {
+                        worker_submission.spawn_failed();
+                        self.env.code_service_observation.record_preparation(
+                            observation,
+                            spawn_timer,
+                            0,
+                            true,
+                        );
+                    }
+                    self.io.code_operation_tx.send(CodeOperationPrepared {
+                        id,
+                        result: Err("could not start code-operation worker".to_string()),
+                    });
+                    self.io.sched_inbox_notify.notify_one();
+                }
+            }
         }
     }
 
@@ -1236,6 +1518,15 @@ impl Scheduler {
                 self.finish_code_operation_without_reply();
                 continue;
             }
+            #[cfg(feature = "test-observability")]
+            {
+                let active = self
+                    .code_operations
+                    .active
+                    .as_mut()
+                    .expect("preparation belongs to active code operation");
+                active.apply_timer = Some(self.env.code_service_observation.start_timer());
+            }
             match prepared.result {
                 Ok(operation) => self.apply_prepared_code_operation(operation),
                 Err(error) => {
@@ -1253,7 +1544,11 @@ impl Scheduler {
                 stick,
                 reductions,
             } => {
-                let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut server = code_server_lock!(
+                    self.env.code_server,
+                    self.env.code_service_observation,
+                    self.active_code_service_observation_kind()
+                );
                 for module in modules {
                     if stick {
                         server.stick_module(module);
@@ -1319,12 +1614,12 @@ impl Scheduler {
     ) {
         let module_term = Term::atom(prepared.module.clone());
         if matches!(kind, SingleLoadKind::Ensure)
-            && self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_loaded(&prepared.module)
+            && code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            )
+            .is_loaded(&prepared.module)
         {
             self.finish_code_operation(code_reply(
                 Ok(tuple(vec![atom("module"), module_term])),
@@ -1332,12 +1627,12 @@ impl Scheduler {
             ));
             return;
         }
-        if self
-            .env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_sticky(&prepared.module)
+        if code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        )
+        .is_sticky(&prepared.module)
         {
             self.finish_code_operation(code_reply(Ok(code_error("sticky_directory")), reductions));
             return;
@@ -1349,7 +1644,11 @@ impl Scheduler {
             ));
             return;
         }
-        let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
         if matches!(kind, SingleLoadKind::Load) && !server.can_load(&prepared.module) {
             server.remove_old(&prepared.module);
         }
@@ -1426,12 +1725,12 @@ impl Scheduler {
             }
         }
         normal.retain(|candidate| {
-            !self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_loaded(&candidate.module)
+            !code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            )
+            .is_loaded(&candidate.module)
         });
         let mut normal_diagnostics = HashMap::new();
         for candidate in &normal {
@@ -1452,7 +1751,11 @@ impl Scheduler {
         // OTP uses `finish_loading(Normal, true)`: preflight the full normal
         // set, then publish it while holding the code-server and dispatch locks
         // so observers see either the old set or the complete new set.
-        let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
         normal.retain(|candidate| !server.is_loaded(&candidate.module));
         let finish_error_start = errors.len();
         let mut loadable = Vec::new();
@@ -1538,7 +1841,13 @@ impl Scheduler {
     ) {
         while let Some(candidate) = remaining.pop_front() {
             let module = candidate.module.clone();
-            if self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_loaded(&module) {
+            if code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            )
+            .is_loaded(&module)
+            {
                 continue;
             }
             if let Err(error) = self.check_code_candidate(&candidate.candidate) {
@@ -1548,7 +1857,11 @@ impl Scheduler {
                 ));
                 return;
             }
-            let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
             let staged = server.stage_module(
                 Arc::clone(&candidate.candidate),
                 candidate.info.clone(),
@@ -1602,7 +1915,11 @@ impl Scheduler {
     }
 
     fn install_atomic(&mut self, candidates: Vec<PreparedCandidate>, reductions: u32) {
-        let server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
         let mut errors = Vec::new();
         for candidate in &candidates {
             if server.is_sticky(&candidate.module) {
@@ -1631,7 +1948,11 @@ impl Scheduler {
                 }
             }
         }
-        let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
         let mut final_errors = Vec::new();
         for candidate in &candidates {
             if server.is_sticky(&candidate.module) {
@@ -1696,7 +2017,11 @@ impl Scheduler {
         candidates: Vec<PreparedCandidate>,
         reductions: u32,
     ) {
-        let server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
         let not_purged = candidates
             .iter()
             .filter(|candidate| !server.can_load(&candidate.module))
@@ -1727,7 +2052,11 @@ impl Scheduler {
             }
         }
 
-        let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
         let not_purged = candidates
             .iter()
             .filter(|candidate| !server.can_load(&candidate.module))
@@ -1823,12 +2152,12 @@ impl Scheduler {
         let function = match self.env.atom_table.intern(function.as_str()) {
             Ok(function) => function,
             Err(_) => {
-                let _ = self
-                    .env
-                    .code_server
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .abort_staged_module(token);
+                let _ = code_server_lock!(
+                    self.env.code_server,
+                    self.env.code_service_observation,
+                    self.active_code_service_observation_kind()
+                )
+                .abort_staged_module(token);
                 self.fail_code_operation_hook(continuation, reductions);
                 return;
             }
@@ -1851,12 +2180,12 @@ impl Scheduler {
             process.flags.migration_pinned = true;
         }
         if self.pool.get_task(&runner).is_none() {
-            let _ = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .abort_staged_module(token);
+            let _ = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            )
+            .abort_staged_module(token);
             self.fail_code_operation_hook(continuation, reductions);
             return;
         }
@@ -1932,12 +2261,12 @@ impl Scheduler {
                         Err(error) => Err(code_service_exception(&error)),
                     }
                 } else {
-                    let _ = self
-                        .env
-                        .code_server
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .abort_staged_module(token);
+                    let _ = code_server_lock!(
+                        self.env.code_server,
+                        self.env.code_service_observation,
+                        active.observation.kind()
+                    )
+                    .abort_staged_module(token);
                     Ok(failure)
                 };
                 self.complete_taken_code_operation(active, code_reply(outcome, reductions));
@@ -1952,12 +2281,12 @@ impl Scheduler {
                         errors.push((module, "badfile"));
                     }
                 } else {
-                    let _ = self
-                        .env
-                        .code_server
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .abort_staged_module(token);
+                    let _ = code_server_lock!(
+                        self.env.code_server,
+                        self.env.code_service_observation,
+                        active.observation.kind()
+                    )
+                    .abort_staged_module(token);
                     errors.push((module, "on_load_failure"));
                 }
                 self.code_operations.active = Some(active);
@@ -1985,13 +2314,15 @@ impl Scheduler {
             .active
             .take()
             .expect("active operation");
+        #[cfg(feature = "test-observability")]
+        let (observation, apply_timer) = (active.observation, active.apply_timer);
         if let ActivePhase::Hook { runner, token, .. } = active.phase {
-            let _ = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .abort_staged_module(token);
+            let _ = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                observation.kind()
+            )
+            .abort_staged_module(token);
             runner
                 .local_parts(self.kernel.table.identity_domain())
                 .expect("on-load runner must belong to this VM");
@@ -2002,6 +2333,12 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete(self.id, active.id);
+        #[cfg(feature = "test-observability")]
+        self.env.code_service_observation.record_terminal(
+            observation,
+            CodeServiceTerminal::CancelledActive,
+            apply_timer,
+        );
     }
 
     fn finish_code_operation(&mut self, reply: CodeServiceReply) {
@@ -2014,11 +2351,27 @@ impl Scheduler {
     }
 
     fn complete_taken_code_operation(&mut self, active: ActiveOperation, reply: CodeServiceReply) {
+        #[cfg(feature = "test-observability")]
+        let (observation, apply_timer) = (active.observation, active.apply_timer);
         self.env
             .code_operations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete(self.id, active.id);
+        #[cfg(feature = "test-observability")]
+        {
+            let delivered = active.reply.send(reply).is_ok();
+            self.env.code_service_observation.record_terminal(
+                observation,
+                if delivered {
+                    CodeServiceTerminal::Reply
+                } else {
+                    CodeServiceTerminal::ReplyDropped
+                },
+                apply_timer,
+            );
+        }
+        #[cfg(not(feature = "test-observability"))]
         let _ = active.reply.send(reply);
         active.origin_notify.notify_one();
     }
@@ -2029,11 +2382,19 @@ impl Scheduler {
             .active
             .take()
             .expect("active code operation");
+        #[cfg(feature = "test-observability")]
+        let (observation, apply_timer) = (active.observation, active.apply_timer);
         self.env
             .code_operations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete(self.id, active.id);
+        #[cfg(feature = "test-observability")]
+        self.env.code_service_observation.record_terminal(
+            observation,
+            CodeServiceTerminal::CancelledActive,
+            apply_timer,
+        );
     }
 }
 
@@ -2045,14 +2406,64 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn code_reply_traps_do_not_exhaust_tokio_cooperative_budget() {
-        let queue = Arc::new(Mutex::new(CodeOperationQueue::new()));
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn dropped_queued_receiver_reaches_one_terminal() {
+        let observation = Arc::new(CodeServiceObservation::default());
+        let queue = Arc::new(Mutex::new(CodeOperationQueue::new(Arc::clone(
+            &observation,
+        ))));
         let service = SchedulerCodeService::new(
             SchedulerId::FIRST,
             Arc::clone(&queue),
             Arc::new(AtomicBool::new(false)),
             Arc::new(tokio::sync::Notify::new()),
+            Arc::clone(&observation),
+        );
+        let caller = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(1, 0)
+            .expect("test caller");
+        let operation = CodeServiceOperation::EnsureLoaded(
+            Atom::from_utf8(b"queued_cancel").expect("test atom"),
+        );
+        let trap = service.submit(caller, operation);
+        drop(trap);
+
+        assert!(
+            queue
+                .lock()
+                .unwrap()
+                .claim(SchedulerId::FIRST, Arc::new(tokio::sync::Notify::new()))
+                .is_none(),
+            "a closed queued receiver is removed before claim"
+        );
+        let snapshot = observation.wait_for_workers_and_take();
+        let row = snapshot.operation(
+            dreamvm_interp::code_service_observation::CodeServiceOperationKind::EnsureLoaded,
+        );
+        assert_eq!(row.submissions(), 1);
+        assert_eq!(
+            row.terminal(CodeServiceTerminal::CancelledQueued),
+            1
+        );
+        assert!(snapshot.terminals_conserve());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn code_reply_traps_do_not_exhaust_tokio_cooperative_budget() {
+        #[cfg(feature = "test-observability")]
+        let observation = Arc::new(CodeServiceObservation::default());
+        let queue = Arc::new(Mutex::new(CodeOperationQueue::new(
+            #[cfg(feature = "test-observability")]
+            Arc::clone(&observation),
+        )));
+        let service = SchedulerCodeService::new(
+            SchedulerId::FIRST,
+            Arc::clone(&queue),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
+            #[cfg(feature = "test-observability")]
+            observation,
         );
         let caller = dreamvm_term::VmIdentityDomain::new()
             .mint_pid(1, 0)

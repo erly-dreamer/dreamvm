@@ -637,6 +637,16 @@ into output builders. It retains no term, module, instruction address, process
 identity, or VM identity. The daemon takes and resets this snapshot only after
 the scheduler drive loop stops.
 
+The feature also exposes the fixed, content-blind aggregate used to attribute
+explicit code-service work. The interpreter classifies every normalized
+`code:*` submission and each synchronous compatibility fallback without
+retaining module, application, function, process, term, bytecode, or address
+identity. Scheduler-owned workers complete the operation rows. All observer
+types, handles, timers, and recording branches are absent from ordinary
+builds. Interpreter tests that select this feature forward the same cfg through
+their dev-only VM facade, so a standalone observer test cannot construct a
+feature-mismatched scheduler context.
+
 ## Dependency boundaries
 
 The interpreter consumes lowered IR, terms, BIF registries, process tables,

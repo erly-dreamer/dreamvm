@@ -144,6 +144,9 @@ fn enter_interpreter_external_callsite(
 }
 
 mod code_service;
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub mod code_service_observation;
 pub mod cpu_topology;
 mod dispatch;
 mod dispatch_trace;
@@ -1199,6 +1202,15 @@ pub struct ProcessBifCtx<'a> {
     /// synchronous compatibility path.
     #[doc(hidden)]
     pub code_service: Option<CodeServiceHandle>,
+    /// VM-local aggregate observer for trapped and compatibility code paths.
+    ///
+    /// The handle and every use are absent from ordinary builds. It remains
+    /// separate from `code_service` so constructed contexts can exercise and
+    /// classify the synchronous compatibility path without installing a
+    /// scheduler service.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub code_service_observation: Option<Arc<code_service_observation::CodeServiceObservation>>,
     /// The parsed command-line flag table read back by
     /// `init:get_argument/1` and `init:get_arguments/0`.
     ///
@@ -1754,6 +1766,8 @@ impl<'a> ProcessBifCtx<'a> {
             code_server: None,
             code_path: None,
             code_service: None,
+            #[cfg(feature = "test-observability")]
+            code_service_observation: None,
             loaded_modules: Vec::new(),
             deleted_modules: Vec::new(),
             init_args: None,
@@ -18253,9 +18267,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "code" {
             return None;
         }
-        if let Some(operation) = self.normalized_code_service_operation(func_name, arity) {
+        let operation = self.normalized_code_service_operation(func_name, arity);
+        #[cfg(feature = "test-observability")]
+        let normalized = operation.is_some();
+        #[cfg(feature = "test-observability")]
+        let mut caller_available = false;
+        if let Some(operation) = operation {
             let submission = self.proc_ctx.as_ref().and_then(|ctx| {
                 let caller = ctx.resident_ops.current_pid()?.clone();
+                #[cfg(feature = "test-observability")]
+                {
+                    caller_available = true;
+                }
                 Some((ctx.code_service.as_ref()?.clone(), caller))
             });
             if let Some((service, caller)) = submission {
@@ -18266,6 +18289,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let code_result = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_code_bif(self.process, ctx, func_name, arity, self.bif_table)
         })?;
+        #[cfg(feature = "test-observability")]
+        if let Some(observation) = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.code_service_observation.as_ref())
+        {
+            use code_service_observation::CodeServiceFallback;
+            let fallback = if !normalized {
+                CodeServiceFallback::InvalidCodeArguments
+            } else if !caller_available {
+                CodeServiceFallback::CallerUnavailable
+            } else {
+                CodeServiceFallback::CodeServiceUnavailable
+            };
+            observation.record_fallback(fallback);
+        }
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(match code_result {
             Ok(v) => self.finish_intercept_value(v, is_tail),
@@ -20288,6 +20327,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 },
             )
         })?;
+        #[cfg(feature = "test-observability")]
+        if module_name == "erlang"
+            && func_name == "finish_loading"
+            && arity == 1
+            && let Some(observation) = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.code_service_observation.as_ref())
+        {
+            observation.record_fallback(
+                code_service_observation::CodeServiceFallback::FinishLoadingCompatibility,
+            );
+        }
         self.process
             .charge_raw_reductions(rt_dispatch.extra_reductions);
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);

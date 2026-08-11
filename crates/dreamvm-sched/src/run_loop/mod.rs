@@ -2276,6 +2276,8 @@ impl Scheduler {
                     code_server: Some(Arc::clone(&self.env.code_server)),
                     code_path: Some(Arc::clone(&self.env.code_path)),
                     code_service: Some(Arc::clone(&self.code_service)),
+                    #[cfg(feature = "test-observability")]
+                    code_service_observation: Some(Arc::clone(&self.env.code_service_observation)),
                     loaded_modules: std::mem::take(&mut self.loaded_modules_scratch),
                     deleted_modules: std::mem::take(&mut self.deleted_modules_scratch),
                     init_args: Some(init_args_arc),

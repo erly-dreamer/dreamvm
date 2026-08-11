@@ -1438,6 +1438,8 @@ impl Scheduler {
             Arc::clone(&env.code_operations),
             Arc::clone(&env.code_operation_pending),
             Arc::clone(&io.sched_inbox_notify),
+            #[cfg(feature = "test-observability")]
+            Arc::clone(&env.code_service_observation),
         ));
         let crashdump = crashdump::CrashDumpControl::new_primary(
             Arc::clone(&env),
@@ -1627,6 +1629,8 @@ impl Scheduler {
             Arc::clone(&env.code_operations),
             Arc::clone(&env.code_operation_pending),
             Arc::clone(&io.sched_inbox_notify),
+            #[cfg(feature = "test-observability")]
+            Arc::clone(&env.code_service_observation),
         ));
         let crashdump = crashdump::CrashDumpControl::new_sibling(
             &self.crashdump,
@@ -2874,6 +2878,18 @@ impl Scheduler {
         &self,
     ) -> crate::trap_result_observation::TrapResultOwnershipSnapshot {
         self.trap_result_observation.snapshot()
+    }
+
+    /// Clone the VM-local explicit code-service observer.
+    ///
+    /// Runtime owners retain this handle until every scheduler and service
+    /// worker has stopped, then consume one shared snapshot rather than one
+    /// snapshot per scheduler.
+    #[cfg(feature = "test-observability")]
+    pub fn code_service_observation(
+        &self,
+    ) -> Arc<dreamvm_interp::code_service_observation::CodeServiceObservation> {
+        Arc::clone(&self.env.code_service_observation)
     }
 
     /// Take and reset this stopped scheduler's trap-result ownership counters.

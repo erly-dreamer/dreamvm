@@ -2,7 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use dreamvm_interp::code_service_observation::{
+    CodeServiceFallback, CodeServiceObservationSnapshot, CodeServiceOperationKind,
+    CodeServiceTerminal,
+};
 use dreamvm_interp::map_update_observation::{
     MapUpdateBackend, MapUpdateObservationSnapshot, MapUpdateOperation, MapUpdateOutcome,
     MapUpdateSizeBucket, MapUpdateSource, take_map_update_observation,
@@ -65,6 +70,7 @@ struct RuntimeObservationReport {
     trap_result_ownership: TrapResultOwnershipReport,
     running_process_gc_roots: RunningProcessGcRootReport,
     map_updates: MapUpdateReport,
+    code_service: CodeServiceReport,
     schedulers: Vec<SchedulerObservationReport>,
 }
 
@@ -214,6 +220,42 @@ struct MapUpdateSiteReport {
     output_builder_buffers: u64,
     output_builder_requested_payload_bytes: u64,
     logical_source_entry_clones: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CodeServiceReport {
+    saturated: bool,
+    terminals_conserve: bool,
+    synchronous_fallbacks: BTreeMap<&'static str, u64>,
+    operations: Vec<CodeServiceOperationReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct CodeServiceOperationReport {
+    operation: &'static str,
+    submissions: u64,
+    serialized_claims: u64,
+    concurrent_query_claims: u64,
+    terminals: BTreeMap<&'static str, u64>,
+    requested_modules: u64,
+    max_requested_module_batch: u64,
+    prepared_modules: u64,
+    max_prepared_module_batch: u64,
+    preparation_failures: u64,
+    worker_starts: u64,
+    worker_completions: u64,
+    worker_panics: u64,
+    queue_wait_ns: u64,
+    max_queue_wait_ns: u64,
+    preparation_ns: u64,
+    max_preparation_ns: u64,
+    apply_ns: u64,
+    max_apply_ns: u64,
+    whole_operation_ns: u64,
+    max_whole_operation_ns: u64,
+    code_server_lock_acquisitions: u64,
+    code_server_lock_wait_ns: u64,
+    max_code_server_lock_wait_ns: u64,
 }
 
 fn decline_reason_name(reason: FastResumeDeclineReason) -> &'static str {
@@ -565,9 +607,71 @@ fn map_update_report(snapshot: MapUpdateObservationSnapshot) -> MapUpdateReport 
     MapUpdateReport { sites }
 }
 
+fn code_service_report(snapshot: CodeServiceObservationSnapshot) -> CodeServiceReport {
+    let synchronous_fallbacks = CodeServiceFallback::ALL
+        .into_iter()
+        .map(|fallback| (fallback.name(), snapshot.fallback(fallback)))
+        .collect();
+    let operations = CodeServiceOperationKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let row = snapshot.operation(kind);
+            let terminals = CodeServiceTerminal::ALL
+                .into_iter()
+                .map(|terminal| (terminal.name(), row.terminal(terminal)))
+                .collect();
+            CodeServiceOperationReport {
+                operation: kind.name(),
+                submissions: row.submissions(),
+                serialized_claims: row.serialized_claims(),
+                concurrent_query_claims: row.concurrent_query_claims(),
+                terminals,
+                requested_modules: row.requested_modules(),
+                max_requested_module_batch: row.max_requested_module_batch(),
+                prepared_modules: row.prepared_modules(),
+                max_prepared_module_batch: row.max_prepared_module_batch(),
+                preparation_failures: row.preparation_failures(),
+                worker_starts: row.worker_starts(),
+                worker_completions: row.worker_completions(),
+                worker_panics: row.worker_panics(),
+                queue_wait_ns: row.queue_wait_ns(),
+                max_queue_wait_ns: row.max_queue_wait_ns(),
+                preparation_ns: row.preparation_ns(),
+                max_preparation_ns: row.max_preparation_ns(),
+                apply_ns: row.apply_ns(),
+                max_apply_ns: row.max_apply_ns(),
+                whole_operation_ns: row.whole_operation_ns(),
+                max_whole_operation_ns: row.max_whole_operation_ns(),
+                code_server_lock_acquisitions: row.code_server_lock_acquisitions(),
+                code_server_lock_wait_ns: row.code_server_lock_wait_ns(),
+                max_code_server_lock_wait_ns: row.max_code_server_lock_wait_ns(),
+            }
+        })
+        .collect();
+    CodeServiceReport {
+        saturated: snapshot.saturated(),
+        terminals_conserve: snapshot.terminals_conserve(),
+        synchronous_fallbacks,
+        operations,
+    }
+}
+
+#[cfg(test)]
 fn report_from_snapshots(
     scheduler_count: usize,
     snapshots: &[StoppedRuntimeObservation],
+) -> RuntimeObservationReport {
+    report_from_snapshots_and_code_service(
+        scheduler_count,
+        snapshots,
+        CodeServiceObservationSnapshot::default(),
+    )
+}
+
+fn report_from_snapshots_and_code_service(
+    scheduler_count: usize,
+    snapshots: &[StoppedRuntimeObservation],
+    code_service: CodeServiceObservationSnapshot,
 ) -> RuntimeObservationReport {
     assert_eq!(
         snapshots.len(),
@@ -625,6 +729,7 @@ fn report_from_snapshots(
         trap_result_ownership: trap_result_ownership_report(trap_result_ownership),
         running_process_gc_roots: running_process_gc_root_report(running_process_gc_roots),
         map_updates: map_update_report(map_updates),
+        code_service: code_service_report(code_service),
         schedulers,
     }
 }
@@ -645,9 +750,34 @@ fn write_report(path: &Path, report: &RuntimeObservationReport) {
     });
 }
 
+/// Consume the one VM-global observer only after every scheduler stopped.
+///
+/// A missing stopped snapshot means a bounded scheduler join detached. In that
+/// case a producer can still hold and mutate the observer, so the runtime must
+/// neither take/reset it nor publish a partial report.
+pub(crate) fn take_complete_stopped_code_service_observation(
+    scheduler_count: usize,
+    snapshots: &[StoppedRuntimeObservation],
+    observation: Arc<dreamvm_interp::code_service_observation::CodeServiceObservation>,
+) -> Option<CodeServiceObservationSnapshot> {
+    if snapshots.len() != scheduler_count {
+        tracing::warn!(
+            expected = scheduler_count,
+            stopped = snapshots.len(),
+            "skipping runtime observation because a scheduler did not stop"
+        );
+        return None;
+    }
+    Some(observation.wait_for_workers_and_take())
+}
+
 /// Merge stopped scheduler snapshots and write the requested deterministic
 /// report. An unset environment variable is a no-op.
-pub(crate) fn write_if_requested(scheduler_count: usize, snapshots: &[StoppedRuntimeObservation]) {
+pub(crate) fn write_if_requested(
+    scheduler_count: usize,
+    snapshots: &[StoppedRuntimeObservation],
+    code_service: CodeServiceObservationSnapshot,
+) {
     let Some(path) = std::env::var_os(OUTPUT_PATH_ENV).map(PathBuf::from) else {
         return;
     };
@@ -656,7 +786,7 @@ pub(crate) fn write_if_requested(scheduler_count: usize, snapshots: &[StoppedRun
         "{OUTPUT_PATH_ENV} must name an absolute output path"
     );
 
-    let report = report_from_snapshots(scheduler_count, snapshots);
+    let report = report_from_snapshots_and_code_service(scheduler_count, snapshots, code_service);
     write_report(&path, &report);
 }
 
@@ -746,6 +876,26 @@ mod tests {
                 .len(),
             MapUpdateSizeBucket::ALL.len()
         );
+        let code_service = &value["code_service"];
+        assert_eq!(code_service["saturated"], false);
+        assert_eq!(code_service["terminals_conserve"], true);
+        assert_eq!(
+            code_service["synchronous_fallbacks"]
+                .as_object()
+                .unwrap()
+                .len(),
+            CodeServiceFallback::ALL.len()
+        );
+        let code_operations = code_service["operations"].as_array().unwrap();
+        assert_eq!(code_operations.len(), CodeServiceOperationKind::ALL.len());
+        assert_eq!(code_operations[0]["operation"], "ensure_loaded");
+        assert_eq!(code_operations[0]["submissions"], 0);
+        assert_eq!(
+            code_operations[0]["terminals"].as_object().unwrap().len(),
+            CodeServiceTerminal::ALL.len()
+        );
+        assert_eq!(code_operations[0]["whole_operation_ns"], 0);
+        assert_eq!(code_operations[0]["code_server_lock_acquisitions"], 0);
         assert_eq!(schedulers[0]["garbage_collection"]["minor_requests"], 0);
         assert_eq!(
             schedulers[1]["socket_list_construction"]["list_cells_constructed"],
@@ -880,5 +1030,25 @@ mod tests {
         write_report(&path, &report);
 
         assert_eq!(std::fs::read(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn incomplete_scheduler_set_does_not_consume_vm_observer() {
+        let observation =
+            Arc::new(dreamvm_interp::code_service_observation::CodeServiceObservation::default());
+        observation.record_fallback(CodeServiceFallback::CallerUnavailable);
+        let snapshots = [empty_snapshot()];
+
+        assert!(
+            take_complete_stopped_code_service_observation(2, &snapshots, Arc::clone(&observation))
+                .is_none()
+        );
+        assert_eq!(
+            observation
+                .wait_for_workers_and_take()
+                .fallback(CodeServiceFallback::CallerUnavailable),
+            1,
+            "the incomplete shutdown must leave the VM observer untouched"
+        );
     }
 }

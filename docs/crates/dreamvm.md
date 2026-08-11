@@ -71,6 +71,11 @@ seed, so embedded startup does not create and discard a synchronous VM or its
 runtime. Schedulers built from one seed share its atom table, its modules, and
 its logging state, and clone its code path and optional environment.
 
+The nondefault `test-observability` feature is a dev-composition forward to
+the scheduler observer. It lets interpreter tests that use this crate as their
+dev-only VM facade select one coherent scheduler/interpreter cfg boundary. It
+adds no ordinary-build runtime state or public diagnostic surface.
+
 Generated composition may additionally give the seed a bundle-bound
 native-text identity input and stateless backend factory. Its profile, archive
 identities, and independently observed feature set are already live facts,

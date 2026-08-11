@@ -17,6 +17,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-08
 
+- [Scaled explicit code-service attribution: 2026-08-11](scaled-code-service-attribution-2026-08-11.md)
 - [Scaled Elixir compiler JIT attribution: 2026-08-11](scaled-elixir-compiler-attribution-2026-08-11.md)
 - [Interpreted library code against pinned OTP 29.0.5: 2026-08-10](interpreted-library-code-2026-08-10.md)
 - [AOT and JIT binary-parse attribution: 2026-08-01](aot-jit-binparse-attribution-2026-08-01.md)

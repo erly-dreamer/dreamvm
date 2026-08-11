@@ -239,9 +239,16 @@ native-boundary counters below. See the
   HAMT updates; flat-entry transfer remains C1 movement evidence. No
   non-expiring disjoint owner clears the 2% integrated floor, so this row lands
   backend-neutral diagnostic counters and selects no runtime optimization.
-- [ ] Distinguish the normal trapped code-service load path from the synchronous
+- [x] Distinguish the normal trapped code-service load path from the synchronous
   fallback and measure module batch size, slot duration, code-server query
-  frequency, and contended lock time.
+  frequency, and contended lock time. The
+  [scaled code-service attribution](../perf/runs/scaled-code-service-attribution-2026-08-11.md)
+  finds `ensure_loaded` dominates explicit-service volume, but its positive
+  scaled-minus-control elapsed sums stay below 0.3% of the preceding integrated
+  task-clock authority. Those overlapping wall durations are routing evidence,
+  not CPU or integrated shares. Together with the preceding profile's broad
+  worker-pool ceiling, they reject code-service optimization at the 2% floor.
+  The retained observer is diagnostic only; ordinary builds erase it.
 - [ ] Run sieve across interpreter, JIT, AOT, and OTP while measuring helper and
   GC ownership plus uninterrupted native duration and competing-process tail.
 

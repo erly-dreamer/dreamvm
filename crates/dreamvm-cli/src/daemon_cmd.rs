@@ -4573,9 +4573,22 @@ async fn run_node(
         }
         #[cfg(feature = "test-observability")]
         {
+            let code_service_observation = scheduler.code_service_observation();
             let mut observations = vec![stopped_runtime_observation(&scheduler)];
             shim_siblings.shutdown(&mut observations);
-            crate::runtime_observation::write_if_requested(scheduler_counts.total, &observations);
+            if let Some(code_service) =
+                crate::runtime_observation::take_complete_stopped_code_service_observation(
+                    scheduler_counts.total,
+                    &observations,
+                    code_service_observation,
+                )
+            {
+                crate::runtime_observation::write_if_requested(
+                    scheduler_counts.total,
+                    &observations,
+                    code_service,
+                );
+            }
         }
         #[cfg(not(feature = "test-observability"))]
         shim_siblings.shutdown();
@@ -10715,6 +10728,8 @@ async fn drive_scheduler_until_signal(
     // Inspect.Algebra) can exhaust a default thread stack.
     let net_kernel_start_queue = scheduler.net_kernel_start_queue();
     let net_kernel_stop_queue = scheduler.net_kernel_stop_queue();
+    #[cfg(feature = "test-observability")]
+    let code_service_observation = scheduler.code_service_observation();
     let drive_scheduler = move || {
         let _guard = handle.enter();
         // #158: this thread drives the primary scheduler (scheduler 1). Pin
@@ -11178,7 +11193,17 @@ async fn drive_scheduler_until_signal(
     shim_siblings.shutdown();
 
     #[cfg(feature = "test-observability")]
-    crate::runtime_observation::write_if_requested(n, &runtime_observations);
+    {
+        if let Some(code_service) =
+            crate::runtime_observation::take_complete_stopped_code_service_observation(
+                n,
+                &runtime_observations,
+                code_service_observation,
+            )
+        {
+            crate::runtime_observation::write_if_requested(n, &runtime_observations, code_service);
+        }
+    }
 
     // Return the exit code recorded by the scheduler loop, or 0 for clean signal.
     let stored = halt_code.load(Ordering::Relaxed);
