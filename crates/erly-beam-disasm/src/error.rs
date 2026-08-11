@@ -65,22 +65,29 @@ pub enum DisasmError {
         /// Byte offset of the operand in the stream.
         offset: usize,
     },
-    /// A `u`-tagged operand's value did not fit its target
-    /// representation ([`u64`] for a count/flag, or [`u32`] for a
-    /// register / label / index position). `u` operands name counts,
-    /// arities, and table indices, none of which legitimately exceed
-    /// these widths; a value this wide is corrupt input. Truncating
-    /// would fabricate a value, so it is a typed error.
+    /// An operand's value did not fit the representation the *position*
+    /// it occupies requires: an atom-table index, a register number, a
+    /// label, a codepoint, or one of the nested lengths and table
+    /// indices inside an extended (`z`) tag. None of those legitimately
+    /// exceed their width, so a value this wide is corrupt input;
+    /// truncating would fabricate a value, so it is a typed error.
     ///
-    /// Note: the `i` (inline signed integer) tag does NOT route here.
-    /// The compact-term `i` encoding is arbitrary precision (the
-    /// compiler emits inline bignums in arithmetic-BIF operand
-    /// positions), so an `i` value beyond [`i64`] is surfaced as
-    /// [`Operand::BigInteger`](crate::Operand::BigInteger), not an
-    /// error.
+    /// The error names the position rather than the decoder, because the
+    /// decoder itself is arbitrary precision: both value-carrying tags
+    /// decode any width the compact-term format can express. The `i`
+    /// (inline signed integer) tag spills to
+    /// [`Operand::BigInteger`](crate::Operand::BigInteger) past [`i64`],
+    /// and the `u` tag spills to
+    /// [`Operand::UOverflow`](crate::Operand::UOverflow) past [`u64`]
+    /// (the compiler emits both: inline bignums in arithmetic-BIF
+    /// operands, and bit sizes past `u64` in `bs_match` command lists).
+    /// Only the positions listed above reject.
     IntegerTooWide {
-        /// Number of value bytes the operand declared.
-        byte_len: usize,
+        /// What the operand names at this position, e.g. `"X register
+        /// number"` or `"atom-table index"`.
+        position: &'static str,
+        /// Width, in bits, that the position can represent.
+        width_bits: u32,
         /// Byte offset of the operand in the stream.
         offset: usize,
     },
@@ -216,9 +223,13 @@ impl fmt::Display for DisasmError {
                 f,
                 "malformed extended (z) tag byte {byte:#04x} at offset {offset} (bit 3 set on a single-byte marker)"
             ),
-            DisasmError::IntegerTooWide { byte_len, offset } => write!(
+            DisasmError::IntegerTooWide {
+                position,
+                width_bits,
+                offset,
+            } => write!(
                 f,
-                "inline integer at offset {offset} declared {byte_len} value bytes, exceeding the 64-bit inline representation"
+                "operand at offset {offset} names a {position}, whose value does not fit the {width_bits}-bit representation that position requires"
             ),
             DisasmError::MalformedFunctionStructure { what } => {
                 write!(f, "malformed function structure: {what}")

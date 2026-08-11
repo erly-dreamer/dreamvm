@@ -33,6 +33,31 @@ pub enum Operand {
     /// positions are upgraded to the variants below by the resolve
     /// pass; everything else stays `U`.
     U(u64),
+    /// `u` tag: untagged unsigned whose value exceeds [`u64`].
+    ///
+    /// The compact-term `u` encoding is arbitrary precision, and the OTP
+    /// compiler does emit values past a machine word: a bit size in a
+    /// `bs_match` command list comes straight from the source pattern, so
+    /// `<<_:8, _:16#1_0000_0000_0000_0000>>` yields
+    /// `{ensure_exactly, 2^64 + 8}` (`bs_match_tail_SUITE:huge_tail_3/1`).
+    ///
+    /// C BEAM handles this by retagging such an operand `TAG_o`
+    /// ("overflow", `beam_file.c` `beamreader_read_tagged`: "Integers
+    /// (TAG_i) are the only values allowed to be negative or larger than
+    /// a word"), carrying it valueless through
+    /// `beamcodereader_read_next`, and letting the opcode transformation
+    /// decide -- `bs_test_tail2 Fail=f _Ms=xy o => jump Fail` in
+    /// `ops.tab` turns an unsatisfiable tail size into an unconditional
+    /// branch to the fail label. `beam_disasm.erl` keeps the number
+    /// instead, printing `{ensure_exactly, 18446744073709551624}`.
+    ///
+    /// This variant follows `beam_disasm.erl` and keeps the value, as the
+    /// canonical [`BigInt`] wire shape; consumers that need a machine
+    /// word match `U` for the common case and decide for themselves what
+    /// an out-of-word value means at the position they are reading.
+    /// Rejecting the operand here would make a module C BEAM loads
+    /// unloadable.
+    UOverflow(BigInt),
     /// `i` tag: inline signed integer literal that fits [`i64`].
     Integer(i64),
     /// `i` tag: inline signed integer literal whose full-precision value
@@ -225,13 +250,13 @@ impl<'a> Cursor<'a> {
         offset: usize,
     ) -> Result<Operand, DisasmError> {
         match tag {
-            0 => Ok(Operand::U(raw.into_u64(offset)?)),
+            0 => Ok(raw.into_untagged_operand()),
             1 => Ok(raw.into_integer_operand()),
-            2 => self.resolve_atom(raw.into_u64(offset)?),
-            3 => Ok(Operand::XReg(raw.into_u32(offset)?)),
-            4 => Ok(Operand::YReg(raw.into_u32(offset)?)),
-            5 => Ok(Operand::Label(raw.into_u32(offset)?)),
-            6 => Ok(Operand::Char(raw.into_u32(offset)?)),
+            2 => self.resolve_atom(raw.into_u64("atom-table index", offset)?),
+            3 => Ok(Operand::XReg(raw.into_u32("X register number", offset)?)),
+            4 => Ok(Operand::YReg(raw.into_u32("Y register number", offset)?)),
+            5 => Ok(Operand::Label(raw.into_u32("label number", offset)?)),
+            6 => Ok(Operand::Char(raw.into_u32("character codepoint", offset)?)),
             _ => unreachable!("tag_to_operand received z or out-of-range tag {tag}"),
         }
     }
@@ -284,7 +309,7 @@ impl<'a> Cursor<'a> {
             // lives. See beam_disasm.erl decode_z_tagged (N==1) and the
             // disasm_*_inst handlers.
             1 => {
-                let count = self.decode_nested_u()?;
+                let count = self.decode_nested_u("operand-list length")?;
                 let mut items = Vec::with_capacity(count.min(64) as usize);
                 for _ in 0..count {
                     items.push(self.decode_operand()?);
@@ -293,29 +318,23 @@ impl<'a> Cursor<'a> {
             }
             // z=2: fp register (nested `u`). decode_fr.
             2 => {
-                let raw = self.decode_nested_u()?;
-                let reg = u32::try_from(raw).map_err(|_| DisasmError::IntegerTooWide {
-                    byte_len: 8,
-                    offset: start,
-                })?;
+                let raw = self.decode_nested_u("floating-point register number")?;
+                let reg = narrow_u32(raw, "floating-point register number", start)?;
                 Ok(Operand::FloatReg(reg))
             }
             // z=3: allocation list. decode_alloc_list.
             3 => self.decode_alloc_list(),
             // z=4: literal index (nested `u`), resolved against LitT.
             4 => {
-                let index = self.decode_nested_u()?;
+                let index = self.decode_nested_u("literal-table index")?;
                 self.resolve_literal(index)
             }
             // z=5: type-annotated register. decode_tr: a nested register
             // operand, then a nested `u` type index resolved via Type.
             5 => {
                 let reg = self.decode_operand()?;
-                let raw = self.decode_nested_u()?;
-                let type_index = u32::try_from(raw).map_err(|_| DisasmError::IntegerTooWide {
-                    byte_len: 8,
-                    offset: start,
-                })?;
+                let raw = self.decode_nested_u("type-table index")?;
+                let type_index = narrow_u32(raw, "type-table index", start)?;
                 let typ = self
                     .types
                     .get(type_index as usize)
@@ -344,12 +363,12 @@ impl<'a> Cursor<'a> {
     }
 
     fn decode_alloc_list(&mut self) -> Result<Operand, DisasmError> {
-        let n = self.decode_nested_u()?;
+        let n = self.decode_nested_u("allocation-list length")?;
         let mut entries = Vec::with_capacity(n.min(64) as usize);
         for _ in 0..n {
             let offset = self.pos;
-            let kind_raw = self.decode_nested_u()?;
-            let value = self.decode_nested_u()?;
+            let kind_raw = self.decode_nested_u("allocation-list entry kind")?;
+            let value = self.decode_nested_u("allocation-list entry count")?;
             let kind = match kind_raw {
                 0 => AllocKind::Words,
                 1 => AllocKind::Floats,
@@ -371,7 +390,13 @@ impl<'a> Cursor<'a> {
     /// `beam_disasm.erl` (`decode_fr`, `decode_alloc_list`, the
     /// `z=1`/`z=4`/`z=5` sub-decoders, and `decode_int_length`). A
     /// non-`u` tag here is a malformed stream.
-    fn decode_nested_u(&mut self) -> Result<u64, DisasmError> {
+    ///
+    /// Unlike a top-level `u` operand, a nested one always names a
+    /// length, a table index, or a register number, so a value past
+    /// [`u64`] is corruption rather than a legitimate wide operand:
+    /// `position` names what the value was going to be used for so the
+    /// error points at that, not at the decoder.
+    fn decode_nested_u(&mut self, position: &'static str) -> Result<u64, DisasmError> {
         let start = self.pos;
         let b = self.next_byte()?;
         let tag = b & 0b111;
@@ -381,7 +406,7 @@ impl<'a> Cursor<'a> {
                 offset: start,
             });
         }
-        self.decode_int(0, b, start)?.into_u64(start)
+        self.decode_int(0, b, start)?.into_u64(position, start)
     }
 
     /// Decode the integer magnitude that follows a tag byte. Mirrors
@@ -404,12 +429,13 @@ impl<'a> Cursor<'a> {
         let byte_len = if n < 7 {
             n + 2
         } else {
-            let extra = self.decode_nested_u()?;
+            let extra = self.decode_nested_u("extended-integer length")?;
             usize::try_from(extra)
                 .ok()
                 .and_then(|e| e.checked_add(9))
                 .ok_or(DisasmError::IntegerTooWide {
-                    byte_len: usize::MAX,
+                    position: "extended-integer length",
+                    width_bits: usize::BITS,
                     offset: start,
                 })?
         };
@@ -429,32 +455,55 @@ enum IntValue<'a> {
 }
 
 impl IntValue<'_> {
-    /// `u`-tag magnitude as `u64`, erroring when it cannot fit.
+    /// Magnitude as `u64` for a position that can only hold a machine
+    /// word: an atom-table index, a register number, a label, or one of
+    /// the nested lengths and indices inside an extended tag. Truncating
+    /// would fabricate a value, so an over-wide value is a typed error
+    /// naming `position`.
     ///
-    /// `u` operands name counts / arities / table indices, which never
-    /// legitimately exceed `u64`; truncating would fabricate a value, so
-    /// an over-wide `u` is a typed error (unlike the `i` tag, which
-    /// spills to [`Operand::BigInteger`]).
-    fn magnitude_u64(bytes: &[u8], offset: usize) -> Result<u64, DisasmError> {
-        Self::be_magnitude_to_u64(bytes).ok_or(DisasmError::IntegerTooWide {
-            byte_len: bytes.len(),
-            offset,
-        })
-    }
-
-    fn into_u64(self, offset: usize) -> Result<u64, DisasmError> {
+    /// A top-level `u` operand does *not* come here -- it goes through
+    /// [`IntValue::into_untagged_operand`], which spills past `u64` the
+    /// same way the `i` tag spills past `i64`.
+    fn into_u64(self, position: &'static str, offset: usize) -> Result<u64, DisasmError> {
         match self {
             IntValue::Small(v) => Ok(v),
-            IntValue::Wide { bytes, .. } => Self::magnitude_u64(bytes, offset),
+            IntValue::Wide { bytes, .. } => {
+                Self::be_magnitude_to_u64(bytes).ok_or(DisasmError::IntegerTooWide {
+                    position,
+                    width_bits: u64::BITS,
+                    offset,
+                })
+            }
         }
     }
 
-    fn into_u32(self, offset: usize) -> Result<u32, DisasmError> {
-        let v = self.into_u64(offset)?;
-        u32::try_from(v).map_err(|_| DisasmError::IntegerTooWide {
-            byte_len: 8,
-            offset,
-        })
+    fn into_u32(self, position: &'static str, offset: usize) -> Result<u32, DisasmError> {
+        let v = self.into_u64(position, offset)?;
+        narrow_u32(v, position, offset)
+    }
+
+    /// Convert a `u`-tag magnitude into the typed untagged operand.
+    ///
+    /// The compact-term `u` encoding is arbitrary precision, and the OTP
+    /// compiler emits values past a machine word in `bs_match` bit-size
+    /// positions, so a wide `u` is a legitimate operand rather than
+    /// corruption. Values inside `u64` stay [`Operand::U`]; the spill
+    /// becomes [`Operand::UOverflow`] carrying the canonical [`BigInt`]
+    /// wire shape. Never errors: the value is always representable, in
+    /// one variant or the other. See [`Operand::UOverflow`] for how C
+    /// BEAM handles the same operand.
+    fn into_untagged_operand(self) -> Operand {
+        match self {
+            // 4-bit / 11-bit encodings cap at 2047.
+            IntValue::Small(v) => Operand::U(v),
+            // `u` is unsigned, so `negative` is never set for this tag;
+            // the value bytes are the big-endian magnitude (possibly with
+            // leading zero padding from the n==7 path).
+            IntValue::Wide { bytes, .. } => match Self::be_magnitude_to_u64(bytes) {
+                Some(v) => Operand::U(v),
+                None => Operand::UOverflow(be_bytes_to_bigint(Sign::Positive, bytes)),
+            },
+        }
     }
 
     /// Convert an `i`-tag magnitude into the typed integer operand.
@@ -538,6 +587,16 @@ impl IntValue<'_> {
         }
         Some(value as i64)
     }
+}
+
+/// Narrow an already-decoded `u64` to the `u32` a register / label /
+/// table-index position holds, naming the position when it does not fit.
+fn narrow_u32(value: u64, position: &'static str, offset: usize) -> Result<u32, DisasmError> {
+    u32::try_from(value).map_err(|_| DisasmError::IntegerTooWide {
+        position,
+        width_bits: u32::BITS,
+        offset,
+    })
 }
 
 /// Build the canonical [`BigInt`] wire shape from a big-endian magnitude.
@@ -912,17 +971,55 @@ mod tests {
     }
 
     #[test]
-    fn integer_wider_than_64_bits_is_typed_error() {
-        // u=0, n=7 nested length giving 0 => 9 value bytes; but supply a
+    fn untagged_wider_than_64_bits_spills_to_uoverflow() {
+        // u=0, n=7 nested length giving 0 => 9 value bytes; supply a
         // 9-byte magnitude that overflows u64 (more than 8 nonzero
         // bytes). 9 bytes all 0xFF is > u64::MAX.
+        //
+        // The `u` tag is arbitrary precision on the wire and the OTP
+        // compiler emits values past a word (bs_match bit sizes), so
+        // this is a legitimate operand, not corruption: it must decode
+        // to the full-precision value rather than error.
         let b0 = 0b111_11_000;
+        let mut bytes = vec![b0, tag4(0, 0)];
+        bytes.extend_from_slice(&[0xFF; 9]);
+        let mut c = cursor(&bytes, &[], &[]);
+        assert_eq!(
+            c.decode_operand().expect("wide u must decode, not error"),
+            Operand::UOverflow(BigInt {
+                sign: Sign::Positive,
+                digits: vec![0xFF; 9],
+            })
+        );
+    }
+
+    #[test]
+    fn untagged_padded_to_nine_bytes_stays_u() {
+        // The n==7 path always emits at least 9 value bytes, so a value
+        // that fits u64 arrives zero-padded. Leading zeros must not push
+        // it onto the spill variant.
+        let b0 = 0b111_11_000;
+        let mut bytes = vec![b0, tag4(0, 0)];
+        bytes.extend_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let mut c = cursor(&bytes, &[], &[]);
+        assert_eq!(c.decode_operand().unwrap(), Operand::U(u64::MAX));
+    }
+
+    #[test]
+    fn atom_index_wider_than_64_bits_is_typed_error() {
+        // The same 9-byte magnitude under the `a` tag names an
+        // atom-table index, which has no arbitrary-precision meaning:
+        // reject at the position, naming it.
+        let b0 = 0b111_11_010; // n=7, tag=2 (a)
         let mut bytes = vec![b0, tag4(0, 0)];
         bytes.extend_from_slice(&[0xFF; 9]);
         let mut c = cursor(&bytes, &[], &[]);
         assert!(matches!(
             c.decode_operand(),
-            Err(DisasmError::IntegerTooWide { .. })
+            Err(DisasmError::IntegerTooWide {
+                position: "atom-table index",
+                ..
+            })
         ));
     }
 

@@ -152,7 +152,21 @@ enum Cmp {
 
 fn our_operand(op: &Operand) -> Cmp {
     match op {
-        Operand::U(n) => Cmp::Int(*n as i64),
+        // `u` is unsigned, so it outruns `Cmp::Int`'s i64 at 2^63 while
+        // still fitting a word; beam_disasm.erl hands back a bignum
+        // there, so project to the same shape rather than wrapping.
+        Operand::U(n) => match i64::try_from(*n) {
+            Ok(v) => Cmp::Int(v),
+            Err(_) => Cmp::Big(
+                erly_etf::Sign::Positive,
+                trim_le_digits(n.to_le_bytes().to_vec()),
+            ),
+        },
+        // beam_disasm.erl keeps an out-of-word `u` as a plain Erlang
+        // bignum (a `bs_match` bit size past u64, e.g.
+        // `{ensure_exactly,18446744073709551624}`), so it lands on the
+        // same projection as an `i`-tag bignum.
+        Operand::UOverflow(b) => normalize_bigint(b),
         Operand::Integer(n) => Cmp::Int(*n),
         Operand::BigInteger(b) => normalize_bigint(b),
         Operand::Atom(Some(a)) => Cmp::Atom(Some(a.as_str().to_string())),
@@ -236,12 +250,18 @@ fn encode_term(t: &Term) -> Vec<u8> {
 /// counts to bare integers that arrive here as `SmallInteger`, while a
 /// real bignum operand arrives as `Term::BigInt` -- both must line up
 /// against our side.
-fn normalize_bigint(b: &erly_etf::BigInt) -> Cmp {
-    // Trim trailing-zero (most-significant) digits to canonical form.
-    let mut digits = b.digits.clone();
+/// Drop trailing-zero (most-significant) digits from a little-endian
+/// base-256 magnitude so two encodings of the same value compare equal.
+fn trim_le_digits(mut digits: Vec<u8>) -> Vec<u8> {
     while digits.last() == Some(&0) {
         digits.pop();
     }
+    digits
+}
+
+fn normalize_bigint(b: &erly_etf::BigInt) -> Cmp {
+    // Trim trailing-zero (most-significant) digits to canonical form.
+    let digits = trim_le_digits(b.digits.clone());
     // A magnitude needing more than 8 digits cannot fit i64; compare it
     // as a true bignum without risking i128 overflow on huge values.
     if digits.len() > 8 {

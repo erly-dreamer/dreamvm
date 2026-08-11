@@ -721,6 +721,42 @@ maintainer action, never an agent one.
   values within `i64` stay `Operand::Integer`. Pinned by the
   `disasm_corpus_bignum.beam` oracle fixture (`+/-2^64`).
 
+### `u`-tag operands are arbitrary precision too, and C BEAM defers the overflow to `ops.tab` rather than rejecting
+
+- **Audit:** does your compact-term decoder treat the `u` tag as "counts,
+  arities, and table indices, so it always fits a machine word" and
+  error out when it does not?
+- **What bit us:** `u` is as arbitrary-precision on the wire as `i`, and
+  the compiler emits values past `u64`. A `bs_match` command list copies
+  the bit size straight from the source pattern, so
+  `<<B:8, _:16#1_0000_0000_0000_0000>>` compiles to
+  `{bs_match, {f,L}, {x,1}, {commands,[{ensure_exactly,18446744073709551624}, ...]}}`
+  -- a `u` needing nine value bytes. That pattern is not adversarial: it
+  is `erts/emulator/test/bs_match_tail_SUITE:huge_tail_3/1`, and C BEAM
+  loads the module and runs the case.
+- **How C BEAM handles it:** `beam_file.c` `beamreader_read_tagged`
+  unpacks the value with `unpack_varint`, which refuses anything wider
+  than a word; rather than failing the load it retags the operand
+  `TAG_o` ("Integers (TAG_i) are the only values allowed to be negative
+  or larger than a word. Indicate overflow by changing the tag to
+  TAG_o"). `beamcodereader_read_next` passes `TAG_o` through valueless
+  (`LoadAssert(raw_arg.size == 0 || raw_arg.tag == TAG_o)`), and the
+  opcode transformation decides: `bs_test_tail2 Fail=f _Ms=xy o => jump
+  Fail` in both `emu/ops.tab` and `jit/*/ops.tab` turns an unsatisfiable
+  tail size into an unconditional branch to the fail label, which is why
+  the case yields `function_clause`. So the *decoder* never rejects; only
+  a position with no reading for the value does.
+  `beam_disasm.erl` keeps the number and prints
+  `{ensure_exactly,18446744073709551624}`.
+- **Mitigation:** `crates/erly-beam-disasm/src/operand.rs`
+  `into_untagged_operand` surfaces a wide `u` as
+  `Operand::UOverflow(erly_etf::BigInt)`, following `beam_disasm.erl` in
+  keeping the value. `DisasmError::IntegerTooWide` now fires only for the
+  positions that genuinely cannot read a wide value (atom-table index,
+  register number, label, codepoint, nested lengths and table indices)
+  and names the position rather than blaming the decoder. Pinned by the
+  `disasm_corpus_wide_u.beam` oracle fixture.
+
 ---
 
 ## Elixir debug-info (`Dbgi`) shapes

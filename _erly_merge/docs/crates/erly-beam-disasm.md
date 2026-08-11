@@ -111,6 +111,17 @@ pub enum Operand {
     /// the opcode interprets). Resolved positions are upgraded to the
     /// variants below; everything else stays `U`.
     U(u64),
+    /// `u` tag: untagged unsigned whose value exceeds `u64`. The `u`
+    /// encoding is arbitrary precision too, and the compiler emits
+    /// values past a machine word in `bs_match` bit-size positions (a
+    /// `<<_:8, _:16#1_0000_0000_0000_0000>>` tail yields
+    /// `{ensure_exactly, 2^64 + 8}`). C BEAM retags such an operand
+    /// `TAG_o` and lets `ops.tab` decide (`bs_test_tail2 ... o => jump
+    /// Fail`); we follow `beam_disasm.erl` and keep the value, so a
+    /// consumer decides for itself what an out-of-word value means at
+    /// the position it is reading. Rejecting here would make a module
+    /// C BEAM loads unloadable.
+    UOverflow(erly_etf::BigInt),
     /// `i` tag: inline signed integer literal that fits `i64`.
     Integer(i64),
     /// `i` tag: inline signed integer literal whose value exceeds `i64`.
@@ -366,7 +377,10 @@ required at v0.1.
   (`bs_match`), `make_fun`, `init_yregs`, gc_bif, bif3, float ops,
   strings, native-record create / update / match / access shapes,
   inline `i`-tag integers beyond `i64` (`gc_bif '+'` with a
-  `+/-2^64` argument -> `Operand::BigInteger`), and a module with
+  `+/-2^64` argument -> `Operand::BigInteger`), `u`-tag operands
+  beyond `u64` (`bs_match` `{ensure_exactly, 2^64 + 8}` ->
+  `Operand::UOverflow`, with `2^31 + 8` and `2^63 + 8` holding the
+  in-word and past-`i64` boundaries), and a module with
   a `Line` chunk. A decode-only oracle is correct here because
   there is no encode direction (see Out of domain).
 - **Smoke tests** (`tests/disasm_smoke.rs`, 5 tests): basic smoke
@@ -393,7 +407,11 @@ required at v0.1.
   size-encoding boundary cases for all operand tag families --
   4-bit, 11-bit, multi-byte, `n==7` nested-length; extended-tag
   decoding; `i`-tag `i64`/`BigInteger` boundary at exactly
-   `i64::MAX` and beyond); `src/types.rs` (18 tests, `Type`-chunk
+   `i64::MAX` and beyond; `u`-tag `u64`/`UOverflow` boundary including
+   the zero-padded nine-byte encoding of `u64::MAX`, and the same wide
+   magnitude under the `a` tag rejecting as `IntegerTooWide` because an
+   atom-table index has no arbitrary-precision reading);
+   `src/types.rs` (18 tests, `Type`-chunk
    decoding: primary-type bit expansion per version (v26/v27/v29),
    numeric range bounds, bitstring unit metadata, any-type sentinel
    validation, version header reads); `src/opcodes.rs` (3 tests, opcode

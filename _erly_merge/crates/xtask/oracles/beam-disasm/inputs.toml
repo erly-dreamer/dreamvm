@@ -32,3 +32,7 @@ path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_call_fun2.beam"
 [[input]]
 description = "disasm_corpus_bignum.beam (inline i-tag integers beyond i64 in gc_bif '+': +2^64 -> Operand::BigInteger(Positive), -2^64 -> BigInteger(Negative), and a small {integer,7} for the in-range path; +debug_info Line chunk)"
 path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_bignum.beam"
+
+[[input]]
+description = "disasm_corpus_wide_u.beam (u-tag bs_match ensure_exactly sizes: 4105 and 2^31+8 inside u64 -> Operand::U, 2^64+8 -> Operand::UOverflow; the bs_match_tail_SUITE:huge_tail_3 shape; +debug_info Line chunk)"
+path = "crates/erly-beam-disasm/tests/fixtures/disasm_corpus_wide_u.beam"
