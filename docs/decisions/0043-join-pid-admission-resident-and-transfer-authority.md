@@ -210,10 +210,10 @@ The selected scheduler-local store uses one identity index and one stable
 slot-id arena:
 
 ```text
-HashMap<LocalPidKey, SlotId>
+HashMap<ResidentKey, SlotId>
 
 Vec<ResidentSlot {
-    key: LocalPidKey,
+    key: ResidentKey,
     slot_generation,
     body: Option<Box<ResidentBody>>,
     membership,
@@ -222,6 +222,14 @@ Vec<ResidentSlot {
     free_next: SlotId,
 }>
 ```
+
+`ResidentKey(u64)` is a private scheduler-owned packed `(id, serial)`
+coordinate, not the public cached `dreamvm-process::LocalPidKey`. The store retains one
+`VmIdentityDomain` and derives a `ResidentKey` only after that domain accepts
+the complete pid. The coordinate has an identity hash and is useful only
+inside that exact store. It grants no resident, lifecycle, flight, or exported
+numeric authority. Directory, route, resident, slot, lease, and attachment
+generations remain separate typed checks.
 
 The `Vec` may relocate its slots, but queue links use stable `SlotId` values and
 the complete `ResidentBody` remains at one boxed address. A slot generation
@@ -232,13 +240,15 @@ queued, leased, closing, vacant, and `RecoveryPending`. No parallel queue token,
 boolean membership mirror, or resident selector survives the production
 switch.
 
-This choice is safe Rust. A matched 10K and 100K topology measurement with a
-1,392-byte representative body found lower loop time for dequeue and release,
-keyed withdraw and exact restore, cross-priority relink, and close and reuse.
-The direct 100K construction observed about 13 bytes more RSS per resident,
-while growth from 10K to 100K left arena capacity at 160K. Production must
-therefore select and measure exact reservation, bounded chunking, cold shrink,
-or another explicit growth policy. The direct-construction RSS result is not a
+This choice is safe Rust. A matched 10K and 100K topology measurement used a
+1,392-byte representative of the old inline `Process` plus `Task` cohort and
+found lower loop time for dequeue and release, keyed withdraw and exact
+restore, cross-priority relink, and close and reuse. That representative is not
+the size of the selected lazy, out-of-line production `ResidentBody`. The
+direct 100K construction observed about 13 bytes more RSS per resident, while
+growth from 10K to 100K left arena capacity at 160K. Production must therefore
+select and measure exact reservation, bounded chunking, cold shrink, or
+another explicit growth policy. The direct-construction RSS result is not a
 global density bound.
 
 ADR 0045 distinguishes durable resident payload from active execution mode. A

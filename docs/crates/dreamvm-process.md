@@ -1101,9 +1101,13 @@ features:
   avoiding a second reference-count operation. The separate sixteen-shard
   `MigrationOverride` remains a migration-only compatibility bridge and is not
   touched by same-owner delivery.
-- Resident lookup packs a local pid's id and serial into `LocalPidKey` and uses
-  an identity hasher; the node component has already been checked before that
-  hot lookup.
+- Resident lookup packs a local pid's id and serial into the private
+  `PackedLocalPidKey` u64 and uses an identity hasher; the node component has
+  already been checked before that hot lookup. The public cached
+  `LocalPidKey` additionally retains the validating `VmIdentityDomain` and is
+  not this map coordinate. The future scheduler-owned resident store uses its
+  own private packed `ResidentKey` only after validating the complete pid
+  against the store's domain.
 - `LiveSet` and `InboxDirectory` project one stable cell per reserved or
   published generation. `Dead` retains only a weak map value while exact pins
   exist. This removes duplicate liveness and route maps and their half-state

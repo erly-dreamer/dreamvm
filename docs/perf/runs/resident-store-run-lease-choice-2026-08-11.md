@@ -2,7 +2,7 @@
 
 ## Decision
 
-Select candidate B, one scheduler-local `HashMap<LocalPidKey, SlotId>` plus a
+Select candidate B, one scheduler-local `HashMap<ResidentKey, SlotId>` plus a
 stable slot-id arena, for the C3 resident store. Select a non-cloneable,
 thread-bound lease which owns the extracted `Box<ResidentBody>` and exclusively
 borrows the whole store. The result closes the physical store and local lease
@@ -26,25 +26,38 @@ result, artifact digest, and validation classification used below.
 
 Both candidates are safe Rust and use DREAM's packed `(id, serial)` u64 key,
 its identity hasher, a 1,392-byte representative body, four priority lanes, and
-one owned `!Send` lease.
+one owned `!Send` lease. The frozen prototype names its local u64 alias
+`LocalPidKey`; that alias is not the public cached 16-byte
+`dreamvm-process::LocalPidKey`, which also retains a `VmIdentityDomain`. The
+selected production spelling below is the private scheduler-owned
+`ResidentKey(u64)`. Its store validates the complete pid against its one domain
+before packing the coordinate, which never grants resident, lifecycle, flight,
+or exported numeric authority.
 
+The 1,392-byte prototype body represents the old inline `Process` plus `Task`
+cohort used to compare topology. It is not a size claim for the selected
+production `ResidentBody`, whose BEAM execution payload is lazy and out of
+line. Production layout and density remain an integrated gate.
+
+The schematic renames the prototype-local alias `PrototypePidKey` for rejected
+candidate A and uses the selected production spelling `ResidentKey` for B.
 Candidate A stores keyed links directly in the resident map:
 
 ```text
-HashMap<LocalPidKey, ResidentSlot {
+HashMap<PrototypePidKey, ResidentSlot {
     body: Option<Box<Body>>,
     membership,
-    prev: LocalPidKey,
-    next: LocalPidKey,
+    prev: PrototypePidKey,
+    next: PrototypePidKey,
 }>
 ```
 
 Candidate B separates identity lookup from direct indexed links:
 
 ```text
-HashMap<LocalPidKey, SlotId>
+HashMap<ResidentKey, SlotId>
 Vec<ResidentSlot {
-    key: LocalPidKey,
+    key: ResidentKey,
     body: Option<Box<Body>>,
     membership,
     prev: SlotId,

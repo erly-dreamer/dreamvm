@@ -613,8 +613,13 @@ transfer remain later packets.
 
 The [physical resident decision](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
 is now closed while production remains unchanged. `dreamvm-sched` will own one
-`HashMap<LocalPidKey, SlotId>` and one
-stable slot-id arena. Each slot joins a generation, one
+`HashMap<ResidentKey, SlotId>` and one stable slot-id arena. `ResidentKey(u64)`
+is a private packed `(id, serial)` coordinate derived only after the store's
+`VmIdentityDomain` validates the complete pid. It is not the public cached
+`dreamvm-process::LocalPidKey` and grants no lifecycle, flight, or exported
+numeric authority; every directory, route, resident, slot, lease, and
+attachment generation remains an independent typed check. Each slot joins a
+generation, one
 `Option<Box<ResidentBody>>`, intrusive queue links, and an exhaustive parked,
 queued, leased, closing, vacant, or `RecoveryPending` membership. One
 non-cloneable, `!Send` `RunLease` owns the extracted box and borrows the entire

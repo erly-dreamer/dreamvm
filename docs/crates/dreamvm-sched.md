@@ -105,14 +105,19 @@ thread-bound `RunLease` is the only mutable resident authority.
 
 The [physical shape](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
 is now selected, but not implemented. This layer owns one
-`HashMap<LocalPidKey, SlotId>` plus a stable slot-id arena whose slots contain
+`HashMap<ResidentKey, SlotId>` plus a stable slot-id arena whose slots contain
 one `Option<Box<ResidentBody>>`, slot generation, intrusive queue links, and
 the exhaustive parked, queued, leased, closing, vacant, or `RecoveryPending`
-membership. Dequeue and relink use slot ids; PID-targeted work uses the single
-identity index. The arena, resident body, membership, execution union,
-`RunLease`, and `ResidentQuiescence` all belong here at layer 7 because only
-this crate may compose layer-6 `Process` with tasks, run lanes, hosts, and
-fibers.
+membership. `ResidentKey(u64)` is this layer's private packed `(id, serial)`
+coordinate.
+The store derives it only after its one `VmIdentityDomain` accepts the pid; it
+is neither the public cached `dreamvm-process::LocalPidKey` nor resident,
+lifecycle, flight, or numeric export authority. Directory, route, resident,
+slot, lease, and attachment generations remain independent typed checks.
+Dequeue and relink use slot ids; PID-targeted work uses the single identity
+index. The arena, resident body, membership, execution union, `RunLease`, and
+`ResidentQuiescence` all belong here at layer 7 because only this crate may
+compose layer-6 `Process` with tasks, run lanes, hosts, and fibers.
 
 `RunLease<'store>` owns the extracted box and exclusively borrows the whole
 resident store rather than one arena or map entry. Normal dispositions
