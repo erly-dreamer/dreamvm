@@ -585,6 +585,22 @@ fn run_suite(
 
     let erlc = otp.executable("erlc").map_err(|e| e.to_string())?;
     for source in sorted_erl_sources(&work)? {
+        // A helper whose `-module` declaration disagrees with its file name is
+        // not broken, it is the fixture. `code_SUITE` ships `code_a_test.erl`
+        // declaring `-module(code_b_test)` precisely so it can test what the
+        // loader does with that mismatch, and compiles it itself at run time
+        // with the options the case wants. Pre-compiling it here fails, and
+        // failing the suite for it cost `code_SUITE` its entire baseline: the
+        // one suite in the corpus that had no entry of any kind.
+        //
+        // Skipping is safe because the mismatch is exactly what makes it
+        // uncompilable to this path, so no suite can be depending on us having
+        // compiled it.
+        if let Some(declared) = declared_module(&source)
+            && Some(declared.as_str()) != source.file_stem().and_then(|stem| stem.to_str())
+        {
+            continue;
+        }
         let status = Command::new(&erlc)
             .arg("-o")
             .arg(&work)
@@ -1585,6 +1601,23 @@ fn dirs_next_home() -> PathBuf {
 /// Returns the source of every shared helper copied from another application,
 /// because what such a helper does decides part of the suite's own setup: see
 /// [`suite_needs_distribution`].
+/// The module a source file declares, if it declares one plainly.
+///
+/// Used to spot a helper whose declaration disagrees with its file name, which
+/// upstream ships deliberately as a fixture rather than by mistake. Only a
+/// plain `-module(name).` counts: a parameterised or macro-built declaration is
+/// not something to guess at, and returning `None` there keeps the caller on
+/// its normal path.
+fn declared_module(source: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(source).ok()?;
+    text.lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("-module("))
+        .and_then(|rest| rest.split(')').next())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+}
+
 fn copy_suite_inputs(
     suite_dir: &Path,
     helper_dirs: &[PathBuf],
