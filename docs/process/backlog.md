@@ -440,31 +440,6 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **`process_info/2` against a sibling-owned pid costs a thousand times what a
-  local one costs.** Measured on a release build at `+S 12`, sixty targets
-  parked in `receive`, one hundred calls each:
-
-      process_info(P, registered_name)   DREAM local    0.5 us
-                                         DREAM sibling  1161 us
-                                         OTP  local     0.06 us
-                                         OTP  sibling   0.03 us
-
-  OTP charges the same either way; DREAM charges a round trip. This was
-  invisible until `erlang:processes/0` started returning sibling-owned pids,
-  because nothing else handed a caller a list of them. It is now the reason
-  `qlc_SUITE` exceeds its budget: `pps/0` sweeps `process_info/2` over
-  everything `processes/0` returns, which went from 87 us to 43 499 us for 243
-  pids.
-
-  The magnitude is the clue. 1.16 ms is a latency, not a cost, and every target
-  in the measurement is parked in `receive`. That is the same shape as the
-  cross-scheduler signal wake already fixed for `exit/2`, where a parked victim
-  served at poll latency because nothing poked its home scheduler. Worth
-  checking whether the introspect request leg pokes the target's home the way
-  the signal path now does, before assuming the round trip is inherent.
-
-  Re-record `qlc_SUITE` once this closes; its eighteen enumeration rows are
-  waiting on a run that finishes.
 - **The rest of the runtime's enumeration surfaces still answer for one
   scheduler.** `erlang:processes/0`, the `processes_iterator/0` batch, and
   `erlang:system_info(process_count)` now read the shared `LiveSet`, so they
