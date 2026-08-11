@@ -79,8 +79,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -101,8 +99,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -123,8 +119,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -145,8 +139,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -167,8 +159,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -189,8 +179,6 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
 eleven trace suites. Every one of them delegates its groups to the shared
 `trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
@@ -227,8 +215,6 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
 eleven trace suites. Every one of them delegates its groups to the shared
 `trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
@@ -265,8 +251,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -287,8 +271,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -309,8 +291,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -331,8 +311,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -353,8 +331,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -375,8 +351,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -397,8 +371,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
@@ -419,8 +391,6 @@ otp = "ok"
 dream = "skipped"
 classification = "ADDRESS"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
 started the case because its group's `init_per_group` raised first.
 
