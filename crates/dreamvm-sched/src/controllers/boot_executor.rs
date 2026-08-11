@@ -487,7 +487,7 @@ fn start_boot_driver(
         SpawnOpts::default(),
     );
     driver_pid
-        .local_parts(scheduler.process_table().identity_domain())
+        .local_parts(scheduler.vm_identity_domain())
         .expect("boot driver must belong to this VM");
 
     if starts_application_controller {
@@ -529,7 +529,7 @@ fn start_boot_driver(
 /// before `user` exists.
 fn resolve_user_io_server(scheduler: &Scheduler) -> Option<dreamvm_term::Pid> {
     let user_idx = scheduler.atom_table().intern("user").ok()?;
-    match scheduler.process_table().whereis_name(&user_idx) {
+    match scheduler.process_services().whereis_name(&user_idx) {
         Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
         _ => None,
     }
@@ -1508,6 +1508,22 @@ mod tests {
             ),
             "ensure_kernel_io must register user"
         );
+    }
+
+    #[test]
+    fn user_port_registration_is_not_a_boot_group_leader() {
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let user_idx = sched.atom_table().intern("user").expect("intern user");
+        let port = sched
+            .vm_identity_domain()
+            .mint_port(7)
+            .expect("valid VM-local user port");
+        sched
+            .process_table_mut()
+            .register_port(user_idx, port)
+            .expect("register user port");
+
+        assert_eq!(resolve_user_io_server(&sched), None);
     }
 
     /// Locate `erlc` in the OTP installation selected by `dreamvm-test`.

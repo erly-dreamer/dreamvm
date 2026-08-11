@@ -182,10 +182,12 @@ beside the table. Each production `ProcessBifCtx` borrows that handle, while
 scheduler, interpreter, native-host, and port paths use it for reference
 minting, node identity, local-PID canonicalization, and registered-name reads or
 removals. Named-node boot and the CLI's native-host collision checks borrow the
-same rooted handle instead of resident storage. The scheduler's VM-identity
-projection is backed by it as well. The handle cannot perform resident lookup,
-liveness, arrival admission, routing, wake, queue membership, close, or
-transfer.
+same rooted handle instead of resident storage. Boot-driver setup also
+validates its new PID through the service-backed VM identity and resolves the
+optional `user` group leader through the shared name registry. The scheduler's
+VM-identity projection is backed by the handle as well. The handle cannot
+perform resident lookup, liveness, arrival admission, routing, wake, queue
+membership, close, or transfer.
 
 Interactive `.erlang` ordering is also scheduler-owned. The CLI can arm and
 complete that semantic transition but cannot retain the VM's

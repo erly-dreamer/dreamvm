@@ -697,7 +697,9 @@ join to the selected resident store without a parallel ingress owner.
   registered-name operations before flipping resident storage. It cannot mint
   resident, ingress, close, or transfer authority. Named-node boot and the
   CLI's native-host collision checks now borrow that rooted service instead of
-  raw resident storage.
+  raw resident storage. Boot-driver setup uses the same boundary for VM-domain
+  validation and `whereis(user)` while retaining resident mutation on the
+  current owner.
 - [x] Replace raw process-table authority in process-aware BIF and interpreter
   dispatch with exclusive call-scoped `ResidentOps`. Keep the current table as
   its sole implementation, return owned observations, validate exact
