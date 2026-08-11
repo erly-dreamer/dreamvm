@@ -729,6 +729,10 @@ join to the selected resident store without a parallel ingress owner.
   cross-owner liveness reads with one call-scoped `ResidentOps` bind and an
   owned `ResidentExitWatch`. Complete controller and `ac_tab` reads first, and
   carry no resident authority into the shutdown decision.
+- [x] Move interactive init-started arm and completion into the scheduler.
+  Mark the shared gate started before draining subscribers, validate and wake
+  each exact live resident through one call-scoped `ResidentOps` bind, and
+  delete the CLI's gate handle, raw lookup, and delivery transaction.
 - [ ] Extend `ProcessServices` only as timer, resource, distribution, host,
   code, and topology consumers migrate. Those services cannot gain resident,
   ingress, close, or transfer authority.

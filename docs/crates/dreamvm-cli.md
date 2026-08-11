@@ -274,6 +274,13 @@ be polled during boot and must never move to another OS thread afterward.
 Tokio workers remain available for asynchronous I/O, signals, and shutdown
 coordination; they do not own scheduler state.
 
+For an interactive boot that evaluates `.erlang`, the CLI asks the scheduler
+to arm its VM-local init-started transition before shell processes run. After
+the startup file finishes, it asks that same scheduler to complete the
+transition. The CLI retains no gate handle and performs no resident lookup or
+message delivery; the scheduler owns subscriber validation, `{init, started}`
+delivery, wakeup, and the no-lost-wakeup ordering.
+
 The nondefault `test-observability` feature forwards scheduler, process,
 collection, map-update, and socket-list construction counters into the
 assembled-host boundary. A `dreamvm build` executable

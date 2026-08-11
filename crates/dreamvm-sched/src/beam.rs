@@ -1834,9 +1834,53 @@ impl Scheduler {
         Arc::clone(&self.env.vm_registries.net_ticktime_state)
     }
 
-    /// Per-VM interactive boot-completion gate.
-    pub fn init_started_gate(&self) -> Arc<dreamvm_interp::InitStartedGate> {
-        Arc::clone(&self.env.init_started_gate)
+    /// Arm this VM's interactive boot-completion transition.
+    ///
+    /// Only the interactive CLI calls this, before shell processes can observe
+    /// `init:notify_when_started/1`. Other runtime shapes leave the gate
+    /// disarmed and retain the immediate `started` response.
+    #[doc(hidden)]
+    pub fn arm_interactive_init_started_gate(&self) {
+        self.env.init_started_gate.arm();
+    }
+
+    /// Complete interactive boot and wake every live local subscriber.
+    ///
+    /// The gate becomes started before resident delivery begins. A concurrent
+    /// late subscriber therefore observes `started` immediately, while the
+    /// drained subscriber list retains its insertion order. Dead or moved
+    /// subscribers are inert. Each accepted delivery uses the subscriber as
+    /// the sender and wakes the parked process.
+    #[doc(hidden)]
+    pub fn complete_interactive_init_started_gate(&mut self) {
+        let subscribers = self.env.init_started_gate.mark_started();
+        if subscribers.is_empty() {
+            return;
+        }
+
+        let message = || {
+            Term::tuple(vec![
+                Term::atom(
+                    erly_symbols::Atom::from_utf8(b"init").expect("init atom is ascii"),
+                ),
+                Term::atom(
+                    erly_symbols::Atom::from_utf8(b"started")
+                        .expect("started atom is ascii"),
+                ),
+            ])
+        };
+        let mut residents = ResidentOps::bind(&mut self.kernel.table, None);
+        for pid in subscribers {
+            let Some(local_pid) = residents.resident_pid(&pid) else {
+                continue;
+            };
+            let target = Term::pid(local_pid);
+            if let Err(error) = residents.deliver_send(&pid, &target, &message(), true) {
+                tracing::warn!(
+                    "failed to deliver {{init, started}} to a parked shell: {error:?}"
+                );
+            }
+        }
     }
 
     /// BEAM-visible scalar settings owned by this VM.

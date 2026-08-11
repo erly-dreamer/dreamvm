@@ -3996,10 +3996,6 @@ async fn run_node(
         None => Scheduler::with_environment(atom_table, bif_table, environment),
     };
     scheduler.configure_blocking_pool_size(Some(BLOCKING_POOL_SIZE));
-    // Capture the exact VM boot gate up front. Boot completion may run after a
-    // scheduler slot has cleared its ambient VM context; this owned handle keeps
-    // both transitions pinned to this scheduler's Environment.
-    let init_started_gate = scheduler.init_started_gate();
     if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&config.logging.level) {
         scheduler
             .logging_backend()
@@ -4272,7 +4268,7 @@ async fn run_node(
     // every other path leaves `notify_when_started/1` at its historical
     // unconditional `started` answer.
     if args.shell && args.eval_erlangrc {
-        init_started_gate.arm();
+        scheduler.arm_interactive_init_started_gate();
     }
 
     // v0.8 (the reachability unblock): install the native child-spawn seam, which
@@ -4515,7 +4511,7 @@ async fn run_node(
         // `wait_until_started/0`. Inert on the `-noshell` path (no shell parks;
         // the gate was never armed unless `args.shell`).
         if args.shell {
-            release_init_started_gate(&mut scheduler, &init_started_gate);
+            scheduler.complete_interactive_init_started_gate();
         }
     }
 
@@ -8033,61 +8029,6 @@ fn read_erlang_startup_file(
         tracing::warn!(
             "$HOME/.erlang evaluation via c:erlangrc/0 failed (non-fatal, boot continues): {e}"
         );
-    }
-}
-
-/// Release this VM's interactive-shell `.erlang`-ordering gate: mark boot
-/// complete and deliver `{init, started}` to every shell parked in
-/// `init:wait_until_started/0`.
-///
-/// OTP's `shell:server/1` waits for `init` to report `started` before
-/// evaluating its first line, and `init` reports it only after the boot script's
-/// trailing `{apply,{c,erlangrc,[]}}`. `dreamvm-interp` mirrors this: while the
-/// gate is armed, `init:notify_when_started/1` subscribes the shell and answers
-/// `ok`, so it parks in `wait_until_started/0` (a `receive {init,started}`).
-/// Called right after `read_erlang_startup_file`, this drains the subscribers,
-/// flips the gate to "started" (so any shell that subscribes later sees
-/// `started` and never parks -- no lost wakeup, no hang), and delivers
-/// `{init, started}` to each parked shell, waking it. The shell's selective
-/// receive matched only `{init,started}`, so it could not have evaluated a
-/// queued input line before this point -- erlangrc's effects are in place first,
-/// exactly as on OTP.
-///
-/// A no-op (empty subscriber set) when no shell parked -- including the common
-/// no-`.erlang` boot, where the gate must still be released so the shell is not
-/// stranded.
-fn release_init_started_gate(
-    scheduler: &mut Scheduler,
-    init_started_gate: &dreamvm_interp::InitStartedGate,
-) {
-    use dreamvm_term::Term;
-    use erly_symbols::Atom;
-
-    let subscribers = init_started_gate.mark_started();
-    if subscribers.is_empty() {
-        return;
-    }
-    let msg = || {
-        Term::tuple(vec![
-            Term::atom(Atom::from_utf8(b"init").expect("init atom is ascii")),
-            Term::atom(Atom::from_utf8(b"started").expect("started atom is ascii")),
-        ])
-    };
-    for pid in subscribers {
-        let Some(local_pid) = scheduler.process_table().resident_pid(&pid) else {
-            continue;
-        };
-        let to = Term::pid(local_pid);
-        // `wake_target_on_success = true`: flip the parked shell Runnable so the
-        // serve loop resumes it. Sender identity is immaterial to the shell's
-        // `receive {init,started}`, so the shell's own pid stands in for the
-        // (nonexistent in DREAM) `init` process.
-        if let Err(e) = scheduler
-            .process_table_mut()
-            .deliver_send(&pid, &to, &msg(), true)
-        {
-            tracing::warn!("failed to deliver {{init, started}} to a parked shell: {e:?}");
-        }
     }
 }
 

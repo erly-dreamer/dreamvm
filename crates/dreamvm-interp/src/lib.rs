@@ -4144,8 +4144,9 @@ fn do_hibernate0<P: SchedulingPolicy>(
 /// effects on the very first prompt. DREAM has no `init` process, so this typed
 /// service represents init's boot status for one VM.
 ///
-/// The interactive CLI explicitly arms the gate it obtained from its scheduler.
-/// Peer nodes, `-noshell`, and tool launchers leave their VM's gate disarmed, so
+/// The interactive CLI asks its scheduler to arm and complete this transition.
+/// The gate handle never leaves scheduler/interpreter composition. Peer nodes,
+/// `-noshell`, and tool launchers leave their VM's gate disarmed, so
 /// `notify_when_started/1` continues to answer `started` immediately.
 pub struct InitStartedGate {
     state: Mutex<InitStartedState>,
@@ -4157,8 +4158,9 @@ struct InitStartedState {
     /// Set once the daemon signals boot complete (post-erlangrc).
     started: bool,
     /// Pids that called `notify_when_started/1` while boot was still in
-    /// progress and are parked in `wait_until_started/0`. The daemon delivers
-    /// `{init, started}` to each after [`InitStartedGate::mark_started`].
+    /// progress and are parked in `wait_until_started/0`. The scheduler
+    /// delivers `{init, started}` to each after
+    /// [`InitStartedGate::mark_started`].
     subscribers: Vec<Pid>,
 }
 

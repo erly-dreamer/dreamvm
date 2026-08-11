@@ -624,9 +624,9 @@ pub struct Environment {
 
     /// Interactive boot-completion state shared by this VM's schedulers.
     ///
-    /// Fresh VMs start disarmed. The interactive CLI explicitly arms its
-    /// scheduler's handle; each process slot carries the same handle into the
-    /// `init:notify_when_started/1` intercept.
+    /// Fresh VMs start disarmed. Interactive composition asks the scheduler to
+    /// arm and complete the transition; each process slot carries the same
+    /// handle into the `init:notify_when_started/1` intercept.
     pub init_started_gate: Arc<dreamvm_interp::InitStartedGate>,
 
     /// Generation for the init-argument snapshot.

@@ -187,6 +187,16 @@ projection is backed by it as well. The handle cannot perform resident lookup,
 liveness, arrival admission, routing, wake, queue membership, close, or
 transfer.
 
+Interactive `.erlang` ordering is also scheduler-owned. The CLI can arm and
+complete that semantic transition but cannot retain the VM's
+`InitStartedGate`, inspect residents, or deliver the wake itself. Completion
+marks the shared gate started before it drains subscribers, then uses one
+call-scoped `ResidentOps` bind to validate each exact local resident and send
+`{init, started}` with wake enabled. Dead subscribers are inert, sibling
+schedulers share the transition, and a late subscriber observes `started`
+without a lost-wakeup window. The table remains the sole resident backend until
+the selected store cut changes this method's implementation.
+
 Each interpreter slot also binds one non-cloneable, thread-bound `ResidentOps`
 to the scheduler's current table and exact current pid/key. Process-aware BIFs
 receive that semantic capability instead of `&mut ProcessTable`; they can

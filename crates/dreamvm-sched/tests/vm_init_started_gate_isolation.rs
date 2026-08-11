@@ -1,16 +1,14 @@
-//! Per-VM routing of `init:notify_when_started/1` subscriptions.
-
-use std::sync::Arc;
+//! Scheduler-owned completion of `init:notify_when_started/1` subscriptions.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
-use dreamvm_process::SpawnOpts;
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Register};
+use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId};
-use dreamvm_term::{Pid, ReprView};
+use dreamvm_term::{Pid, ReprView, Term};
 
-fn scheduler_with_notifier(name: &str) -> (Scheduler, Pid) {
-    let atoms = AtomTable::default();
+fn spawn_notifier(scheduler: &mut Scheduler, name: &str, wait_for_completion: bool) -> Pid {
+    let atoms = scheduler.atom_table();
     let module_name = atoms.intern(&format!("init_gate_{name}")).expect("module");
     let function = atoms.intern("run").expect("function");
     let erlang = atoms.intern("erlang").expect("erlang");
@@ -19,8 +17,49 @@ fn scheduler_with_notifier(name: &str) -> (Scheduler, Pid) {
     let notify = atoms
         .intern("notify_when_started")
         .expect("notify_when_started");
+    let mut instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::CallExt {
+            arity: 0,
+            dest: ExtFunc {
+                module: erlang,
+                function: self_fn,
+                arity: 0,
+                bif_slot: None,
+            },
+        },
+        Instruction::CallExt {
+            arity: 1,
+            dest: ExtFunc {
+                module: init,
+                function: notify,
+                arity: 1,
+                bif_slot: None,
+            },
+        },
+    ];
+    if wait_for_completion {
+        instructions.extend([
+            Instruction::Label { n: 2 },
+            Instruction::LoopRec {
+                fail: Label(3),
+                dst: Register::X(0),
+            },
+            Instruction::RemoveMessage,
+            Instruction::Return,
+            Instruction::Label { n: 3 },
+            Instruction::Wait { start: Label(2) },
+        ]);
+    } else {
+        instructions.push(Instruction::Return);
+    }
+
     let mut labels = dreamvm_ir::LabelOffsets::new();
-    labels.insert(Label(1), 0);
+    for (offset, instruction) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instruction {
+            labels.insert(Label(*n), offset);
+        }
+    }
     let module = DreamModule::with_defaults(
         module_name,
         vec![FunctionIr {
@@ -28,126 +67,119 @@ fn scheduler_with_notifier(name: &str) -> (Scheduler, Pid) {
             arity: 0,
             entry: Label(1),
         }],
-        vec![
-            Instruction::Label { n: 1 },
-            Instruction::CallExt {
-                arity: 0,
-                dest: ExtFunc {
-                    module: erlang,
-                    function: self_fn,
-                    arity: 0,
-                    bif_slot: None,
-                },
-            },
-            Instruction::CallExt {
-                arity: 1,
-                dest: ExtFunc {
-                    module: init,
-                    function: notify,
-                    arity: 1,
-                    bif_slot: None,
-                },
-            },
-            Instruction::Return,
-        ],
+        instructions,
         labels,
     );
-    let mut scheduler = Scheduler::new(atoms, BifTable::new());
-    let pid = scheduler.spawn(
+    scheduler.spawn(
         module,
         EntryPoint {
             function,
             args: vec![],
         },
         SpawnOpts::default(),
-    );
+    )
+}
+
+fn scheduler_with_notifier(name: &str, wait_for_completion: bool) -> (Scheduler, Pid) {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let pid = spawn_notifier(&mut scheduler, name, wait_for_completion);
     (scheduler, pid)
 }
 
-fn run_to_atom(scheduler: &mut Scheduler, expected_pid: &Pid) -> String {
-    for _ in 0..10 {
+fn run_to_value(scheduler: &mut Scheduler, expected_pid: &Pid) -> Term {
+    for _ in 0..16 {
         if let RunResult::Exited(pid, _, result) = scheduler.run_one()
             && &pid == expected_pid
         {
-            let ReprView::Atom(atom) = result.view() else {
-                panic!("notify_when_started result must be an atom, got {result:?}");
-            };
-            return atom.atom().as_str().to_owned();
+            return result;
         }
     }
     panic!("notifier did not exit");
 }
 
-#[test]
-fn independently_booting_vms_route_subscribers_to_their_exact_gate() {
-    let (mut a, pid_a) = scheduler_with_notifier("a");
-    let (mut b, pid_b) = scheduler_with_notifier("b");
-    assert_eq!(pid_a, pid_b, "independent nonode pid spaces overlap");
-    assert!(
-        pid_a
-            .local_parts(a.process_table().identity_domain())
-            .is_some()
-    );
-    assert!(
-        pid_a
-            .local_parts(b.process_table().identity_domain())
-            .is_none(),
-        "matching visible pid fields must not confer authority in another VM"
-    );
-    assert!(
-        pid_b
-            .local_parts(b.process_table().identity_domain())
-            .is_some()
-    );
-    assert!(
-        pid_b
-            .local_parts(a.process_table().identity_domain())
-            .is_none(),
-        "each subscriber must retain its originating VM identity"
-    );
+fn run_to_atom(scheduler: &mut Scheduler, expected_pid: &Pid) -> String {
+    let result = run_to_value(scheduler, expected_pid);
+    let ReprView::Atom(atom) = result.view() else {
+        panic!("notify_when_started result must be an atom, got {result:?}");
+    };
+    atom.atom().as_str().to_owned()
+}
 
-    let gate_a = a.init_started_gate();
-    let gate_b = b.init_started_gate();
-    assert!(!Arc::ptr_eq(&gate_a, &gate_b));
-    gate_a.arm();
+fn run_until_waiting(scheduler: &mut Scheduler, pid: &Pid) {
+    for _ in 0..16 {
+        let _ = scheduler.run_one();
+        if scheduler
+            .process_table()
+            .get(pid)
+            .is_some_and(|process| process.status == ProcessStatus::Waiting)
+        {
+            return;
+        }
+    }
+    panic!("notifier did not park waiting for init completion");
+}
 
-    assert_eq!(run_to_atom(&mut a, &pid_a), "ok");
+fn assert_started_message(message: &Term) {
+    let ReprView::Tuple(elements) = message.view() else {
+        panic!("init completion must be a tuple, got {message:?}");
+    };
+    assert_eq!(elements.len(), 2);
+    assert!(matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "init"));
     assert!(
-        dreamvm_bif_erlang::vm_registries::current_vm().is_none(),
-        "scheduler context must be clear before CLI completion"
-    );
-    assert_eq!(run_to_atom(&mut b, &pid_b), "started");
-
-    assert_eq!(gate_a.mark_started(), vec![pid_a.clone()]);
-    assert!(
-        gate_b.mark_started().is_empty(),
-        "draining A must not discover B's colliding pid"
-    );
-
-    gate_b.arm();
-    assert!(!gate_b.notify_when_started(pid_b.clone()));
-    assert!(gate_a.mark_started().is_empty());
-    assert_eq!(
-        gate_b.mark_started(),
-        vec![pid_b],
-        "marking A must not drain or wake B's subscriber"
+        matches!(elements[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "started")
     );
 }
 
 #[test]
-fn siblings_share_the_gate_and_recreated_vms_start_disarmed() {
-    let (a, _pid) = scheduler_with_notifier("a");
-    let gate_a = a.init_started_gate();
-    let sibling = a.new_sibling(SchedulerId(2));
-    assert!(Arc::ptr_eq(&gate_a, &sibling.init_started_gate()));
-    drop(sibling);
-    drop(a);
-
-    let (recreated, pid) = scheduler_with_notifier("recreated");
-    let recreated_gate = recreated.init_started_gate();
-    assert!(!Arc::ptr_eq(&gate_a, &recreated_gate));
+fn independently_booting_vms_complete_only_their_exact_subscribers() {
+    let (mut a, pid_a) = scheduler_with_notifier("a", true);
+    let (mut b, pid_b) = scheduler_with_notifier("b", false);
+    assert_eq!(pid_a, pid_b, "independent nonode pid spaces overlap");
+    assert!(pid_a.local_parts(a.vm_identity_domain()).is_some());
     assert!(
-        recreated_gate.notify_when_started(pid),
-        "a recreated VM must begin disarmed"
+        pid_a.local_parts(b.vm_identity_domain()).is_none(),
+        "matching visible pid fields must not confer authority in another VM"
     );
+
+    a.arm_interactive_init_started_gate();
+    run_until_waiting(&mut a, &pid_a);
+    assert_eq!(run_to_atom(&mut b, &pid_b), "started");
+    assert!(
+        dreamvm_bif_erlang::vm_registries::current_vm().is_none(),
+        "scheduler context must be clear before boot completion"
+    );
+
+    a.complete_interactive_init_started_gate();
+    assert_started_message(&run_to_value(&mut a, &pid_a));
+}
+
+#[test]
+fn siblings_share_the_transition_and_recreated_vms_start_disarmed() {
+    let mut primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sibling = primary.new_sibling(SchedulerId(2));
+    primary.arm_interactive_init_started_gate();
+
+    let sibling_pid = spawn_notifier(&mut sibling, "sibling", true);
+    run_until_waiting(&mut sibling, &sibling_pid);
+    sibling.complete_interactive_init_started_gate();
+    assert_started_message(&run_to_value(&mut sibling, &sibling_pid));
+
+    let late_pid = spawn_notifier(&mut primary, "late", false);
+    assert_eq!(run_to_atom(&mut primary, &late_pid), "started");
+    drop(sibling);
+    drop(primary);
+
+    let (mut recreated, recreated_pid) = scheduler_with_notifier("recreated", false);
+    assert_eq!(run_to_atom(&mut recreated, &recreated_pid), "started");
+}
+
+#[test]
+fn completion_ignores_a_subscriber_that_already_exited() {
+    let (mut scheduler, pid) = scheduler_with_notifier("dead", false);
+    scheduler.arm_interactive_init_started_gate();
+    assert_eq!(run_to_atom(&mut scheduler, &pid), "ok");
+
+    scheduler.complete_interactive_init_started_gate();
+    let late_pid = spawn_notifier(&mut scheduler, "after_dead", false);
+    assert_eq!(run_to_atom(&mut scheduler, &late_pid), "started");
 }
