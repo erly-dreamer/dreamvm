@@ -45,15 +45,44 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 2381
+budget_secs = 2363
 
 # Classify the ABORT itself: ADDRESS / DEFERRED / OUT-OF-DOMAIN. A suite
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM now reaches `ref_eq`, five cases in, where it used to stop at the first
+case. What stops it there is a different defect, and it is not in this suite.
 
+`ref_eq` ends in `node_container_SUITE:nc_refc_check/1`, which calls
+`erts_test_utils:check_node_dist/1` (`erts/emulator/test/erts_test_utils.erl`).
+That function opens with
+
+    [erlang:garbage_collect(P) || P <- erlang:processes()],
+
+and DREAM never comes back from it. The abort dump shows every process parked
+and the calling process waiting in `erlang:garbage_collect/2`.
+
+Reduced to sixty seconds outside the suite, on a plain
+`dreamvm erl -noshell -eval`:
+
+  * `erlang:garbage_collect(self())` -> `true`;
+  * `erlang:garbage_collect(Pid)` for a pid this process just spawned -> `true`;
+  * `erlang:garbage_collect(P)` for the first pid `erlang:processes()` reports
+    (`<0.1.0>`) never returns.
+
+The same expression on the pinned OTP finishes for all 93 of its processes. So
+this is a cross-scheduler `garbage_collect/1` that never completes, not a slow
+one: every thread of the wedged VM sits in `/proc` state `S` with essentially
+no accumulated CPU, so nothing is spinning and no wake ever arrives.
+
+`erlang:processes/0` was recently changed to report the whole node rather than
+the caller's scheduler, which is what first hands this suite a sibling
+scheduler's pid to collect. The remedy belongs with the cross-scheduler request
+path rather than with this suite, so this record stays ADDRESS and stays
+partial until that lands.
 """
 
 [[incomplete.abort]]
@@ -71,8 +100,8 @@ d=75 name=test_server_io kind=task status=Waiting module=gen_server:loop/5 ip=14
   pid=82 name=test_server_sup kind=task status=Waiting module=test_server_sup:util_loop/1 ip=2299 mbox=0
   pid=83 kind=task status=Waiting module=test_server:run_test_case_msgloop/1 ip=917 mbox=2
       callers=test_server:run_test_case_apply/1 <- test_server_ctrl:run_test_case1/9 <- test_server_ctrl:run_test_cases_loop/5 <- test_server_ctrl:run_test_cases/3 <- test_server_ctrl:ts_tc/3 <- test_server_ctrl:init_tester/10
-      msg[0]={'EXIT',<1786404480.105.0>,normal}
-      msg[1]={'EXIT',<1786404480.108.0>,normal}
+      msg[0]={'EXIT',<1786407643.105.0>,normal}
+      msg[1]={'EXIT',<1786407643.108.0>,normal}
   pid=85 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
   pid=86 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
   pid=87 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
