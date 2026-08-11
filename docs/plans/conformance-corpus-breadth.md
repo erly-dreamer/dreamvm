@@ -447,16 +447,15 @@ for months without it.
 
 ## Known blockers found while harvesting
 
-- **`elixir/lib/elixir/test/elixir/changelog_test.exs` is the one file with no
-  baseline, and it is not a suite.** Its whole body is
-  `doctest_file(Path.expand("../../../../CHANGELOG.md", __DIR__))`, so it
-  generates its cases from a markdown file outside the test tree. Against this
-  corpus checkout it produces **0 tests on both engines**, which is symmetric
-  and empty rather than unmeasured, and the runner writes no baseline for a run
-  with no cases. Recorded here so the coverage count explains itself: OTP and
-  Phoenix are complete, and Elixir's 190 of 191 is this file. Nothing is hidden
-  behind it.
-
+- **A suite that legitimately defines no cases is now recorded, not skipped.**
+  `changelog_test.exs` doctests a markdown file outside the test tree, so
+  against this corpus it defines nothing on either engine. It used to produce no
+  baseline at all, because a run with no per-test lines was treated as a harness
+  error, which conflates a file with no tests against an engine that died before
+  printing. ExUnit's own summary separates them, so that is what the runner
+  reads. The suite now records zero cases on both engines and is excluded from
+  the clean count, since a suite with no cases has no divergences and no
+  unknowns and bare arithmetic would file it as perfectly agreeing.
 - **RESOLVED: a suite whose helper module lives in another application's test
   directory now gets that helper.** `copy_suite_inputs` resolved siblings by
   reading the suite's own directory only. That is right for the common case and
