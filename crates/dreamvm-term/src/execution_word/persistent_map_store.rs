@@ -16,6 +16,9 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::cell::Cell;
 
+use num_bigint::BigInt as NumBigInt;
+use num_traits::ToPrimitive;
+
 use crate::VmIdentityDomain;
 use crate::atom_registry;
 
@@ -95,7 +98,7 @@ enum PersistentMapFamilyAdmission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapDeferredFamily {
     InternalSentinel,
-    BoxedScalar,
+    BoxedScalarFragmentCarrier,
     IdentityLease,
     MagicManifest,
     CallableLease,
@@ -120,7 +123,9 @@ const fn persistent_map_family_admission(
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::InternalSentinel)
         }
         PersistentMapTermFamily::BigInt | PersistentMapTermFamily::Float => {
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::BoxedScalar)
+            PersistentMapFamilyAdmission::Rejected(
+                PersistentMapDeferredFamily::BoxedScalarFragmentCarrier,
+            )
         }
         PersistentMapTermFamily::Ref
         | PersistentMapTermFamily::Port
@@ -161,6 +166,9 @@ pub(super) enum PersistentMapRejection {
     InvalidFragmentRoot,
     InvalidFragmentProjection,
     InvalidFragmentWord,
+    NonCanonicalSmallInteger,
+    NonCanonicalBoxedInteger,
+    NonFiniteFloat,
     UnknownCanonicalAtom {
         index: u32,
     },
@@ -194,6 +202,13 @@ impl fmt::Display for PersistentMapRejection {
             }
             Self::InvalidFragmentWord => {
                 formatter.write_str("persistent Fragment graph contains an invalid field word")
+            }
+            Self::NonCanonicalSmallInteger => formatter
+                .write_str("persistent map semantic source exposed a non-i61 small integer"),
+            Self::NonCanonicalBoxedInteger => formatter
+                .write_str("persistent map semantic source exposed an i61 integer as a bignum"),
+            Self::NonFiniteFloat => {
+                formatter.write_str("persistent map semantic source exposed a nonfinite float")
             }
             Self::UnknownCanonicalAtom { index } => write!(
                 formatter,
@@ -365,8 +380,65 @@ fn payload_bytes(capacity: usize, element_bytes: usize) -> Result<u64, Persisten
     )
 }
 
+/// One canonical immediate integer.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CanonicalSmall(i64);
+
+impl CanonicalSmall {
+    fn new(value: i64) -> Result<Self, PersistentMapRejection> {
+        PortableImmediate::small(value)
+            .map(|_| Self(value))
+            .map_err(|_| PersistentMapRejection::NonCanonicalSmallInteger)
+    }
+
+    fn value(self) -> i64 {
+        self.0
+    }
+}
+
+/// Borrowed canonical boxed-integer value.
+///
+/// Construction rejects the i61 range so semantic sources cannot expose one
+/// mathematical integer through both the small and boxed scalar arms.
+#[derive(Clone, Copy)]
+struct CanonicalBigInt<'source>(&'source NumBigInt);
+
+impl<'source> CanonicalBigInt<'source> {
+    fn new(value: &'source NumBigInt) -> Result<Self, PersistentMapRejection> {
+        if value
+            .to_i64()
+            .is_some_and(|value| PortableImmediate::small(value).is_ok())
+        {
+            return Err(PersistentMapRejection::NonCanonicalBoxedInteger);
+        }
+        Ok(Self(value))
+    }
+
+    fn value(self) -> &'source NumBigInt {
+        self.0
+    }
+}
+
+/// Raw bits of one finite BEAM float.
+///
+/// Keeping the bits preserves exact signed-zero identity for equality and the
+/// store-private routing hash. Public `phash` and `phash2` are separate cores.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ExactFiniteFloat(u64);
+
+impl ExactFiniteFloat {
+    fn new(value: f64) -> Result<Self, PersistentMapRejection> {
+        if !value.is_finite() {
+            return Err(PersistentMapRejection::NonFiniteFloat);
+        }
+        Ok(Self(value.to_bits()))
+    }
+}
+
 enum SemanticScalar<'source> {
-    Small(i64),
+    Small(CanonicalSmall),
+    BigInt(CanonicalBigInt<'source>),
+    Float(ExactFiniteFloat),
     Atom(&'source str),
     Nil,
 }
@@ -405,7 +477,9 @@ fn immediate_value(
     immediate: &PortableImmediate,
 ) -> SemanticValue<'_, ResolvedCompactTupleConsRoot> {
     if let Some(value) = immediate.as_small() {
-        SemanticValue::Scalar(SemanticScalar::Small(value))
+        SemanticValue::Scalar(SemanticScalar::Small(
+            CanonicalSmall::new(value).expect("PortableImmediate small is canonical i61"),
+        ))
     } else if let Some(atom) = immediate.as_atom() {
         SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str()))
     } else {
@@ -495,9 +569,9 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
             .get(index)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         match field.decode()? {
-            DecodedFragmentStorageWord::Small(value) => {
-                Ok(SemanticValue::Scalar(SemanticScalar::Small(value)))
-            }
+            DecodedFragmentStorageWord::Small(value) => Ok(SemanticValue::Scalar(
+                SemanticScalar::Small(CanonicalSmall::new(value)?),
+            )),
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
                 .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
@@ -515,6 +589,10 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
 fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
     match (left, right) {
         (SemanticScalar::Small(left), SemanticScalar::Small(right)) => left == right,
+        (SemanticScalar::BigInt(left), SemanticScalar::BigInt(right)) => {
+            left.value() == right.value()
+        }
+        (SemanticScalar::Float(left), SemanticScalar::Float(right)) => left == right,
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => left == right,
         (SemanticScalar::Nil, SemanticScalar::Nil) => true,
         _ => false,
@@ -530,13 +608,21 @@ fn hash_scalar(
     match scalar {
         SemanticScalar::Small(value) => {
             0_u8.hash(&mut hasher);
+            value.value().hash(&mut hasher);
+        }
+        SemanticScalar::BigInt(value) => {
+            1_u8.hash(&mut hasher);
+            value.value().hash(&mut hasher);
+        }
+        SemanticScalar::Float(value) => {
+            2_u8.hash(&mut hasher);
             value.hash(&mut hasher);
         }
         SemanticScalar::Atom(name) => {
-            1_u8.hash(&mut hasher);
+            3_u8.hash(&mut hasher);
             name.hash(&mut hasher);
         }
-        SemanticScalar::Nil => 2_u8.hash(&mut hasher),
+        SemanticScalar::Nil => 4_u8.hash(&mut hasher),
     }
     work.mixer_finishes = work
         .mixer_finishes
@@ -708,8 +794,8 @@ where
                 let children = digests.split_off(first);
                 let mut hasher = routing.build_hasher();
                 match shape {
-                    FragmentObjectShape::Tuple => 3_u8.hash(&mut hasher),
-                    FragmentObjectShape::Cons => 4_u8.hash(&mut hasher),
+                    FragmentObjectShape::Tuple => 5_u8.hash(&mut hasher),
+                    FragmentObjectShape::Cons => 6_u8.hash(&mut hasher),
                 }
                 arity.hash(&mut hasher);
                 for digest in children {
@@ -1976,6 +2062,8 @@ mod tests {
 
     enum IndependentNode {
         Small(i64),
+        BigInt(NumBigInt),
+        Float(f64),
         Atom(Atom),
         Nil,
         Tuple(Vec<usize>),
@@ -2000,9 +2088,15 @@ mod tests {
                 .get(index)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
             {
-                IndependentNode::Small(value) => {
-                    Ok(SemanticValue::Scalar(SemanticScalar::Small(*value)))
-                }
+                IndependentNode::Small(value) => Ok(SemanticValue::Scalar(SemanticScalar::Small(
+                    CanonicalSmall::new(*value)?,
+                ))),
+                IndependentNode::BigInt(value) => Ok(SemanticValue::Scalar(
+                    SemanticScalar::BigInt(CanonicalBigInt::new(value)?),
+                )),
+                IndependentNode::Float(value) => Ok(SemanticValue::Scalar(SemanticScalar::Float(
+                    ExactFiniteFloat::new(*value)?,
+                ))),
                 IndependentNode::Atom(atom) => {
                     Ok(SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str())))
                 }
@@ -2093,18 +2187,26 @@ mod tests {
     ///
     /// Borrowed object identity is used only for traversal memoization. Exact
     /// equality still comes from the shared scalar/shape/field walker.
-    struct AdmittedTermSemanticSource<'term> {
+    struct CurrentTermSemanticSource<'term> {
         root: &'term Term,
     }
 
-    impl<'term> AdmittedTermSemanticSource<'term> {
+    impl<'term> CurrentTermSemanticSource<'term> {
         fn value(
             &self,
             term: &'term Term,
         ) -> Result<SemanticValue<'term, BorrowedTermObject<'term>>, PersistentMapRejection>
         {
             match term.view() {
-                ReprView::Int(value) => Ok(SemanticValue::Scalar(SemanticScalar::Small(value))),
+                ReprView::Int(value) => Ok(SemanticValue::Scalar(SemanticScalar::Small(
+                    CanonicalSmall::new(value)?,
+                ))),
+                ReprView::BigInt(value) => Ok(SemanticValue::Scalar(SemanticScalar::BigInt(
+                    CanonicalBigInt::new(value)?,
+                ))),
+                ReprView::Float(value) => Ok(SemanticValue::Scalar(SemanticScalar::Float(
+                    ExactFiniteFloat::new(value)?,
+                ))),
                 ReprView::Atom(atom) => Ok(SemanticValue::Scalar(SemanticScalar::Atom(
                     atom.atom().as_str(),
                 ))),
@@ -2112,9 +2214,7 @@ mod tests {
                 ReprView::Tuple(_) | ReprView::Cons(_, _) => {
                     Ok(SemanticValue::Object(BorrowedTermObject(term)))
                 }
-                ReprView::BigInt(_)
-                | ReprView::Float(_)
-                | ReprView::Ref(_)
+                ReprView::Ref(_)
                 | ReprView::Fun(_)
                 | ReprView::Port(_)
                 | ReprView::Resource(_)
@@ -2132,7 +2232,7 @@ mod tests {
         }
     }
 
-    impl<'term> ExactMapKeySemanticSource for AdmittedTermSemanticSource<'term> {
+    impl<'term> ExactMapKeySemanticSource for CurrentTermSemanticSource<'term> {
         type Object = BorrowedTermObject<'term>;
 
         fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
@@ -2417,6 +2517,18 @@ mod tests {
             15
         );
         assert_eq!(
+            persistent_map_family_admission(PersistentMapTermFamily::BigInt),
+            PersistentMapFamilyAdmission::Rejected(
+                PersistentMapDeferredFamily::BoxedScalarFragmentCarrier
+            )
+        );
+        assert_eq!(
+            persistent_map_family_admission(PersistentMapTermFamily::Float),
+            PersistentMapFamilyAdmission::Rejected(
+                PersistentMapDeferredFamily::BoxedScalarFragmentCarrier
+            )
+        );
+        assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::MagicRef),
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)
         );
@@ -2629,7 +2741,10 @@ mod tests {
                     PersistentRoot::inline(PortableImmediate::atom(atom.clone()))
                 }
                 IndependentNode::Nil => nil(),
-                IndependentNode::Tuple(_) | IndependentNode::Cons(_) => unreachable!(),
+                IndependentNode::BigInt(_)
+                | IndependentNode::Float(_)
+                | IndependentNode::Tuple(_)
+                | IndependentNode::Cons(_) => unreachable!(),
             };
             let persistent = PersistentRootSemanticSource::new(&persistent_root).unwrap();
             assert!(exact_semantic_equal(&persistent, &oracle).unwrap().0);
@@ -2652,7 +2767,7 @@ mod tests {
         let persistent = PersistentRootSemanticSource::new(&fragment).unwrap();
         let list = || Term::cons(Term::int(7), Term::nil());
         let term = Term::tuple(vec![list(), list()]);
-        let term_source = AdmittedTermSemanticSource { root: &term };
+        let term_source = CurrentTermSemanticSource { root: &term };
         let routing = RandomState::new();
         assert!(exact_semantic_equal(&persistent, &term_source).unwrap().0);
         assert_eq!(
@@ -2669,11 +2784,192 @@ mod tests {
             (nil(), Term::nil()),
         ] {
             let persistent = PersistentRootSemanticSource::new(&persistent_root).unwrap();
-            let term_source = AdmittedTermSemanticSource { root: &term };
+            let term_source = CurrentTermSemanticSource { root: &term };
             assert!(exact_semantic_equal(&persistent, &term_source).unwrap().0);
             assert_eq!(
                 exact_semantic_hash(&routing, &persistent).unwrap().0,
                 exact_semantic_hash(&routing, &term_source).unwrap().0
+            );
+        }
+    }
+
+    /// Pinned OTP 29.0.5 uses raw float bits for exact equality and its private
+    /// HAMT hash. `erts_internal:cmp_term/2` orders `-0.0` before `+0.0`, and
+    /// a map retains both keys. Every integer sorts before every float in that
+    /// exact order, while a numerically equal integer and float remain separate
+    /// map keys. Independently rebuilt bignums collapse to one key.
+    #[test]
+    fn boxed_numeric_semantics_match_current_term_without_admitting_roots() {
+        let routing = RandomState::new();
+        for value in [
+            NumBigInt::from(1_u8) << 100_u32,
+            -((NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(1_u8)),
+        ] {
+            let current = Term::bigint(value.clone());
+            let current_source = CurrentTermSemanticSource { root: &current };
+            let independent = IndependentSemanticSource {
+                nodes: vec![IndependentNode::BigInt(value.clone())],
+                root: 0,
+            };
+            let rebuilt = IndependentSemanticSource {
+                nodes: vec![IndependentNode::BigInt(
+                    value.to_string().parse().expect("canonical decimal bignum"),
+                )],
+                root: 0,
+            };
+            assert!(
+                exact_semantic_equal(&current_source, &independent)
+                    .unwrap()
+                    .0
+            );
+            assert!(exact_semantic_equal(&independent, &rebuilt).unwrap().0);
+            assert_eq!(
+                exact_semantic_hash(&routing, &current_source).unwrap().0,
+                exact_semantic_hash(&routing, &independent).unwrap().0
+            );
+            assert_eq!(
+                exact_semantic_hash(&routing, &independent).unwrap().0,
+                exact_semantic_hash(&routing, &rebuilt).unwrap().0
+            );
+        }
+
+        for value in [-0.0, 0.0, f64::MIN_POSITIVE, -19.5] {
+            let current = Term::float(value);
+            let current_source = CurrentTermSemanticSource { root: &current };
+            let independent = IndependentSemanticSource {
+                nodes: vec![IndependentNode::Float(value)],
+                root: 0,
+            };
+            assert!(
+                exact_semantic_equal(&current_source, &independent)
+                    .unwrap()
+                    .0
+            );
+            assert_eq!(
+                exact_semantic_hash(&routing, &current_source).unwrap().0,
+                exact_semantic_hash(&routing, &independent).unwrap().0
+            );
+        }
+
+        let negative_zero = IndependentSemanticSource {
+            nodes: vec![IndependentNode::Float(-0.0)],
+            root: 0,
+        };
+        let positive_zero = IndependentSemanticSource {
+            nodes: vec![IndependentNode::Float(0.0)],
+            root: 0,
+        };
+        assert!(
+            !exact_semantic_equal(&negative_zero, &positive_zero)
+                .unwrap()
+                .0
+        );
+        assert_ne!(
+            exact_semantic_hash(&routing, &negative_zero).unwrap().0,
+            exact_semantic_hash(&routing, &positive_zero).unwrap().0
+        );
+
+        let integer = IndependentSemanticSource {
+            nodes: vec![IndependentNode::Small(1)],
+            root: 0,
+        };
+        let float = IndependentSemanticSource {
+            nodes: vec![IndependentNode::Float(1.0)],
+            root: 0,
+        };
+        assert!(!exact_semantic_equal(&integer, &float).unwrap().0);
+
+        let big = NumBigInt::from(1_u8) << 100_u32;
+        let current = Term::tuple(vec![Term::bigint(big.clone()), Term::float(-0.0)]);
+        let current_source = CurrentTermSemanticSource { root: &current };
+        let independent = IndependentSemanticSource {
+            nodes: vec![
+                IndependentNode::BigInt(big),
+                IndependentNode::Float(-0.0),
+                IndependentNode::Tuple(vec![0, 1]),
+            ],
+            root: 2,
+        };
+        assert!(
+            exact_semantic_equal(&current_source, &independent)
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            exact_semantic_hash(&routing, &current_source).unwrap().0,
+            exact_semantic_hash(&routing, &independent).unwrap().0
+        );
+    }
+
+    /// OTP 29.0.5 strips high zero magnitude bytes before constructing a
+    /// bignum and rejects nonfinite `NEW_FLOAT_EXT` values. The semantic source
+    /// contract fails the analogous invalid projections before either shared
+    /// equality or routing can observe them.
+    #[test]
+    fn boxed_numeric_semantic_boundary_rejects_malformed_sources() {
+        let requires_box = 1_i64 << 60;
+        let malformed_small = IndependentSemanticSource {
+            nodes: vec![IndependentNode::Small(requires_box)],
+            root: 0,
+        };
+        assert_eq!(
+            exact_semantic_hash(&RandomState::new(), &malformed_small)
+                .err()
+                .unwrap(),
+            PersistentMapRejection::NonCanonicalSmallInteger
+        );
+        let canonical_bigint = IndependentSemanticSource {
+            nodes: vec![IndependentNode::BigInt(NumBigInt::from(requires_box))],
+            root: 0,
+        };
+        assert_eq!(
+            exact_semantic_equal(&malformed_small, &canonical_bigint)
+                .err()
+                .unwrap(),
+            PersistentMapRejection::NonCanonicalSmallInteger
+        );
+
+        let malformed_bigint = IndependentSemanticSource {
+            nodes: vec![IndependentNode::BigInt(NumBigInt::from(7_i64))],
+            root: 0,
+        };
+        assert_eq!(
+            exact_semantic_hash(&RandomState::new(), &malformed_bigint)
+                .err()
+                .unwrap(),
+            PersistentMapRejection::NonCanonicalBoxedInteger
+        );
+        let canonical_small = IndependentSemanticSource {
+            nodes: vec![IndependentNode::Small(7)],
+            root: 0,
+        };
+        assert_eq!(
+            exact_semantic_equal(&canonical_small, &malformed_bigint)
+                .err()
+                .unwrap(),
+            PersistentMapRejection::NonCanonicalBoxedInteger
+        );
+
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let independent = IndependentSemanticSource {
+                nodes: vec![IndependentNode::Float(value)],
+                root: 0,
+            };
+            assert_eq!(
+                exact_semantic_hash(&RandomState::new(), &independent)
+                    .err()
+                    .unwrap(),
+                PersistentMapRejection::NonFiniteFloat
+            );
+            let current = Term::float(value);
+            assert_eq!(
+                exact_semantic_hash(
+                    &RandomState::new(),
+                    &CurrentTermSemanticSource { root: &current },
+                )
+                .err()
+                .unwrap(),
+                PersistentMapRejection::NonFiniteFloat
             );
         }
     }
@@ -3234,7 +3530,54 @@ mod tests {
                     .get(&query_key)
                     .unwrap()
                     .0
-                    .is_some()
+                .is_some()
+            );
+        }
+
+        #[test]
+        fn property_boxed_numeric_semantics_match_current_term(
+            integer in any::<i64>().prop_filter(
+                "integer must require the boxed i61 form",
+                |value| !(-(1_i64 << 60)..=((1_i64 << 60) - 1)).contains(value),
+            ),
+            float_bits in any::<u64>().prop_filter(
+                "float must be a valid finite BEAM value",
+                |bits| f64::from_bits(*bits).is_finite(),
+            ),
+        ) {
+            let routing = RandomState::new();
+            let big = NumBigInt::from(integer);
+            let current_big = Term::bigint(big.clone());
+            let current_big_source = CurrentTermSemanticSource { root: &current_big };
+            let independent_big = IndependentSemanticSource {
+                nodes: vec![IndependentNode::BigInt(big)],
+                root: 0,
+            };
+            prop_assert!(
+                exact_semantic_equal(&current_big_source, &independent_big)
+                    .unwrap()
+                    .0
+            );
+            prop_assert_eq!(
+                exact_semantic_hash(&routing, &current_big_source).unwrap().0,
+                exact_semantic_hash(&routing, &independent_big).unwrap().0
+            );
+
+            let float = f64::from_bits(float_bits);
+            let current_float = Term::float(float);
+            let current_float_source = CurrentTermSemanticSource { root: &current_float };
+            let independent_float = IndependentSemanticSource {
+                nodes: vec![IndependentNode::Float(float)],
+                root: 0,
+            };
+            prop_assert!(
+                exact_semantic_equal(&current_float_source, &independent_float)
+                    .unwrap()
+                    .0
+            );
+            prop_assert_eq!(
+                exact_semantic_hash(&routing, &current_float_source).unwrap().0,
+                exact_semantic_hash(&routing, &independent_float).unwrap().0
             );
         }
     }

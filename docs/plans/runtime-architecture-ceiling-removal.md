@@ -322,7 +322,11 @@ RegionSet convergence uses these review boundaries:
   cursor.
   One indexed-field semantic-source seam serves the production
   `PersistentRoot` adapter and test-only current-`Term` and independent
-  adapters for small, atom, nil, tuple, and cons roots. Pinned OTP behavior,
+  adapters for small, canonical boxed-bignum, exact finite-float, atom, nil,
+  tuple, and cons semantics. It rejects non-i61 values exposed through a small
+  arm, i61 values exposed through a boxed bignum arm, and nonfinite floats
+  before equality or routing. Boxed numerics remain outside `PersistentRoot`
+  admission until their canonical Fragment carrier exists. Pinned OTP behavior,
   properties, faults, strict-provenance Miri, layout, ownership, and truthful
   scratch observations cover the private precursor. Full-family production
   adapters, observable ordering, public hashes, cross-VM rebuilding,

@@ -540,15 +540,24 @@ which strict Miri rejects before reaching this adapter. This exception grants
 no production adapter and weakens none of the new store's provenance coverage.
 
 The implemented iterative semantic seam supplies `=:=` equality and one
-private equality-consistent routing hash for small integers, canonical atoms,
-nil, tuples, and cons cells. It uses typed root, object-arity, and indexed-field
-projection rather than assuming contiguous Fragment fields. `PersistentRoot`
-is the sole production adapter; a test-only current-`Term` adapter and an
-independent arena adapter prove the walker is representation-neutral over the
-admitted families. The production current-`Term` and scoped-execution adapters,
-boxed numerics and identities, nested maps, observable ordering, public hashes,
-and cross-VM rebuilding remain open. Routing hash seeds and node layout are
-store-private and rebuildable. Every hash collision exact-compares keys.
+private equality-consistent routing hash for small integers, canonical boxed
+bignums, exact finite-float bits, canonical atoms, nil, tuples, and cons cells.
+It uses typed root, object-arity, and indexed-field projection rather than
+assuming contiguous Fragment fields. A small arm outside i61, a boxed bignum
+whose value fits the i61 arm, and every nonfinite float fail the typed semantic
+boundary. Signed-zero bits remain distinct. The routing hash does not reuse
+`phash` or `phash2`, whose portable float hash intentionally canonicalizes
+signed zero.
+
+`PersistentRoot` is the sole production adapter. Boxed numerics remain rejected
+until a canonical Fragment carrier can project them, so this semantic-kernel
+extension does not widen the store's admitted root universe. A test-only
+current-`Term` adapter and an independent typed adapter prove the walker is
+representation-neutral over the implemented scalar and compound families. The
+production current-`Term` and scoped-execution adapters, boxed-numeric Fragment
+carrier and admission, identities, nested maps, observable ordering, public
+hashes, and cross-VM rebuilding remain open. Routing hash seeds and node layout
+are store-private and rebuildable. Every hash collision exact-compares keys.
 
 Point operations probe a borrowed scoped key without Fragment allocation. An
 existing-key put retains its stored key root and converts only the new value;
