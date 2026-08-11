@@ -2070,13 +2070,36 @@ fn run_elixir_suite(
         ),
     };
     let verdicts = parse_exunit_trace(&text);
-    if verdicts.is_empty() && aborted.is_none() {
+    if verdicts.is_empty() && aborted.is_none() && !exunit_reported_zero_tests(&text) {
         return Err(format!(
             "{suite} under {} produced no per-test lines:\n{text}",
             engine_label(engine)
         ));
     }
     Ok((verdicts, aborted))
+}
+
+/// Whether an ExUnit run completed and reported zero tests.
+///
+/// A run with no per-test lines is ambiguous on its face: the file may
+/// genuinely contain no tests, or the engine may have died before printing
+/// anything. Those want opposite treatment, so the distinction is taken from
+/// ExUnit's own summary rather than inferred from the absence of output.
+/// `changelog_test.exs` is the real case: its whole body doctests a markdown
+/// file outside the test tree, so against this corpus it defines nothing.
+///
+/// Recording it matters more than the one file. A suite that legitimately
+/// defines no cases is a MEASUREMENT, and keeping it turns a later change into
+/// a visible diff: if that markdown arrives and the oracle starts producing
+/// thirty tests, the re-record says so instead of the suite quietly appearing.
+fn exunit_reported_zero_tests(text: &str) -> bool {
+    text.lines().any(|line| {
+        let plain: String = strip_ansi(line);
+        let plain = plain.trim();
+        plain == "Result: 0 tests"
+            || plain.starts_with("0 tests,")
+            || plain.contains(" 0 tests, ")
+    })
 }
 
 /// Extract per-test verdicts from ExUnit's trace output.
@@ -2405,7 +2428,12 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
     // clean ones by arithmetic alone.
     let clean = suites
         .iter()
-        .filter(|s| s.divergences.is_empty() && s.unknown == 0 && s.incomplete.is_none())
+        // `cases > 0` is load-bearing: a suite that defines no cases has no
+        // divergences and no unknowns, so bare arithmetic would file it as
+        // perfectly agreeing. Same trap the partial records already close.
+        .filter(|s| {
+            s.cases > 0 && s.divergences.is_empty() && s.unknown == 0 && s.incomplete.is_none()
+        })
         .count();
     let partial: Vec<&SuiteStatus> = suites.iter().filter(|s| s.incomplete.is_some()).collect();
 
