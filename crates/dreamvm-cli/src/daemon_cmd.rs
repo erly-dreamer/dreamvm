@@ -4810,10 +4810,12 @@ async fn run_node(
         dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&vm_regs, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
-        // Same name domain the host below is configured with, so a live remote
-        // shell node answers `net_kernel:longnames/0` with its domain rather
-        // than the not-distributed `ignored`.
-        dreamvm_bif_erlang::lifecycle::seed_node_name_domain(&vm_regs, Some(false));
+        // No name-domain seed here on purpose. A peer-named remote shell client
+        // takes its domain from the target rather than from its own flags, and
+        // the `false` handed to the host below is a standing assumption rather
+        // than a measured one. Seeding it would change what
+        // `net_kernel:longnames/0` answers on this path with nothing pinning
+        // the new answer, so the init-flag fallback keeps it as it was.
         // The node coordinator committed the immutable handshake result before
         // pooling the connection. Assigned-name validation and registry seeding
         // are now complete; install the remaining BEAM-side host.
