@@ -727,27 +727,6 @@ impl FragmentBackingV1 {
     pub(super) fn retained_requested_allocations(&self) -> u64 {
         segment_backing_allocation_count(&self.segments)
     }
-
-    pub(super) fn contains_boxed_numeric(&self) -> bool {
-        self.segments.iter().any(|segment| {
-            let extent = segment.words.len();
-            (0..extent).any(|offset_index| {
-                let Ok(offset) = u64::try_from(offset_index) else {
-                    return false;
-                };
-                let Ok(offset) = WordOffset::new(offset) else {
-                    return false;
-                };
-                matches!(
-                    segment.start_index.kind(extent, offset_index),
-                    PackedFragmentStartKind::Boxed
-                ) && matches!(
-                    segment.exact_start_shape(offset),
-                    Some(FragmentObjectShape::Float | FragmentObjectShape::BigInt)
-                )
-            })
-        })
-    }
 }
 
 #[cfg(test)]
@@ -840,10 +819,6 @@ pub(super) enum FragmentProjectionRejection {
     NotBoxedNumeric,
 }
 
-#[allow(
-    dead_code,
-    reason = "boxed numeric projection is consumed by the next persistent adapter packet"
-)]
 pub(super) enum FragmentNumericProjection<'backing> {
     FloatBits(u64),
     BigInt {
@@ -852,14 +827,11 @@ pub(super) enum FragmentNumericProjection<'backing> {
     },
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct FragmentBigIntLimbs<'backing> {
     words: &'backing [FragmentStorageWord],
 }
 
-#[allow(
-    dead_code,
-    reason = "boxed numeric projection is consumed by the next persistent adapter packet"
-)]
 impl FragmentBigIntLimbs<'_> {
     pub(super) fn len(&self) -> usize {
         self.words.len()
@@ -867,6 +839,10 @@ impl FragmentBigIntLimbs<'_> {
 
     pub(super) fn get(&self, index: usize) -> Option<u64> {
         self.words.get(index).map(|word| word.scalar_payload_bits())
+    }
+
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.words.iter().map(|word| word.scalar_payload_bits())
     }
 }
 

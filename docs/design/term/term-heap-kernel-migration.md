@@ -463,8 +463,8 @@ failure all return without changing the borrowed shared owner. Only the final
 shared capability retires the backing, root group, statically empty manifest,
 and registration. This is not the full 5b Fragment lifecycle: remaining graph
 families, unique transfer consumption, receiver heap-copy installation, and
-durable holders stay open. Boxed numerics also remain rejected from
-`PersistentRoot` until its exact semantic adapter lands.
+durable holders stay open. The same cohort now admits selected finite-float and
+canonical-bignum roots through the private persistent-map semantic adapter.
 
 Structural failure accounting records consumed candidate storage and temporary
 state. It owns no lease and therefore records no manifest release or
@@ -693,12 +693,16 @@ when their final handle drops.
 One private semantic-source seam exposes a root, object shape and arity, and an
 indexed field projection. Its iterative walker supplies exact equality and a
 private equality-consistent routing hash without assuming Fragment-contiguous
-fields. `PersistentRoot` is its only production adapter. Test-only current
-`Term` and independent arena adapters cover the admitted small, atom, nil,
-tuple, cons, proper-list, improper-list, and DAG shapes. The current-`Term` and
-scoped-execution production adapters and every deferred family remain open, so
-this does not close the complete representation-neutral semantic-kernel row.
-The routing seed and node layout are private and rebuildable.
+fields. `PersistentRoot` is its only production adapter. Selected finite-float
+and canonical-bignum roots and descendants use the same Fragment cohort. Their
+allocation-free semantic views preserve exact float bits and project one
+canonical sign plus little-endian `u64` limb stream across Fragment and
+`NumBigInt` sources. Test-only current `Term` and independent arena adapters
+cover the admitted scalar, tuple, cons, proper-list, improper-list, and DAG
+shapes. The current-`Term` and scoped-execution production adapters and every
+deferred family remain open, so this does not close the complete
+representation-neutral semantic-kernel row. The routing seed and node layout
+are private and rebuildable.
 
 The 64-bit store evidence pins 40-byte keys and entries, 32-byte nodes, a
 40-byte store, 16-byte cursor frames, and a 40-byte cursor. Observations split
@@ -723,12 +727,13 @@ broad HAMT admission until the remaining semantic adapters land.
 
 The physical join keeps detached HAMT inputs separate from resident descriptor
 inputs and validates input order and exact VM provenance before clocks or raw
-allocation. Its current admitted roots cannot own a binary lease, so the
-binary-vheap scanner records zero for a reachable HAMT descriptor. This is a
-closed-universe result: a future root admission that reports any external lease
-fails with a typed closure requirement until the scanner can enumerate and
-deduplicate exact qualified lease identities. Raw B5 requested bytes remain
-separate from the descriptor's one store allocation and `Arc` edge.
+allocation. Its current admitted immediate, tuple, cons, finite-float, and
+canonical-bignum roots cannot own a binary lease, so the binary-vheap scanner
+records zero for a reachable HAMT descriptor. This is a closed-universe result:
+a future root admission that reports any external lease fails with a typed
+closure requirement until the scanner can enumerate and deduplicate exact
+qualified lease identities. Raw B5 requested bytes remain separate from the
+descriptor's one store allocation and `Arc` edge.
 
 HAMT maps use the detached-only exception to these child-owner forms.
 `HamtDescriptor` owns one `Arc<PersistentMapStore>` and exposes no mutable
@@ -2146,8 +2151,9 @@ work.
   scope epoch, publishes one complete sole-owner Fragment slot, and then mints
   private `AttachedUnique`. Full `SegmentId` plus `WordOffset` identity governs
   shared ownership; the smaller packed coordinate is only a fallible 5c view.
-  Boxed numerics remain typed-rejected from `PersistentRoot` until its semantic
-  adapter lands.
+  Selected finite-float and canonical-bignum roots and descendants now project
+  through the private allocation-free `PersistentRoot` semantic adapter while
+  retaining that same Fragment cohort.
   Production holders, complete typed scan, descriptor trace, retirement, and
   reuse remain blocking for 5b. Mailbox attachment remains a separate possible
   5c opening.

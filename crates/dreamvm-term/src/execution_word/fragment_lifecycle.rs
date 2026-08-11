@@ -1327,13 +1327,6 @@ impl SharedFragmentRoot {
         Arc::ptr_eq(&self.fragment.backing, &other.fragment.backing)
     }
 
-    pub(super) fn backing_contains_boxed_numeric(&self) -> bool {
-        self.fragment
-            .backing
-            .fragment_storage
-            .contains_boxed_numeric()
-    }
-
     #[allow(
         dead_code,
         reason = "cohort admission is consumed only by the private persistent store precursor"

@@ -327,10 +327,9 @@ RegionSet convergence uses these review boundaries:
   adapters for small, canonical boxed-bignum, exact finite-float, atom, nil,
   tuple, and cons semantics. It rejects non-i61 values exposed through a small
   arm, i61 values exposed through a boxed bignum arm, and nonfinite floats
-  before equality or routing. Boxed numerics remain outside `PersistentRoot`
-  admission until its exact Fragment semantic adapter exists. Pinned OTP behavior,
-  properties, faults, strict-provenance Miri, layout, ownership, and truthful
-  scratch observations cover the private precursor. Full-family production
+  before equality or routing. Pinned OTP behavior, properties, faults,
+  strict-provenance Miri, layout, ownership, and truthful scratch observations
+  cover the private precursor. Full-family production
   adapters, observable ordering, public hashes, cross-VM rebuilding,
   `ProcessHeap`, mailbox, and 5c consumers remain open.
 - [x] Join `PersistentMapStore` to the private B5 owner with the exact detached
@@ -395,9 +394,17 @@ RegionSet convergence uses these review boundaries:
   zero or high-zero limbs, and bignums in the i61 range before seal. Root and
   shared-owner correctness uses full `SegmentId` plus `WordOffset`; the compact
   5c coordinate is fallible only at the attachment transition. Preserve one
-  backing, root group, manifest, and final retirement terminal. Keep boxed
-  numerics typed-rejected from `PersistentRoot` until the semantic adapter
-  lands.
+  backing, root group, manifest, and final retirement terminal.
+- [x] Admit selected finite-float and canonical-bignum Fragment roots and
+  descendants through the private `PersistentRoot` semantic adapter. Reuse the
+  exact Fragment cohort and revalidate finite bits plus canonical sign,
+  little-endian `u64` limbs, high limb, and i61 exclusion before equality or
+  routing. Preserve signed-zero and integer-versus-float distinctions, collapse
+  independently rebuilt bignums under last-wins insertion, and keep the view
+  allocation-free across Fragment and `NumBigInt` sources. Keep ordering,
+  public hashes, current-`Term` and scoped-execution production adapters,
+  nested maps, cross-VM rebuilding, B5 holders, `ProcessHeap`, mailbox, public
+  API, and all other family admission open.
 - [ ] Close the canonical Fragment correctness lifecycle needed by those
   boundaries. Extend the proven local shared terminal to every remaining
   admitted family, then complete fallible build, seal, unique transfer,

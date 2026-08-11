@@ -2,9 +2,10 @@
 //!
 //! This module is a private production precursor. It owns no process word and
 //! exposes no runtime facade. The store admits only portable immediates and
-//! sealed tuple or cons Fragment roots from one exact VM. Immutable HAMT nodes
-//! path-copy across versions while each semantic key and value remains one
-//! independently retireable Fragment cohort.
+//! sealed local Fragment roots for tuples, cons cells, finite floats, and
+//! canonical bignums from one exact VM. Immutable HAMT nodes path-copy across
+//! versions while each semantic key and value remains one independently
+//! retireable Fragment cohort.
 
 use core::fmt;
 use core::hash::{BuildHasher, Hash, Hasher};
@@ -16,8 +17,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::cell::Cell;
 
-use num_bigint::BigInt as NumBigInt;
-use num_traits::ToPrimitive;
+use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
 
 use crate::VmIdentityDomain;
 use crate::atom_registry;
@@ -25,9 +25,12 @@ use crate::atom_registry;
 use super::fragment_lifecycle::RootResolutionRejection;
 use super::persistent_map::{PersistentRoot, PersistentRootProjection, PortableImmediate};
 use super::structural_fragment::{
-    FragmentBackingV1, FragmentProjectionRejection, ResolvedFragmentRoot,
+    FragmentBackingV1, FragmentBigIntLimbs, FragmentBigIntSign, FragmentNumericProjection,
+    FragmentProjectionRejection, ResolvedFragmentRoot,
 };
-use super::{DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWordError};
+use super::{
+    DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWordError, SMALL_MAX, SMALL_MIN,
+};
 
 const HAMT_BITS: u32 = 5;
 const HAMT_FANOUT: usize = 1 << HAMT_BITS;
@@ -91,6 +94,7 @@ impl PersistentMapTermFamily {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapFamilyAdmission {
     PortableImmediate,
+    FragmentScalar,
     FragmentCompound,
     Rejected(PersistentMapDeferredFamily),
 }
@@ -98,7 +102,6 @@ enum PersistentMapFamilyAdmission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapDeferredFamily {
     InternalSentinel,
-    BoxedScalarPersistentAdapter,
     IdentityLease,
     MagicManifest,
     CallableLease,
@@ -123,9 +126,7 @@ const fn persistent_map_family_admission(
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::InternalSentinel)
         }
         PersistentMapTermFamily::BigInt | PersistentMapTermFamily::Float => {
-            PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::BoxedScalarPersistentAdapter,
-            )
+            PersistentMapFamilyAdmission::FragmentScalar
         }
         PersistentMapTermFamily::Ref
         | PersistentMapTermFamily::Port
@@ -396,26 +397,135 @@ impl CanonicalSmall {
     }
 }
 
-/// Borrowed canonical boxed-integer value.
+/// Borrowed canonical boxed-integer semantics from either selected owner.
 ///
-/// Construction rejects the i61 range so semantic sources cannot expose one
-/// mathematical integer through both the small and boxed scalar arms.
+/// Both arms expose one sign and the same little-endian `u64` limb stream.
+/// Construction revalidates the nonempty, high-nonzero, outside-i61 contract
+/// before equality or routing can observe the value. This keeps the adapter
+/// allocation-free and prevents source representation from entering key
+/// identity.
 #[derive(Clone, Copy)]
-struct CanonicalBigInt<'source>(&'source NumBigInt);
+enum CanonicalBigInt<'source> {
+    NumBigInt(&'source NumBigInt),
+    Fragment {
+        negative: bool,
+        limbs: FragmentBigIntLimbs<'source>,
+    },
+}
 
 impl<'source> CanonicalBigInt<'source> {
     fn new(value: &'source NumBigInt) -> Result<Self, PersistentMapRejection> {
-        if value
-            .to_i64()
-            .is_some_and(|value| PortableImmediate::small(value).is_ok())
-        {
-            return Err(PersistentMapRejection::NonCanonicalBoxedInteger);
-        }
-        Ok(Self(value))
+        let negative = match value.sign() {
+            NumBigIntSign::Minus => true,
+            NumBigIntSign::Plus => false,
+            NumBigIntSign::NoSign => {
+                return Err(PersistentMapRejection::NonCanonicalBoxedInteger);
+            }
+        };
+        let limb_count = value.iter_u64_digits().len();
+        let high = value
+            .iter_u64_digits()
+            .next_back()
+            .filter(|high| *high != 0)
+            .ok_or(PersistentMapRejection::NonCanonicalBoxedInteger)?;
+        let low = value
+            .iter_u64_digits()
+            .next()
+            .ok_or(PersistentMapRejection::NonCanonicalBoxedInteger)?;
+        Self::validate_range(negative, limb_count, low, high)?;
+        Ok(Self::NumBigInt(value))
     }
 
-    fn value(self) -> &'source NumBigInt {
-        self.0
+    fn from_fragment(
+        sign: FragmentBigIntSign,
+        limbs: FragmentBigIntLimbs<'source>,
+    ) -> Result<Self, PersistentMapRejection> {
+        let negative = matches!(sign, FragmentBigIntSign::Negative);
+        let limb_count = limbs.len();
+        let high = limbs
+            .get(limb_count.saturating_sub(1))
+            .filter(|high| *high != 0)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let low = limbs
+            .get(0)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        Self::validate_range(negative, limb_count, low, high)?;
+        Ok(Self::Fragment { negative, limbs })
+    }
+
+    fn validate_range(
+        negative: bool,
+        limb_count: usize,
+        low: u64,
+        high: u64,
+    ) -> Result<(), PersistentMapRejection> {
+        if limb_count == 0 || high == 0 {
+            return Err(PersistentMapRejection::NonCanonicalBoxedInteger);
+        }
+        let canonical_limit = if negative {
+            SMALL_MIN.unsigned_abs()
+        } else {
+            SMALL_MAX as u64
+        };
+        if limb_count == 1 && low <= canonical_limit {
+            return Err(PersistentMapRejection::NonCanonicalBoxedInteger);
+        }
+        Ok(())
+    }
+
+    fn negative(self) -> bool {
+        match self {
+            Self::NumBigInt(value) => matches!(value.sign(), NumBigIntSign::Minus),
+            Self::Fragment { negative, .. } => negative,
+        }
+    }
+
+    fn limb_count(self) -> usize {
+        match self {
+            Self::NumBigInt(value) => value.iter_u64_digits().len(),
+            Self::Fragment { limbs, .. } => limbs.len(),
+        }
+    }
+}
+
+impl PartialEq for CanonicalBigInt<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.negative() != other.negative() || self.limb_count() != other.limb_count() {
+            return false;
+        }
+        match (*self, *other) {
+            (Self::NumBigInt(left), Self::NumBigInt(right)) => left == right,
+            (Self::NumBigInt(left), Self::Fragment { limbs: right, .. }) => {
+                left.iter_u64_digits().eq(right.iter())
+            }
+            (Self::Fragment { limbs: left, .. }, Self::NumBigInt(right)) => {
+                left.iter().eq(right.iter_u64_digits())
+            }
+            (Self::Fragment { limbs: left, .. }, Self::Fragment { limbs: right, .. }) => {
+                left.iter().eq(right.iter())
+            }
+        }
+    }
+}
+
+impl Eq for CanonicalBigInt<'_> {}
+
+impl Hash for CanonicalBigInt<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.negative().hash(state);
+        self.limb_count().hash(state);
+        match *self {
+            Self::NumBigInt(value) => {
+                for limb in value.iter_u64_digits() {
+                    limb.hash(state);
+                }
+            }
+            Self::Fragment { limbs, .. } => {
+                for limb in limbs.iter() {
+                    limb.hash(state);
+                }
+            }
+        }
     }
 }
 
@@ -428,10 +538,14 @@ struct ExactFiniteFloat(u64);
 
 impl ExactFiniteFloat {
     fn new(value: f64) -> Result<Self, PersistentMapRejection> {
-        if !value.is_finite() {
+        Self::from_bits(value.to_bits())
+    }
+
+    fn from_bits(bits: u64) -> Result<Self, PersistentMapRejection> {
+        if !f64::from_bits(bits).is_finite() {
             return Err(PersistentMapRejection::NonFiniteFloat);
         }
-        Ok(Self(value.to_bits()))
+        Ok(Self(bits))
     }
 }
 
@@ -451,9 +565,11 @@ enum SemanticValue<'source, Object> {
 /// One private typed source for exact admitted-universe map-key semantics.
 ///
 /// Store nodes never retain this interface. Adapters project one borrowed
-/// root into typed scalars and immutable tuple or cons objects. The routing
-/// hash and equality walkers below are shared by every adapter, so adding the
-/// legacy `Term` and scoped execution projections cannot fork semantics.
+/// root into typed scalars and immutable tuple or cons objects. Boxed numeric
+/// roots and descendants become scalars before entering the object walk. The
+/// routing hash and equality walkers below are shared by every adapter, so
+/// adding the legacy `Term` and scoped execution projections cannot fork
+/// semantics.
 trait ExactMapKeySemanticSource {
     type Object: Copy + Eq + Hash;
 
@@ -529,6 +645,27 @@ impl<'root> PersistentRootSemanticSource<'root> {
             }
         }
     }
+
+    fn fragment_value(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<SemanticValue<'_, ResolvedFragmentRoot>, PersistentMapRejection> {
+        match resolved.shape() {
+            FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+                Ok(SemanticValue::Object(resolved))
+            }
+            FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                match self.backing()?.numeric_projection(resolved)? {
+                    FragmentNumericProjection::FloatBits(bits) => Ok(SemanticValue::Scalar(
+                        SemanticScalar::Float(ExactFiniteFloat::from_bits(bits)?),
+                    )),
+                    FragmentNumericProjection::BigInt { sign, limbs } => Ok(SemanticValue::Scalar(
+                        SemanticScalar::BigInt(CanonicalBigInt::from_fragment(sign, limbs)?),
+                    )),
+                }
+            }
+        }
+    }
 }
 
 impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
@@ -537,7 +674,7 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
     fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         match self.projection {
             PersistentSemanticProjection::Inline(immediate) => Ok(immediate_value(immediate)),
-            PersistentSemanticProjection::Fragment { root, .. } => Ok(SemanticValue::Object(root)),
+            PersistentSemanticProjection::Fragment { root, .. } => self.fragment_value(root),
         }
     }
 
@@ -546,7 +683,12 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
         object: Self::Object,
     ) -> Result<FragmentObjectShape, PersistentMapRejection> {
         self.backing()?;
-        Ok(object.shape())
+        match object.shape() {
+            FragmentObjectShape::Tuple | FragmentObjectShape::Cons => Ok(object.shape()),
+            FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                Err(PersistentMapRejection::InvalidFragmentProjection)
+            }
+        }
     }
 
     fn object_arity(&self, object: Self::Object) -> Result<usize, PersistentMapRejection> {
@@ -572,7 +714,7 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
             DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             DecodedFragmentStorageWord::Local(reference) => {
-                Ok(SemanticValue::Object(backing.resolve_reference(reference)?))
+                self.fragment_value(backing.resolve_reference(reference)?)
             }
             DecodedFragmentStorageWord::Header(_) => {
                 Err(PersistentMapRejection::InvalidFragmentWord)
@@ -584,9 +726,7 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
 fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
     match (left, right) {
         (SemanticScalar::Small(left), SemanticScalar::Small(right)) => left == right,
-        (SemanticScalar::BigInt(left), SemanticScalar::BigInt(right)) => {
-            left.value() == right.value()
-        }
+        (SemanticScalar::BigInt(left), SemanticScalar::BigInt(right)) => left == right,
         (SemanticScalar::Float(left), SemanticScalar::Float(right)) => left == right,
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => left == right,
         (SemanticScalar::Nil, SemanticScalar::Nil) => true,
@@ -607,7 +747,7 @@ fn hash_scalar(
         }
         SemanticScalar::BigInt(value) => {
             1_u8.hash(&mut hasher);
-            value.value().hash(&mut hasher);
+            value.hash(&mut hasher);
         }
         SemanticScalar::Float(value) => {
             2_u8.hash(&mut hasher);
@@ -791,8 +931,9 @@ where
                 match shape {
                     FragmentObjectShape::Tuple => 5_u8.hash(&mut hasher),
                     FragmentObjectShape::Cons => 6_u8.hash(&mut hasher),
-                    FragmentObjectShape::Float => 7_u8.hash(&mut hasher),
-                    FragmentObjectShape::BigInt => 8_u8.hash(&mut hasher),
+                    FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
                 }
                 arity.hash(&mut hasher);
                 for digest in children {
@@ -2350,6 +2491,140 @@ mod tests {
             )
         }
 
+        fn boxed_float(&self, value: f64) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            self.root(
+                vec![
+                    proof.fragment_header(ObjectKind::Float, 1).unwrap(),
+                    proof.fragment_float_payload(value).unwrap(),
+                ],
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Float,
+                )],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn boxed_bigint(&self, value: &NumBigInt) -> (PersistentRoot, Weak<()>) {
+            CanonicalBigInt::new(value).expect("test bignum must be canonical boxed integer");
+            let proof = execution_word_proof();
+            let sign = match value.sign() {
+                NumBigIntSign::Minus => FragmentBigIntSign::Negative,
+                NumBigIntSign::Plus => FragmentBigIntSign::Positive,
+                NumBigIntSign::NoSign => unreachable!("zero is not a boxed integer"),
+            };
+            let limbs: Vec<_> = value.iter_u64_digits().collect();
+            let mut words = vec![
+                proof
+                    .fragment_header(ObjectKind::BigInt, u64::try_from(limbs.len() + 1).unwrap())
+                    .unwrap(),
+                proof.fragment_bigint_sign(sign),
+            ];
+            words.extend(
+                limbs
+                    .into_iter()
+                    .map(|limb| proof.fragment_bigint_limb(limb)),
+            );
+            self.root(
+                words,
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::BigInt,
+                )],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn numeric_dag_tuple(
+            &self,
+            integer: &NumBigInt,
+            float: f64,
+            shared_integer: bool,
+        ) -> (PersistentRoot, Weak<()>) {
+            CanonicalBigInt::new(integer).expect("test bignum must be canonical boxed integer");
+            assert!(float.is_finite());
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let sign = match integer.sign() {
+                NumBigIntSign::Minus => FragmentBigIntSign::Negative,
+                NumBigIntSign::Plus => FragmentBigIntSign::Positive,
+                NumBigIntSign::NoSign => unreachable!("zero is not a boxed integer"),
+            };
+            let limbs: Vec<_> = integer.iter_u64_digits().collect();
+            let bigint_words = u64::try_from(limbs.len() + 2).unwrap();
+            let first_bigint_offset = 4_u64;
+            let second_bigint_offset = if shared_integer {
+                first_bigint_offset
+            } else {
+                first_bigint_offset + bigint_words
+            };
+            let float_offset = second_bigint_offset + bigint_words;
+            let mut words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 3).unwrap(),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(first_bigint_offset).unwrap(),
+                ),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(second_bigint_offset).unwrap(),
+                ),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(float_offset).unwrap(),
+                ),
+            ];
+            let append_bigint = |words: &mut Vec<FragmentStorageWord>| {
+                words.push(
+                    proof
+                        .fragment_header(
+                            ObjectKind::BigInt,
+                            u64::try_from(limbs.len() + 1).unwrap(),
+                        )
+                        .unwrap(),
+                );
+                words.push(proof.fragment_bigint_sign(sign));
+                words.extend(
+                    limbs
+                        .iter()
+                        .copied()
+                        .map(|limb| proof.fragment_bigint_limb(limb)),
+                );
+            };
+            append_bigint(&mut words);
+            if !shared_integer {
+                append_bigint(&mut words);
+            }
+            words.extend([
+                proof.fragment_header(ObjectKind::Float, 1).unwrap(),
+                proof.fragment_float_payload(float).unwrap(),
+            ]);
+
+            let mut starts = vec![
+                proof
+                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+                proof.fragment_object_start(
+                    WordOffset::new(first_bigint_offset).unwrap(),
+                    FragmentObjectShape::BigInt,
+                ),
+            ];
+            if !shared_integer {
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(second_bigint_offset).unwrap(),
+                    FragmentObjectShape::BigInt,
+                ));
+            }
+            starts.push(proof.fragment_object_start(
+                WordOffset::new(float_offset).unwrap(),
+                FragmentObjectShape::Float,
+            ));
+            self.root(words, starts, FragmentRootShape::Boxed)
+        }
+
         fn atom_tuple(&self, atom: &Atom) -> (PersistentRoot, Weak<()>) {
             let proof = execution_word_proof();
             let atom_index = atom_registry::intern_atom(atom).index();
@@ -2501,6 +2776,16 @@ mod tests {
                 .iter()
                 .filter(|admission| matches!(
                     admission,
+                    PersistentMapFamilyAdmission::FragmentScalar
+                ))
+                .count(),
+            2
+        );
+        assert_eq!(
+            admitted
+                .iter()
+                .filter(|admission| matches!(
+                    admission,
                     PersistentMapFamilyAdmission::FragmentCompound
                 ))
                 .count(),
@@ -2511,19 +2796,36 @@ mod tests {
                 .iter()
                 .filter(|admission| matches!(admission, PersistentMapFamilyAdmission::Rejected(_)))
                 .count(),
-            15
+            13
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::BigInt),
-            PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::BoxedScalarPersistentAdapter
-            )
+            PersistentMapFamilyAdmission::FragmentScalar
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::Float),
-            PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::BoxedScalarPersistentAdapter
-            )
+            PersistentMapFamilyAdmission::FragmentScalar
+        );
+        let admitted_families: Vec<_> = PersistentMapTermFamily::ALL
+            .into_iter()
+            .filter(|family| {
+                !matches!(
+                    persistent_map_family_admission(*family),
+                    PersistentMapFamilyAdmission::Rejected(_)
+                )
+            })
+            .collect();
+        assert_eq!(
+            admitted_families,
+            vec![
+                PersistentMapTermFamily::Small,
+                PersistentMapTermFamily::Atom,
+                PersistentMapTermFamily::Nil,
+                PersistentMapTermFamily::Cons,
+                PersistentMapTermFamily::BigInt,
+                PersistentMapTermFamily::Float,
+                PersistentMapTermFamily::Tuple,
+            ]
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::MagicRef),
@@ -2796,7 +3098,8 @@ mod tests {
     /// exact order, while a numerically equal integer and float remain separate
     /// map keys. Independently rebuilt bignums collapse to one key.
     #[test]
-    fn boxed_numeric_semantics_match_current_term_without_admitting_roots() {
+    fn fragment_numeric_admission_matches_pinned_otp_29_0_5_map_vector() {
+        let domains = TestDomains::new();
         let routing = RandomState::new();
         for value in [
             NumBigInt::from(1_u8) << 100_u32,
@@ -2814,14 +3117,25 @@ mod tests {
                 )],
                 root: 0,
             };
+            let (fragment, _) = domains.boxed_bigint(&value);
+            let fragment_source = PersistentRootSemanticSource::new(&fragment).unwrap();
             assert!(
                 exact_semantic_equal(&current_source, &independent)
+                    .unwrap()
+                    .0
+            );
+            assert!(
+                exact_semantic_equal(&fragment_source, &independent)
                     .unwrap()
                     .0
             );
             assert!(exact_semantic_equal(&independent, &rebuilt).unwrap().0);
             assert_eq!(
                 exact_semantic_hash(&routing, &current_source).unwrap().0,
+                exact_semantic_hash(&routing, &independent).unwrap().0
+            );
+            assert_eq!(
+                exact_semantic_hash(&routing, &fragment_source).unwrap().0,
                 exact_semantic_hash(&routing, &independent).unwrap().0
             );
             assert_eq!(
@@ -2837,13 +3151,24 @@ mod tests {
                 nodes: vec![IndependentNode::Float(value)],
                 root: 0,
             };
+            let (fragment, _) = domains.boxed_float(value);
+            let fragment_source = PersistentRootSemanticSource::new(&fragment).unwrap();
             assert!(
                 exact_semantic_equal(&current_source, &independent)
                     .unwrap()
                     .0
             );
+            assert!(
+                exact_semantic_equal(&fragment_source, &independent)
+                    .unwrap()
+                    .0
+            );
             assert_eq!(
                 exact_semantic_hash(&routing, &current_source).unwrap().0,
+                exact_semantic_hash(&routing, &independent).unwrap().0
+            );
+            assert_eq!(
+                exact_semantic_hash(&routing, &fragment_source).unwrap().0,
                 exact_semantic_hash(&routing, &independent).unwrap().0
             );
         }
@@ -2881,7 +3206,7 @@ mod tests {
         let current_source = CurrentTermSemanticSource { root: &current };
         let independent = IndependentSemanticSource {
             nodes: vec![
-                IndependentNode::BigInt(big),
+                IndependentNode::BigInt(big.clone()),
                 IndependentNode::Float(-0.0),
                 IndependentNode::Tuple(vec![0, 1]),
             ],
@@ -2896,6 +3221,85 @@ mod tests {
             exact_semantic_hash(&routing, &current_source).unwrap().0,
             exact_semantic_hash(&routing, &independent).unwrap().0
         );
+
+        let rebuilt_big: NumBigInt = big.to_string().parse().expect("canonical decimal bignum");
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![
+                (domains.boxed_float(-0.0).0, small(10)),
+                (domains.boxed_float(0.0).0, small(20)),
+                (small(1), small(30)),
+                (domains.boxed_float(1.0).0, small(40)),
+                (domains.boxed_bigint(&big).0, small(50)),
+                (domains.boxed_bigint(&rebuilt_big).0, small(60)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(store.len(), 5);
+        for (query, expected) in [
+            (domains.boxed_float(-0.0).0, 10),
+            (domains.boxed_float(0.0).0, 20),
+            (small(1), 30),
+            (domains.boxed_float(1.0).0, 40),
+            (domains.boxed_bigint(&rebuilt_big).0, 60),
+        ] {
+            let found = store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .unwrap();
+            assert_small(found.value(), expected);
+        }
+    }
+
+    #[test]
+    fn nested_fragment_numerics_ignore_source_topology() {
+        let domains = TestDomains::new();
+        let integer = -((NumBigInt::from(1_u8) << 130_u32) + NumBigInt::from(17_u8));
+        let (shared, _) = domains.numeric_dag_tuple(&integer, -0.0, true);
+        let (duplicated, _) = domains.numeric_dag_tuple(&integer, -0.0, false);
+        let routing = RandomState::new();
+        assert!(semantic_equal(&shared, &duplicated).unwrap().0);
+        assert_eq!(
+            semantic_hash(&routing, &shared).unwrap().0,
+            semantic_hash(&routing, &duplicated).unwrap().0
+        );
+
+        let current = Term::tuple(vec![
+            Term::bigint(integer.clone()),
+            Term::bigint(integer),
+            Term::float(-0.0),
+        ]);
+        let current_source = CurrentTermSemanticSource { root: &current };
+        for fragment in [&shared, &duplicated] {
+            let fragment_source = PersistentRootSemanticSource::new(fragment).unwrap();
+            assert!(
+                exact_semantic_equal(&fragment_source, &current_source)
+                    .unwrap()
+                    .0
+            );
+            assert_eq!(
+                exact_semantic_hash(&routing, &fragment_source).unwrap().0,
+                exact_semantic_hash(&routing, &current_source).unwrap().0
+            );
+        }
+
+        let store = PersistentMapStore::new(domains.vm.clone())
+            .scope(&domains.vm)
+            .unwrap()
+            .put(shared, small(9))
+            .unwrap()
+            .store;
+        let found = store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&duplicated)
+            .unwrap()
+            .0
+            .unwrap();
+        assert_small(found.value(), 9);
     }
 
     /// OTP 29.0.5 strips high zero magnitude bytes before constructing a
@@ -3542,21 +3946,34 @@ mod tests {
                 |bits| f64::from_bits(*bits).is_finite(),
             ),
         ) {
+            let domains = TestDomains::new();
             let routing = RandomState::new();
             let big = NumBigInt::from(integer);
             let current_big = Term::bigint(big.clone());
             let current_big_source = CurrentTermSemanticSource { root: &current_big };
             let independent_big = IndependentSemanticSource {
-                nodes: vec![IndependentNode::BigInt(big)],
+                nodes: vec![IndependentNode::BigInt(big.clone())],
                 root: 0,
             };
+            let (fragment_big, _) = domains.boxed_bigint(&big);
+            let fragment_big_source =
+                PersistentRootSemanticSource::new(&fragment_big).unwrap();
             prop_assert!(
                 exact_semantic_equal(&current_big_source, &independent_big)
                     .unwrap()
                     .0
             );
+            prop_assert!(
+                exact_semantic_equal(&fragment_big_source, &independent_big)
+                    .unwrap()
+                    .0
+            );
             prop_assert_eq!(
                 exact_semantic_hash(&routing, &current_big_source).unwrap().0,
+                exact_semantic_hash(&routing, &independent_big).unwrap().0
+            );
+            prop_assert_eq!(
+                exact_semantic_hash(&routing, &fragment_big_source).unwrap().0,
                 exact_semantic_hash(&routing, &independent_big).unwrap().0
             );
 
@@ -3567,13 +3984,25 @@ mod tests {
                 nodes: vec![IndependentNode::Float(float)],
                 root: 0,
             };
+            let (fragment_float, _) = domains.boxed_float(float);
+            let fragment_float_source =
+                PersistentRootSemanticSource::new(&fragment_float).unwrap();
             prop_assert!(
                 exact_semantic_equal(&current_float_source, &independent_float)
                     .unwrap()
                     .0
             );
+            prop_assert!(
+                exact_semantic_equal(&fragment_float_source, &independent_float)
+                    .unwrap()
+                    .0
+            );
             prop_assert_eq!(
                 exact_semantic_hash(&routing, &current_float_source).unwrap().0,
+                exact_semantic_hash(&routing, &independent_float).unwrap().0
+            );
+            prop_assert_eq!(
+                exact_semantic_hash(&routing, &fragment_float_source).unwrap().0,
                 exact_semantic_hash(&routing, &independent_float).unwrap().0
             );
         }
@@ -3606,6 +4035,87 @@ mod tests {
         assert!(key_probe.upgrade().is_some());
         assert!(value_probe.upgrade().is_some());
         drop(clone);
+        assert!(key_probe.upgrade().is_none());
+        assert!(value_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact() {
+        let domains = TestDomains::new();
+        let integer = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(3_u8);
+        for fault in [
+            PersistentMapFault::AfterSemanticValidation,
+            PersistentMapFault::AfterEntryConstruction,
+            PersistentMapFault::BeforePublication,
+        ] {
+            let store = PersistentMapStore::new(domains.vm.clone());
+            let (key, key_probe) = domains.boxed_bigint(&integer);
+            let (value, value_probe) = domains.boxed_float(-0.0);
+            arm_fault(fault);
+            assert_eq!(
+                store
+                    .scope(&domains.vm)
+                    .unwrap()
+                    .put(key, value)
+                    .err()
+                    .unwrap(),
+                PersistentMapRejection::FaultInjected(fault)
+            );
+            assert!(store.is_empty());
+            assert!(key_probe.upgrade().is_none());
+            assert!(value_probe.upgrade().is_none());
+        }
+
+        let base = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), small(10)), (small(2), small(20))],
+        )
+        .unwrap();
+        let (replacement, replacement_probe) = domains.boxed_bigint(&integer);
+        arm_fault(PersistentMapFault::RebuildLevel(0));
+        assert_eq!(
+            base.scope(&domains.vm)
+                .unwrap()
+                .put(small(1), replacement)
+                .err()
+                .unwrap(),
+            PersistentMapRejection::FaultInjected(PersistentMapFault::RebuildLevel(0))
+        );
+        assert_small(
+            base.scope(&domains.vm)
+                .unwrap()
+                .get(&small(1))
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            10,
+        );
+        assert!(replacement_probe.upgrade().is_none());
+
+        let (key, key_probe) = domains.boxed_bigint(&integer);
+        let (value, value_probe) = domains.boxed_float(-0.0);
+        let first = PersistentMapStore::new(domains.vm.clone())
+            .scope(&domains.vm)
+            .unwrap()
+            .put(key, value)
+            .unwrap()
+            .store;
+        assert_eq!(first.observe().unwrap().fragment_backing_arc_edges, 2);
+        let clone = first.clone();
+        let second = first
+            .scope(&domains.vm)
+            .unwrap()
+            .put(small(9), small(90))
+            .unwrap()
+            .store;
+        drop(first);
+        assert!(key_probe.upgrade().is_some());
+        assert!(value_probe.upgrade().is_some());
+        drop(clone);
+        assert!(key_probe.upgrade().is_some());
+        assert!(value_probe.upgrade().is_some());
+        drop(second);
         assert!(key_probe.upgrade().is_none());
         assert!(value_probe.upgrade().is_none());
     }

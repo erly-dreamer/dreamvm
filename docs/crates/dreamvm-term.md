@@ -494,7 +494,7 @@ requires a later selected partitioned-backing authority.
 The private store now implements that boundary for the closed admitted root
 universe. `PortableImmediate` admits only canonical i61 integers, canonical
 `erly-symbols` atoms without a packed VM index, and nil. A compound
-`PersistentRoot` can be minted only by consuming one complete
+Fragment-backed `PersistentRoot` can be minted only by consuming one complete
 `SharedFragmentRootGroup` and selecting one semantic root. Store admission
 binds roots to one exact `VmIdentityDomain`, requires sole Fragment-backing
 ownership, and rejects one backing shared by independently replaceable key and
@@ -527,14 +527,15 @@ requested bytes exclude the detached store allocation; descriptor observation
 reports the one known 40-byte store payload and one `Arc` edge separately while
 leaving the `Arc` header, allocator header, and RSS typed unavailable.
 
-The current closed root universe contains only portable immediates and tuple or
-cons Fragment cohorts, so a HAMT record contributes no binary-vheap
-lease and exposes no execution-word child. That zero result is a current
-admission proof, not a promise about future root families. The B5 scanner
-returns a typed closure requirement if the store reports a nonzero external
-lease before complete qualified lease enumeration lands. Build and relocation
-fault matrices, strict-provenance Miri, randomized alias schedules, Fragment
-final-drop probes, optimized tests, and UI evidence cover this physical join.
+The current closed root universe contains portable immediates and tuple, cons,
+finite-float, or canonical-bignum Fragment cohorts. None of those roots carries
+a binary lease or exposes an execution-word child. That zero result is a
+current admission proof, not a promise about future root families. The B5
+scanner returns a typed closure requirement if the store reports a nonzero
+external lease before complete qualified lease enumeration lands. Build and
+relocation fault matrices, strict-provenance Miri, randomized alias schedules,
+Fragment final-drop probes, optimized tests, and UI evidence cover this
+physical join.
 No `ProcessHeap`, mailbox, 5c attachment, public constructor, current-`Term`
 production adapter, or unrestricted HAMT family consumes it.
 
@@ -555,17 +556,17 @@ boundary. Signed-zero bits remain distinct. The routing hash does not reuse
 `phash` or `phash2`, whose portable float hash intentionally canonicalizes
 signed zero.
 
-`PersistentRoot` is the sole production adapter. Canonical Fragment backing can
-now carry and privately project finite floats and canonical bignums, but
-`PersistentRoot` rejects any backing containing either family until the exact
-semantic adapter lands. This carrier extension therefore does not widen the
-store's admitted root universe. A test-only
+`PersistentRoot` is the sole production adapter. It projects selected finite
+floats and canonical bignums, including numeric descendants anywhere in the
+selected Fragment DAG, without allocating or creating a second owner. The
+bignum view revalidates one sign and a little-endian `u64` limb stream across
+both Fragment and `NumBigInt` sources before equality or routing. A test-only
 current-`Term` adapter and an independent typed adapter prove the walker is
 representation-neutral over the implemented scalar and compound families. The
-production current-`Term` and scoped-execution adapters, boxed-numeric
-PersistentRoot admission, identities, nested maps, observable ordering, public
-hashes, and cross-VM rebuilding remain open. Routing hash seeds and node layout
-are store-private and rebuildable. Every hash collision exact-compares keys.
+production current-`Term` and scoped-execution adapters, identities, nested
+maps, observable ordering, public hashes, and cross-VM rebuilding remain open.
+Routing hash seeds and node layout are store-private and rebuildable. Every
+hash collision exact-compares keys.
 
 Point operations probe a borrowed scoped key without Fragment allocation. An
 existing-key put retains its stored key root and converts only the new value;
@@ -1430,7 +1431,8 @@ for test_name in \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch \
   execution_word::persistent_map::tests::persistent_root_miri_fault_matrix_retires_complete_cohort_once \
   execution_word::persistent_map::tests::persistent_root_miri_clone_drop_preserves_one_cohort_terminal \
-  execution_word::persistent_map_store::tests::persistent_map_miri_path_copy_fault_and_terminal_matrix
+  execution_word::persistent_map_store::tests::persistent_map_miri_path_copy_fault_and_terminal_matrix \
+  execution_word::persistent_map_store::tests::persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact
 do
   MIRIFLAGS=-Zmiri-strict-provenance \
     cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \

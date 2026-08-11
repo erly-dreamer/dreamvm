@@ -168,8 +168,6 @@ pub enum PersistentRootPublicationRejection {
         /// Zero-based root index whose owner differed.
         index: usize,
     },
-    /// The backing contains boxed numerics whose semantic adapter is deferred.
-    BoxedNumericAdapterDeferred,
     /// Deterministic evidence failure after a validation progress boundary.
     FaultInjected {
         /// Number of roots validated before the injected failure.
@@ -195,9 +193,6 @@ impl fmt::Display for PersistentRootPublicationRejection {
                 formatter,
                 "persistent cohort root {index} belongs to a different Fragment backing"
             ),
-            Self::BoxedNumericAdapterDeferred => {
-                formatter.write_str("persistent cohort retains a boxed numeric Fragment")
-            }
             Self::FaultInjected { validated } => write!(
                 formatter,
                 "persistent cohort publication fault after {validated} validated roots"
@@ -334,10 +329,6 @@ impl PersistentRoot {
                     validated: index + 1,
                 });
             }
-        }
-
-        if canonical.backing_contains_boxed_numeric() {
-            return Err(PersistentRootPublicationRejection::BoxedNumericAdapterDeferred);
         }
 
         let selected_root = group.into_selected_root(selected).ok_or(
@@ -735,12 +726,15 @@ mod tests {
     }
 
     #[test]
-    fn publication_keeps_boxed_numeric_semantics_deferred_after_carrier_lands() {
+    fn publication_reuses_one_cohort_for_a_boxed_numeric_descendant() {
         let mut cohort = boxed_numeric_descendant_cohort();
+        let root = PersistentRoot::from_fragment_group(cohort.take_group(), 0).unwrap();
         assert_eq!(
-            PersistentRoot::from_fragment_group(cohort.take_group(), 0).unwrap_err(),
-            PersistentRootPublicationRejection::BoxedNumericAdapterDeferred
+            root.resolve_fragment().unwrap().unwrap().shape(),
+            FragmentObjectShape::Tuple
         );
+        assert!(cohort.backing_probe.upgrade().is_some());
+        drop(root);
         assert_retired(&cohort);
     }
 
