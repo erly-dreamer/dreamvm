@@ -1033,10 +1033,14 @@ for audit and calibration, but is intentionally discarded when the runtime
 builds that slot. The registration also keeps the declaring Cargo package and
 Rust module path as cold executable-census evidence.
 
-Its owned `ProcessSummary` operation is also the only cross-crate live summary
-surface. Both off-VM query consumers bind that operation after routing to the
-resident owner; the underlying table projection remains crate-private.
-`ResidentOps` adds no storage, cache, or shared lookup state.
+Its owned `ProcessSummary` operation is the only cross-crate live per-process
+summary surface. Both off-VM query consumers bind that operation after routing
+to the resident owner; the underlying table projection remains crate-private.
+Boot-time native registration validation also consumes the existing owned
+resident-PID snapshot to select a protected ETS caller, then ends resident
+authority before reading atom or ETS state. That one pre-readiness operation
+transiently clones one PID per local resident and retains none. `ResidentOps`
+adds no storage, cache, or shared lookup state.
 
 Keep new extension points typed and non-blocking. A callback that performs I/O,
 blocks a scheduler thread, or retains a mutable process reference after the

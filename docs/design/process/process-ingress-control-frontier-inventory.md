@@ -1316,6 +1316,8 @@ non-PID owner remains separate.
   `crates/dreamvm-sched/src/crashdump.rs`:
   `Scheduler::{drain_crashdump_requests, local_crashdump_snapshot,
   crashdump_current_functions}`;
+  `crates/dreamvm-host-runtime/src/native_validation.rs`:
+  `validate_native_registrations` and `validation_caller`;
   `crates/dreamvm-sched/src/beam.rs`:
   `Scheduler::{render_process_snapshot, fill_quiescent_crashdump,
   process_table, process_table_mut}`.
@@ -1345,6 +1347,11 @@ non-PID owner remains separate.
   authority, and then derives execution diagnostics only from those PIDs plus
   the task pool. Its broader process-info clone is bounded to the terminal path
   and creates no resident cache or steady-state observation.
+  Boot-time native registration validation now binds `ResidentOps` once and
+  takes the existing owned resident-PID snapshot before borrowing atom and ETS
+  state. It preserves the former table iteration order and `ac_tab` access
+  behavior. The snapshot transiently clones one PID per boot-time resident,
+  retains none, and runs once before readiness rather than in a scheduler loop.
 - **C3 authority:** `RunLease` is the only authority for running and stopped
   inspection, root enumeration, GC, and taskless resident mutation. Reply
   publication returns through the requester's exact `ArrivalCell`.
@@ -1366,6 +1373,9 @@ non-PID owner remains separate.
   semantic snapshot boundaries when their current `ResidentOps`
   implementations become real inspection `RunLease` operations; do not let
   current-function or caller rendering reacquire resident storage.
+  Preserve the native-validation owned PID capture when that call-scoped
+  implementation becomes a real inspection operation; do not let protected
+  ETS reads recover resident storage.
   Replace the table-backed `ResidentOps::process_summary` implementation with
   an exact-generation inspection operation. Replace `memory_stats` with
   owner-safe snapshots or maintained counters whose aggregation protocol

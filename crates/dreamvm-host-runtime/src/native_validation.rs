@@ -2,6 +2,7 @@
 
 use dreamvm_nif::app_env::{AppEnvBootReport, AppEnvKeyStatus, validate_registered_app_env};
 use dreamvm_nif::imports::{ImportBootReport, ImportTargetStatus};
+use dreamvm_process::ResidentOps;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
@@ -41,8 +42,9 @@ pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootRep
             }
         });
 
-    // Keep one consistent ac_tab snapshot for the inventory walk.
-    let caller = scheduler.process_table().iter_pids().next();
+    // Keep one consistent ac_tab snapshot for the inventory walk. Resident
+    // authority ends before the atom and ETS state are borrowed.
+    let caller = validation_caller(scheduler);
     let atoms = scheduler.arc_atom_table();
     let ets = scheduler.ets_registry().read().unwrap();
     let app_env = validate_registered_app_env(|app, key| {
@@ -50,6 +52,17 @@ pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootRep
     });
 
     NativeBootReport { imports, app_env }
+}
+
+/// Capture one owned resident identity for boot-time protected ETS reads.
+///
+/// The existing semantic resident snapshot preserves the process table's
+/// iteration order. It transiently clones every resident pid even though ETS
+/// needs only the first identity. Validation runs once before readiness, so
+/// this bounded cold cost avoids adding a parallel first-resident operation.
+fn validation_caller(scheduler: &mut Scheduler) -> Option<DreamPid> {
+    let residents = ResidentOps::bind(scheduler.process_table_mut(), None);
+    residents.resident_pids().into_iter().next()
 }
 
 fn app_env_status(
@@ -139,10 +152,10 @@ mod tests {
     fn app_env_status_reads_the_live_ac_tab() {
         let mut scheduler = scheduler();
         scheduler.init_otp_ac_tab_ets();
+        let caller = validation_caller(&mut scheduler).unwrap();
         let atoms = scheduler.arc_atom_table();
         let configured = Term::atom_indexed(atoms.intern("configured").unwrap());
         let value = Term::int(42);
-        let caller = scheduler.process_table().iter_pids().next().unwrap();
         let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
         let sample_app = Term::atom_indexed(atoms.intern("sample_app").unwrap());
         let ets = scheduler.ets_registry().read().unwrap();
@@ -183,6 +196,11 @@ mod tests {
         assert_eq!(
             app_env_status(Some(&caller), &atoms, &ets, "other_app", "configured"),
             AppEnvKeyStatus::AppNotLoaded
+        );
+        assert_eq!(
+            app_env_status(None, &atoms, &ets, "sample_app", "configured"),
+            AppEnvKeyStatus::AppNotLoaded,
+            "validation with no resident identity cannot read protected ac_tab state"
         );
     }
 }

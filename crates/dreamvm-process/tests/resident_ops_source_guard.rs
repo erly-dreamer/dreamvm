@@ -248,3 +248,39 @@ fn raw_process_table_summary_is_not_cross_crate_authority() {
     assert!(source.contains("pub(crate) fn process_summary("));
     assert!(!source.contains("pub fn process_summary("));
 }
+
+#[test]
+fn native_boot_validation_uses_one_owned_resident_snapshot() {
+    let source =
+        read(workspace_root().join("crates/dreamvm-host-runtime/src/native_validation.rs"));
+    let capture = function_body(&source, "fn validation_caller(scheduler: &mut Scheduler)");
+    assert_eq!(
+        capture.matches("ResidentOps::bind").count(),
+        1,
+        "boot validation must bind resident authority once"
+    );
+    assert!(capture.contains("residents.resident_pids().into_iter().next()"));
+    let raw_capture = capture.replace(
+        "ResidentOps::bind(scheduler.process_table_mut(), None)",
+        "ResidentOps::bind(<resident-store>, None)",
+    );
+    assert!(
+        !raw_capture.contains("process_table"),
+        "boot validation must not regain raw process-table authority"
+    );
+
+    let validation = function_body(&source, "pub fn validate_native_registrations(");
+    assert!(validation.contains("let caller = validation_caller(scheduler);"));
+    assert!(!validation.contains("process_table"));
+    let capture_end = validation
+        .find("let caller = validation_caller(scheduler);")
+        .expect("validation must capture one owned caller");
+    let atoms_start = validation
+        .find("let atoms = scheduler.arc_atom_table();")
+        .expect("atom state must follow resident capture");
+    let ets_start = validation
+        .find("let ets = scheduler.ets_registry()")
+        .expect("ETS state must follow resident capture");
+    assert!(capture_end < atoms_start && atoms_start < ets_start);
+    assert!(!source.contains("process_table().iter_pids().next()"));
+}

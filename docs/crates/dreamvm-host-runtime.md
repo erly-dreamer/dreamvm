@@ -374,6 +374,12 @@ The `beam` configuration additionally owns:
 
 Boot-time native import failures expose their missing targets as sorted typed
 module/function/arity values rather than one comma-separated diagnostic.
+Native registration validation obtains its protected `ac_tab` caller identity
+through one call-scoped `ResidentOps` snapshot and ends resident authority
+before borrowing atom or ETS state. The snapshot transiently clones one PID per
+boot-time resident and retains nothing after selecting the first identity.
+That O(n) work runs once before readiness and adds no scheduler-loop probe,
+cache, or resident field.
 Application startup follows the same rule. `BootError` has one matchable shape
 in native-only and feature-unified builds: common lifecycle and runtime failures
 stay flat, while `BootError::Beam` carries an opaque `BeamBootError`.
