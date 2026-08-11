@@ -1,11 +1,26 @@
 //! Spawn helper for `RustProcess` implementations.
 
-use dreamvm_process::{ProcessTable, SpawnLimitError, SpawnOpts};
+use dreamvm_process::{PendingMessageTracker, ProcessTable, SpawnLimitError, SpawnOpts};
 use dreamvm_resources::Resource;
 use dreamvm_term::Pid as DreamPid;
 
 use crate::host::RustProcessHost;
 use crate::trait_def::RustProcess;
+
+/// Prepare one Rust host for a PID whose process admission is still private.
+///
+/// The scheduler's typed child transaction uses this before publishing the
+/// matching `PendingSpawn` resident. The returned tracker is installed on that
+/// private resident before its directory generation becomes visible.
+#[doc(hidden)]
+pub fn prepare_reserved_rust_process<T: RustProcess>(
+    pid: DreamPid,
+    impl_value: T,
+) -> (RustProcessHost<T>, Option<PendingMessageTracker>) {
+    let pending_messages = impl_value.pending_message_tracker();
+    let resource = Resource::new_unregistered(impl_value);
+    (RustProcessHost::new(pid, resource), pending_messages)
+}
 
 // ---------------------------------------------------------------------------
 // spawn_rust_process

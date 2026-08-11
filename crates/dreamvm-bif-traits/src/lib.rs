@@ -71,7 +71,7 @@
 //! implementations are out of scope here by design.
 
 use dreamvm_error::{AppEnvLookupError, Exception};
-use dreamvm_term::{Pid, Ref, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName};
 
 mod env;
@@ -91,7 +91,9 @@ pub use env::{BifEnv, Env, Priority, RegisterError};
 pub use env_bif::{EnvBifFn, EnvBifRegistration, EnvOps};
 pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
-pub use native_spawn::{NativeSpawnError, NativeSpawnReply, NativeSpawner};
+pub use native_spawn::{
+    NativeSpawnError, NativeSpawnFuture, NativeSpawnOrigin, NativeSpawnReply, NativeSpawner,
+};
 
 /// Opaque VM-membership proof retained by Rustler `LocalPid`.
 ///
@@ -821,16 +823,25 @@ pub trait BifProcess {
         Vec::new()
     }
 
-    /// The installed native child-spawn seam. Backs [`Env::native_spawner`].
+    /// Native child types installed for this VM.
+    fn native_types(&mut self, _ctx: &mut Self::Ctx<'_>) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Issue one native child spawn from the exact executing resident.
     ///
-    /// `None` when no native host was installed on this node; this is the
-    /// correct answer for a plain BEAM node, and the reason
-    /// `dreamvm:spawn_native` raises `notsup` rather than hanging.
-    fn native_spawner(
+    /// # Errors
+    ///
+    /// The default reports [`crate::NativeSpawnError::NotSupported`]. A
+    /// runtime implementation returns its exact pre-issuance spawn error.
+    fn request_native_spawn(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
-    ) -> Option<std::sync::Arc<dyn crate::NativeSpawner>> {
-        None
+        _ty: &str,
+        _init_args: OffHeapTerm,
+        _name: Option<Atom>,
+    ) -> Result<crate::NativeSpawnFuture, crate::NativeSpawnError> {
+        Err(crate::NativeSpawnError::NotSupported)
     }
 
     /// The currently connected nodes (`erlang:nodes/0`). Backs [`Env::nodes`].

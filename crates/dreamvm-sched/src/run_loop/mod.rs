@@ -107,7 +107,8 @@ mod direct_admission_reservation_tests {
 /// before [`Self::publish`] exposes nothing and returns the `+P` reservation.
 struct ReservedBeamProcess<'pool, 'table, 'migration> {
     task_admission: PreparedDirectTaskAdmission<'pool, LatencyPolicy>,
-    process: ReservedProcess<'table>,
+    process: ReservedProcess,
+    table: &'table mut dreamvm_process::ProcessTable,
     migration: Option<dreamvm_resources::cross_sched::PreparedMigrationOverride<'migration>>,
     task: Task<LatencyPolicy>,
 }
@@ -122,6 +123,7 @@ impl ReservedBeamProcess<'_, '_, '_> {
         let Self {
             task_admission,
             process,
+            table,
             migration,
             task,
         } = self;
@@ -130,7 +132,7 @@ impl ReservedBeamProcess<'_, '_, '_> {
         if let Some(migration) = migration {
             migration.publish();
         }
-        let published_pid = process.publish();
+        let published_pid = process.publish(table);
         assert_eq!(
             published_pid, pid,
             "direct process publication must retain its reserved identity"
@@ -764,6 +766,7 @@ impl Scheduler {
         Ok(ReservedBeamProcess {
             task_admission,
             process,
+            table: &mut self.kernel.table,
             migration,
             task,
         }

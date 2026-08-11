@@ -13,6 +13,8 @@ use dreamvm_node_substrate::{
     BreakInfoKind, HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError,
     ProcessEffectOutcome, SendDest, SpawnReplyResponse, SubstrateQuery,
 };
+#[cfg(test)]
+use dreamvm_node_substrate::ResidentHostOp;
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
 use dreamvm_process::{
@@ -3026,43 +3028,282 @@ impl Scheduler {
         let requests = self.kernel.take_spawn_child_requests();
         let cleanup = self.kernel.spawn_child_sender();
         for req in requests {
-            let (factory, reply) = match req.into_kind() {
-                crate::spawn_child::SpawnChildRequestKind::Spawn { factory, reply } => {
-                    (factory, reply)
+            match req.into_kind() {
+                crate::spawn_child::SpawnChildRequestKind::Admit {
+                    opts,
+                    builder,
+                    runtime_receiver,
+                    ready_link,
+                    ready_link_witness,
+                    requester,
+                    reply,
+                } => {
+                    let Ok(reply) = reply.try_accept() else {
+                        continue;
+                    };
+                    let ready_link = match crate::spawn_child::resolve_child_request_link(
+                        &self.kernel.table,
+                        requester.as_deref(),
+                        ready_link,
+                        ready_link_witness,
+                    ) {
+                        Ok(ready_link) => ready_link,
+                        Err(error) => {
+                            let _ = reply.send(Err(Box::new(error)));
+                            continue;
+                        }
+                    };
+                    let mut admission = match crate::ChildAdmission::new(self, opts, ready_link) {
+                        Ok(admission) => admission,
+                        Err(error) => {
+                            let _ = reply.send(Err(Box::new(error)));
+                            continue;
+                        }
+                    };
+                    let built = {
+                        let _caught = dreamvm_resources::CaughtDispatch::new();
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            builder(&mut admission, runtime_receiver)
+                        }))
+                    };
+                    let result = match built {
+                        Ok(Ok(seat)) => admission.accept(seat, cleanup.clone()),
+                        Ok(Err(error)) => {
+                            admission.abort();
+                            drop(admission);
+                            Err(error)
+                        }
+                        Err(payload) => {
+                            admission.abort();
+                            drop(admission);
+                            let message = payload
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_owned())
+                                .or_else(|| payload.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "non-string panic payload".to_owned());
+                            let message =
+                                dreamvm_resources::truncate_panic_message(&message).to_owned();
+                            Err(Box::new(crate::ChildFactoryPanic::new(message))
+                                as crate::ChildSpawnError)
+                        }
+                    };
+                    if let Err(result) = reply.send(result)
+                        && let Ok(receipt) = *result
+                    {
+                        let (pid, generation, close) = receipt.disarm_for_immediate_close();
+                        if self
+                            .kernel
+                            .table
+                            .pid_directory_handle()
+                            .directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.reap_pending_fiber_bootstrap(&pid);
+                            self.terminate_process_immediately(
+                                &pid,
+                                close.reason().into_exit_reason(),
+                            );
+                        }
+                        close.complete();
+                    }
                 }
-                crate::spawn_child::SpawnChildRequestKind::Reap { pid } => {
-                    self.reap_pending_fiber_bootstrap(&pid);
-                    self.terminate_process_immediately(&pid, dreamvm_process::ExitReason::Kill);
-                    continue;
+                crate::spawn_child::SpawnChildRequestKind::Close {
+                    pid,
+                    generation,
+                    reason,
+                    ticket,
+                } => {
+                    if ticket.claim() {
+                        if self
+                            .kernel
+                            .table
+                            .pid_directory_handle()
+                            .directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.reap_pending_fiber_bootstrap(&pid);
+                            self.terminate_process_immediately(
+                                &pid,
+                                reason.into_exit_reason(),
+                            );
+                        }
+                        ticket.complete();
+                    }
                 }
-            };
-            // A child factory is an isolation boundary. Convert its panic into a
-            // typed start failure instead of unwinding through the scheduler.
-            // `CaughtDispatch` tells the panic hook that this unwind is contained.
-            let result = {
-                let _caught = dreamvm_resources::CaughtDispatch::new();
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory(self)))
+                crate::spawn_child::SpawnChildRequestKind::Activate {
+                    pid,
+                    generation,
+                    kind,
+                    drive_gate,
+                    runtime_slot,
+                    reply,
+                } => {
+                    let mut owner_close = if reply.is_closed() {
+                        runtime_slot.claim_close_for_owner(
+                            crate::spawn_child::ChildCloseReason::Kill,
+                        )
+                    } else {
+                        let result = match runtime_slot.run_while_armed(|| {
+                            crate::spawn_child::activate_child(
+                                self,
+                                &pid,
+                                generation,
+                                kind,
+                                &drive_gate,
+                            )
+                        }) {
+                            Some(Ok(())) => Ok(crate::spawn_child::ChildActivationClaim::new(
+                                pid.clone(),
+                                generation,
+                                kind,
+                                drive_gate,
+                                runtime_slot.clone(),
+                            )),
+                            Some(Err(_)) => Err(crate::ChildReadyError::ActivationFailed),
+                            None => Err(crate::ChildReadyError::StartupTerminated),
+                        };
+                        let mut close = result
+                            .is_err()
+                            .then(|| {
+                                runtime_slot.claim_close_for_owner(
+                                    crate::spawn_child::ChildCloseReason::Kill,
+                                )
+                            })
+                            .flatten();
+                        match reply.send(result) {
+                            Ok(()) => {}
+                            Err(Ok(mut claim)) => {
+                                close = claim.disarm_for_immediate_close().or(close);
+                            }
+                            Err(Err(_)) => {}
+                        }
+                        close
+                    };
+                    if let Some(close) = owner_close.take() {
+                        if self
+                            .kernel
+                            .table
+                            .pid_directory_handle()
+                            .directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.reap_pending_fiber_bootstrap(&pid);
+                            self.terminate_process_immediately(
+                                &pid,
+                                close.reason().into_exit_reason(),
+                            );
+                        }
+                        close.complete();
+                    }
+                }
+                crate::spawn_child::SpawnChildRequestKind::ReleaseDrive {
+                    pid,
+                    generation,
+                    kind,
+                    drive_gate,
+                } => {
+                    if drive_gate.is_released() {
+                        let _ = crate::spawn_child::release_child_drive(
+                            self,
+                            &pid,
+                            generation,
+                            kind,
+                            &drive_gate,
+                        );
+                    } else if self.kernel.child_drive_gate_matches(
+                        &pid,
+                        generation,
+                        &drive_gate,
+                    ) {
+                        let _ = cleanup.send(crate::SpawnChildRequest::release_drive(
+                            pid,
+                            generation,
+                            kind,
+                            drive_gate,
+                        ));
+                    }
+                }
+                crate::spawn_child::SpawnChildRequestKind::ReleaseStartupWait {
+                    pid,
+                    generation,
+                    kind,
+                } => {
+                    let _ = crate::spawn_child::release_child_startup_wait(
+                        self,
+                        &pid,
+                        generation,
+                        kind,
+                    );
+                }
+                crate::spawn_child::SpawnChildRequestKind::FinishReady {
+                    pid,
+                    generation,
+                    link_to,
+                    runtime_slot,
+                    reply,
+                } => {
+                    let current = self
+                        .kernel
+                        .table
+                        .pid_directory_handle()
+                        .directory_generation(&pid)
+                        == Some(generation);
+                    if reply.is_closed() {
+                        if let Some(close) = runtime_slot.claim_close_for_owner(
+                            crate::spawn_child::ChildCloseReason::Kill,
+                        ) {
+                            if current {
+                                self.reap_pending_fiber_bootstrap(&pid);
+                                self.terminate_process_immediately(
+                                    &pid,
+                                    close.reason().into_exit_reason(),
+                                );
+                            }
+                            close.complete();
+                        }
+                        continue;
+                    }
+                    let mut terminal = crate::spawn_child::finish_child_ready(
+                        self,
+                        pid.clone(),
+                        generation,
+                        link_to,
+                        runtime_slot,
+                    );
+                    if let Some(close) = terminal.take_failure_close() {
+                        if self
+                            .kernel
+                            .table
+                            .pid_directory_handle()
+                            .directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.reap_pending_fiber_bootstrap(&pid);
+                            self.terminate_process_immediately(
+                                &pid,
+                                close.reason().into_exit_reason(),
+                            );
+                        }
+                        close.complete();
+                    }
+                    if let Some(close) = terminal.acknowledge(reply) {
+                        if self
+                            .kernel
+                            .table
+                            .pid_directory_handle()
+                            .directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.reap_pending_fiber_bootstrap(&pid);
+                            self.terminate_process_immediately(
+                                &pid,
+                                close.reason().into_exit_reason(),
+                            );
+                        }
+                        close.complete();
+                    }
+                }
             }
-            .unwrap_or_else(|payload| {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "<non-string panic payload>".to_owned());
-                let msg = dreamvm_resources::truncate_panic_message(&msg).to_owned();
-                Err(Box::new(crate::ChildFactoryPanic::new(msg)))
-            });
-            reply.send(result.and_then(|pid| {
-                self.kernel
-                    .table
-                    .resident_pid(&pid)
-                    .map(|pid| crate::SpawnChildLease::new(pid, cleanup.clone()))
-                    .ok_or_else(|| {
-                        Box::new(std::io::Error::other(
-                            "spawned child was not resident after its factory returned",
-                        )) as crate::ChildSpawnError
-                    })
-            }));
         }
     }
 
@@ -3297,6 +3538,28 @@ impl Scheduler {
     /// flat `match` over the wire enum. Every arm is a thin adapter onto an
     /// existing primitive -- no new node-state machinery lives here.
     fn apply_host_op(&mut self, op: HostOp) {
+        let op = match op {
+            HostOp::Resident {
+                subject,
+                generation,
+                op,
+            } => {
+                if self
+                    .kernel
+                    .table
+                    .pid_directory_handle()
+                    .directory_generation(&subject)
+                    != Some(generation)
+                    || !self.kernel.table.contains(&subject)
+                {
+                    op.reject_process_gone();
+                    return;
+                }
+                self.apply_host_op(op.into_host_op(subject));
+                return;
+            }
+            op => op,
+        };
         let Some(op) = self.kernel.route_substrate_timer_op(op) else {
             return;
         };
@@ -3720,6 +3983,9 @@ impl Scheduler {
                 target,
             } => self.apply_host_wait(alias, watcher, target),
             HostOp::QuiescenceFence { ack } => self.kernel.accept_quiescence_fence(ack),
+            HostOp::Resident { .. } => {
+                unreachable!("resident effects are generation-validated before lowering")
+            }
         }
     }
 
@@ -6885,8 +7151,11 @@ impl Scheduler {
         match poll_result {
             std::task::Poll::Pending => {
                 if let Some(desire) = desire {
+                    let startup_terminal = matches!(&desire, Desire::StartupTerminal);
                     self.apply_fiber_desire(pid, desire);
-                    self.kernel.table.publish_pending_trap(pid);
+                    if !startup_terminal {
+                        self.kernel.table.publish_pending_trap(pid);
+                    }
                 } else {
                     // Production fibers suspend only through `Fiber` verbs,
                     // which record their park desire before yielding. The
@@ -6931,6 +7200,14 @@ impl Scheduler {
         };
         let now = dreamvm_timer::now_ms();
         match park {
+            FiberPark::StartupWaiting => {
+                self.kernel
+                    .table
+                    .get_mut(pid)?
+                    .set_fiber_park(FiberPark::StartupWaiting);
+                None
+            }
+            FiberPark::StartupReleased => Some(Resume::StartupReleased),
             FiberPark::Sleep { deadline_ms } => {
                 let proc = self.kernel.table.get_mut(pid)?;
                 if now >= deadline_ms {
@@ -7258,6 +7535,11 @@ impl Scheduler {
             return;
         };
         match desire {
+            Desire::StartupTerminal => {
+                if let Some(proc) = self.kernel.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::StartupWaiting);
+                }
+            }
             Desire::SleepMs(ms) => {
                 let deadline_ms = now.saturating_add(ms);
                 let _ = self.kernel.table.arm_fiber_wake(pid, deadline_ms);
@@ -9241,6 +9523,72 @@ mod migration_locality_tests {
         domain
             .mint_ref([id, 0, 0])
             .expect("active test domain mints a valid ref")
+    }
+
+    #[test]
+    fn beam_scheduler_rejects_stale_generation_resident_effects() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let retired = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let retired_generation = scheduler
+            .process_table()
+            .pid_directory_handle()
+            .directory_generation(&retired)
+            .expect("the retired resident has one directory generation");
+        scheduler.terminate_process(&retired, ExitReason::Kill);
+        let replacement = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let replacement_generation = scheduler
+            .process_table()
+            .pid_directory_handle()
+            .directory_generation(&replacement)
+            .expect("the replacement has one directory generation");
+        assert_ne!(retired_generation, replacement_generation);
+        let peer = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let (link_ack, link_result) = ProcessEffectAck::channel();
+
+        for op in [
+            ResidentHostOp::TerminateSelf { reason: None },
+            ResidentHostOp::Send {
+                dest: SendDest::LocalPid(peer.clone()),
+                msg: OffHeapTerm::detach(&Term::atom(Atom::known("stale_send"))),
+            },
+            ResidentHostOp::Link {
+                to: peer.clone(),
+                deferred: false,
+                ack: Some(link_ack),
+            },
+        ] {
+            scheduler.apply_host_op(HostOp::Resident {
+                subject: replacement.clone(),
+                generation: retired_generation,
+                op,
+            });
+        }
+
+        assert!(scheduler.process_table().is_alive(&replacement));
+        assert!(
+            scheduler
+                .process_table()
+                .get(&peer)
+                .expect("the peer remains live")
+                .inbox
+                .message_is_empty(),
+            "a stale send cannot reach the replacement generation"
+        );
+        assert_eq!(
+            link_result.blocking_recv().expect("stale link completes"),
+            Err(ProcessEffectError::ProcessGone)
+        );
+        assert!(
+            scheduler
+                .process_table()
+                .get(&replacement)
+                .is_some_and(|process| process
+                    .rare_opt()
+                    .is_none_or(|rare| !rare.links.contains(&peer)))
+        );
     }
 
     #[test]

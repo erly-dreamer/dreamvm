@@ -86,13 +86,14 @@
 //! multiplexed onto the one task.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, SpawnOpts};
-use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::{ChildConfig, ChildPlan, SpawnChildRequest};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent, try_from_down_object};
@@ -154,14 +155,22 @@ pub(crate) struct PgScopeProcess {
     scope: Atom,
     inbound_tx: UnboundedSender<ScopeInbound>,
     pending: PendingMessageTracker,
+    runtime_receiver: Option<dreamvm_sched::ResidentRuntimeReceiver>,
+    runtime: Option<Arc<dreamvm_sched::ResidentRuntime>>,
 }
 
 impl PgScopeProcess {
-    fn new(scope: Atom, inbound_tx: UnboundedSender<ScopeInbound>) -> Self {
+    fn new(
+        scope: Atom,
+        inbound_tx: UnboundedSender<ScopeInbound>,
+        runtime_receiver: dreamvm_sched::ResidentRuntimeReceiver,
+    ) -> Self {
         Self {
             scope,
             inbound_tx,
             pending: PendingMessageTracker::new(),
+            runtime_receiver: Some(runtime_receiver),
+            runtime: None,
         }
     }
 }
@@ -177,6 +186,15 @@ impl RustProcess for PgScopeProcess {
     /// failure means the task has ended, so the message is dropped; the scope
     /// process is about to be torn down with it.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
+        if self.runtime.is_none() {
+            self.runtime = self
+                .runtime_receiver
+                .as_mut()
+                .and_then(dreamvm_sched::ResidentRuntimeReceiver::take_if_active);
+            if self.runtime.is_some() {
+                self.runtime_receiver.take();
+            }
+        }
         let _ = self.inbound_tx.send(ScopeInbound {
             scope: self.scope.clone(),
             message: self.pending.track(OffHeapTerm::detach(&msg)),
@@ -604,20 +622,28 @@ async fn spawn_scope_process(
     wiring: &PgSchedulerWiring,
     inbound_tx: UnboundedSender<ScopeInbound>,
 ) -> Option<DreamPid> {
-    let (request, reply) = SpawnChildRequest::new_async(Box::new(move |sched: &mut Scheduler| {
-        let (pid, host) = spawn_rust_process(
-            PgScopeProcess::new(scope, inbound_tx),
-            SpawnOpts::default(),
-            sched.process_table_mut(),
-        )
-        .map_err(|error| Box::new(error) as ChildSpawnError)?;
-        sched.install_rust_host(Box::new(host), "pg_scope");
-        Ok(pid)
-    }));
+    let (request, reply) = SpawnChildRequest::new_async(ChildPlan::new(
+        SpawnOpts::default(),
+        Box::new(move |admission, runtime_receiver| {
+            admission.seat_rust_process(
+                PgScopeProcess::new(scope, inbound_tx, runtime_receiver),
+                ChildConfig::new("pg_scope"),
+            )
+        }),
+    ));
     wiring.spawn_child_tx.send(request).ok()?;
     // The lease is claimed immediately: the scope process has no initialization
     // handshake, and its lifetime is the host task's, not a supervisor's.
-    Some(reply.await.ok()?.ok()?.claim())
+    reply
+        .await
+        .ok()?
+        .ok()?
+        .activate()
+        .await
+        .ok()?
+        .finish_ready()
+        .await
+        .ok()
 }
 
 /// Decode a `{'DOWN', Ref, process, Object, Reason}` mailbox term into the

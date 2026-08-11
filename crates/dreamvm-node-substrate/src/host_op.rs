@@ -11,7 +11,7 @@
 
 use dreamvm_bif_traits::Sig;
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
-use dreamvm_process::PidDirectory;
+use dreamvm_process::{DirectoryGeneration, PidDirectory};
 use dreamvm_term::{OffHeapTerm, Pid, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, NodeName};
 
@@ -577,6 +577,16 @@ pub enum SendDest {
 /// process effects, off-VM calls and eval, and native callbacks into BEAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostOp {
+    /// One generation-bound resident effect awaiting owner-side validation.
+    Resident {
+        /// Exact resident subject captured when the runtime was activated.
+        subject: Pid,
+        /// Directory generation that owns the effect authority.
+        generation: DirectoryGeneration,
+        /// Semantic effect whose subject cannot be supplied by the caller.
+        op: ResidentHostOp,
+    },
+
     /// Deliver a `'$gen_call'` reply to the caller.
     ///
     /// `msg` is the fully-built, already-DREAM-converted `{Mref, Reply}` wire
@@ -1148,6 +1158,549 @@ pub enum HostOp {
         /// One-shot acknowledgement shared with the runtime boundary waiter.
         ack: QuiescenceAck,
     },
+}
+
+/// Generation-bound effects one seated resident may issue.
+///
+/// Every variant omits the resident subject. [`ResidentHostEffects`] fills the
+/// exact seated PID and rejects the operation after that directory generation
+/// stops being current. Registration and arbitrary local termination are
+/// intentionally absent: child admission owns initial publication, and a
+/// resident may terminate only itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResidentHostOp {
+    /// Reply from the resident to one caller.
+    Reply {
+        /// Caller PID.
+        to: Pid,
+        /// Detached reply envelope.
+        msg: OffHeapTerm,
+    },
+    /// Send one detached message from the resident.
+    Send {
+        /// Message destination.
+        dest: SendDest,
+        /// Detached message.
+        msg: OffHeapTerm,
+    },
+    /// Ask for the largest live process and route the result to the resident.
+    LargestProcessMemory {
+        /// Caller-provided response tag.
+        tag: OffHeapTerm,
+    },
+    /// Terminate this exact resident.
+    TerminateSelf {
+        /// Optional abnormal reason.
+        reason: Option<OffHeapTerm>,
+    },
+    /// Begin this resident's orderly hosted exit.
+    BeginHostedExit {
+        /// Exact exit reason.
+        reason: OffHeapTerm,
+    },
+    /// Complete this resident's orderly hosted exit.
+    CompleteHostedExit {
+        /// Exact exit reason.
+        reason: OffHeapTerm,
+    },
+    /// Establish a monitor owned by this resident.
+    Monitor {
+        /// Monitor target.
+        target: MonitorTarget,
+        /// Monitor reference.
+        ref_: Ref,
+        /// Validate before later commit.
+        deferred: bool,
+        /// Optional acknowledgement.
+        ack: Option<ProcessEffectAck>,
+    },
+    /// Commit a monitor previously validated for this resident.
+    CommitMonitor {
+        /// Monitor target.
+        target: MonitorTarget,
+        /// Monitor reference.
+        ref_: Ref,
+    },
+    /// Remove a monitor owned by this resident.
+    Demonitor {
+        /// Monitor reference.
+        ref_: Ref,
+        /// Optional acknowledgement.
+        ack: Option<ProcessEffectAck>,
+    },
+    /// Establish a link from this resident.
+    Link {
+        /// Other link endpoint.
+        to: Pid,
+        /// Validate before later commit.
+        deferred: bool,
+        /// Optional acknowledgement.
+        ack: Option<ProcessEffectAck>,
+    },
+    /// Commit a link previously validated for this resident.
+    CommitLink {
+        /// Other link endpoint.
+        to: Pid,
+    },
+    /// Remove a link from this resident.
+    Unlink {
+        /// Other link endpoint.
+        to: Pid,
+        /// Optional acknowledgement.
+        ack: Option<ProcessEffectAck>,
+    },
+    /// Subscribe this resident to node events.
+    MonitorNodes {
+        /// Subscription acknowledgement.
+        ack: ProcessEffectAck,
+    },
+    /// Subscribe this resident to one OS signal.
+    TrapSignal {
+        /// Host signal.
+        signal: Sig,
+        /// Subscription acknowledgement.
+        ack: ProcessEffectAck,
+    },
+    /// Send an exit signal from this resident.
+    Exit {
+        /// Target PID.
+        to: Pid,
+        /// Exit reason.
+        reason: OffHeapTerm,
+        /// Optional acknowledgement.
+        ack: Option<ProcessEffectAck>,
+    },
+    /// Apply an MFA and route its result to this resident.
+    ApplyMfa {
+        /// Correlation token.
+        token: u64,
+        /// Module atom.
+        module: Atom,
+        /// Function atom.
+        function: Atom,
+        /// Detached arguments.
+        args: Vec<OffHeapTerm>,
+    },
+    /// Arm a native timer owned by this resident.
+    ArmNativeTimer {
+        /// Timer reference.
+        ref_: Ref,
+        /// Destination term.
+        dest: OffHeapTerm,
+        /// Relative delay in milliseconds.
+        after_ms: u64,
+        /// Detached message.
+        msg: OffHeapTerm,
+        /// Whether to wrap the message in a timeout tuple.
+        wrapped: bool,
+        /// Validate before later commit.
+        deferred: bool,
+        /// Optional acknowledgement.
+        ack: Option<ProcessEffectAck>,
+    },
+    /// Commit a native timer previously validated for this resident.
+    CommitNativeTimer {
+        /// Timer reference.
+        ref_: Ref,
+    },
+    /// Arm a substrate timer owned by this resident.
+    ArmSubstrateTimer {
+        /// Destination PID.
+        dest: Pid,
+        /// Relative delay in milliseconds.
+        after_ms: u64,
+        /// Detached message.
+        msg: OffHeapTerm,
+        /// Whether to wrap the message in a timeout tuple.
+        wrapped: bool,
+        /// Timer acknowledgement.
+        ack: SubstrateTimerAck,
+    },
+    /// Cancel a native timer visible to this resident.
+    CancelNativeTimer {
+        /// Timer reference.
+        ref_: Ref,
+        /// Optional acknowledgement.
+        ack: Option<ProcessEffectAck>,
+    },
+    /// Cancel a substrate timer owned by this resident.
+    CancelSubstrateTimer {
+        /// Timer reference.
+        ref_: Ref,
+        /// Timer acknowledgement.
+        ack: SubstrateTimerAck,
+    },
+    /// Read a native timer visible to this resident.
+    ReadNativeTimer {
+        /// Timer reference.
+        ref_: Ref,
+        /// Result acknowledgement.
+        ack: ProcessEffectAck,
+    },
+}
+
+impl ResidentHostOp {
+    /// Lower one already generation-validated resident operation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_host_op(self, pid: Pid) -> HostOp {
+        match self {
+            Self::Reply { to, msg } => HostOp::Reply { from: pid, to, msg },
+            Self::Send { dest, msg } => HostOp::Send {
+                from: pid,
+                dest,
+                msg,
+            },
+            Self::LargestProcessMemory { tag } => HostOp::LargestProcessMemory {
+                requester: pid,
+                tag,
+            },
+            Self::TerminateSelf { reason } => HostOp::TerminateLocal { pid, reason },
+            Self::BeginHostedExit { reason } => HostOp::BeginHostedExit { pid, reason },
+            Self::CompleteHostedExit { reason } => HostOp::CompleteHostedExit { pid, reason },
+            Self::Monitor {
+                target,
+                ref_,
+                deferred,
+                ack,
+            } => HostOp::Monitor {
+                from: pid,
+                target,
+                ref_,
+                deferred,
+                ack,
+            },
+            Self::CommitMonitor { target, ref_ } => HostOp::CommitMonitor {
+                from: pid,
+                target,
+                ref_,
+            },
+            Self::Demonitor { ref_, ack } => HostOp::Demonitor {
+                from: pid,
+                ref_,
+                ack,
+            },
+            Self::Link { to, deferred, ack } => HostOp::Link {
+                from: pid,
+                to,
+                deferred,
+                ack,
+            },
+            Self::CommitLink { to } => HostOp::CommitLink { from: pid, to },
+            Self::Unlink { to, ack } => HostOp::Unlink { from: pid, to, ack },
+            Self::MonitorNodes { ack } => HostOp::MonitorNodes {
+                subscriber: pid,
+                ack,
+            },
+            Self::TrapSignal { signal, ack } => HostOp::TrapSignal {
+                subscriber: pid,
+                signal,
+                ack,
+            },
+            Self::Exit { to, reason, ack } => HostOp::Exit {
+                from: pid,
+                to,
+                reason,
+                ack,
+            },
+            Self::ApplyMfa {
+                token,
+                module,
+                function,
+                args,
+            } => HostOp::ApplyMfa {
+                device_pid: pid,
+                token,
+                module,
+                function,
+                args,
+            },
+            Self::ArmNativeTimer {
+                ref_,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                deferred,
+                ack,
+            } => HostOp::ArmNativeTimer {
+                ref_,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                deferred,
+                ack,
+            },
+            Self::CommitNativeTimer { ref_ } => HostOp::CommitNativeTimer { ref_ },
+            Self::ArmSubstrateTimer {
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                ack,
+            } => HostOp::ArmSubstrateTimer {
+                owner: pid,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                ack,
+            },
+            Self::CancelNativeTimer { ref_, ack } => HostOp::CancelNativeTimer { ref_, ack },
+            Self::CancelSubstrateTimer { ref_, ack } => HostOp::CancelSubstrateTimer {
+                owner: pid,
+                ref_,
+                ack,
+            },
+            Self::ReadNativeTimer { ref_, ack } => HostOp::ReadNativeTimer { ref_, ack },
+        }
+    }
+
+    /// Complete any owned acknowledgement after the subject generation dies.
+    #[doc(hidden)]
+    pub fn reject_process_gone(self) {
+        let reject = |ack: ProcessEffectAck| {
+            ack.complete(Err(ProcessEffectError::ProcessGone));
+        };
+        match self {
+            Self::Monitor { ack: Some(ack), .. }
+            | Self::Demonitor { ack: Some(ack), .. }
+            | Self::Link { ack: Some(ack), .. }
+            | Self::Unlink { ack: Some(ack), .. }
+            | Self::Exit { ack: Some(ack), .. }
+            | Self::ArmNativeTimer { ack: Some(ack), .. }
+            | Self::CancelNativeTimer { ack: Some(ack), .. } => reject(ack),
+            Self::MonitorNodes { ack }
+            | Self::TrapSignal { ack, .. }
+            | Self::ReadNativeTimer { ack, .. } => reject(ack),
+            Self::ArmSubstrateTimer { ack, .. } | Self::CancelSubstrateTimer { ack, .. } => {
+                ack.complete(SubstrateTimerOutcome::Rejected);
+            }
+            Self::Reply { .. }
+            | Self::Send { .. }
+            | Self::LargestProcessMemory { .. }
+            | Self::TerminateSelf { .. }
+            | Self::BeginHostedExit { .. }
+            | Self::CompleteHostedExit { .. }
+            | Self::Monitor { ack: None, .. }
+            | Self::CommitMonitor { .. }
+            | Self::Demonitor { ack: None, .. }
+            | Self::Link { ack: None, .. }
+            | Self::CommitLink { .. }
+            | Self::Unlink { ack: None, .. }
+            | Self::Exit { ack: None, .. }
+            | Self::ApplyMfa { .. }
+            | Self::ArmNativeTimer { ack: None, .. }
+            | Self::CommitNativeTimer { .. }
+            | Self::CancelNativeTimer { ack: None, .. } => {}
+        }
+    }
+}
+
+/// Cloneable, exact-generation effect authority for one seated resident.
+///
+/// This capability exposes no raw [`HostOp`] channel. It fills every resident
+/// subject from its retained PID and checks the directory generation before
+/// each enqueue, so a handle retained past PID reuse fails closed.
+#[derive(Clone)]
+pub struct ResidentHostEffects {
+    sender: HostOpSender,
+    pid: Pid,
+    generation: DirectoryGeneration,
+    directory: std::sync::Arc<PidDirectory>,
+}
+
+impl ResidentHostEffects {
+    /// Bind one trusted scheduler lane to its current resident generation.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `pid` names `generation` in the sender's exact VM PID
+    /// directory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind(sender: HostOpSender, pid: Pid, generation: DirectoryGeneration) -> Self {
+        let directory = sender
+            .pid_directory_handle()
+            .expect("resident host effects require a joined PID directory");
+        assert_eq!(
+            directory.directory_generation(&pid),
+            Some(generation),
+            "resident host effects require the exact current PID generation"
+        );
+        Self {
+            sender,
+            pid,
+            generation,
+            directory,
+        }
+    }
+
+    /// Borrow the exact resident PID bound into every subject position.
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        &self.pid
+    }
+
+    /// Borrow the VM identity used by this resident effect lane.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        self.sender.identity_domain()
+    }
+
+    /// Borrow the VM's live node name.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn live_node(&self) -> NodeName {
+        self.sender.live_node()
+    }
+
+    /// Borrow the exact reply scope for this VM.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reply_scope(&self) -> &ReplyScope {
+        self.sender.reply_scope()
+    }
+
+    /// Queue one resident-bound semantic effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostOpSendError`] after the exact resident generation stops
+    /// being current or the scheduler drops its receiver.
+    pub fn send(&self, op: ResidentHostOp) -> Result<(), HostOpSendError> {
+        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
+            return Err(HostOpSendError);
+        }
+        self.sender.send(HostOp::Resident {
+            subject: self.pid.clone(),
+            generation: self.generation,
+            op,
+        })
+    }
+
+    pub(crate) fn send_substrate_op(&self, op: HostOp) -> Result<(), HostOpSendError> {
+        let resident = &self.pid;
+        let op = match op {
+            HostOp::Reply { from, to, msg } if &from == resident => {
+                ResidentHostOp::Reply { to, msg }
+            }
+            HostOp::Send { from, dest, msg } if &from == resident => {
+                ResidentHostOp::Send { dest, msg }
+            }
+            HostOp::LargestProcessMemory { requester, tag } if &requester == resident => {
+                ResidentHostOp::LargestProcessMemory { tag }
+            }
+            HostOp::TerminateLocal { pid, reason } if &pid == resident => {
+                ResidentHostOp::TerminateSelf { reason }
+            }
+            HostOp::BeginHostedExit { pid, reason } if &pid == resident => {
+                ResidentHostOp::BeginHostedExit { reason }
+            }
+            HostOp::CompleteHostedExit { pid, reason } if &pid == resident => {
+                ResidentHostOp::CompleteHostedExit { reason }
+            }
+            HostOp::Monitor {
+                from,
+                target,
+                ref_,
+                deferred,
+                ack,
+            } if &from == resident => ResidentHostOp::Monitor {
+                target,
+                ref_,
+                deferred,
+                ack,
+            },
+            HostOp::CommitMonitor { from, target, ref_ } if &from == resident => {
+                ResidentHostOp::CommitMonitor { target, ref_ }
+            }
+            HostOp::Demonitor { from, ref_, ack } if &from == resident => {
+                ResidentHostOp::Demonitor { ref_, ack }
+            }
+            HostOp::Link {
+                from,
+                to,
+                deferred,
+                ack,
+            } if &from == resident => ResidentHostOp::Link { to, deferred, ack },
+            HostOp::CommitLink { from, to } if &from == resident => {
+                ResidentHostOp::CommitLink { to }
+            }
+            HostOp::Unlink { from, to, ack } if &from == resident => {
+                ResidentHostOp::Unlink { to, ack }
+            }
+            HostOp::MonitorNodes { subscriber, ack } if &subscriber == resident => {
+                ResidentHostOp::MonitorNodes { ack }
+            }
+            HostOp::TrapSignal {
+                subscriber,
+                signal,
+                ack,
+            } if &subscriber == resident => ResidentHostOp::TrapSignal { signal, ack },
+            HostOp::Exit {
+                from,
+                to,
+                reason,
+                ack,
+            } if &from == resident => ResidentHostOp::Exit { to, reason, ack },
+            HostOp::ApplyMfa {
+                device_pid,
+                token,
+                module,
+                function,
+                args,
+            } if &device_pid == resident => ResidentHostOp::ApplyMfa {
+                token,
+                module,
+                function,
+                args,
+            },
+            HostOp::ArmNativeTimer {
+                ref_,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                deferred,
+                ack,
+            } => ResidentHostOp::ArmNativeTimer {
+                ref_,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                deferred,
+                ack,
+            },
+            HostOp::CommitNativeTimer { ref_ } => ResidentHostOp::CommitNativeTimer { ref_ },
+            HostOp::ArmSubstrateTimer {
+                owner,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                ack,
+            } if &owner == resident => ResidentHostOp::ArmSubstrateTimer {
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                ack,
+            },
+            HostOp::CancelSubstrateTimer { owner, ref_, ack } if &owner == resident => {
+                ResidentHostOp::CancelSubstrateTimer { ref_, ack }
+            }
+            HostOp::CancelNativeTimer { ref_, ack } => {
+                ResidentHostOp::CancelNativeTimer { ref_, ack }
+            }
+            HostOp::ReadNativeTimer { ref_, ack } => ResidentHostOp::ReadNativeTimer { ref_, ack },
+            _ => return Err(HostOpSendError),
+        };
+        self.send(op)
+    }
 }
 
 /// The target of a [`HostOp::Monitor`]: a pid or a local registered name.

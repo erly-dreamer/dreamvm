@@ -129,15 +129,23 @@ resident mailbox, and device-driver tracking are published. Consequently an
 `{ok, DevicePid}` reply routed to another scheduler cannot expose a Reserved or
 absent PID to the caller's first I/O request.
 
-The remaining C3 host-child contract builds on that directory slice. Owner
-acceptance will create one private `Reserved` slot, seating will enter
-`PendingSpawn`, and complete execution-kind installation will enter `Active`.
-A cleanup capability may remain live while an active child completes its
-user-level initialization and spawn reply, so it is not only pending-spawn
-ownership. All construction, cancellation, timeout, reply-drop, and
-initialization failures must consume the ordinary close ledger once. Stable
-lifecycle and identity queries will read the exact directory generation;
-resident summaries and memory contributions require inspection authority.
+The typed C3 host-child transaction builds directly on that directory slice.
+Owner acceptance validates the exact requester generation before reserving a
+PID. Seating installs one execution owner as `PendingSpawn` behind a closed
+drive gate. Complete sealed runtime installation happens while the generation
+is still pending; a second owner transaction publishes `Active`, and consuming
+its activation claim opens the body gate. No user builder receives process
+services, table access, scheduler access, raw senders, or a usable runtime.
+
+One central slot-owned cleanup baton spans pending admission, activation,
+initialization, exact ready linking, and buffered result delivery. Builder
+failure or panic, cancellation, timeout, receiver loss, initialization
+failure, and dropped claims select the ordinary generation-qualified close
+ledger once. Ready success consumes the same first-terminal state before it
+can return the PID. Runtime effects retain and revalidate the directory
+generation at scheduler-owner apply, so queued work from an old resident
+cannot mutate a wire-equal replacement. Resident summaries and memory
+contributions still require the later inspection and `RunLease` authority.
 
 A pending higher-order call stores its callback execution mode alongside the
 typed iteration continuation. Bytecode mode carries an entry IP; potentially

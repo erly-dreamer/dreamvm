@@ -126,16 +126,59 @@ distribution, host, code, and topology operations before the resident storage
 flip. Whole-table access remains current only for operations that still require
 resident or lifecycle authority and cannot survive as an alternate lease mint.
 
-The host child boundary also loses whole-scheduler authority. The current
-`SpawnChildFactory` and its BEAM and native drains are migration bridges. The
-C3 request accepts one exact private reservation and exposes a typed
-single-child builder plus `ProcessServices`. Seating enters `PendingSpawn`;
-installing the execution kind enters `Active`, even if the host is still
-waiting for a user-level initialization acknowledgement. The move-only cleanup
-owner may therefore span both states. Cancellation, factory failure, panic,
-initialization failure, timeout, dropped reply, and unclaimed cleanup all use
-the ordinary exactly-once close ledger. Initialization, linking, reply, and
-claim cannot be split across unrestricted scheduler callbacks.
+The host child boundary also no longer grants whole-scheduler authority. A
+queued request is accepted exactly once and validates any requester PID and
+directory generation before PID reservation or builder execution. The builder
+receives one `ChildAdmission` and an inert body-side runtime receiver, never
+`ProcessServices`, a process table, a scheduler, a raw sender, or a usable
+runtime capability. Seating installs the exact execution owner as
+`PendingSpawn`, commits any declared registered name, then installs the owner
+behind a closed drive gate and returns only an inert seat token. Atom or name
+admission failure, later builder failure, runtime installation loss, and
+cancellation all remove the exact name and return the same process slot.
+
+After a successful builder return, one sealed runtime slot owns the sole close
+baton. Runtime wiring installs while the generation remains `PendingSpawn`.
+Owner activation publishes `Active` and returns an armed claim; consuming that
+claim opens the exact gate and supplies one lossless wake. A dropped receipt,
+installer, receiver, activation claim, ready claim, or native trap converges on
+the same close terminal. Initialization failure retains its exact reason, and
+ready success can win only the same central first-terminal state.
+
+Receiver loss is sticky even when it precedes cleanup binding. The slot records
+that loss, refuses later runtime installation or activation, and consumes the
+cleanup baton as soon as the accepting owner binds it. This cancellation
+terminal queues prompt exact cleanup; the following owner drain completes
+resident, name, and `+P` retirement. After ready disarms startup cleanup, loss
+of an untaken body receiver instead clears the sealed runtime and submits the
+ordinary generation-bound body-loss terminal. It never rearms startup cleanup
+or retains a runtime-to-slot cycle.
+
+Short-lived scheduler-owned fibers use one additional cold startup park after
+their body selects an initialization terminal. This is a distinct,
+payload-free fiber desire, not a zero-duration timer or a steady-state poll.
+Ready enqueues one exact PID-generation wake; a duplicate or stale wake is
+inert. Closing drops the suspended coroutine, whose single terminal resume
+returns without issuing another fiber verb. Ordinary mailbox, timer, and
+effect parks retain their existing resolution paths.
+
+A requested parent link carries issuance-time exact authority. With multiple
+schedulers it retains one generation-pinned route; with one scheduler it uses
+an exact local PID key and generation because routes are disabled. Admission
+revalidates before reservation and the ready terminal revalidates again while
+staging the link. Link commit precedes an observable successful result. A
+buffered ready claim remains armed until its receiver consumes it.
+
+Child runtime effects retain the subject PID and directory generation through
+the owner queue and are rejected before lowering if that generation is stale.
+The typed transaction is the sole host child path for native services, process
+homes, fibers, and Rust supervisors. The boxed resident, joined queue
+membership, and `RunLease` cutovers remain later C3 work.
+
+Aggregate counters for pending admission, activation, claim delivery and
+consumption, pending duration, gated drive skips, and exact close are not yet
+implemented. They belong with the boxed-resident and `RunLease` cutover so the
+cold transaction can be measured without adding a steady-state resident probe.
 
 The substrate-query boundary is exhaustive. `RustlerNifSend` and
 `KillProcess` are exact ordered effects; `IsProcessAlive` and

@@ -312,11 +312,8 @@ pub fn bif_dreamvm_blocking_pool_info_0(
     wants_env = true
 )]
 pub fn bif_dreamvm_native_types_0(env: &mut dyn EnvOps) -> Result<Term, Exception> {
-    let Some(spawner) = env.native_spawner() else {
-        return Ok(Term::nil());
-    };
     let mut list = Term::nil();
-    for ty in spawner.types().iter().rev() {
+    for ty in env.native_types().iter().rev() {
         list = Term::cons(atom(ty), list);
     }
     Ok(list)
@@ -423,10 +420,6 @@ fn spawn_native(
         .as_str()
         .to_owned();
 
-    let Some(spawner) = env.native_spawner() else {
-        return Ok(NativeOutcome::Return(error_tuple(atom("notsup"))));
-    };
-
     // The name defaults to the TYPE atom: a native child type is a singleton
     // service unless the caller says otherwise, which is what a supervision-tree
     // entry wants. Two `spawn_native/2`s of one type therefore collide, exactly
@@ -445,10 +438,11 @@ fn spawn_native(
     }
 
     let init_args = OffHeapTerm::detach(&init_args);
-    let link_to = env.self_pid();
-
-    let rx = match spawner.request_spawn(&ty, init_args, Some(name), link_to) {
-        Ok(rx) => rx,
+    let spawn = match env.request_native_spawn(&ty, init_args, Some(name)) {
+        Ok(spawn) => spawn,
+        Err(NativeSpawnError::NotSupported) => {
+            return Ok(NativeOutcome::Return(error_tuple(atom("notsup"))));
+        }
         Err(NativeSpawnError::UnknownType { requested, known }) => {
             let known_list = known
                 .iter()
@@ -469,21 +463,19 @@ fn spawn_native(
     // boundary, runs the factory under `&mut Scheduler`, and answers here.
     let fut: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-    > = Box::pin(await_native_spawn(rx));
+    > = Box::pin(await_native_spawn(spawn));
     Ok(NativeOutcome::Trap(fut))
 }
 
 async fn await_native_spawn(
-    rx: tokio::sync::oneshot::Receiver<dreamvm_bif_traits::NativeSpawnReply>,
+    spawn: dreamvm_bif_traits::NativeSpawnFuture,
 ) -> Result<Term, Exception> {
     // The VM polls this future from a synchronous scheduler drive. Disable
     // Tokio's cooperative budget for the receiver while preserving its normal
     // wake behavior for off-slot callers that await it directly.
-    Ok(match tokio::task::unconstrained(rx).await {
-        Ok(Ok(pid)) => Term::tuple2(atom("ok"), Term::pid(pid)),
-        Ok(Err(reason)) => error_tuple(reason.into_term()),
-        // The scheduler dropped the reply half: it is shutting down.
-        Err(_) => error_tuple(atom("shutdown")),
+    Ok(match tokio::task::unconstrained(spawn).await {
+        Ok(pid) => Term::tuple2(atom("ok"), Term::pid(pid)),
+        Err(reason) => error_tuple(reason.into_term()),
     })
 }
 
@@ -553,8 +545,10 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime builds");
+        let spawn: dreamvm_bif_traits::NativeSpawnFuture =
+            Box::pin(async move { rx.await.expect("native spawn producer remains live") });
         let reply = runtime
-            .block_on(await_native_spawn(rx))
+            .block_on(await_native_spawn(spawn))
             .expect("native spawn reply is a value");
         assert_eq!(reply, error_tuple(reason));
     }

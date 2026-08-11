@@ -34,7 +34,9 @@ use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, TestCoroutine, ch
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{ExitReason, FiberPark, ProcessPriority, ProcessStatus, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
-use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
+use dreamvm_sched::{
+    ChildConfig, ChildPlan, EntryPoint, InterpError, RunResult, Scheduler, SpawnChildRequest,
+};
 use dreamvm_term::{AtomIndex, ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -231,6 +233,23 @@ impl Drop for CapturedDrop {
     }
 }
 
+fn drive_child_transaction<T: Send + 'static>(
+    sched: &mut Scheduler,
+    transaction: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let transaction = std::thread::spawn(transaction);
+    for _ in 0..1_000 {
+        let _ = sched.run_one();
+        if transaction.is_finished() {
+            return transaction
+                .join()
+                .expect("the child transaction does not panic");
+        }
+        std::thread::yield_now();
+    }
+    panic!("the child transaction did not complete");
+}
+
 #[test]
 fn reaping_before_fiber_bootstrap_drops_the_deposited_future() {
     let (mut sched, sibling_mod) = build_fiber_sched();
@@ -249,41 +268,117 @@ fn reaping_before_fiber_bootstrap_drops_the_deposited_future() {
 
     let dropped = Arc::new(AtomicBool::new(false));
     let captured = CapturedDrop(Arc::clone(&dropped));
-    let coroutine = TestCoroutine::new(move |_yielder, ()| -> FiberOutcome {
-        let _captured = captured;
-        let _ = channel::take_resume();
-        Ok(atom(b"never_polled"))
-    });
-    let fiber = test_fiber(coroutine, "cancelled-before-bootstrap");
     let (pid_tx, pid_rx) = std::sync::mpsc::channel();
-    let (request, reply) = dreamvm_sched::SpawnChildRequest::new_blocking(Box::new(move |sched| {
-        let pid = spawn_fiber(sched, fiber);
-        pid_tx.send(pid.clone()).expect("test receives fiber pid");
-        Ok(pid)
-    }));
+    let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+    let plan = ChildPlan::new(
+        SpawnOpts::default(),
+        Box::new(move |admission, mut runtime_receiver| {
+            let coroutine = TestCoroutine::new(move |_yielder, ()| -> FiberOutcome {
+                let _runtime = runtime_receiver
+                    .take_if_active()
+                    .expect("a fiber body starts only after exact activation");
+                let _captured = captured;
+                let _ = channel::take_resume();
+                Ok(atom(b"never_polled"))
+            });
+            let seat = admission.seat_fiber(
+                test_fiber(coroutine, "cancelled-before-bootstrap"),
+                ChildConfig::new("test-fiber"),
+            )?;
+            pid_tx
+                .send(seat.pid().clone())
+                .expect("test receives fiber pid");
+            continue_rx.recv().expect("reply-drop barrier remains live");
+            Ok(seat)
+        }),
+    );
+    let (request, reply) = dreamvm_sched::SpawnChildRequest::new_blocking(plan);
     sched
         .spawn_child_sender()
         .send(request)
         .expect("scheduler holds spawn receiver");
-    drop(reply);
 
-    // The request is drained, but strict priority gives this slot to the
-    // existing high-priority process. The fiber has not executed its synthetic
-    // entry and its future therefore remains in the deposit registry.
+    let dropper = std::thread::spawn(move || {
+        let pid = pid_rx.recv().expect("factory reports fiber pid");
+        drop(reply);
+        continue_tx
+            .send(())
+            .expect("builder still waits for reply cancellation");
+        pid
+    });
+
+    // The request is owner-accepted before its receiver disappears. Failed
+    // delivery closes the exact Pending generation in this same drain, before
+    // strict priority gives the slot to the existing high-priority process.
     assert!(matches!(sched.run_one(), RunResult::Yielded(pid) if pid == sibling));
-    let fiber_pid = pid_rx.recv().expect("factory reports fiber pid");
-    assert!(sched.process_table().is_alive(&fiber_pid));
-    assert!(!dropped.load(Ordering::SeqCst));
+    let fiber_pid = dropper.join().expect("reply dropper does not panic");
 
-    // Sending the spawn result to a dropped receiver queued a reap. It runs at
-    // the next slot boundary, before the fiber can bootstrap, and must remove
-    // the deposited future as well as its process-table entry.
-    let _ = sched.run_one();
     assert!(!sched.process_table().is_alive(&fiber_pid));
     assert!(
         dropped.load(Ordering::SeqCst),
         "reaping an unbootstrapped fiber must drop its captured resources"
     );
+}
+
+#[test]
+fn deferred_ready_receiver_loss_retires_the_unpolled_fiber() {
+    let (mut sched, _sibling_mod) = build_fiber_sched();
+    sched.set_defer_fiber_polls(true);
+    let baseline = sched.process_table().len();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let captured = CapturedDrop(Arc::clone(&dropped));
+    let registration = erly_symbols::Atom::from_utf8(b"deferred_ready_lost").expect("test atom");
+    let name = sched
+        .atom_table()
+        .intern(registration.as_str())
+        .expect("the test name fits the atom table");
+    let plan = ChildPlan::new(
+        SpawnOpts::default(),
+        Box::new(move |admission, mut runtime_receiver| {
+            let coroutine = TestCoroutine::new(move |_yielder, ()| -> FiberOutcome {
+                let _runtime = runtime_receiver
+                    .take_if_active()
+                    .expect("the deferred body starts only after exact activation");
+                let _captured = captured;
+                Ok(atom(b"never_polled"))
+            });
+            admission.seat_fiber(
+                test_fiber(coroutine, "deferred-ready-lost"),
+                ChildConfig::new("deferred-ready-lost").registered(registration),
+            )
+        }),
+    );
+    let (request, reply) = SpawnChildRequest::new_blocking(plan);
+    sched
+        .spawn_child_sender()
+        .send(request)
+        .expect("the scheduler retains admission ingress");
+    let _ = sched.run_one();
+    let receipt = reply
+        .recv()
+        .expect("the owner delivers admission")
+        .expect("the exact fiber is admitted PendingSpawn");
+    let pid = receipt.pid().clone();
+    let active = drive_child_transaction(&mut sched, move || receipt.activate_blocking())
+        .expect("the exact fiber activates behind its deferred gate");
+    assert!(active.deferred_fiber_initialization());
+    let claim = drive_child_transaction(&mut sched, move || active.finish_ready_claim_blocking())
+        .expect("the deferred boot commits its early ready claim");
+    assert_eq!(claim.consume().expect("the caller accepts ready"), pid);
+    assert!(!dropped.load(Ordering::SeqCst));
+    assert_eq!(
+        sched.process_table().whereis_name(&name),
+        Some(dreamvm_process::RegName::Pid(pid.clone()))
+    );
+
+    sched.terminate_process(&pid, ExitReason::Kill);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "teardown before the first poll drops the sealed receiver and fiber"
+    );
+    assert!(!sched.process_table().is_alive(&pid));
+    assert_eq!(sched.process_table().whereis_name(&name), None);
+    assert_eq!(sched.process_table().len(), baseline);
 }
 
 #[test]

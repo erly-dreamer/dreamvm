@@ -239,41 +239,56 @@ series, but it cannot survive as a second resident or lifecycle authority.
 ### Host child construction is typed and consuming
 
 Host-side child creation uses the same admission and resident lifecycle as a
-BEAM spawn. A queued request is a VM-bound, one-shot request capability. Owner
-acceptance privately enters `Reserved`; seating the exact generation and its
-arrival cell enters `PendingSpawn`; installing the complete execution kind and
-any exact attachment association enters `Active`. A user-level initialization
-acknowledgement may still be pending after `Active`. It does not keep the
-resident in `PendingSpawn` or create another lifecycle.
+BEAM spawn. A queued request is a VM-bound, one-shot request capability. It
+retains the exact requester generation at issuance when the child requests a
+ready link. Owner acceptance revalidates that generation before reserving a
+PID or running user construction. A cancelled request therefore creates no
+slot.
 
-The construction callback receives a typed child-admission builder and narrow
-`ProcessServices`, not `&mut Scheduler`. It may construct exactly one child for
-the accepted reservation, select one execution kind, install only declared
-relationships and attachments, activate once, or close once. It cannot create
-additional processes, return an existing PID, mutate unrelated scheduler
-state, or use a registry, link, port, or task table as an alternate publication
-path. The reply binds the exact request, PID, directory generation, and one
-move-only cleanup owner.
+The construction callback receives one `ChildAdmission` and an inert,
+single-owner runtime receiver. It receives no `ProcessServices`, scheduler,
+process table, registry, raw sender, sibling-spawn capability, runtime effect,
+or attachment authority. It may seat exactly one declared execution kind. The
+seat enters `PendingSpawn` with a closed body gate, and the callback returns
+only an inert identity token.
 
-That cleanup owner may span `PendingSpawn` and an already `Active` child while
-the host waits for initialization and delivers the spawn reply. Claiming it
-after the fenced initialization and reply handoff transfers cleanup to the
-ordinary active lifecycle. It is not merely a pending-spawn lease. Cancellation
-before owner acceptance creates no slot. Factory error or panic before seating
-rolls back `Reserved`; failure after seating, initialization failure or timeout,
-caller cancellation, dropped reply, or an unclaimed cleanup owner enters the
-ordinary `Closing` ledger exactly once. Scheduler-channel close and failure to
-enqueue cleanup transfer that responsibility to the VM teardown ledger rather
-than leaking a child.
+After the callback returns successfully, the accepted reply binds one central
+cleanup baton into the sealed runtime slot. The receiver installs the complete
+body-side runtime while the exact generation is still `PendingSpawn`. A second
+owner transaction revalidates the installed body, publishes `Active`, and
+returns an armed activation claim. Consuming that claim opens and wakes the
+exact body gate. Before that consumption, neither the body nor any runtime,
+effect, query, resource, or sibling-spawn capability is usable.
 
-Initialization readiness, parent linking, and reply publication are ordered
-parts of the same request transaction. An out-of-band started channel or a
-second unrestricted scheduler callback cannot create a gap in which an active
-child escapes cancellation, replies without its relationship, or is reaped
-twice. The current `SpawnChildFactory`, parallel BEAM and native drains,
-separate initialization acknowledgement, second link request, and
-`SpawnChildLease` cleanup bridge are deleted once this typed transaction is the
-only host child path.
+The central baton spans `PendingSpawn` and an already `Active` but gated child
+while the host completes initialization and delivers the spawn result.
+Factory error or panic rolls back admission. Failure after seating,
+initialization failure or timeout, caller cancellation, dropped buffered
+claims, receiver loss, and teardown all select one exact close terminal.
+Claiming readiness transfers cleanup to the ordinary active lifecycle. No
+receipt, receiver, installer, or body edge can reap the same generation twice.
+
+A scheduler-owned fiber that finishes initialization before the caller accepts
+the ready claim yields one construction-only startup desire. The owner resumes
+that park only for the exact PID generation after Ready wins. Closing instead
+destroys the parked owner; the coroutine's terminal resume must return without
+recording another desire. This fence neither borrows timer machinery nor adds
+a steady-state fiber poll.
+
+Initialization readiness, exact parent linking, and result publication are
+ordered parts of the same request transaction. The ready terminal consumes the
+issuance-time requester observation, stages the link through that exact
+generation, commits the child half, and only then produces an armed ready
+claim. Buffering a claim is not caller acceptance. Claim drop closes the exact
+child; claim consumption in the poll that returns the PID commits success.
+There is no forgeable delivery callback or out-of-band started channel.
+
+Resident runtime effects retain the exact subject PID and directory generation
+through the owner queue and revalidate before mutation. A stale effect cannot
+act on a wire-equal replacement. The typed transaction replaces
+`SpawnChildFactory`, the parallel BEAM and native child drains, direct
+supervisor seating, unrestricted scheduler callbacks, and the independent
+lease and reap bridges.
 
 ### Substrate queries are exhaustive typed operations
 

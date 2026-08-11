@@ -6,16 +6,14 @@
 //! blocking work and a native process home for work which needs to wait and
 //! resume.
 
-use std::sync::Arc;
-
 use dreamvm_error::{AppEnvLookupError, Exception, NativeOutcome};
-use dreamvm_term::{Pid, Ref, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName};
 
 use crate::pole::Pole;
 use crate::{
-    BifProcess, Env, LocalPidDomain, MemoryStats, NativeSpawner, NifExternalTermDecoder, Priority,
-    ProcessSummary, RegisterError, Sig,
+    BifProcess, Env, LocalPidDomain, MemoryStats, NativeSpawnError, NativeSpawnFuture,
+    NifExternalTermDecoder, Priority, ProcessSummary, RegisterError, Sig,
 };
 
 /// Non-suspending VM operations available to a native BIF body.
@@ -184,8 +182,20 @@ pub trait EnvOps: NifExternalTermDecoder {
 
     // --- native child spawn --------------------------------------------------
 
-    /// See [`Env::native_spawner`].
-    fn native_spawner(&mut self) -> Option<Arc<dyn NativeSpawner>>;
+    /// See [`Env::native_types`].
+    fn native_types(&mut self) -> Vec<String>;
+    /// See [`Env::request_native_spawn`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact [`NativeSpawnError`] reported before the
+    /// cancellation-owning spawn future can be issued.
+    fn request_native_spawn(
+        &mut self,
+        ty: &str,
+        init_args: OffHeapTerm,
+        name: Option<Atom>,
+    ) -> Result<NativeSpawnFuture, NativeSpawnError>;
 
     // --- typed introspection reads -----------------------------------------
 
@@ -352,8 +362,17 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
         Env::trap_signal(self, sig);
     }
     #[inline]
-    fn native_spawner(&mut self) -> Option<Arc<dyn NativeSpawner>> {
-        Env::native_spawner(self)
+    fn native_types(&mut self) -> Vec<String> {
+        Env::native_types(self)
+    }
+    #[inline]
+    fn request_native_spawn(
+        &mut self,
+        ty: &str,
+        init_args: OffHeapTerm,
+        name: Option<Atom>,
+    ) -> Result<NativeSpawnFuture, NativeSpawnError> {
+        Env::request_native_spawn(self, ty, init_args, name)
     }
     #[inline]
     fn registered(&mut self) -> Vec<Atom> {

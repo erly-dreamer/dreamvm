@@ -19,6 +19,13 @@ in `dreamvm-sched`; codecs and message types stay in `dreamvm-nif` and
 `dreamvm-messaging`; gen_server, supervisor, file, I/O, global, pg, and erpc
 behavior stays in the corresponding erly core crates.
 
+Rust child startup preserves the public terminal boundary. A constructor panic
+before it returns the body is `FactoryPanicked`. Once a body is seated, a panic
+before ready is `InitFailed` carrying the exact `rust_panic` reason. Both wait
+for the scheduler owner to complete PID, registration, resource, and `+P`
+cleanup before the result becomes observable. A post-ready panic follows the
+ordinary resident exit path.
+
 Application authors should depend on [`dreamvm-native`](dreamvm-native.md).
 That facade curates this crate's author-facing API and hides most runtime
 plumbing. Direct dependencies on `dreamvm-host-runtime` are for VM assembly,
@@ -152,9 +159,12 @@ resolution/evaluation arms and still avoids the BEAM dependency graph.
 with `pid()` borrowing that exact identity and `erly_pid()` explicitly
 projecting a canonical value for protocols and diagnostics. This
 prevents equal pid values from independent local VMs being routed through the
-wrong process table. `Node::try_assume_pid_scope` explicitly imports a raw pid
-through this node's identity domain; it does not check liveness or
-reachability. Equality, hashing, routing, summaries, and waits use the retained
+wrong process table. A handle returned by a successful DREAM spawn also keeps
+private, non-owning proof of that live generation for spawn-time linking.
+`Node::try_assume_pid_scope` explicitly imports a raw pid through this node's
+identity domain; it does not check liveness or reachability and creates an
+address-only handle that cannot authorize a lifecycle link. Equality, hashing,
+routing, summaries, and waits use the retained
 identity rather than comparing node-name text. Clones are the same key while
 colliding pids from separate VMs remain distinct. A VM can acquire its public
 distribution name after local handles were minted under `nonode@nohost`; those
@@ -599,10 +609,14 @@ registration through `.registered(name)`, and the shared `link_to_parent`,
 thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.
-`link_to_parent` accepts a VM-scoped `ProcessHandle`; direct and supervised
-starts reject a handle from another VM before converting it to the scheduler's
-raw pid form. Restart and dynamic-child factories repeat that check for every
-fresh `ProcessSpec`.
+`link_to_parent` accepts a successful DREAM-created `ProcessHandle` whose
+private generation witness is still current. Direct and supervised starts
+reject a handle from another VM with `ForeignProcessHandle` and reject a raw
+PID-imported, address-only handle with `UnverifiedProcessHandle`, both before
+reserving the child. The owner validates the generation again when committing
+the link after initialization and before exposing a successful spawn result.
+Restart and dynamic-child factories repeat that check for every fresh
+`ProcessSpec`.
 VM defaults and process-local pending-work limits compose by taking the lower
 finite threshold for messages and signals. A supervised replacement reapplies
 the local value with fresh generation-local accounting.
@@ -701,6 +715,12 @@ supervisor, or its VM stopped.
 `ForeignProcessHandle { pid }` reports the canonical projection of a link
 parent owned by another VM. The rejected handle retains exact provenance, so
 it cannot accidentally address an equal local pid.
+`UnverifiedProcessHandle { pid }` reports an address-only handle imported from
+a raw PID. It remains valid for observation and messaging but carries no live
+generation proof for a spawn-time link.
+`LinkParentGone` reports that an exact verified parent stopped after child
+admission but before the ready link could commit; the unclaimed child is
+reaped before the error returns.
 
 ### BEAM runtime plumbing
 

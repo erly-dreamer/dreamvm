@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_process::PendingWorkLimits;
-use dreamvm_sched::{ChildSpawnError, Scheduler};
+use dreamvm_sched::ChildSpawnError;
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType,
     Shutdown as CoreShutdown,
@@ -38,13 +38,8 @@ use erly_symbols::Atom;
 use thiserror::Error;
 use tokio::runtime::Handle;
 
-use crate::gen_supervisor_host::{
-    ChildFactory, DynamicChildLowerer, StartedSupervisor, SupervisedChildSpec,
-    spawn_supervisor_initializing,
-};
-use crate::node::{
-    ProcessHome, SpawnError, VmScopeId, map_spawn_error, supervised_process_factory,
-};
+use crate::gen_supervisor_host::{ChildFactory, DynamicChildLowerer, SupervisedChildSpec};
+use crate::node::{ProcessHome, SpawnError, VmScopeId, supervised_process_factory};
 use crate::process_tier::{ProcessSpec, ThreadTierPool};
 use crate::service_spec::ServiceSpec;
 
@@ -346,7 +341,7 @@ impl Child {
         let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool, _scope| {
             let spec = spec.clone();
             let runtime = runtime.clone();
-            Arc::new(move |sched| spec.start(sched, &runtime))
+            Arc::new(move || Ok(spec.start(&runtime)))
         });
         Self {
             spec: default_child_spec(id, ChildType::Worker),
@@ -623,13 +618,12 @@ impl SupervisorSpec {
         Ok(())
     }
 
-    pub(crate) fn start_with_thread_pool(
+    pub(crate) fn plan_with_thread_pool(
         self,
-        sched: &mut Scheduler,
         runtime: &Handle,
         thread_pool: Arc<ThreadTierPool>,
         scope: VmScopeId,
-    ) -> Result<StartedSupervisor, SpecError> {
+    ) -> Result<crate::gen_supervisor_host::PlannedChild, SpecError> {
         self.validate()?;
         let max_seconds = self.restart_period.as_secs();
         let children = self.lower_children(runtime, Arc::clone(&thread_pool), scope.clone());
@@ -642,23 +636,79 @@ impl SupervisorSpec {
                 scope.clone(),
             )
         });
-        spawn_supervisor_initializing(
-            sched,
-            self.name.clone(),
-            self.strategy.into_core(),
-            self.max_restarts,
-            max_seconds,
-            self.auto_shutdown,
-            children,
-            runtime,
-            self.pending_work_limits,
-            Some(dynamic_lowerer),
-        )
-        .map_err(|e| SpecError::StartFailed {
-            source: SupervisorStartError::Process {
-                source: map_spawn_error(Box::new(e)),
+        let opts = dreamvm_process::SpawnOpts {
+            pending_work_limits: self.pending_work_limits,
+            ..dreamvm_process::SpawnOpts::default()
+        };
+        let name = self.name;
+        let strategy = self.strategy.into_core();
+        let max_restarts = self.max_restarts;
+        let auto_shutdown = self.auto_shutdown;
+        let runtime = runtime.clone();
+        Ok(crate::gen_supervisor_host::PlannedChild::build(
+            opts,
+            move |admission, runtime_receiver| {
+                let (seat, started) = crate::gen_supervisor_host::seat_supervisor_initializing(
+                    admission,
+                    runtime_receiver,
+                    name,
+                    strategy,
+                    max_restarts,
+                    max_seconds,
+                    auto_shutdown,
+                    children,
+                    &runtime,
+                    Some(dynamic_lowerer),
+                )?;
+                Ok((seat, started.into_child()))
             },
-        })
+        ))
+    }
+
+    pub(crate) fn plan_top_level_with_thread_pool(
+        self,
+        runtime: &Handle,
+        thread_pool: Arc<ThreadTierPool>,
+        scope: VmScopeId,
+    ) -> Result<crate::gen_supervisor_host::PlannedSupervisor, SpecError> {
+        self.validate()?;
+        let max_seconds = self.restart_period.as_secs();
+        let children = self.lower_children(runtime, Arc::clone(&thread_pool), scope.clone());
+        let dynamic_runtime = runtime.clone();
+        let dynamic_thread_pool = Arc::clone(&thread_pool);
+        let dynamic_lowerer: DynamicChildLowerer = Arc::new(move |child| {
+            child.lower_dynamic(
+                &dynamic_runtime,
+                Arc::clone(&dynamic_thread_pool),
+                scope.clone(),
+            )
+        });
+        let opts = dreamvm_process::SpawnOpts {
+            pending_work_limits: self.pending_work_limits,
+            ..dreamvm_process::SpawnOpts::default()
+        };
+        let name = self.name;
+        let strategy = self.strategy.into_core();
+        let max_restarts = self.max_restarts;
+        let auto_shutdown = self.auto_shutdown;
+        let runtime = runtime.clone();
+        Ok(crate::gen_supervisor_host::PlannedSupervisor::build(
+            opts,
+            move |admission, runtime_receiver| {
+                crate::gen_supervisor_host::seat_supervisor_initializing(
+                    admission,
+                    runtime_receiver,
+                    name,
+                    strategy,
+                    max_restarts,
+                    max_seconds,
+                    auto_shutdown,
+                    children,
+                    &runtime,
+                    Some(dynamic_lowerer),
+                )
+            },
+        ))
     }
 
     /// Lower each [`Child`] to a [`SupervisedChildSpec`] against `runtime`.
@@ -708,10 +758,9 @@ fn nested_factory(
     thread_pool: Arc<ThreadTierPool>,
     scope: VmScopeId,
 ) -> ChildFactory {
-    Arc::new(move |sched: &mut Scheduler| {
+    Arc::new(move || {
         spec.clone()
-            .start_with_thread_pool(sched, &runtime, Arc::clone(&thread_pool), scope.clone())
-            .map(StartedSupervisor::into_child)
+            .plan_with_thread_pool(&runtime, Arc::clone(&thread_pool), scope.clone())
             .map_err(|e| -> ChildSpawnError { Box::new(e) })
     })
 }

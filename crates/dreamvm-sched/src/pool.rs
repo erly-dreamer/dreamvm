@@ -649,6 +649,40 @@ impl<'pool, P: SchedulingPolicy> PreparedPendingSpawnTaskAdmission<'pool, P> {
             armed: true,
         }
     }
+
+    /// Seat execution state for an activated child whose first drive remains
+    /// gated by a receiver-owned activation claim.
+    pub(crate) fn seat_parked<'process>(
+        self,
+        process: &'process mut Process,
+        task: Task<P>,
+    ) -> SeatedPendingSpawnTask<'pool, 'process, P> {
+        assert_eq!(
+            process.status,
+            ProcessStatus::Created,
+            "pending-spawn activation requires a Created process"
+        );
+        assert_eq!(
+            pool_key(&process.pid),
+            pool_key(&task.pid),
+            "pending-spawn process and task identities must agree"
+        );
+        let pid = process.pid.clone();
+        let key = pool_key(&pid);
+        assert!(!self.pool.tasks.contains_key(&key));
+        assert!(!self.pool.in_queue.contains(&key));
+        let priority = task.priority;
+        let replaced = self.pool.tasks.insert(key, task);
+        assert!(replaced.is_none(), "a prepared pending task remains vacant");
+        process.status = ProcessStatus::TrapWaiting;
+        SeatedPendingSpawnTask {
+            pool: self.pool,
+            process,
+            pid,
+            priority,
+            armed: true,
+        }
+    }
 }
 
 impl<P: SchedulingPolicy> SeatedDirectTask<'_, P> {
@@ -705,6 +739,16 @@ impl<P: SchedulingPolicy> SeatedPendingSpawnTask<'_, '_, P> {
         self.pool
             .run_queue
             .enqueue_front(self.pid.clone(), self.priority);
+        self.armed = false;
+    }
+
+    /// Publish a parked task without creating queue membership.
+    pub(crate) fn publish_parked(mut self) {
+        assert_eq!(
+            self.process.status,
+            ProcessStatus::TrapWaiting,
+            "a gated pending spawn activates as parked"
+        );
         self.armed = false;
     }
 }

@@ -107,11 +107,22 @@ impl NameRegistry {
         name: AtomIndex,
         id: RegisteredId,
     ) -> Result<(), NameRegError> {
-        if self.name_to_id.contains_key(&name) {
-            return Err(NameRegError::NameAlreadyRegistered);
+        self.register_capturing_owner(name, id)
+            .map_err(|(reason, _)| reason)
+    }
+
+    /// Register while retaining the exact owner observed under the same write
+    /// lock when the requested name is already occupied.
+    pub(crate) fn register_capturing_owner(
+        &mut self,
+        name: AtomIndex,
+        id: RegisteredId,
+    ) -> Result<(), (NameRegError, Option<RegisteredId>)> {
+        if let Some(existing) = self.name_to_id.get(&name) {
+            return Err((NameRegError::NameAlreadyRegistered, Some(existing.clone())));
         }
         if self.id_to_name.contains_key(&id) {
-            return Err(NameRegError::PidAlreadyNamed);
+            return Err((NameRegError::PidAlreadyNamed, None));
         }
         self.name_to_id.insert(name.clone(), id.clone());
         self.id_to_name.insert(id, name);

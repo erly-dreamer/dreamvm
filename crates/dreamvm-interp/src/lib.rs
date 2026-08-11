@@ -10195,11 +10195,18 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         ctx.services.registered_atoms()
     }
 
-    fn native_spawner(
+    fn native_types(&mut self, ctx: &mut ProcessBifCtx<'_>) -> Vec<String> {
+        ctx.resident_ops.native_types()
+    }
+
+    fn request_native_spawn(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
-    ) -> Option<std::sync::Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
-        ctx.resident_ops.native_spawner()
+        ty: &str,
+        init_args: dreamvm_term::OffHeapTerm,
+        name: Option<erly_symbols::Atom>,
+    ) -> Result<dreamvm_bif_traits::NativeSpawnFuture, dreamvm_bif_traits::NativeSpawnError> {
+        ctx.resident_ops.request_native_spawn(ty, init_args, name)
     }
 
     fn nodes(&mut self, _ctx: &mut ProcessBifCtx<'_>) -> Vec<erly_symbols::NodeName> {

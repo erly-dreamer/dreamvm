@@ -9,35 +9,35 @@
 //! per-scheduler process table at daemon boot. The BIF reaches it through
 //! `Env`.
 //!
-//! ## Why the reply is a channel and not a pid
+//! ## Why the reply is an owned future and not a pid
 //!
 //! A `#[bif]` runs on the scheduler thread, inside a slot. The child factory
 //! needs `&mut Scheduler`, which the scheduler only grants at a slot boundary.
 //! So the BIF cannot spawn synchronously and cannot block waiting for one;
 //! blocking the scheduler thread on its own drain is a deadlock.
 //!
-//! Instead the BIF pushes a request, gets this receiver, and returns a trap
-//! over it: the calling BEAM process parks, the scheduler runs on, drains the
-//! request at the boundary, the factory runs under `&mut Scheduler`, and the
-//! reply wakes the trap. The caller sees an ordinary synchronous `{ok, Pid}`
-//! return.
-//!
-//! The reply channel is a `tokio::sync::oneshot`, a bare future rather than a
-//! runtime handle. Awaiting it needs no reactor, so it resolves identically
-//! under the daemon's multi-thread runtime and under the no-runtime boot-eval
-//! path.
+//! Instead the BIF pushes a request and returns a cancellation-owning future as
+//! a trap. The calling BEAM process parks while the scheduler accepts and
+//! drives the child transaction. The future owns cleanup until the poll that
+//! returns the PID. Dropping it before that poll cancels admission or closes
+//! the exact admitted generation, including while initialization is pending.
+
+use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
 
 use dreamvm_term::{OffHeapTerm, Pid};
 use erly_symbols::Atom;
-use tokio::sync::oneshot::Receiver;
 
 /// Why a native-child spawn request could not be issued.
 ///
 /// A failure inside the factory (an `init` error, a name collision, or a
-/// contained panic) is not one of these. It arrives on the reply channel as an
-/// owned BEAM reason because by then the request was issued successfully.
+/// contained panic) is not one of these. It arrives through the returned future
+/// as an owned BEAM reason because by then the request was issued successfully.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeSpawnError {
+    /// This VM has no native child registry installed.
+    NotSupported,
     /// No native child type is registered under this name. The message names
     /// the registered set, because the overwhelmingly likely cause is a typo or
     /// a native crate that was not linked into this binary.
@@ -54,6 +54,38 @@ pub enum NativeSpawnError {
 /// The reply a spawn request resolves to: the child's pid, or its exact BEAM
 /// start-failure reason.
 pub type NativeSpawnReply = Result<Pid, OffHeapTerm>;
+
+/// Cancellation-owning future for one exact native child request.
+///
+/// Dropping this value cancels admission or closes the admitted generation.
+/// A successful PID is accepted only in the poll that returns it.
+pub type NativeSpawnFuture = Pin<Box<dyn Future<Output = NativeSpawnReply> + Send + 'static>>;
+
+/// Opaque current-resident authority carried into native child admission.
+///
+/// The process layer is the only production constructor. The host runtime
+/// consumes and downcasts the payload without exposing PID-generation facts to
+/// a BIF body.
+#[doc(hidden)]
+pub struct NativeSpawnOrigin(Box<dyn Any + Send>);
+
+impl NativeSpawnOrigin {
+    /// Erase one process-layer exact requester authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn erase(authority: impl Any + Send) -> Self {
+        Self(Box::new(authority))
+    }
+
+    /// Recover the exact process-layer requester authority in its owner.
+    #[doc(hidden)]
+    pub fn downcast<T: Any + Send>(self) -> Result<T, Self> {
+        match self.0.downcast::<T>() {
+            Ok(authority) => Ok(*authority),
+            Err(authority) => Err(Self(authority)),
+        }
+    }
+}
 
 /// The installed child-spawn seam. Implemented by `dreamvm-host-runtime`'s
 /// `SchedulerNativeSpawner` (which holds the scheduler's `SpawnChildRequest`
@@ -72,13 +104,14 @@ pub trait NativeSpawner: Send + Sync {
     ///
     /// `name`, when given, is registered onto the child atomically before its
     /// `init` runs (OTP's `gen:init_it` contract: a collision fails the start,
-    /// it does not leave an unregistered server running). `link_to` is linked to
-    /// the child before a successful reply resolves. Homes whose init completes
-    /// asynchronously defer that link until the init acknowledgement, so a
-    /// pre-ack failure is a start failure rather than a linked crash.
+    /// it does not leave an unregistered server running). `origin` is exact
+    /// current-resident authority minted by the process layer. It authorizes
+    /// both admission and the ready link without exposing generation facts to
+    /// the BIF. The link commits after successful initialization and before the
+    /// returned future can produce the child PID.
     ///
-    /// Returns the channel the reply arrives on. `Err` here means the request
-    /// was never issued (see [`NativeSpawnError`]).
+    /// Returns the cancellation-owning result future. `Err` here means the
+    /// request was never issued (see [`NativeSpawnError`]).
     ///
     /// # Errors
     ///
@@ -86,15 +119,15 @@ pub trait NativeSpawner: Send + Sync {
     /// child type registered in the linked binary, and
     /// [`NativeSpawnError::SchedulerGone`] when the scheduler has already
     /// shut down and cannot accept the request. A failure inside the child's
-    /// own `init` is not one of these: it arrives later on the reply
-    /// channel as an `Err(OffHeapTerm)` in [`NativeSpawnReply`].
+    /// own `init` is not one of these: it arrives later through the future as an
+    /// `Err(OffHeapTerm)` in [`NativeSpawnReply`].
     fn request_spawn(
         &self,
+        origin: NativeSpawnOrigin,
         ty: &str,
         init_args: OffHeapTerm,
         name: Option<Atom>,
-        link_to: Pid,
-    ) -> Result<Receiver<NativeSpawnReply>, NativeSpawnError>;
+    ) -> Result<NativeSpawnFuture, NativeSpawnError>;
 
     /// Every native child type the linked binary registers. Backs
     /// `dreamvm:native_types/0` and the `UnknownType` diagnostic.

@@ -335,31 +335,57 @@ Vacant -> Reserved(g', admission), where g' > g
 ```
 
 `Reserved` is unpublished construction state and cannot admit arrivals.
-`PendingSpawn` has a stable arrival cell and a seated resident lifecycle, but
-no completed execution kind. It may accept work and close; it cannot run a
-partial task. Installation selects one complete execution kind and publishes
-`Active`, while failure uses the ordinary close ledger. Fresh placement may
-move the complete pending resident; the transfer retains its pending phase and
-cannot expose a partial task.
+`PendingSpawn` has a stable arrival cell and a seated resident lifecycle. A
+BEAM child may still be awaiting task installation. A typed host child already
+has one selected execution owner but keeps its body and runtime behind a closed
+gate while sealed wiring completes. Pending work may stage and close, but no
+partial or gated task may run. Owner activation publishes `Active` only after
+the relevant installation contract is complete; failure uses the ordinary
+close ledger. Fresh placement may move the complete pending resident; the
+transfer retains its pending phase and cannot expose a partial task.
 
 A host child request participates in this same lifecycle. Owner acceptance
-creates the private `Reserved` state. A typed construction capability can seat
-only that exact generation, enter `PendingSpawn`, install one declared
-execution kind and attachment association, and enter `Active`. It receives
-narrow `ProcessServices`, never unrestricted `&mut Scheduler`. A user-level
-initialization acknowledgement may follow activation, so the move-only cleanup
-owner can span both `PendingSpawn` and `Active`; it is not a synonym for
+revalidates any issuance-time requester generation before it creates the
+private `Reserved` state. A typed construction capability can seat only that
+exact generation and receives only an inert, one-owner runtime receiver. It
+receives no `ProcessServices`, scheduler, process table, raw sender, or usable
+runtime authority. Seating installs one declared execution owner and enters
+`PendingSpawn`, commits any declared registered name, and keeps the execution
+owner behind a closed body gate. Atom or name refusal and every later
+pre-ready failure remove that exact name while closing the same generation.
+
+After construction returns, one sealed runtime slot owns the exact cleanup
+baton. Complete body-side wiring installs while the generation remains
+pending. Owner activation publishes `Active` and returns an armed claim;
+consuming the claim opens and wakes the exact body gate. A user-level
+initialization acknowledgement may follow activation, so the cleanup baton can
+span both `PendingSpawn` and gated `Active`; it is not a synonym for
 pending-spawn state.
 
 Cancellation before acceptance creates no slot. Error or panic before seating
 rolls back `Reserved`. Error after seating, failed or timed-out initialization,
-caller cancellation, dropped reply, or an unclaimed cleanup owner consumes the
-ordinary close ledger once. Initialization, requested parent linkage, and the
-reply are one fenced request transaction. Claim after successful handoff moves
-cleanup into the ordinary active lifecycle. A closed request channel or failed
-cleanup enqueue transfers the obligation to VM teardown. No out-of-band
-started channel or second unrestricted scheduler callback may leave an active
-child outside that accounting.
+caller cancellation, receiver loss, dropped activation or ready claim, or an
+unclaimed cleanup owner consumes the ordinary close ledger once.
+Receiver loss remains a sticky slot terminal when it wins before the owner can
+bind cleanup: later binding refuses installation, takes the one close baton,
+and queues exact cleanup for the next owner drain. This is a prompt
+cancellation terminal, not a cleanup-complete public initialization result.
+If ready has already disarmed startup cleanup before the body takes its sealed
+runtime, receiver loss clears that runtime and uses the normal
+generation-bound body-loss terminal. It neither rearms the startup transaction
+nor leaves a runtime-to-slot retention cycle.
+Initialization, exact requested parent linkage, and result publication are one
+fenced request transaction. The parent generation is captured at issuance,
+validated before reservation, and consumed through the exact ready route.
+Claim consumption after successful handoff moves cleanup into the ordinary
+active lifecycle. No out-of-band started channel or second unrestricted
+scheduler callback may leave an active child outside that accounting.
+
+Scheduler-owned fibers represent the pre-ready completion fence as one
+payload-free startup park. Ready publishes one exact-generation wake, while a
+close destroys the suspended owner and permits only its terminal unwind
+resume. The fiber does not poll a zero-duration timer, retry a desire during
+destruction, or share this cold state with ordinary mailbox and timer parks.
 
 The production process layer uses a nonzero `u64` directory generation and a
 nonzero `u32` route epoch. Both terminalize before wrap. Directory generations

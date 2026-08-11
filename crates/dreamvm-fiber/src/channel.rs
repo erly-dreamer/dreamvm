@@ -51,6 +51,9 @@ impl MultiCallCompletion {
 pub enum Resume {
     /// First poll: no verb is parked; the body (or its next segment) just runs.
     Start,
+    /// The exact child startup transaction committed Ready and released this
+    /// fiber's cold startup park.
+    StartupReleased,
     /// A mailbox await resolved: the message the scheduler's slot-entry
     /// `take_matching` removed from the inbox, already detached (the fiber
     /// tier spawns with `message_queue_data = off_heap`).
@@ -142,6 +145,7 @@ impl Resume {
                 }
             }
             Self::Start
+            | Self::StartupReleased
             | Self::TimedOut
             | Self::TimerFired
             | Self::EffectDone
@@ -189,6 +193,14 @@ pub enum TimerDeadline {
 ///   boundary unwraps its `{ok, Msg}` result.
 #[derive(Debug)]
 pub enum Desire {
+    /// Park the scheduler-owned fiber behind its exact child startup terminal.
+    ///
+    /// Unlike a timer or mailbox wait, this cold construction-only park is
+    /// released only by the generation-qualified child transaction. The
+    /// coroutine-drop resume deliberately carries no payload back into a
+    /// second fiber verb.
+    #[doc(hidden)]
+    StartupTerminal,
     /// Park on the mailbox until any message arrives (head of queue).
     MailboxAny {
         /// Relative timeout in monotonic milliseconds, or `None` for an
@@ -407,7 +419,12 @@ fn install_inner(resume: Resume, reply_scope: Option<ReplyScope>) {
 }
 
 /// Whether the current thread is polling a DREAM fiber.
+///
+/// Coroutine destruction resumes suspended stacks once without a scheduler
+/// poll. Construction-only cleanup fences use this probe to return through
+/// that terminal resume without attempting another fiber verb.
 #[doc(hidden)]
+#[must_use]
 pub fn is_installed() -> bool {
     FIBER_CHANNEL.with(|c| c.borrow().is_some())
 }

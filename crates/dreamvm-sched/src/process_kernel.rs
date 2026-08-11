@@ -169,6 +169,10 @@ struct HostOpRouter {
 
 enum NativeFiberPark {
     Ready,
+    #[cfg(not(feature = "beam"))]
+    StartupWaiting,
+    #[cfg(not(feature = "beam"))]
+    StartupReleased,
     Sleep(u64),
     RecvAny(Option<u64>),
     RecvRefs,
@@ -335,6 +339,18 @@ pub struct ProcessKernel {
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
     rust_hosts: Vec<Box<dyn dreamvm_rust_process::DriveRustProcess>>,
     fibers: NativeFiberRegistry,
+    /// Cold construction gates for installed but not receiver-accepted bodies.
+    ///
+    /// Entries exist only across the PendingSpawn activation handshake. Exact
+    /// generation validation prevents a delayed gate from authorizing a
+    /// wire-equal PID replacement.
+    child_drive_gates: HashMap<
+        (u32, u32),
+        (
+            dreamvm_process::DirectoryGeneration,
+            crate::spawn_child::ChildDriveGate,
+        ),
+    >,
     /// Test-only proof that a non-collecting arena slot does not inspect opaque
     /// native-owner registries before the physical collection gate.
     #[cfg(test)]
@@ -410,6 +426,7 @@ impl ProcessKernel {
             spawn_child_rx: _spawn_child_rx,
             rust_hosts,
             fibers,
+            child_drive_gates: _child_drive_gates,
             #[cfg(test)]
             native_gc_owner_proof_checks,
             eval_pending: _eval_pending,
@@ -548,6 +565,7 @@ impl ProcessKernel {
             spawn_child_rx,
             rust_hosts: Vec::new(),
             fibers: NativeFiberRegistry::new(identity_domain.clone()),
+            child_drive_gates: HashMap::new(),
             #[cfg(test)]
             native_gc_owner_proof_checks: 0,
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -616,6 +634,7 @@ impl ProcessKernel {
     /// discarded.
     pub(crate) fn terminate_native_home(&mut self, pid: &DreamPid, reason: Term) {
         self.notify_rust_host_exit(pid, reason);
+        self.remove_child_drive_gate(pid);
         if let Some(pid) = self.table.resident_pid(pid) {
             self.fibers.remove(&pid);
         }
@@ -1093,17 +1112,21 @@ impl ProcessKernel {
     /// public API, not only from an internal wiring bug.
     #[must_use]
     pub fn eval_handle(&self) -> EvalHandle {
-        self.external_ingress_active.store(true, Ordering::Relaxed);
+        self.try_eval_handle()
+            .expect("eval_handle requires a live VM identity")
+    }
+
+    /// Try to build an off-VM handle while the VM identity remains live.
+    #[must_use]
+    pub fn try_eval_handle(&self) -> Option<EvalHandle> {
         let caller_number = self.table.arc_pid_gen().next();
-        // NOTE: this can panic if the identity domain's distribution
-        // lifecycle has reached `Terminal` (see this function's `# Panics`)
-        // -- reachable during ordinary shutdown, not only internal misuse.
         let caller = self
             .table
             .identity_domain()
             .mint_pid(caller_number.id, caller_number.serial)
-            .expect("the pid generator emits valid local pid fields");
-        EvalHandle::with_live_node(
+            .ok()?;
+        self.external_ingress_active.store(true, Ordering::Relaxed);
+        Some(EvalHandle::with_live_node(
             self.bounded_tx.clone(),
             self.host_op_tx.clone(),
             Arc::clone(&self.eval_pending),
@@ -1111,7 +1134,7 @@ impl ProcessKernel {
             caller,
             Arc::clone(&self.external_ingress_notify),
             self.reply_scope.clone(),
-        )
+        ))
     }
 
     /// Native-only builds have no transient BEAM eval runners.
@@ -1172,6 +1195,104 @@ impl ProcessKernel {
             ));
         }
         self.rust_hosts.push(host);
+    }
+
+    pub(crate) fn install_child_drive_gate(
+        &mut self,
+        pid: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        gate: crate::spawn_child::ChildDriveGate,
+    ) {
+        let key = pid
+            .local_parts(self.table.identity_domain())
+            .expect("a child drive gate belongs to this VM");
+        let replaced = self.child_drive_gates.insert(key, (generation, gate));
+        assert!(
+            replaced.is_none(),
+            "a fresh child cannot replace a resident drive gate"
+        );
+    }
+
+    pub(crate) fn child_drive_gate_matches(
+        &self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        gate: &crate::spawn_child::ChildDriveGate,
+    ) -> bool {
+        let Some(key) = pid.local_parts(self.table.identity_domain()) else {
+            return false;
+        };
+        self.child_drive_gates
+            .get(&key)
+            .is_some_and(|(current, installed)| *current == generation && installed.same_gate(gate))
+    }
+
+    pub(crate) fn release_child_drive_gate(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        gate: &crate::spawn_child::ChildDriveGate,
+    ) -> bool {
+        if self.table.pid_directory_handle().directory_generation(pid) != Some(generation)
+            || !gate.is_released()
+        {
+            return false;
+        }
+        let Some(key) = pid.local_parts(self.table.identity_domain()) else {
+            return false;
+        };
+        let matches = self
+            .child_drive_gates
+            .get(&key)
+            .is_some_and(|(current, installed)| {
+                *current == generation && installed.same_gate(gate)
+            });
+        matches && self.child_drive_gates.remove(&key).is_some()
+    }
+
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn release_child_startup_wait(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+    ) -> bool {
+        if self.table.pid_directory_handle().directory_generation(pid) != Some(generation) {
+            return false;
+        }
+        let Some(fiber) = self.fibers.get_mut(pid) else {
+            return false;
+        };
+        let park = std::mem::replace(&mut fiber.park, NativeFiberPark::Ready);
+        match park {
+            NativeFiberPark::StartupWaiting => {
+                fiber.park = NativeFiberPark::StartupReleased;
+                true
+            }
+            other => {
+                fiber.park = other;
+                false
+            }
+        }
+    }
+
+    pub(crate) fn child_drive_allowed(&self, pid: &DreamPid) -> bool {
+        if self.child_drive_gates.is_empty() {
+            return true;
+        }
+        let Some(key) = pid.local_parts(self.table.identity_domain()) else {
+            return false;
+        };
+        let Some((generation, gate)) = self.child_drive_gates.get(&key) else {
+            return true;
+        };
+        self.table.pid_directory_handle().directory_generation(pid) == Some(*generation)
+            && gate.is_released()
+    }
+
+    fn remove_child_drive_gate(&mut self, pid: &DreamPid) {
+        if let Some(key) = pid.local_parts(self.table.identity_domain()) {
+            self.child_drive_gates.remove(&key);
+        }
     }
 
     #[cfg(feature = "beam")]
@@ -1279,6 +1400,33 @@ impl ProcessKernel {
             },
         );
         resident_pid
+    }
+
+    /// Install a fiber on an already published exact `PendingSpawn` resident.
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn install_reserved_fiber(&mut self, pid: DreamPid, future: FiberFuture) {
+        let install_identity_domain = future.identity_domain_setter();
+        install_identity_domain(self.table.identity_domain().clone());
+        let process = self
+            .table
+            .get_mut(&pid)
+            .expect("a reserved child is resident before its fiber is installed");
+        assert_eq!(
+            process.status,
+            ProcessStatus::Created,
+            "a reserved fiber remains PendingSpawn until its execution owner is seated"
+        );
+        process.flags.is_fiber = true;
+        process.flags.migration_pinned = true;
+        let replaced = self.fibers.insert(
+            pid,
+            NativeFiber {
+                future,
+                resume: Resume::Start,
+                park: NativeFiberPark::Ready,
+            },
+        );
+        assert!(replaced.is_none(), "one child admission seats one fiber");
     }
 
     /// Drive one bounded pass of native process work.
@@ -1608,6 +1756,27 @@ impl ProcessKernel {
     }
 
     fn apply_host_op(&mut self, op: HostOp) {
+        let op = match op {
+            HostOp::Resident {
+                subject,
+                generation,
+                op,
+            } => {
+                if self
+                    .table
+                    .pid_directory_handle()
+                    .directory_generation(&subject)
+                    != Some(generation)
+                    || !self.table.contains(&subject)
+                {
+                    op.reject_process_gone();
+                    return;
+                }
+                self.apply_host_op(op.into_host_op(subject));
+                return;
+            }
+            op => op,
+        };
         let Some(op) = self.route_substrate_timer_op(op) else {
             return;
         };
@@ -2119,6 +2288,9 @@ impl ProcessKernel {
             | HostOp::ApplyFunNative { .. } => {
                 tracing::warn!("ignored BEAM-only host operation in native process kernel");
             }
+            HostOp::Resident { .. } => {
+                unreachable!("resident effects are generation-validated before lowering")
+            }
         }
     }
 
@@ -2310,52 +2482,223 @@ impl ProcessKernel {
         let progressed = !requests.is_empty();
         let cleanup = self.spawn_child_tx.clone();
         for request in requests {
-            let (factory, reply) = match request.into_kind() {
-                crate::spawn_child::SpawnChildRequestKind::Spawn { factory, reply } => {
-                    (factory, reply)
-                }
-                crate::spawn_child::SpawnChildRequestKind::Reap { pid } => {
-                    let Some(pid_key) = self.local_pid_key(&pid) else {
+            match request.into_kind() {
+                crate::spawn_child::SpawnChildRequestKind::Admit {
+                    opts,
+                    builder,
+                    runtime_receiver,
+                    ready_link,
+                    ready_link_witness,
+                    requester,
+                    reply,
+                } => {
+                    let Ok(reply) = reply.try_accept() else {
                         continue;
                     };
-                    let killed = Term::atom(erly_symbols::Atom::known("killed"));
-                    for host in self
-                        .rust_hosts
-                        .iter_mut()
-                        .filter(|host| host.pid() == &pid_key)
+                    let ready_link = match crate::spawn_child::resolve_child_request_link(
+                        &self.table,
+                        requester.as_deref(),
+                        ready_link,
+                        ready_link_witness,
+                    ) {
+                        Ok(ready_link) => ready_link,
+                        Err(error) => {
+                            let _ = reply.send(Err(Box::new(error)));
+                            continue;
+                        }
+                    };
+                    let mut admission = match crate::ChildAdmission::new(self, opts, ready_link) {
+                        Ok(admission) => admission,
+                        Err(error) => {
+                            let _ = reply.send(Err(Box::new(error)));
+                            continue;
+                        }
+                    };
+                    let built = {
+                        let _caught = dreamvm_resources::CaughtDispatch::new();
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            builder(&mut admission, runtime_receiver)
+                        }))
+                    };
+                    let result = match built {
+                        Ok(Ok(seat)) => admission.accept(seat, cleanup.clone()),
+                        Ok(Err(error)) => {
+                            admission.abort();
+                            drop(admission);
+                            Err(error)
+                        }
+                        Err(payload) => {
+                            admission.abort();
+                            drop(admission);
+                            let message = payload
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_owned())
+                                .or_else(|| payload.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "non-string panic payload".to_owned());
+                            let message =
+                                dreamvm_resources::truncate_panic_message(&message).to_owned();
+                            Err(Box::new(crate::ChildFactoryPanic::new(message))
+                                as crate::ChildSpawnError)
+                        }
+                    };
+                    if let Err(result) = reply.send(result)
+                        && let Ok(receipt) = *result
                     {
-                        let _ = host.exit(killed.clone());
+                        let (pid, generation, close) = receipt.disarm_for_immediate_close();
+                        if self.table.pid_directory_handle().directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.terminate_process(&pid, close.reason().into_exit_reason());
+                        }
+                        close.complete();
                     }
-                    self.rust_hosts.retain(|host| !host.is_closed());
-                    self.fibers.remove(&pid);
-                    self.exit_process(&pid, ExitReason::Kill);
-                    continue;
                 }
-            };
-            let result = {
-                let _caught = dreamvm_resources::CaughtDispatch::new();
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory(self)))
+                crate::spawn_child::SpawnChildRequestKind::Close {
+                    pid,
+                    generation,
+                    reason,
+                    ticket,
+                } => {
+                    if ticket.claim() {
+                        if self.table.pid_directory_handle().directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.terminate_process(&pid, reason.into_exit_reason());
+                        }
+                        ticket.complete();
+                    }
+                }
+                crate::spawn_child::SpawnChildRequestKind::Activate {
+                    pid,
+                    generation,
+                    kind,
+                    drive_gate,
+                    runtime_slot,
+                    reply,
+                } => {
+                    let mut owner_close = if reply.is_closed() {
+                        runtime_slot
+                            .claim_close_for_owner(crate::spawn_child::ChildCloseReason::Kill)
+                    } else {
+                        let result = match runtime_slot.run_while_armed(|| {
+                            crate::spawn_child::activate_child(
+                                self,
+                                &pid,
+                                generation,
+                                kind,
+                                &drive_gate,
+                            )
+                        }) {
+                            Some(Ok(())) => Ok(crate::spawn_child::ChildActivationClaim::new(
+                                pid.clone(),
+                                generation,
+                                kind,
+                                drive_gate,
+                                runtime_slot.clone(),
+                            )),
+                            Some(Err(_)) => Err(crate::ChildReadyError::ActivationFailed),
+                            None => Err(crate::ChildReadyError::StartupTerminated),
+                        };
+                        let mut close = result
+                            .is_err()
+                            .then(|| {
+                                runtime_slot.claim_close_for_owner(
+                                    crate::spawn_child::ChildCloseReason::Kill,
+                                )
+                            })
+                            .flatten();
+                        match reply.send(result) {
+                            Ok(()) => {}
+                            Err(Ok(mut claim)) => {
+                                close = claim.disarm_for_immediate_close().or(close);
+                            }
+                            Err(Err(_)) => {}
+                        }
+                        close
+                    };
+                    if let Some(close) = owner_close.take() {
+                        if self.table.pid_directory_handle().directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.terminate_process(&pid, close.reason().into_exit_reason());
+                        }
+                        close.complete();
+                    }
+                }
+                crate::spawn_child::SpawnChildRequestKind::ReleaseDrive {
+                    pid,
+                    generation,
+                    kind,
+                    drive_gate,
+                } => {
+                    if drive_gate.is_released() {
+                        let _ = crate::spawn_child::release_child_drive(
+                            self,
+                            &pid,
+                            generation,
+                            kind,
+                            &drive_gate,
+                        );
+                    } else if self.child_drive_gate_matches(&pid, generation, &drive_gate) {
+                        let _ = cleanup.send(SpawnChildRequest::release_drive(
+                            pid, generation, kind, drive_gate,
+                        ));
+                    }
+                }
+                crate::spawn_child::SpawnChildRequestKind::ReleaseStartupWait {
+                    pid,
+                    generation,
+                    kind,
+                } => {
+                    let _ = crate::spawn_child::release_child_startup_wait(
+                        self, &pid, generation, kind,
+                    );
+                }
+                crate::spawn_child::SpawnChildRequestKind::FinishReady {
+                    pid,
+                    generation,
+                    link_to,
+                    runtime_slot,
+                    reply,
+                } => {
+                    let current = self.table.pid_directory_handle().directory_generation(&pid)
+                        == Some(generation);
+                    if reply.is_closed() {
+                        if let Some(close) = runtime_slot
+                            .claim_close_for_owner(crate::spawn_child::ChildCloseReason::Kill)
+                        {
+                            if current {
+                                self.terminate_process(&pid, close.reason().into_exit_reason());
+                            }
+                            close.complete();
+                        }
+                        continue;
+                    }
+                    let mut terminal = crate::spawn_child::finish_child_ready(
+                        self,
+                        pid.clone(),
+                        generation,
+                        link_to,
+                        runtime_slot,
+                    );
+                    if let Some(close) = terminal.take_failure_close() {
+                        if self.table.pid_directory_handle().directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.terminate_process(&pid, close.reason().into_exit_reason());
+                        }
+                        close.complete();
+                    }
+                    if let Some(close) = terminal.acknowledge(reply) {
+                        if self.table.pid_directory_handle().directory_generation(&pid)
+                            == Some(generation)
+                        {
+                            self.terminate_process(&pid, close.reason().into_exit_reason());
+                        }
+                        close.complete();
+                    }
+                }
             }
-            .unwrap_or_else(|payload| {
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "non-string panic payload".to_owned());
-                let message = dreamvm_resources::truncate_panic_message(&message).to_owned();
-                Err(Box::new(crate::ChildFactoryPanic::new(message)))
-            });
-            let result = result.and_then(|pid| {
-                self.table
-                    .resident_pid(&pid)
-                    .map(|pid| crate::SpawnChildLease::new(pid, cleanup.clone()))
-                    .ok_or_else(|| {
-                        Box::new(crate::ChildFactoryPanic::new(
-                            "child factory returned a non-resident pid".to_owned(),
-                        )) as crate::ChildSpawnError
-                    })
-            });
-            reply.send(result);
         }
         progressed
     }
@@ -2819,7 +3162,13 @@ impl ProcessKernel {
     ) -> (bool, Vec<(DreamPid, ExitReason)>) {
         let mut progressed = false;
         let mut fatal_exits = Vec::new();
-        for host in &mut self.rust_hosts {
+        let has_child_drive_gates = !self.child_drive_gates.is_empty();
+        for index in 0..self.rust_hosts.len() {
+            let gated_pid = self.rust_hosts[index].pid().clone();
+            if has_child_drive_gates && !self.child_drive_allowed(&gated_pid) {
+                continue;
+            }
+            let host = &mut self.rust_hosts[index];
             if self
                 .table
                 .get(host.pid())
@@ -2864,11 +3213,15 @@ impl ProcessKernel {
     fn drive_fibers(&mut self) -> bool {
         let pids: Vec<_> = self.fibers.keys().cloned().collect();
         let mut progressed = false;
+        let has_child_drive_gates = !self.child_drive_gates.is_empty();
         for pid in pids {
             let Some(pid_key) = self.local_pid_key(&pid) else {
                 self.fibers.remove(&pid);
                 continue;
             };
+            if has_child_drive_gates && !self.child_drive_allowed(&pid) {
+                continue;
+            }
             if self
                 .table
                 .get(&pid_key)
@@ -2904,6 +3257,16 @@ impl ProcessKernel {
                     let now = dreamvm_timer::now_ms();
                     let park = match desire.expect("a pending fiber must record a desire") {
                         Desire::SleepMs(ms) => NativeFiberPark::Sleep(now.saturating_add(ms)),
+                        Desire::StartupTerminal => {
+                            #[cfg(not(feature = "beam"))]
+                            {
+                                NativeFiberPark::StartupWaiting
+                            }
+                            #[cfg(feature = "beam")]
+                            {
+                                unreachable!("BEAM fibers use the scheduler task path")
+                            }
+                        }
                         Desire::MailboxAny { deadline_ms } => {
                             NativeFiberPark::RecvAny(deadline_ms.map(|ms| now.saturating_add(ms)))
                         }
@@ -3125,6 +3488,13 @@ impl ProcessKernel {
         let now = dreamvm_timer::now_ms();
         match park {
             NativeFiberPark::Ready => Some(None),
+            #[cfg(not(feature = "beam"))]
+            NativeFiberPark::StartupWaiting => {
+                self.restore_fiber_park(pid, NativeFiberPark::StartupWaiting);
+                None
+            }
+            #[cfg(not(feature = "beam"))]
+            NativeFiberPark::StartupReleased => Some(Some(Resume::StartupReleased)),
             NativeFiberPark::Sleep(deadline) if now >= deadline => Some(Some(Resume::TimerFired)),
             NativeFiberPark::Sleep(deadline) => {
                 self.restore_fiber_park(pid, NativeFiberPark::Sleep(deadline));
@@ -3549,15 +3919,38 @@ mod tests {
     use dreamvm_fiber::{CallError, DEFAULT_STACK_BYTES, FiberBuild, Timeout, normal_result_term};
     use dreamvm_messaging::{ProcessEffectError, Request, Sig};
     use dreamvm_nif::{Decode, Encode};
-    use dreamvm_node_substrate::ProcessEffectAck;
+    use dreamvm_node_substrate::{ProcessEffectAck, ResidentHostOp};
     use dreamvm_process::SpawnOpts;
     use dreamvm_process::signal_queue::MonitorObject;
+    use dreamvm_term::{ErasedResource, ResourceRef};
+    use std::any::Any;
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
     #[cfg(feature = "beam")]
     use crate::root_inventory::{RootCategory, RootLifecycle};
 
     struct TwoSliceDeferredBuilder(bool);
+
+    struct EffectDropProbe(Arc<AtomicUsize>);
+
+    impl Drop for EffectDropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl ErasedResource for EffectDropProbe {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn force_close(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
 
     #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
     struct TasklessRootBuilder(Term);
@@ -4145,6 +4538,56 @@ mod tests {
         panic!("native multi-call fiber did not complete");
     }
 
+    #[cfg(not(feature = "beam"))]
+    #[test]
+    fn native_child_startup_wait_releases_once_for_the_exact_generation() {
+        let mut kernel = ProcessKernel::new();
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_in_body = Arc::clone(&completed);
+        let future = FiberFuture::from_body(
+            FiberBuild {
+                label: "native-child-startup-wait".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                assert!(fiber.park_startup_terminal());
+                completed_in_body.store(true, Ordering::SeqCst);
+                Ok(normal_result_term())
+            },
+        )
+        .expect("fiber stack allocation");
+        let pid = kernel.spawn_fiber(future, SpawnOpts::default());
+        let generation = kernel
+            .table
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .expect("the native fiber has one directory generation");
+        let other = kernel.table.spawn(SpawnOpts::default());
+        let stale_generation = kernel
+            .table
+            .pid_directory_handle()
+            .directory_generation(&other)
+            .expect("the sibling has another generation");
+
+        assert!(matches!(kernel.run_one(), RunResult::Progress));
+        assert!(matches!(
+            kernel.fibers.get_mut(&pid).map(|fiber| &fiber.park),
+            Some(NativeFiberPark::StartupWaiting)
+        ));
+        assert!(!kernel.release_child_startup_wait(&pid, stale_generation));
+        assert!(matches!(
+            kernel.fibers.get_mut(&pid).map(|fiber| &fiber.park),
+            Some(NativeFiberPark::StartupWaiting)
+        ));
+        assert!(kernel.release_child_startup_wait(&pid, generation));
+        assert!(!kernel.release_child_startup_wait(&pid, generation));
+        assert!(matches!(kernel.run_one(), RunResult::Progress));
+        assert!(completed.load(Ordering::SeqCst));
+        assert!(!kernel.table.is_alive(&pid));
+    }
+
     #[test]
     fn native_fiber_reports_signal_delivery_as_unavailable() {
         let mut kernel = ProcessKernel::new();
@@ -4303,6 +4746,105 @@ mod tests {
                 .message_len(),
             1,
             "a completed monitor retains BEAM's immediate noproc DOWN"
+        );
+    }
+
+    #[test]
+    fn stale_resident_effects_are_inert_and_complete_owned_terminals() {
+        let mut kernel = ProcessKernel::new();
+        let retired = kernel.table.spawn(SpawnOpts::default());
+        let retired_generation = kernel
+            .table
+            .pid_directory_handle()
+            .directory_generation(&retired)
+            .expect("the retired process has one directory generation");
+        kernel.terminate_process(&retired, ExitReason::Kill);
+
+        let replacement = kernel.table.spawn(SpawnOpts::default());
+        let replacement_generation = kernel
+            .table
+            .pid_directory_handle()
+            .directory_generation(&replacement)
+            .expect("the replacement has one directory generation");
+        assert_ne!(retired_generation, replacement_generation);
+        let peer = kernel.table.spawn(SpawnOpts::default());
+        let monitor_ref = kernel
+            .table
+            .identity_domain()
+            .mint_ref([91, 0, 0])
+            .expect("valid local monitor reference");
+        let (link_ack, link_result) = ProcessEffectAck::channel();
+        let (monitor_ack, monitor_result) = ProcessEffectAck::channel();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let payload = Term::resource(ResourceRef::from_erased(
+            Arc::new(EffectDropProbe(Arc::clone(&drops))),
+            "stale_resident_effect",
+        ));
+        let sender = kernel.host_op_sender();
+
+        for op in [
+            ResidentHostOp::TerminateSelf { reason: None },
+            ResidentHostOp::Link {
+                to: peer.clone(),
+                deferred: false,
+                ack: Some(link_ack),
+            },
+            ResidentHostOp::Monitor {
+                target: HostMonitorTarget::Pid(peer.clone()),
+                ref_: monitor_ref.clone(),
+                deferred: false,
+                ack: Some(monitor_ack),
+            },
+            ResidentHostOp::Send {
+                dest: SendDest::LocalPid(peer.clone()),
+                msg: OffHeapTerm::detach(&payload),
+            },
+        ] {
+            sender
+                .send(HostOp::Resident {
+                    subject: replacement.clone(),
+                    generation: retired_generation,
+                    op,
+                })
+                .expect("the stale envelope reaches owner validation");
+        }
+        drop(payload);
+
+        assert!(kernel.drain_host_ops());
+        assert_eq!(
+            link_result
+                .blocking_recv()
+                .expect("link rejection completes"),
+            Err(ProcessEffectError::ProcessGone)
+        );
+        assert_eq!(
+            monitor_result
+                .blocking_recv()
+                .expect("monitor rejection completes"),
+            Err(ProcessEffectError::ProcessGone)
+        );
+        assert!(
+            kernel.table.is_alive(&replacement),
+            "a stale lifecycle effect cannot terminate the current resident"
+        );
+        let replacement_process = kernel
+            .table
+            .get(&replacement)
+            .expect("the replacement remains resident");
+        assert!(replacement_process.rare_opt().is_none_or(|rare| {
+            !rare.links.contains(&peer) && !rare.monitors_out.contains_key(&monitor_ref)
+        }));
+        let peer_process = kernel.table.get(&peer).expect("the peer remains live");
+        assert!(
+            peer_process
+                .rare_opt()
+                .is_none_or(|rare| !rare.links.contains(&replacement))
+        );
+        assert!(peer_process.inbox.message_is_empty());
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "rejection drops the queued payload exactly once"
         );
     }
 

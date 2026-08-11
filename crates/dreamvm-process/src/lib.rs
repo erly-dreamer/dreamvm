@@ -175,6 +175,8 @@ pub use inbox::{Inbox, InboxEntry, StagedEntry, StagedMsgToken, StagedSignal, Ta
 #[doc(hidden)]
 pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
 #[doc(hidden)]
+pub use live_set::DirectoryGeneration;
+#[doc(hidden)]
 pub use live_set::RouteEpoch;
 pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
@@ -216,8 +218,9 @@ pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
 pub use resident_ops::{
-    AliasReceiveSnapshot, CurrentResident, NativeResidentSnapshot, ResidentExecutionSnapshot,
-    ResidentExitSignalOutcome, ResidentExitWatch, ResidentInfoSnapshot, ResidentOps, SeqTraceFlag,
+    AliasReceiveSnapshot, CurrentResident, NativeResidentSnapshot, NativeSpawnAuthority,
+    ResidentExecutionSnapshot, ResidentExitSignalOutcome, ResidentExitWatch, ResidentInfoSnapshot,
+    ResidentOps, SeqTraceFlag,
 };
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitEnvelope, ExitReason, MonitorRef, SignalDispatch};
@@ -231,13 +234,13 @@ pub use table::{
     BadSpawnOpt, DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnCleanupRegistry,
     DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOptions, DistSpawnOutcome,
     DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult,
-    DistSpawnReplyState, FastSend, LocalPidKey, MigratingProcess, NameRegError, OffVmRemoteAction,
-    OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit, PendingDistLink,
-    PendingDistLinkExit, PendingDistMonitor, PendingDistNameMonitorBind,
-    PendingDistRelationshipNoproc, PendingDistSend, PendingDistSpawnLink, PendingDistSpawnReply,
-    PendingDistSpawnRequest, PendingDistUnlink, PendingOffVmRemoteChannelDemonitor,
-    PendingOffVmRemoteChannelMonitor, ProcessSnapshot, ProcessTable, RegName, SendError,
-    SpawnLimitError,
+    DistSpawnReplyState, FastSend, LocalPidKey, MigratingProcess, NameRegError,
+    NameRegistrationFailure, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
+    PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
+    PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
+    PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
+    ProcessTable, RegName, SendError, SpawnLimitError,
 };
 #[doc(hidden)]
 pub use table::{

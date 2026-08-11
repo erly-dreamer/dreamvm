@@ -118,5 +118,5 @@ mod tests;
 pub use dreamvm_gc::ForceCloseResourceDropHook;
 
 pub use host::{DriveOutcome, DriveRustProcess, RustProcessHost, take_native_message};
-pub use spawn::spawn_rust_process;
+pub use spawn::{prepare_reserved_rust_process, spawn_rust_process};
 pub use trait_def::{ExitDisposition, RustProcess};

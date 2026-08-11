@@ -45,6 +45,43 @@ pub struct CurrentResident<'a> {
     key: &'a LocalPidKey,
 }
 
+/// Exact current-resident authority for one native child request.
+///
+/// Only [`ResidentOps`] constructs this value. The host runtime consumes it
+/// into the scheduler's generation-bound child request and cannot reconstruct
+/// it from visible PID fields.
+#[doc(hidden)]
+pub struct NativeSpawnAuthority {
+    pid: Pid,
+    key: LocalPidKey,
+    generation: crate::DirectoryGeneration,
+    route: Option<crate::ResolvedPidRoute>,
+    directory: Arc<crate::PidDirectory>,
+}
+
+impl NativeSpawnAuthority {
+    /// Consume the authority into its exact retained route and VM directory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Pid,
+        LocalPidKey,
+        crate::DirectoryGeneration,
+        Option<crate::ResolvedPidRoute>,
+        Arc<crate::PidDirectory>,
+    ) {
+        (
+            self.pid,
+            self.key,
+            self.generation,
+            self.route,
+            self.directory,
+        )
+    }
+}
+
 /// Boolean component of a process sequential-trace token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeqTraceFlag {
@@ -1510,10 +1547,55 @@ impl<'a> ResidentOps<'a> {
         self.table.memory_stats()
     }
 
-    /// Clone the installed native-spawn service for an owned async operation.
+    /// Return the native child types installed for this VM.
     #[must_use]
-    pub fn native_spawner(&self) -> Option<Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
-        self.table.native_spawner().cloned()
+    pub fn native_types(&self) -> Vec<String> {
+        self.table
+            .native_spawner()
+            .map_or_else(Vec::new, |spawner| spawner.types())
+    }
+
+    /// Issue one native child spawn from the exact current resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact pre-issuance native-spawn error when the current
+    /// generation has closed or the VM has no native child spawner.
+    pub fn request_native_spawn(
+        &self,
+        ty: &str,
+        init_args: OffHeapTerm,
+        name: Option<erly_symbols::Atom>,
+    ) -> Result<dreamvm_bif_traits::NativeSpawnFuture, dreamvm_bif_traits::NativeSpawnError> {
+        let spawner = self
+            .table
+            .native_spawner()
+            .ok_or(dreamvm_bif_traits::NativeSpawnError::NotSupported)?;
+        let current = self
+            .current
+            .ok_or(dreamvm_bif_traits::NativeSpawnError::SchedulerGone)?;
+        let directory = self.table.pid_directory_handle();
+        let generation = directory
+            .directory_generation(current.pid)
+            .ok_or(dreamvm_bif_traits::NativeSpawnError::SchedulerGone)?;
+        let route = match directory.resolve_route(current.pid) {
+            Ok(route) => Some(route),
+            Err(crate::PidMigrationError::RoutesDisabled) => None,
+            Err(_) => return Err(dreamvm_bif_traits::NativeSpawnError::SchedulerGone),
+        };
+        let authority = NativeSpawnAuthority {
+            pid: current.pid.clone(),
+            key: current.key.clone(),
+            generation,
+            route,
+            directory,
+        };
+        spawner.request_spawn(
+            dreamvm_bif_traits::NativeSpawnOrigin::erase(authority),
+            ty,
+            init_args,
+            name,
+        )
     }
 
     /// Return an owned snapshot of VM spawn defaults.

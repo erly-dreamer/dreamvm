@@ -614,6 +614,7 @@ impl SchedulerRuntime {
             scheduler.spawn_child_sender(),
             scheduler.arc_atom_table(),
             ThreadTierPool::new(thread_ceiling),
+            Some(handle.clone()),
         );
 
         let stop = Arc::new(AtomicBool::new(false));

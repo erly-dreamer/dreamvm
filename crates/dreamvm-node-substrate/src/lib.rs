@@ -142,8 +142,8 @@ pub use eval::{
 };
 pub use host_op::{
     HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, ProcessEffectAck,
-    ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome, SendDest, SpawnReplyResponse,
-    SubstrateTimerAck, SubstrateTimerOutcome,
+    ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome, ResidentHostEffects,
+    ResidentHostOp, SendDest, SpawnReplyResponse, SubstrateTimerAck, SubstrateTimerOutcome,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
@@ -182,6 +182,10 @@ pub enum SubstrateError {
     /// The VM process table rejected creation of a native host process.
     #[error("VM process limit reached")]
     ProcessLimitReached,
+
+    /// A seated resident must spawn through its generation-bound child lane.
+    #[error("resident child spawn requires scheduler admission")]
+    ResidentSpawnRequiresAdmission,
 
     /// The scheduler-side `HostOp` receiver was dropped; the effect is
     /// undeliverable.
@@ -229,11 +233,13 @@ pub trait HostExitControl: Send + Sync {
 /// state.
 pub struct DreamSubstrateTx {
     /// The channel to the scheduler-side `HostOp` drain.
-    tx: HostOpSender,
+    tx: HostEffectLane,
     /// The node pid generator (shared), for `local_pid` / `is_local_pid`.
     pid_gen: Arc<PidGenerator>,
     /// Joined process-birth authority when this handle came from a scheduler.
     pid_directory: Option<Arc<PidDirectory>>,
+    /// Resident handles cannot reserve a sibling outside child admission.
+    resident_spawn_restricted: bool,
     /// The VM identity retained by every local pid and reference this seam mints.
     identity_domain: VmIdentityDomain,
     /// The shared node atom table, for etf -> DREAM term conversion.
@@ -263,6 +269,20 @@ pub struct DreamSubstrateTx {
     /// conservatively true, and typed introspection returns empty values. See
     /// [`SubstrateQuery`].
     query_tx: Option<Sender<SubstrateQuery>>,
+}
+
+enum HostEffectLane {
+    Trusted(HostOpSender),
+    Resident(ResidentHostEffects),
+}
+
+impl HostEffectLane {
+    fn send(&self, op: HostOp) -> Result<(), HostOpSendError> {
+        match self {
+            Self::Trusted(sender) => sender.send(op),
+            Self::Resident(sender) => sender.send_substrate_op(op),
+        }
+    }
 }
 
 /// Opaque mailbox token returned for a native host process.
@@ -323,9 +343,10 @@ impl DreamSubstrateTx {
         let identity_domain = tx.identity_domain().clone();
         let pid_directory = tx.pid_directory_handle();
         Self {
-            tx,
+            tx: HostEffectLane::Trusted(tx),
             pid_gen,
             pid_directory,
+            resident_spawn_restricted: false,
             identity_domain,
             atom_table,
             own_names: Mutex::new(HashMap::new()),
@@ -397,9 +418,10 @@ impl DreamSubstrateTx {
         let identity_domain = tx.identity_domain().clone();
         let pid_directory = tx.pid_directory_handle();
         Self {
-            tx,
+            tx: HostEffectLane::Trusted(tx),
             pid_gen,
             pid_directory,
+            resident_spawn_restricted: false,
             identity_domain,
             atom_table,
             own_names: Mutex::new(HashMap::new()),
@@ -425,6 +447,48 @@ impl DreamSubstrateTx {
         self_pid: DreamPid,
     ) -> Self {
         let mut substrate = Self::with_self_pid(tx, pid_gen, atom_table, self_pid);
+        substrate.query_tx = Some(query_tx);
+        substrate
+    }
+
+    /// Build a push-only substrate bound to one exact resident generation.
+    ///
+    /// Registration and arbitrary local teardown are absent from this lane,
+    /// and every effect fails closed after the retained generation stops being
+    /// current.
+    #[doc(hidden)]
+    pub fn with_resident(
+        effects: ResidentHostEffects,
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+    ) -> Self {
+        let identity_domain = effects.identity_domain().clone();
+        let self_pid = effects.pid().clone();
+        Self {
+            tx: HostEffectLane::Resident(effects),
+            pid_gen,
+            pid_directory: None,
+            resident_spawn_restricted: true,
+            identity_domain,
+            atom_table,
+            own_names: Mutex::new(HashMap::new()),
+            self_pid: Mutex::new(Some(self_pid)),
+            resident_bootstrap_pid: Mutex::new(None),
+            controlled_exits: Mutex::new(HashMap::new()),
+            pending_spawn_peers: HashMap::new(),
+            query_tx: None,
+        }
+    }
+
+    /// Build an authoritative-read substrate bound to one exact resident.
+    #[doc(hidden)]
+    pub fn with_query_and_resident(
+        effects: ResidentHostEffects,
+        query_tx: Sender<SubstrateQuery>,
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+    ) -> Self {
+        let mut substrate = Self::with_resident(effects, pid_gen, atom_table);
         substrate.query_tx = Some(query_tx);
         substrate
     }
@@ -543,6 +607,9 @@ impl DreamSubstrateTx {
             .take()
         {
             return Ok((pid, HostMailbox::resident()));
+        }
+        if self.resident_spawn_restricted {
+            return Err(SubstrateError::ResidentSpawnRequiresAdmission);
         }
         let Some(directory) = &self.pid_directory else {
             return self

@@ -23,22 +23,18 @@
 
 mod common;
 
-use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
-
 use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{
-    ChildFactory, StartedChild, SupervisedChildSpec, spawn_gen_server, spawn_supervisor,
+    ChildFactory, PlannedChild, StartedChild, SupervisedChildSpec, spawn_supervisor,
 };
 use dreamvm_process::{ExitReason, RegName};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{ChildConfig, ChildPlan, ResidentRuntimeReceiver, Scheduler};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, ReprView, Term as DreamTerm};
-use erly_etf::Term as EtfTerm;
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartType, Shutdown,
 };
@@ -59,27 +55,43 @@ fn runtime() -> Runtime {
         .expect("runtime builds")
 }
 
-/// A trivial supervised gen_server child; it just needs a live pid + name.
-struct Worker;
+struct EmptyProcess {
+    runtime: Option<ResidentRuntimeReceiver>,
+}
 
-impl GenServer for Worker {
-    type State = ();
-
-    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        Ok(())
+impl EmptyProcess {
+    fn new(runtime: ResidentRuntimeReceiver) -> Self {
+        Self {
+            runtime: Some(runtime),
+        }
     }
+}
 
-    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
-        call.reply(EtfTerm::Atom(atom("alive")), state)
+impl RustProcess for EmptyProcess {
+    fn handle_message(&mut self, _msg: DreamTerm) -> Vec<DreamTerm> {
+        if let Some(mut receiver) = self.runtime.take() {
+            let _ = receiver.take_if_active();
+        }
+        Vec::new()
     }
+}
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
-    }
+fn worker_plan(name: &'static str, _runtime: tokio::runtime::Handle) -> PlannedChild {
+    PlannedChild::build(
+        dreamvm_process::SpawnOpts::default(),
+        move |admission, runtime_receiver| {
+            let seat = admission.seat_rust_process(
+                EmptyProcess::new(runtime_receiver),
+                ChildConfig::new("test-child").registered(atom(name)),
+            )?;
+            let started = StartedChild::ready(seat.pid().clone());
+            Ok((seat, started))
+        },
+    )
+}
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
-    }
+fn worker_factory(name: &'static str, runtime: tokio::runtime::Handle) -> ChildFactory {
+    Arc::new(move || Ok(worker_plan(name, runtime.clone())))
 }
 
 struct MonitorProbe {
@@ -152,12 +164,7 @@ fn one_for_one_supervisor_restarts_a_crashed_child() {
 
     // The child factory: spawn a `Worker` gen_server registered as `worker`.
     // Called once per (re)start, on the scheduler thread, via the spawn seam.
-    let rt_handle = rt.handle().clone();
-    let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
-        spawn_gen_server::<Worker>(sched, atom("worker"), EtfTerm::Nil, &rt_handle)
-            .map_err(|e| format!("{e}").into())
-            .map(StartedChild::ready)
-    });
+    let factory = worker_factory("worker", rt.handle().clone());
 
     let spec = ChildSpec {
         id: atom("worker"),
@@ -230,12 +237,7 @@ fn supervisor_restarts_the_child_more_than_once() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let rt_handle = rt.handle().clone();
-    let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
-        spawn_gen_server::<Worker>(sched, atom("worker2"), EtfTerm::Nil, &rt_handle)
-            .map_err(|e| format!("{e}").into())
-            .map(StartedChild::ready)
-    });
+    let factory = worker_factory("worker2", rt.handle().clone());
     let spec = ChildSpec {
         id: atom("worker2"),
         restart_type: RestartType::Permanent,
@@ -292,9 +294,10 @@ fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
     );
 
     let tx = sched.spawn_child_sender();
-    let (request, reply_rx) = dreamvm_sched::SpawnChildRequest::new_blocking(Box::new(|_sched| {
-        panic!("child init exploded")
-    }));
+    let (request, reply_rx) = dreamvm_sched::SpawnChildRequest::new_blocking(ChildPlan::new(
+        dreamvm_process::SpawnOpts::default(),
+        Box::new(|_admission, _runtime_receiver| panic!("child init exploded")),
+    ));
     tx.send(request).expect("scheduler holds the receiver");
 
     let _ = sched.run_one(); // drains the request; the factory panics INSIDE.
@@ -308,11 +311,15 @@ fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
     );
 
     // The scheduler thread survived: a SECOND, well-behaved request succeeds.
-    let (request, reply_rx2) = dreamvm_sched::SpawnChildRequest::new_blocking(Box::new(|sched| {
-        Ok(sched
-            .process_table_mut()
-            .spawn(dreamvm_process::SpawnOpts::default()))
-    }));
+    let (request, reply_rx2) = dreamvm_sched::SpawnChildRequest::new_blocking(ChildPlan::new(
+        dreamvm_process::SpawnOpts::default(),
+        Box::new(|admission, runtime_receiver| {
+            admission.seat_rust_process(
+                EmptyProcess::new(runtime_receiver),
+                ChildConfig::new("test-child"),
+            )
+        }),
+    ));
     tx.send(request)
         .expect("scheduler still holds the receiver");
     let _ = sched.run_one();
@@ -326,7 +333,7 @@ fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
 }
 
 #[test]
-fn dropping_a_spawn_reply_reaps_the_unclaimed_child() {
+fn dropping_a_spawn_reply_before_owner_acceptance_runs_no_builder() {
     let rt = runtime();
     let _enter = rt.enter();
     let mut sched = Scheduler::new(
@@ -335,28 +342,72 @@ fn dropping_a_spawn_reply_reaps_the_unclaimed_child() {
     );
 
     let tx = sched.spawn_child_sender();
-    let (pid_tx, pid_rx) = std::sync::mpsc::channel();
-    let (request, reply_rx) =
-        dreamvm_sched::SpawnChildRequest::new_blocking(Box::new(move |sched| {
-            let pid = sched
-                .process_table_mut()
-                .spawn(dreamvm_process::SpawnOpts::default());
-            pid_tx.send(pid.clone()).expect("test receives the pid");
-            Ok(pid)
-        }));
+    let resident_count = sched.process_table().len();
+    let built = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let built_by_factory = Arc::clone(&built);
+    let (request, reply_rx) = dreamvm_sched::SpawnChildRequest::new_blocking(ChildPlan::new(
+        dreamvm_process::SpawnOpts::default(),
+        Box::new(move |admission, runtime_receiver| {
+            built_by_factory.store(true, std::sync::atomic::Ordering::SeqCst);
+            let receipt = admission.seat_rust_process(
+                EmptyProcess::new(runtime_receiver),
+                ChildConfig::new("test-child"),
+            )?;
+            Ok(receipt)
+        }),
+    ));
     tx.send(request).expect("scheduler holds the receiver");
 
-    // Cancelling a spawn drops its reply receiver. Once the scheduler has
-    // created the child, ownership must remain with the request until a caller
-    // explicitly claims it.
+    // Cancellation wins the request-accept CAS before the owner drains it.
     drop(reply_rx);
     let _ = sched.run_one();
-    let pid = pid_rx.recv().expect("factory reports the spawned pid");
-    let _ = sched.run_one();
+    assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(sched.process_table().len(), resident_count);
+}
 
+#[test]
+fn losing_an_accepted_spawn_reply_closes_in_the_same_drain() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let mut sched = Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    );
+
+    let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+    let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+    let (request, reply_rx) = dreamvm_sched::SpawnChildRequest::new_blocking(ChildPlan::new(
+        dreamvm_process::SpawnOpts::default(),
+        Box::new(move |admission, runtime_receiver| {
+            let seat = admission.seat_rust_process(
+                EmptyProcess::new(runtime_receiver),
+                ChildConfig::new("test-child"),
+            )?;
+            pid_tx
+                .send(seat.pid().clone())
+                .expect("test observes the accepted child");
+            continue_rx.recv().expect("reply-drop barrier remains live");
+            Ok(seat)
+        }),
+    ));
+    sched
+        .spawn_child_sender()
+        .send(request)
+        .expect("scheduler holds the receiver");
+    let dropper = std::thread::spawn(move || {
+        let pid = pid_rx.recv().expect("builder seats one child");
+        drop(reply_rx);
+        continue_tx
+            .send(())
+            .expect("accepted builder remains at its barrier");
+        pid
+    });
+
+    let _ = sched.run_one();
+    let pid = dropper.join().expect("reply dropper does not panic");
     assert!(
         !sched.process_table().is_alive(&pid),
-        "a child whose spawn result was never claimed must not survive"
+        "failed accepted-result delivery closes before any child drive"
     );
 }
 
@@ -373,15 +424,7 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let rt_handle = rt.handle().clone();
-    let stable_factory: ChildFactory = {
-        let rt_handle = rt_handle.clone();
-        Arc::new(move |sched: &mut Scheduler| {
-            spawn_gen_server::<Worker>(sched, atom("stable"), EtfTerm::Nil, &rt_handle)
-                .map_err(|e| format!("{e}").into())
-                .map(StartedChild::ready)
-        })
-    };
+    let stable_factory = worker_factory("stable", rt.handle().clone());
     let stable_spec = ChildSpec {
         id: atom("stable"),
         restart_type: RestartType::Permanent,
@@ -392,15 +435,24 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
     };
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_f = Arc::clone(&attempts);
-    let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
-        // First call (the initial start) succeeds; every restart fails.
-        if attempts_f.fetch_add(1, Ordering::Relaxed) == 0 {
-            spawn_gen_server::<Worker>(sched, atom("flaky"), EtfTerm::Nil, &rt_handle)
-                .map_err(|e| format!("{e}").into())
-                .map(StartedChild::ready)
-        } else {
-            Err("flaky child refuses to restart".into())
-        }
+    let factory: ChildFactory = Arc::new(move || {
+        let attempts = Arc::clone(&attempts_f);
+        Ok(PlannedChild::build(
+            dreamvm_process::SpawnOpts::default(),
+            move |admission, runtime_receiver| {
+                // First call (the initial start) succeeds; every restart fails.
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let seat = admission.seat_rust_process(
+                        EmptyProcess::new(runtime_receiver),
+                        ChildConfig::new("test-child").registered(atom("flaky")),
+                    )?;
+                    let started = StartedChild::ready(seat.pid().clone());
+                    Ok((seat, started))
+                } else {
+                    Err(std::io::Error::other("flaky child refuses to restart").into())
+                }
+            },
+        ))
     });
     let spec = ChildSpec {
         id: atom("flaky"),
@@ -478,30 +530,9 @@ fn auto_shutdown_terminates_surviving_children() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let stable_factory: ChildFactory = {
-        let rt_handle = rt.handle().clone();
-        Arc::new(move |sched: &mut Scheduler| {
-            spawn_gen_server::<Worker>(sched, atom("auto_stable"), EtfTerm::Nil, &rt_handle)
-                .map_err(|e| format!("{e}").into())
-                .map(StartedChild::ready)
-        })
-    };
-    let second_factory: ChildFactory = {
-        let rt_handle = rt.handle().clone();
-        Arc::new(move |sched: &mut Scheduler| {
-            spawn_gen_server::<Worker>(sched, atom("auto_second"), EtfTerm::Nil, &rt_handle)
-                .map_err(|e| format!("{e}").into())
-                .map(StartedChild::ready)
-        })
-    };
-    let trigger_factory: ChildFactory = {
-        let rt_handle = rt.handle().clone();
-        Arc::new(move |sched: &mut Scheduler| {
-            spawn_gen_server::<Worker>(sched, atom("auto_trigger"), EtfTerm::Nil, &rt_handle)
-                .map_err(|e| format!("{e}").into())
-                .map(StartedChild::ready)
-        })
-    };
+    let stable_factory = worker_factory("auto_stable", rt.handle().clone());
+    let second_factory = worker_factory("auto_second", rt.handle().clone());
+    let trigger_factory = worker_factory("auto_trigger", rt.handle().clone());
 
     let sup_pid = spawn_supervisor(
         &mut sched,
@@ -663,17 +694,25 @@ fn a_panicking_child_factory_is_caught_not_a_scheduler_death() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let rt_handle = rt.handle().clone();
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_f = Arc::clone(&attempts);
-    let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
-        if attempts_f.fetch_add(1, Ordering::Relaxed) == 0 {
-            spawn_gen_server::<Worker>(sched, atom("panicky"), EtfTerm::Nil, &rt_handle)
-                .map_err(|e| format!("{e}").into())
-                .map(StartedChild::ready)
-        } else {
-            panic!("child factory boom (must be caught, not fatal)");
-        }
+    let factory: ChildFactory = Arc::new(move || {
+        let attempts = Arc::clone(&attempts_f);
+        Ok(PlannedChild::build(
+            dreamvm_process::SpawnOpts::default(),
+            move |admission, runtime_receiver| {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let seat = admission.seat_rust_process(
+                        EmptyProcess::new(runtime_receiver),
+                        ChildConfig::new("test-child").registered(atom("panicky")),
+                    )?;
+                    let started = StartedChild::ready(seat.pid().clone());
+                    Ok((seat, started))
+                } else {
+                    panic!("child factory boom (must be caught, not fatal)");
+                }
+            },
+        ))
     });
     let spec = ChildSpec {
         id: atom("panicky"),

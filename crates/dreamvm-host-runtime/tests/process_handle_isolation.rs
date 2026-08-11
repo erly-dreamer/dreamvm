@@ -309,6 +309,59 @@ fn checked_pid_scope_preserves_an_ordinary_remote_as_external() {
 }
 
 #[test]
+fn same_vm_pid_import_cannot_authorize_a_spawn_link() {
+    let vm = runtime();
+    let parent = vm
+        .node()
+        .spawn_service_blocking(counter_spec())
+        .expect("the exact parent starts");
+    let address_only = vm
+        .node()
+        .try_assume_pid_scope(parent.erly_pid())
+        .expect("the live local PID imports as an address");
+    let body_calls = Arc::new(AtomicUsize::new(0));
+    let body_calls_by_child = Arc::clone(&body_calls);
+    let child_name = atom("unverified_link_child");
+    let error = vm
+        .node()
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |_ctx| {
+                body_calls_by_child.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .registered(child_name.clone())
+            .link_to_parent(address_only),
+        )
+        .expect_err("a PID-imported handle has no lifecycle-link authority");
+    assert!(matches!(
+        error,
+        SpawnError::UnverifiedProcessHandle { pid } if pid == parent.erly_pid()
+    ));
+    assert_eq!(
+        body_calls.load(Ordering::SeqCst),
+        0,
+        "rejection happens before child construction"
+    );
+
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let replacement = vm
+        .node()
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                release_rx.recv().expect("the test releases the child");
+                Ok(())
+            })
+            .registered(child_name),
+        )
+        .expect("rejection leaves the name and child admission available");
+    release_tx
+        .send(())
+        .expect("the replacement child remains live");
+    drop(replacement);
+}
+
+#[test]
 fn foreign_link_parent_is_rejected_before_every_direct_process_home_spawn() {
     let (_vm_a, vm_b, foreign_parent, local_collision) = colliding_counters();
     let expected = foreign_parent.erly_pid();

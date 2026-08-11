@@ -14,7 +14,7 @@
 //! use the active slot arena and do not require a `heap()` method.
 
 use dreamvm_error::{AppEnvLookupError, Exception};
-use dreamvm_term::{Pid, Ref, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName};
 
 use crate::BifProcess;
@@ -547,18 +547,27 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
 
     // --- native child spawn (the daemon seam) ----------------------------
 
-    /// The installed native child-spawn seam, or `None` on a node that hosts no
-    /// native processes.
-    ///
-    /// The handle `dreamvm:spawn_native/2,3` issues its request through. It is
-    /// handed out rather than wrapped in a `spawn` verb because the request's
-    /// reply is a channel the caller traps over (a `#[bif]` cannot park, and
-    /// the factory only runs at the next scheduler slot boundary), so the
-    /// awaiting half belongs to the BIF, not to `Env`. See
-    /// [`NativeSpawner`](crate::NativeSpawner).
+    /// Native child types installed for this VM.
     #[inline]
-    pub fn native_spawner(&mut self) -> Option<std::sync::Arc<dyn crate::NativeSpawner>> {
-        self.proc.native_spawner(&mut *self.ctx)
+    pub fn native_types(&mut self) -> Vec<String> {
+        self.proc.native_types(&mut *self.ctx)
+    }
+
+    /// Issue one native child spawn from this exact executing resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact [`crate::NativeSpawnError`] reported before the
+    /// cancellation-owning spawn future can be issued.
+    #[inline]
+    pub fn request_native_spawn(
+        &mut self,
+        ty: &str,
+        init_args: OffHeapTerm,
+        name: Option<Atom>,
+    ) -> Result<crate::NativeSpawnFuture, crate::NativeSpawnError> {
+        self.proc
+            .request_native_spawn(&mut *self.ctx, ty, init_args, name)
     }
 
     // --- typed introspection reads (E3, the Rust-facing twin) ------------

@@ -14,9 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_node_substrate::{
-    DreamSubstrateTx, HostMonitorTarget, HostOp, HostOpSender, SendDest, SubstrateError,
-};
+#[cfg(test)]
+use dreamvm_node_substrate::HostOpSender;
+use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SubstrateError};
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{
     OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm, next_ref_counter,
@@ -25,6 +25,8 @@ use dreamvm_term::{
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid, Pid as ErlPid};
 use tokio::runtime::Handle;
+
+use crate::RuntimeHostEffects;
 
 pub use erly_genserver_core::{
     CastReply, ContinueReply, InfoReply, SysReply, SystemMessage, Timeout,
@@ -67,7 +69,7 @@ pub use erly_genserver_core::{
 /// require_clone::<Context<'static>>();
 /// ```
 pub struct Context<'a> {
-    host_op_tx: &'a HostOpSender,
+    host_op_tx: &'a RuntimeHostEffects,
     atom_table: &'a Arc<AtomTable>,
     service_pid: &'a DreamPid,
     #[cfg(feature = "beam")]
@@ -139,8 +141,7 @@ impl<'a> Context<'a> {
             op,
         )?;
         let mut lifetime = self.lifetime.subscribe();
-        let exit_route =
-            crate::supervise::HostExitRoute::new(self.service_pid.clone(), self.host_op_tx.clone());
+        let exit_route = self.host_op_tx.exit_route(self.service_pid);
         crate::supervise::spawn_supervised(self.runtime, service, Some(exit_route), async move {
             let _cancel_on_drop = dreamvm_resources::cancel::CancelOnDrop::new(cancel);
             tokio::select! {
@@ -214,8 +215,7 @@ impl<'a> Context<'a> {
             }
         };
         let mut lifetime = self.lifetime.subscribe();
-        let exit_route =
-            crate::supervise::HostExitRoute::new(self.service_pid.clone(), self.host_op_tx.clone());
+        let exit_route = self.host_op_tx.exit_route(self.service_pid);
         crate::supervise::spawn_supervised(self.runtime, service, Some(exit_route), async move {
             let _cancel_on_drop = dreamvm_resources::cancel::CancelOnDrop::new(cancel);
             tokio::select! {
@@ -643,7 +643,7 @@ impl std::fmt::Debug for Call {
 /// it does not guarantee that a still-live caller consumed it. Replies to dead
 /// callers and expired aliases remain best-effort, as they are on OTP.
 pub struct ReplyTo {
-    host_op_tx: HostOpSender,
+    host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     service_pid: DreamPid,
@@ -671,8 +671,8 @@ impl ReplyTo {
     ///
     /// # Panics
     ///
-    /// Panics if [`DreamSubstrateTx::reply_term`] rejects the reply for a
-    /// reason other than a closed VM channel. Every `ReplyTo` this crate
+    /// Panics if the substrate's `reply_term` operation rejects the reply for
+    /// a reason other than a closed VM channel. Every `ReplyTo` this crate
     /// hands out targets a pid or an alias with no reply scope, which is the
     /// shape `reply_term` accepts once the value itself converts; this path
     /// exists to surface a contract violation rather than to model an
@@ -685,12 +685,9 @@ impl ReplyTo {
             None,
         )
         .map_err(|error| ReplyError::TermConversion(error.into()))?;
-        let mut tx = DreamSubstrateTx::with_self_pid(
-            self.host_op_tx,
-            self.pid_gen,
-            self.atom_table,
-            self.service_pid,
-        );
+        let mut tx =
+            self.host_op_tx
+                .into_substrate(self.pid_gen, self.atom_table, self.service_pid);
         match tx.reply_term(self.inner, value) {
             Ok(()) => Ok(()),
             Err(SubstrateError::ChannelClosed) => Err(ReplyError::VmStopped),
@@ -913,7 +910,7 @@ pub trait Hibernate: GenServer {
 
 #[derive(Clone)]
 pub(crate) struct ReplyRouter {
-    host_op_tx: HostOpSender,
+    host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     #[cfg(feature = "beam")]
@@ -934,7 +931,7 @@ impl ReplyRouter {
         #[cfg(feature = "beam")]
         let (lifetime, _receiver) = tokio::sync::watch::channel(());
         Self {
-            host_op_tx: sched.host_op_sender(),
+            host_op_tx: RuntimeHostEffects::trusted(sched.host_op_sender()),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
             #[cfg(feature = "beam")]
@@ -945,6 +942,30 @@ impl ReplyRouter {
             lifetime,
             #[cfg(feature = "beam")]
             os_monitor: Arc::clone(&sched.vm_registries().os_monitor),
+            service_pid: None,
+        }
+    }
+
+    pub(crate) fn from_resident_runtime(
+        resident: &dreamvm_sched::ResidentRuntime,
+        runtime: &Handle,
+    ) -> Self {
+        #[cfg(not(feature = "beam"))]
+        let _ = runtime;
+        #[cfg(feature = "beam")]
+        let (lifetime, _receiver) = tokio::sync::watch::channel(());
+        Self {
+            host_op_tx: RuntimeHostEffects::resident(resident.resident_effects()),
+            pid_gen: resident.pid_generator(),
+            atom_table: resident.atom_table(),
+            #[cfg(feature = "beam")]
+            runtime: runtime.clone(),
+            #[cfg(feature = "beam")]
+            blocking_pool: resident.blocking_pool_accounting(),
+            #[cfg(feature = "beam")]
+            lifetime,
+            #[cfg(feature = "beam")]
+            os_monitor: resident.os_monitor_state(),
             service_pid: None,
         }
     }
@@ -996,7 +1017,10 @@ mod context_tests {
             .expect("activate callback test identity");
         drop(incarnation);
         let mut router = ReplyRouter {
-            host_op_tx: HostOpSender::without_wake_in_domain(tx, identity_domain),
+            host_op_tx: RuntimeHostEffects::trusted(HostOpSender::without_wake_in_domain(
+                tx,
+                identity_domain,
+            )),
             pid_gen: Arc::new(PidGenerator::new()),
             atom_table: Arc::new(AtomTable::new(1_024)),
             #[cfg(feature = "beam")]

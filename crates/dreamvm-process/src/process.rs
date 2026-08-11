@@ -299,6 +299,12 @@ impl FiberCallTarget {
 /// time.
 #[derive(Debug)]
 pub enum FiberPark {
+    /// The child body yielded behind its exact startup transaction. Only the
+    /// owner-side generation-qualified Ready terminal may release this park.
+    StartupWaiting,
+    /// The exact startup terminal released the parked child. The next poll
+    /// consumes this state once and enters the body past its startup fence.
+    StartupReleased,
     /// `sleep`: resume once monotonic `now_ms` reaches `deadline_ms`.
     Sleep {
         /// Absolute monotonic-ms deadline to resume at.
@@ -471,6 +477,7 @@ impl FiberPark {
     /// Replies that may outlive a slot use `OffHeapTerm` explicitly.
     fn assert_gc_field_contract(&self) {
         match self {
+            Self::StartupWaiting | Self::StartupReleased => {}
             Self::Sleep { deadline_ms } => {
                 let _: &u64 = deadline_ms;
             }
@@ -3299,6 +3306,13 @@ impl<V> PidRegistryMap<V> {
         }
     }
 
+    pub(crate) fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(additional)
+    }
+
     pub fn insert(&mut self, pid: Pid, value: V) -> Option<V> {
         let key = PidRegistryKey::for_domain(&pid, &self.domain)
             .expect("a foreign internal pid cannot enter another VM's authority map");
@@ -3365,6 +3379,13 @@ impl PidRegistrySet {
 
     pub(crate) fn new(domain: VmIdentityDomain) -> Self {
         Self(PidRegistryMap::new(domain))
+    }
+
+    pub(crate) fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.0.try_reserve(additional)
     }
 
     pub fn insert(&mut self, pid: Pid) -> bool {

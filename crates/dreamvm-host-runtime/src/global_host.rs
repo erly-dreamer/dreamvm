@@ -132,10 +132,10 @@ impl SupervisedGlobalHost {
         let drive_pid = supervisor_pid.clone();
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally if the task panics.
-        let exit_route = Some(crate::supervise::HostExitRoute {
-            pid: supervisor_pid,
-            host_op_tx: host_op_tx.clone(),
-        });
+        let exit_route = Some(crate::supervise::HostExitRoute::new(
+            supervisor_pid,
+            host_op_tx.clone(),
+        ));
         crate::supervise::spawn_supervised(
             runtime,
             "global_name_server",

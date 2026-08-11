@@ -21,20 +21,25 @@
 
 use std::sync::Arc;
 
-use dreamvm_bif_traits::{NativeSpawnError, NativeSpawnReply, NativeSpawner};
-use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term as DreamTerm};
+use dreamvm_bif_traits::{NativeSpawnError, NativeSpawnFuture, NativeSpawnOrigin, NativeSpawner};
+use dreamvm_process::{RegName, SpawnOpts};
+use dreamvm_sched::{
+    ChildAdmission, ChildAdmissionError, ChildConfig, ChildPlan, ChildSeat, ChildSpawnError,
+    ResidentRuntimeReceiver, Scheduler, SpawnChildRequest,
+};
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::runtime::Handle;
 
 /// The spawn action a registered native child type carries: run once, on the
-/// scheduler thread, under `&mut Scheduler`.
+/// scheduler thread, under one exact [`ChildAdmission`].
 ///
 /// The registry erases the concrete `GenServer` or fiber type behind this
 /// function pointer.
 pub type NativeChildFactory = fn(
-    &mut Scheduler,
+    &mut ChildAdmission<'_>,
+    ResidentRuntimeReceiver,
     Atom,
     OffHeapTerm,
     &Handle,
@@ -48,32 +53,67 @@ pub type NativeChildFactory = fn(
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct NativeChildStartError {
-    reason: OffHeapTerm,
+    terminal: NativeChildStartTerminal,
+}
+
+#[derive(Debug)]
+enum NativeChildStartTerminal {
+    Reason(OffHeapTerm),
+    Admission(ChildSpawnError),
 }
 
 impl NativeChildStartError {
     /// Wrap an exact detached BEAM reason.
     #[doc(hidden)]
     pub fn new(reason: OffHeapTerm) -> Self {
-        Self { reason }
+        Self {
+            terminal: NativeChildStartTerminal::Reason(reason),
+        }
     }
 
     fn into_reason(self) -> OffHeapTerm {
-        self.reason
+        match self.terminal {
+            NativeChildStartTerminal::Reason(reason) => reason,
+            NativeChildStartTerminal::Admission(error) => native_child_error_reason(error),
+        }
+    }
+
+    pub(crate) fn from_admission(error: ChildSpawnError) -> Self {
+        Self {
+            terminal: NativeChildStartTerminal::Admission(error),
+        }
+    }
+
+    pub(crate) fn from_message(message: impl Into<String>) -> Self {
+        text_start_error(message.into())
     }
 }
 
 impl std::fmt::Display for NativeChildStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "native child initialization failed: {}",
-            self.reason.as_term()
-        )
+        match &self.terminal {
+            NativeChildStartTerminal::Reason(reason) => {
+                write!(
+                    f,
+                    "native child initialization failed: {}",
+                    reason.as_term()
+                )
+            }
+            NativeChildStartTerminal::Admission(error) => {
+                write!(f, "native child admission failed: {error}")
+            }
+        }
     }
 }
 
-impl std::error::Error for NativeChildStartError {}
+impl std::error::Error for NativeChildStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.terminal {
+            NativeChildStartTerminal::Reason(_) => None,
+            NativeChildStartTerminal::Admission(error) => Some(error.as_ref()),
+        }
+    }
+}
 
 /// The scheduler-side half of a native child start.
 ///
@@ -82,26 +122,26 @@ impl std::error::Error for NativeChildStartError {}
 /// the off-scheduler spawn bridge waits on it while the scheduler keeps running.
 #[doc(hidden)]
 pub struct NativeChildStart {
-    pid: DreamPid,
-    init_ack: Option<std::sync::mpsc::Receiver<crate::process_tier::InitAck>>,
+    seat: ChildSeat,
+    init_ack: Option<tokio::sync::oneshot::Receiver<crate::process_tier::InitAck>>,
 }
 
 impl NativeChildStart {
     /// A child whose init completed inside its spawn factory.
     #[doc(hidden)]
-    pub fn ready(pid: DreamPid) -> Self {
+    pub fn ready(seat: ChildSeat) -> Self {
         Self {
-            pid,
+            seat,
             init_ack: None,
         }
     }
 
-    fn pending(
-        pid: DreamPid,
-        init_ack: std::sync::mpsc::Receiver<crate::process_tier::InitAck>,
+    pub(crate) fn pending(
+        seat: ChildSeat,
+        init_ack: tokio::sync::oneshot::Receiver<crate::process_tier::InitAck>,
     ) -> Self {
         Self {
-            pid,
+            seat,
             init_ack: Some(init_ack),
         }
     }
@@ -126,25 +166,26 @@ inventory::collect!(NativeChildType);
 /// whose public contract uses `erly_etf::Term`.
 #[doc(hidden)]
 pub fn raw_native_gen_server_init<G: crate::raw_gen_server::GenServer>(
-    sched: &mut Scheduler,
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
     name: Atom,
     init_args: OffHeapTerm,
     runtime: &Handle,
-) -> Result<DreamPid, NativeChildStartError> {
+) -> Result<NativeChildStart, NativeChildStartError> {
     let init_args = dreamvm_etf::dream_to_etf(init_args.as_term()).map_err(|error| {
         text_start_error(format!(
             "gen_server init argument cannot be represented as ETF: {error}"
         ))
     })?;
-    let pid = crate::gen_server_host::spawn_raw_gen_server_with_limits::<G>(
-        sched,
+    let (seat, started) = crate::gen_server_host::seat_raw_gen_server::<G>(
+        admission,
+        runtime_receiver,
         Some(name),
         init_args,
         runtime,
-        dreamvm_process::PendingWorkLimits::new(),
     )
     .map_err(|error| match error {
-        erly_genserver_core::GenServerError::InitFailed { reason } => {
+        crate::gen_server_host::ChildGenServerBootError::Init(reason) => {
             let reason = dreamvm_etf::etf_to_dream_unindexed(&reason).unwrap_or_else(|error| {
                 DreamTerm::binary(
                     format!("gen_server init reason cannot be represented by DREAM: {error}")
@@ -153,16 +194,14 @@ pub fn raw_native_gen_server_init<G: crate::raw_gen_server::GenServer>(
             });
             NativeChildStartError::new(OffHeapTerm::detach(&reason))
         }
-        erly_genserver_core::GenServerError::Substrate(
-            dreamvm_node_substrate::SubstrateError::ProcessLimitReached,
-        ) => NativeChildStartError::new(OffHeapTerm::detach(&DreamTerm::atom(Atom::known(
-            "system_limit",
-        )))),
-        erly_genserver_core::GenServerError::Substrate(error) => {
-            text_start_error(format!("gen_server substrate error: {error}"))
+        crate::gen_server_host::ChildGenServerBootError::Admission(error) => {
+            NativeChildStartError::from_admission(error)
         }
     })?;
-    Ok(pid)
+    Ok(match started.into_process_initialization() {
+        Some((init_ack, _timeout)) => NativeChildStart::pending(seat, init_ack),
+        None => NativeChildStart::ready(seat),
+    })
 }
 
 /// Let BEAM code start a raw [`GenServer`](crate::raw_gen_server::GenServer).
@@ -189,9 +228,14 @@ macro_rules! register_native_gen_server {
         $crate::inventory::submit! {
             $crate::NativeChildType {
                 name: stringify!($name),
-                factory: |sched, name, init_args, rt| {
-                    $crate::raw_native_gen_server_init::<$ty>(sched, name, init_args, rt)
-                        .map($crate::NativeChildStart::ready)
+                factory: |admission, runtime_receiver, name, init_args, rt| {
+                    $crate::raw_native_gen_server_init::<$ty>(
+                        admission,
+                        runtime_receiver,
+                        name,
+                        init_args,
+                        rt,
+                    )
                 },
             }
         }
@@ -221,15 +265,15 @@ macro_rules! register_native_typed_gen_server {
         $crate::inventory::submit! {
             $crate::NativeChildType {
                 name: stringify!($name),
-                factory: |sched, name, init_args, rt| {
-                    $crate::spawn_registered_typed_gen_server::<$ty, _, _, _>(
-                        sched,
+                factory: |admission, runtime_receiver, name, init_args, rt| {
+                    $crate::seat_registered_typed_gen_server::<$ty, _, _, _>(
+                        admission,
+                        runtime_receiver,
                         name,
                         init_args,
                         rt,
                         $constructor,
                     )
-                    .map($crate::NativeChildStart::ready)
                 },
             }
         }
@@ -300,8 +344,15 @@ pub trait NativeFiber: 'static {
 /// factory fails to build (`crate::process_tier::sync_spawn_factory`); or the
 /// scheduler has no room to install the fiber's coroutine when the factory
 /// runs (e.g. the process table is full).
+///
+/// # Panics
+///
+/// The installed body asserts that the scheduler released its exact runtime
+/// slot before polling it. The fiber wrapper catches an invariant violation
+/// and reports it as the child's `rust_panic` initialization failure.
 pub fn spawn_native_fiber<F: NativeFiber>(
-    sched: &mut Scheduler,
+    admission: &mut ChildAdmission<'_>,
+    mut runtime_receiver: ResidentRuntimeReceiver,
     name: Atom,
     init_args: OffHeapTerm,
     _runtime: &Handle,
@@ -311,54 +362,33 @@ pub fn spawn_native_fiber<F: NativeFiber>(
             "fiber init argument cannot be represented as ETF: {error}"
         ))
     })?;
-    let init_poll_deferred = sched.fiber_polls_deferred();
-    // A fiber has no `Env`, so it answers a gen_call through a captured `Node`.
-    // That route uses non-blocking scheduler ingress and is safe to call from a
-    // body running on the scheduler thread.
-    //
-    // The thread-tier pool is a fresh default-ceiling semaphore rather than a
-    // shared one: the daemon installs no thread tier, and a fiber cannot spawn
-    // into one anyway (`Node::spawn_process` blocks its caller, and this caller is
-    // the scheduler). It exists to satisfy `Node`'s constructor, and nothing on
-    // the fiber path takes a permit from it.
-    let node = crate::Node::assemble(
-        sched.eval_handle(),
-        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
-        sched.spawn_child_sender(),
-        sched.arc_atom_table(),
-        crate::ThreadTierPool::new(crate::DEFAULT_THREAD_CEILING),
-    );
-
     // The scheduler thread must not wait here. Return the receiver with the pid;
     // SchedulerNativeSpawner's off-thread bridge waits while subsequent slots
     // poll the coroutine and resolve it.
-    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-    let factory = crate::process_tier::sync_spawn_factory(
-        Box::new(move |fib: &mut dreamvm_fiber::Fiber<'_>| F::run(fib, node, init_args)),
-        Some(name),
-        // The spawn bridge links the child to its caller after this factory
-        // returns, so the spec adds no link of its own.
-        None,
-        false,
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    let latch = crate::process_tier::AckLatch::new_async(ack_tx);
+    let runtime_latch = latch.clone();
+    let fiber = crate::process_tier::prepare_fiber(
+        Box::new(move |fib: &mut dreamvm_fiber::Fiber<'_>| {
+            let runtime = runtime_receiver
+                .take_if_active()
+                .expect("a native fiber body runs only after exact activation");
+            runtime_latch.bind_runtime(Arc::clone(&runtime));
+            let node = crate::Node::assemble_resident(
+                &runtime,
+                crate::ThreadTierPool::new(crate::DEFAULT_THREAD_CEILING),
+            );
+            F::run(fib, node, init_args)
+        }),
+        Some(&name),
         dreamvm_fiber::DEFAULT_STACK_BYTES,
-        crate::process_tier::AckLatch::new(ack_tx),
-        dreamvm_process::PendingWorkLimits::new(),
+        latch,
     )
     .map_err(|error| text_start_error(format!("fiber spawn failed: {error}")))?;
-
-    factory(sched)
-        .map(|pid| {
-            if init_poll_deferred {
-                // This scheduler will move to its drive thread before polling
-                // fibers. Waiting for the body acknowledgement here would prevent
-                // that move, so this boot path acknowledges only pid, name, and link
-                // creation. Ordinary spawns wait for the body below.
-                NativeChildStart::ready(pid)
-            } else {
-                NativeChildStart::pending(pid, ack_rx)
-            }
-        })
-        .map_err(|error| text_start_error(format!("fiber spawn failed: {error}")))
+    let seat = admission
+        .seat_fiber(fiber, ChildConfig::new("fiber").registered(name))
+        .map_err(|error| text_start_error(format!("fiber spawn failed: {error}")))?;
+    Ok(NativeChildStart::pending(seat, ack_rx))
 }
 
 /// Register a [`NativeFiber`] as a spawnable native child type.
@@ -383,8 +413,14 @@ macro_rules! register_native_fiber {
         $crate::inventory::submit! {
             $crate::NativeChildType {
                 name: stringify!($name),
-                factory: |sched, name, init_args, rt| {
-                    $crate::spawn_native_fiber::<$ty>(sched, name, init_args, rt)
+                factory: |admission, runtime_receiver, name, init_args, rt| {
+                    $crate::spawn_native_fiber::<$ty>(
+                        admission,
+                        runtime_receiver,
+                        name,
+                        init_args,
+                        rt,
+                    )
                 },
             }
         }
@@ -400,7 +436,6 @@ macro_rules! register_native_fiber {
 pub struct SchedulerNativeSpawner {
     spawn_child: std::sync::mpsc::Sender<SpawnChildRequest>,
     runtime: Handle,
-    blocking_pool: Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
 }
 
 impl SchedulerNativeSpawner {
@@ -413,15 +448,18 @@ impl SchedulerNativeSpawner {
 impl NativeSpawner for SchedulerNativeSpawner {
     fn request_spawn(
         &self,
+        origin: NativeSpawnOrigin,
         ty: &str,
         init_args: OffHeapTerm,
         name: Option<Atom>,
-        link_to: DreamPid,
-    ) -> Result<tokio::sync::oneshot::Receiver<NativeSpawnReply>, NativeSpawnError> {
+    ) -> Result<NativeSpawnFuture, NativeSpawnError> {
         let child = Self::lookup(ty).ok_or_else(|| NativeSpawnError::UnknownType {
             requested: ty.to_owned(),
             known: self.types(),
         })?;
+        let authority = origin
+            .downcast::<dreamvm_process::NativeSpawnAuthority>()
+            .map_err(|_| NativeSpawnError::SchedulerGone)?;
         // The BIF only ever issues a NAMED spawn (`spawn_native/2` defaults the
         // name to the type atom); the erly gen_server home registers the name
         // atomically before `init`, which is the contract the BIF's
@@ -429,118 +467,72 @@ impl NativeSpawner for SchedulerNativeSpawner {
         let name = name.unwrap_or_else(|| Atom::known(child.name));
         let factory = child.factory;
         let runtime = self.runtime.clone();
-        let blocking_pool = Arc::clone(&self.blocking_pool);
-        let (init_ack_tx, init_ack_rx) = std::sync::mpsc::channel();
-        let (out_tx, out_rx) = tokio::sync::oneshot::channel();
-        let initial_link_to = link_to.clone();
+        let (init_ack_tx, init_ack_rx) = tokio::sync::oneshot::channel();
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, runtime_receiver| {
+                let NativeChildStart { seat, init_ack } =
+                    factory(admission, runtime_receiver, name, init_args, &runtime)
+                        .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
+                init_ack_tx.send(init_ack).map_err(|_| -> ChildSpawnError {
+                    Box::new(NativeChildStartError::from_message(
+                        "native init waiter stopped before child admission",
+                    ))
+                })?;
+                Ok(seat)
+            }),
+        );
 
-        let spawn: dreamvm_sched::SpawnChildFactory = Box::new(move |sched: &mut Scheduler| {
-            let started = factory(sched, name, init_args, &runtime)
-                .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
-            let pid = started.pid;
-            // Inline-init homes can link now. A fiber must not link until its
-            // asynchronous init acknowledgement succeeds: a pre-ack failure is
-            // a start failure and must not kill the caller as a later crash.
-            if started.init_ack.is_none() {
-                sched.process_table_mut().link(&initial_link_to, &pid);
-            }
-            let _ = init_ack_tx.send(started.init_ack);
-            Ok(pid)
-        });
-
-        let (request, reply_rx) = SpawnChildRequest::new_blocking(spawn);
+        let (request, reply) = SpawnChildRequest::new_async(plan);
         self.spawn_child
-            .send(request)
+            .send(request.bind_native_origin(authority))
             .map_err(|_| NativeSpawnError::SchedulerGone)?;
-
-        // Bridge the scheduler's blocking reply channel onto the oneshot the BIF
-        // traps over. The scheduler answers `reply_tx` at its next slot boundary;
-        // this blocking task is the only thing that waits, and it is NOT the
-        // scheduler thread.
-        let spawn_child = self.spawn_child.clone();
-        self.runtime.spawn_blocking(move || {
-            blocking_pool.run_tracked(move || {
-                let (reply, lease) = match reply_rx.recv() {
-                    Ok(Ok(lease)) => {
-                        let pid = lease.pid().clone();
-                        let initialized = match init_ack_rx.recv() {
-                            Ok(None) => Ok(pid.clone()),
-                            Ok(Some(ack_rx)) => match ack_rx.recv() {
-                                Ok(crate::process_tier::InitAck::Ready) => {
-                                    // Complete start_link on the scheduler only
-                                    // after init succeeds, and still before the BIF
-                                    // receives `{ok, Pid}`.
-                                    let child = pid.clone();
-                                    let parent = link_to.clone();
-                                    let link_factory: dreamvm_sched::SpawnChildFactory =
-                                        Box::new(move |sched: &mut Scheduler| {
-                                            if sched.process_table_mut().link(&parent, &child) {
-                                                Ok(child.clone())
-                                            } else {
-                                                if sched.process_table().is_alive(&child) {
-                                                    sched.terminate_process(
-                                                        &child,
-                                                        dreamvm_process::ExitReason::Kill,
-                                                    );
-                                                }
-                                                Err("native fiber or caller exited during init"
-                                                    .into())
-                                            }
-                                        });
-                                    let (request, link_rx) =
-                                        SpawnChildRequest::new_blocking(link_factory);
-                                    if spawn_child.send(request).is_err() {
-                                        Err(text_reason(
-                                            "scheduler shut down before linking the child",
-                                        ))
-                                    } else {
-                                        match link_rx.recv() {
-                                            Ok(Ok(linked)) => {
-                                                let linked = linked.claim();
-                                                Ok(linked)
-                                            }
-                                            Ok(Err(error)) => Err(text_reason(error.to_string())),
-                                            Err(_) => Err(text_reason(
-                                                "scheduler shut down before linking the child",
-                                            )),
-                                        }
-                                    }
-                                }
-                                Ok(crate::process_tier::InitAck::Failed(reason)) => {
-                                    Err(reason.into_off_heap())
-                                }
-                                Err(_) => {
-                                    Err(text_reason("native fiber ended before acknowledging init"))
-                                }
-                            },
-                            Err(_) => Err(text_reason(
-                                "scheduler shut down before publishing child init state",
-                            )),
-                        };
-                        (initialized, Some(lease))
+        Ok(Box::pin(async move {
+            let pending = reply
+                .await
+                .map_err(|_| text_reason("scheduler shut down before the child started"))?
+                .map_err(native_child_error_reason)?;
+            let init_ack = init_ack_rx.await.map_err(|_| {
+                text_reason("scheduler shut down before publishing child init state")
+            })?;
+            let active = pending
+                .activate()
+                .await
+                .map_err(native_ready_error_reason)?;
+            let deferred_fiber_init = active.deferred_fiber_initialization();
+            if let Some(init_ack) = init_ack
+                && !deferred_fiber_init
+            {
+                match init_ack.await {
+                    Ok(crate::process_tier::InitAck::Ready) => {}
+                    Ok(crate::process_tier::InitAck::Failed { reason, cleanup }) => {
+                        drop(active);
+                        if let Some(cleanup) = cleanup {
+                            cleanup.wait().await;
+                        }
+                        return Err(reason.into_off_heap());
                     }
-                    Ok(Err(error)) => {
-                        let reason = match error.downcast::<NativeChildStartError>() {
-                            Ok(error) => error.into_reason(),
-                            Err(error) => text_reason(error.to_string()),
-                        };
-                        (Err(reason), None)
+                    Ok(crate::process_tier::InitAck::FactoryPanicked { message, cleanup }) => {
+                        drop(active);
+                        if let Some(cleanup) = cleanup {
+                            cleanup.wait().await;
+                        }
+                        return Err(OffHeapTerm::detach(&dreamvm_resources::rust_panic_reason(
+                            &message,
+                        )));
                     }
-                    Err(_) => (
-                        Err(text_reason("scheduler shut down before the child started")),
-                        None,
-                    ),
-                };
-                let claim = reply.is_ok();
-                let delivered = out_tx.send(reply).is_ok();
-                if claim && delivered {
-                    let lease = lease.expect("a successful spawn retains its lease");
-                    let _ = lease.claim();
+                    Err(_) => {
+                        drop(active);
+                        return Err(text_reason("native child ended before acknowledging init"));
+                    }
                 }
-            });
-        });
-
-        Ok(out_rx)
+            }
+            let claim = active
+                .finish_ready_claim()
+                .await
+                .map_err(native_ready_error_reason)?;
+            claim.consume().map_err(native_ready_error_reason)
+        }))
     }
 
     fn types(&self) -> Vec<String> {
@@ -548,6 +540,58 @@ impl NativeSpawner for SchedulerNativeSpawner {
             .map(|t| t.name.to_owned())
             .collect()
     }
+}
+
+fn native_child_error_reason(error: ChildSpawnError) -> OffHeapTerm {
+    let error = match error.downcast::<NativeChildStartError>() {
+        Ok(error) => return error.into_reason(),
+        Err(error) => error,
+    };
+    match error.downcast::<ChildAdmissionError>() {
+        Ok(error) => native_admission_error_reason(*error),
+        Err(error) => text_reason(error.to_string()),
+    }
+}
+
+fn native_admission_error_reason(error: ChildAdmissionError) -> OffHeapTerm {
+    let reason = match error {
+        ChildAdmissionError::ProcessLimit | ChildAdmissionError::AtomLimit => {
+            DreamTerm::atom(Atom::known("system_limit"))
+        }
+        ChildAdmissionError::Name {
+            reason: dreamvm_process::NameRegError::NameAlreadyRegistered,
+            existing: Some(existing),
+            ..
+        } => {
+            let existing = match existing {
+                RegName::Pid(pid) => DreamTerm::pid(pid),
+                RegName::Port(port) => DreamTerm::port(port),
+            };
+            DreamTerm::tuple2(DreamTerm::atom(Atom::known("already_started")), existing)
+        }
+        ChildAdmissionError::RequesterGone | ChildAdmissionError::LinkFailed => {
+            DreamTerm::atom(Atom::known("noproc"))
+        }
+        ChildAdmissionError::VmStopped | ChildAdmissionError::ActivationFailed => {
+            DreamTerm::atom(Atom::known("shutdown"))
+        }
+        ChildAdmissionError::UnboundLink => DreamTerm::atom(Atom::known("badarg")),
+        other => return text_reason(other.to_string()),
+    };
+    OffHeapTerm::detach(&reason)
+}
+
+fn native_ready_error_reason(error: dreamvm_sched::ChildReadyError) -> OffHeapTerm {
+    let reason = match error {
+        dreamvm_sched::ChildReadyError::LinkFailed => Atom::known("noproc"),
+        dreamvm_sched::ChildReadyError::SchedulerGone
+        | dreamvm_sched::ChildReadyError::StaleGeneration
+        | dreamvm_sched::ChildReadyError::ActivationFailed
+        | dreamvm_sched::ChildReadyError::AdmissionIncomplete
+        | dreamvm_sched::ChildReadyError::DeliveryFailed
+        | dreamvm_sched::ChildReadyError::StartupTerminated => Atom::known("shutdown"),
+    };
+    OffHeapTerm::detach(&DreamTerm::atom(reason))
 }
 
 fn text_reason(message: impl AsRef<str>) -> OffHeapTerm {
@@ -566,9 +610,310 @@ pub fn install_native_spawner(sched: &mut Scheduler, runtime: &Handle) {
     let spawner = Arc::new(SchedulerNativeSpawner {
         spawn_child: sched.spawn_child_sender(),
         runtime: runtime.clone(),
-        blocking_pool: Arc::clone(&sched.vm_registries().blocking_pool),
     });
     sched
         .process_table_mut()
         .set_native_spawner(spawner as Arc<dyn NativeSpawner>);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_process::{CurrentResident, ProcessStatus, ResidentOps};
+    use dreamvm_term::AtomIndex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static STALLED: std::sync::Mutex<Option<StalledNativeChild>> = std::sync::Mutex::new(None);
+
+    struct StalledNativeChild {
+        drops: Arc<AtomicUsize>,
+        receiver: Option<ResidentRuntimeReceiver>,
+        ack: Option<tokio::sync::oneshot::Sender<crate::process_tier::InitAck>>,
+    }
+
+    struct DropTrackedProcess(Arc<AtomicUsize>);
+
+    impl Drop for DropTrackedProcess {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl dreamvm_rust_process::RustProcess for DropTrackedProcess {
+        fn handle_message(&mut self, _msg: DreamTerm) -> Vec<DreamTerm> {
+            Vec::new()
+        }
+    }
+
+    fn stalled_native_child(
+        admission: &mut ChildAdmission<'_>,
+        runtime_receiver: ResidentRuntimeReceiver,
+        name: Atom,
+        _init_args: OffHeapTerm,
+        _runtime: &Handle,
+    ) -> Result<NativeChildStart, NativeChildStartError> {
+        let drops = STALLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .expect("the stalled native test installs its control state")
+            .drops
+            .clone();
+        let seat = admission
+            .seat_rust_process(
+                DropTrackedProcess(drops),
+                ChildConfig::new("stalled-native-child").registered(name),
+            )
+            .map_err(NativeChildStartError::from_admission)?;
+        let (ack, init_ack) = tokio::sync::oneshot::channel();
+        let mut stalled = STALLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stalled = stalled
+            .as_mut()
+            .expect("the stalled native test retains its control state");
+        stalled.receiver = Some(runtime_receiver);
+        stalled.ack = Some(ack);
+        Ok(NativeChildStart::pending(seat, init_ack))
+    }
+
+    inventory::submit! {
+        NativeChildType {
+            name: "stalled_native_child",
+            factory: stalled_native_child,
+        }
+    }
+
+    fn scheduler(runtime: &Handle) -> Scheduler {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        install_native_spawner(&mut scheduler, runtime);
+        scheduler
+    }
+
+    fn request(
+        scheduler: &mut Scheduler,
+        caller: &dreamvm_term::Pid,
+        name: Atom,
+    ) -> NativeSpawnFuture {
+        let key = scheduler
+            .process_table()
+            .local_pid_key(caller)
+            .expect("the test caller is an exact local resident");
+        let ops = ResidentOps::bind(
+            scheduler.process_table_mut(),
+            Some(CurrentResident::new(caller, &key)),
+        );
+        ops.request_native_spawn(
+            "stalled_native_child",
+            OffHeapTerm::detach(&DreamTerm::nil()),
+            Some(name),
+        )
+        .expect("the registered stalled child issues a request")
+    }
+
+    fn poll_spawn(future: &mut NativeSpawnFuture) -> Option<dreamvm_bif_traits::NativeSpawnReply> {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    fn registered_pid(scheduler: &Scheduler, name: &Atom) -> Option<dreamvm_term::Pid> {
+        match scheduler
+            .process_table()
+            .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+        {
+            Some(RegName::Pid(pid)) => Some(pid),
+            Some(RegName::Port(_)) | None => None,
+        }
+    }
+
+    fn drive_to_stalled_active(
+        scheduler: &mut Scheduler,
+        future: &mut NativeSpawnFuture,
+        name: &Atom,
+    ) -> dreamvm_term::Pid {
+        for _ in 0..1_000 {
+            assert!(poll_spawn(future).is_none());
+            let _ = scheduler.run_one();
+            if let Some(pid) = registered_pid(scheduler, name)
+                && matches!(
+                    scheduler
+                        .process_table()
+                        .get(&pid)
+                        .map(|process| &process.status),
+                    Some(ProcessStatus::Runnable)
+                )
+                && STALLED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|stalled| stalled.ack.is_some())
+            {
+                assert!(poll_spawn(future).is_none());
+                return pid;
+            }
+            std::thread::yield_now();
+        }
+        panic!("the native child did not reach its stalled init wait");
+    }
+
+    #[test]
+    fn native_ready_errors_preserve_beam_terminals() {
+        assert_eq!(
+            native_ready_error_reason(dreamvm_sched::ChildReadyError::LinkFailed).as_term(),
+            &DreamTerm::atom(Atom::known("noproc"))
+        );
+        for error in [
+            dreamvm_sched::ChildReadyError::SchedulerGone,
+            dreamvm_sched::ChildReadyError::StaleGeneration,
+            dreamvm_sched::ChildReadyError::ActivationFailed,
+            dreamvm_sched::ChildReadyError::AdmissionIncomplete,
+            dreamvm_sched::ChildReadyError::DeliveryFailed,
+            dreamvm_sched::ChildReadyError::StartupTerminated,
+        ] {
+            assert_eq!(
+                native_ready_error_reason(error).as_term(),
+                &DreamTerm::atom(Atom::known("shutdown"))
+            );
+        }
+    }
+
+    #[test]
+    fn native_future_cancellation_during_init_closes_and_ignores_late_ack() {
+        let _test = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime builds");
+        let mut scheduler = scheduler(runtime.handle());
+        let caller = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let baseline = scheduler.process_table().len();
+        let drops = Arc::new(AtomicUsize::new(0));
+        *STALLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(StalledNativeChild {
+            drops: Arc::clone(&drops),
+            receiver: None,
+            ack: None,
+        });
+        let name = Atom::from_utf8(b"stalled_cancelled_child").expect("test atom");
+        let mut future = request(&mut scheduler, &caller, name.clone());
+        let pid = drive_to_stalled_active(&mut scheduler, &mut future, &name);
+
+        drop(future);
+        for _ in 0..1_000 {
+            let _ = scheduler.run_one();
+            if !scheduler.process_table().is_alive(&pid) {
+                break;
+            }
+        }
+        assert!(!scheduler.process_table().is_alive(&pid));
+        assert_eq!(registered_pid(&scheduler, &name), None);
+        assert_eq!(scheduler.process_table().len(), baseline);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let mut stalled = STALLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the test retains its stalled control state");
+        assert!(
+            stalled
+                .ack
+                .take()
+                .expect("the body retains its delayed init ack")
+                .send(crate::process_tier::InitAck::Ready)
+                .is_err(),
+            "a late init acknowledgement cannot revive a cancelled future"
+        );
+        drop(stalled.receiver.take());
+        for _ in 0..4 {
+            let _ = scheduler.run_one();
+        }
+        assert!(!scheduler.process_table().is_alive(&pid));
+        assert_eq!(registered_pid(&scheduler, &name), None);
+
+        let replacement = scheduler
+            .process_table_mut()
+            .try_spawn(SpawnOpts::default())
+            .expect("cancellation returns the exact +P slot");
+        scheduler
+            .process_table_mut()
+            .register_child_name(AtomIndex::pack(name.clone(), 0, 0), replacement.clone())
+            .expect("cancellation returns the registered name");
+        scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    }
+
+    #[test]
+    fn native_parent_loss_after_activation_returns_noproc() {
+        let _test = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime builds");
+        let mut scheduler = scheduler(runtime.handle());
+        let caller = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let drops = Arc::new(AtomicUsize::new(0));
+        *STALLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(StalledNativeChild {
+            drops: Arc::clone(&drops),
+            receiver: None,
+            ack: None,
+        });
+        let name = Atom::from_utf8(b"stalled_parent_gone").expect("test atom");
+        let mut future = request(&mut scheduler, &caller, name.clone());
+        let pid = drive_to_stalled_active(&mut scheduler, &mut future, &name);
+        scheduler.terminate_process(&caller, dreamvm_process::ExitReason::Kill);
+        assert!(
+            STALLED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+                .and_then(|stalled| stalled.ack.take())
+                .expect("the body retains its delayed init ack")
+                .send(crate::process_tier::InitAck::Ready)
+                .is_ok(),
+            "the native future still awaits init"
+        );
+
+        let result = loop {
+            if let Some(result) = poll_spawn(&mut future) {
+                break result;
+            }
+            let _ = scheduler.run_one();
+        };
+        assert_eq!(
+            result
+                .expect_err("the dead exact parent rejects ready linking")
+                .as_term(),
+            &DreamTerm::atom(Atom::known("noproc"))
+        );
+        assert!(
+            !scheduler.process_table().is_alive(&pid),
+            "the failed ready link is fully reaped before noproc is published"
+        );
+        let mut stalled = STALLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the test retains its stalled control state");
+        drop(stalled.receiver.take());
+        assert!(!scheduler.process_table().is_alive(&pid));
+        assert_eq!(registered_pid(&scheduler, &name), None);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
 }

@@ -214,6 +214,203 @@ pub struct SubstrateWiring {
     /// Optional authoritative process-query lane.
     pub query_tx: Option<std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery>>,
 }
+
+#[derive(Clone)]
+pub(crate) enum RuntimeHostEffects {
+    Trusted(dreamvm_node_substrate::HostOpSender),
+    Resident(dreamvm_node_substrate::ResidentHostEffects),
+}
+
+impl RuntimeHostEffects {
+    pub(crate) fn trusted(sender: dreamvm_node_substrate::HostOpSender) -> Self {
+        Self::Trusted(sender)
+    }
+
+    pub(crate) fn resident(effects: dreamvm_node_substrate::ResidentHostEffects) -> Self {
+        Self::Resident(effects)
+    }
+
+    pub(crate) fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
+        match self {
+            Self::Trusted(sender) => sender.identity_domain(),
+            Self::Resident(effects) => effects.identity_domain(),
+        }
+    }
+
+    pub(crate) fn live_node(&self) -> erly_symbols::NodeName {
+        match self {
+            Self::Trusted(sender) => sender.live_node(),
+            Self::Resident(effects) => effects.live_node(),
+        }
+    }
+
+    pub(crate) fn reply_scope(&self) -> &dreamvm_messaging::ReplyScope {
+        match self {
+            Self::Trusted(sender) => sender.reply_scope(),
+            Self::Resident(effects) => effects.reply_scope(),
+        }
+    }
+
+    pub(crate) fn exit_route(&self, pid: &dreamvm_term::Pid) -> supervise::HostExitRoute {
+        match self {
+            Self::Trusted(sender) => supervise::HostExitRoute::new(pid.clone(), sender.clone()),
+            Self::Resident(effects) => {
+                debug_assert_eq!(effects.pid(), pid);
+                supervise::HostExitRoute::for_resident(effects.clone())
+            }
+        }
+    }
+
+    pub(crate) fn into_substrate(
+        self,
+        pid_gen: std::sync::Arc<dreamvm_process::PidGenerator>,
+        atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
+        pid: dreamvm_term::Pid,
+    ) -> dreamvm_node_substrate::DreamSubstrateTx {
+        match self {
+            Self::Trusted(sender) => dreamvm_node_substrate::DreamSubstrateTx::with_self_pid(
+                sender, pid_gen, atom_table, pid,
+            ),
+            Self::Resident(effects) => {
+                debug_assert_eq!(effects.pid(), &pid);
+                dreamvm_node_substrate::DreamSubstrateTx::with_resident(
+                    effects, pid_gen, atom_table,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn send(
+        &self,
+        op: dreamvm_node_substrate::HostOp,
+    ) -> Result<(), dreamvm_node_substrate::HostOpSendError> {
+        use dreamvm_node_substrate::{HostOp, ResidentHostOp};
+        let Self::Resident(effects) = self else {
+            let Self::Trusted(sender) = self else {
+                unreachable!()
+            };
+            return sender.send(op);
+        };
+        let resident = effects.pid();
+        let op = match op {
+            HostOp::Reply { from, to, msg } if &from == resident => {
+                ResidentHostOp::Reply { to, msg }
+            }
+            HostOp::Send { from, dest, msg } if &from == resident => {
+                ResidentHostOp::Send { dest, msg }
+            }
+            HostOp::LargestProcessMemory { requester, tag } if &requester == resident => {
+                ResidentHostOp::LargestProcessMemory { tag }
+            }
+            HostOp::TerminateLocal { pid, reason } if &pid == resident => {
+                ResidentHostOp::TerminateSelf { reason }
+            }
+            HostOp::BeginHostedExit { pid, reason } if &pid == resident => {
+                ResidentHostOp::BeginHostedExit { reason }
+            }
+            HostOp::CompleteHostedExit { pid, reason } if &pid == resident => {
+                ResidentHostOp::CompleteHostedExit { reason }
+            }
+            HostOp::Monitor {
+                from,
+                target,
+                ref_,
+                deferred,
+                ack,
+            } if &from == resident => ResidentHostOp::Monitor {
+                target,
+                ref_,
+                deferred,
+                ack,
+            },
+            HostOp::CommitMonitor { from, target, ref_ } if &from == resident => {
+                ResidentHostOp::CommitMonitor { target, ref_ }
+            }
+            HostOp::Demonitor { from, ref_, ack } if &from == resident => {
+                ResidentHostOp::Demonitor { ref_, ack }
+            }
+            HostOp::Link {
+                from,
+                to,
+                deferred,
+                ack,
+            } if &from == resident => ResidentHostOp::Link { to, deferred, ack },
+            HostOp::CommitLink { from, to } if &from == resident => {
+                ResidentHostOp::CommitLink { to }
+            }
+            HostOp::Unlink { from, to, ack } if &from == resident => {
+                ResidentHostOp::Unlink { to, ack }
+            }
+            HostOp::MonitorNodes { subscriber, ack } if &subscriber == resident => {
+                ResidentHostOp::MonitorNodes { ack }
+            }
+            HostOp::TrapSignal {
+                subscriber,
+                signal,
+                ack,
+            } if &subscriber == resident => ResidentHostOp::TrapSignal { signal, ack },
+            HostOp::Exit {
+                from,
+                to,
+                reason,
+                ack,
+            } if &from == resident => ResidentHostOp::Exit { to, reason, ack },
+            HostOp::ApplyMfa {
+                device_pid,
+                token,
+                module,
+                function,
+                args,
+            } if &device_pid == resident => ResidentHostOp::ApplyMfa {
+                token,
+                module,
+                function,
+                args,
+            },
+            HostOp::ArmNativeTimer {
+                ref_,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                deferred,
+                ack,
+            } => ResidentHostOp::ArmNativeTimer {
+                ref_,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                deferred,
+                ack,
+            },
+            HostOp::CommitNativeTimer { ref_ } => ResidentHostOp::CommitNativeTimer { ref_ },
+            HostOp::ArmSubstrateTimer {
+                owner,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                ack,
+            } if &owner == resident => ResidentHostOp::ArmSubstrateTimer {
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                ack,
+            },
+            HostOp::CancelNativeTimer { ref_, ack } => {
+                ResidentHostOp::CancelNativeTimer { ref_, ack }
+            }
+            HostOp::CancelSubstrateTimer { owner, ref_, ack } if &owner == resident => {
+                ResidentHostOp::CancelSubstrateTimer { ref_, ack }
+            }
+            HostOp::ReadNativeTimer { ref_, ack } => ResidentHostOp::ReadNativeTimer { ref_, ack },
+            _ => return Err(dreamvm_node_substrate::HostOpSendError),
+        };
+        effects.send(op)
+    }
+}
 // Scheduler-level service assembly. Application code starts services through
 // Node; the free functions remain public only for macro expansion and focused
 // runtime integration tests.
@@ -250,18 +447,19 @@ pub use dreamvm_sched::{ClockCapabilityError, TestClock};
 // Typed services use the codec while retaining the raw gen_server lifecycle and
 // wire protocol.
 #[doc(hidden)]
-#[cfg(feature = "beam")]
-pub use typed_gen_server::spawn_registered_typed_gen_server;
-#[doc(hidden)]
 pub use typed_gen_server::spawn_typed_gen_server;
 pub use typed_gen_server::{
     CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, ServiceContext, TypedAction,
     TypedCallDispatch, TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate,
     TypedReplyContext,
 };
+#[doc(hidden)]
+#[cfg(feature = "beam")]
+pub use typed_gen_server::{seat_registered_typed_gen_server, spawn_registered_typed_gen_server};
 // Run an OTP-style supervisor tree over Rust services.
 pub use gen_supervisor_host::{
-    ChildFactory, StartedChild, SupervisedChildSpec, SupervisedSupervisor, spawn_supervisor,
+    ChildFactory, PlannedChild, StartedChild, SupervisedChildSpec, SupervisedSupervisor,
+    spawn_supervisor,
 };
 // Rust supervision builders plus the shared OTP child-spec vocabulary.
 pub use erly_supervisor_host_core::{AutoShutdown, ChildType, Modules, RestartType};

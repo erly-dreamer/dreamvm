@@ -1,21 +1,20 @@
 //! One-shot starts for already-constructed typed Rust services.
 
-use dreamvm_process::PendingWorkLimits;
-use dreamvm_sched::{ChildSpawnError, Scheduler};
-use dreamvm_term::Pid;
+use dreamvm_process::{PendingWorkLimits, SpawnOpts};
+use dreamvm_sched::{ChildAdmission, ChildSeat, ChildSpawnError, ResidentRuntimeReceiver};
 use erly_symbols::Atom;
 use tokio::runtime::Handle;
 
-use crate::service_spec::map_typed_boot_error;
 use crate::{HibernateAfter, TypedGenServer, TypedHibernate};
 
 type OneShotSource = Box<
     dyn FnOnce(
-            &mut Scheduler,
+            &mut ChildAdmission<'_>,
+            ResidentRuntimeReceiver,
             &Handle,
             Option<Atom>,
-            PendingWorkLimits,
-        ) -> Result<Pid, ChildSpawnError>
+        )
+            -> Result<(ChildSeat, crate::gen_supervisor_host::StartedChild), ChildSpawnError>
         + Send,
 >;
 
@@ -39,15 +38,15 @@ impl ServiceStart {
     where
         T: TypedGenServer,
     {
-        let source: OneShotSource = Box::new(move |sched, runtime, registration, limits| {
-            crate::typed_gen_server::spawn_typed_gen_server_with_init::<T, _>(
-                sched,
+        let source: OneShotSource = Box::new(move |admission, receiver, runtime, registration| {
+            crate::typed_gen_server::seat_typed_gen_server_with_init::<T, _>(
+                admission,
+                receiver,
                 registration,
                 runtime,
-                limits,
                 || Ok(service),
             )
-            .map_err(map_typed_boot_error)
+            .map_err(crate::service_spec::map_typed_child_boot_error)
         });
         Self::new(source)
     }
@@ -57,16 +56,16 @@ impl ServiceStart {
     where
         T: TypedHibernate,
     {
-        let source: OneShotSource = Box::new(move |sched, runtime, registration, limits| {
-            crate::typed_gen_server::spawn_hibernating_typed_gen_server_with_init::<T, _>(
-                sched,
+        let source: OneShotSource = Box::new(move |admission, receiver, runtime, registration| {
+            crate::typed_gen_server::seat_hibernating_typed_gen_server_with_init::<T, _>(
+                admission,
+                receiver,
                 registration,
                 runtime,
                 hibernate_after,
-                limits,
                 || Ok(service),
             )
-            .map_err(map_typed_boot_error)
+            .map_err(crate::service_spec::map_typed_child_boot_error)
         });
         Self::new(source)
     }
@@ -91,16 +90,16 @@ impl ServiceStart {
         }
     }
 
-    pub(crate) fn start(
-        self,
-        sched: &mut Scheduler,
-        runtime: &Handle,
-    ) -> Result<Pid, ChildSpawnError> {
-        if let Some(name) = self.registration.as_ref()
-            && let Some(error) = crate::node::registered_name_collision(sched, name)
-        {
-            return Err(Box::new(error));
-        }
-        (self.source)(sched, runtime, self.registration, self.pending_work_limits)
+    pub(crate) fn start(self, runtime: &Handle) -> crate::gen_supervisor_host::PlannedChild {
+        let opts = SpawnOpts {
+            pending_work_limits: self.pending_work_limits,
+            ..SpawnOpts::default()
+        };
+        let registration = self.registration;
+        let runtime = runtime.clone();
+        let source = self.source;
+        crate::gen_supervisor_host::PlannedChild::build(opts, move |admission, receiver| {
+            source(admission, receiver, &runtime, registration)
+        })
     }
 }

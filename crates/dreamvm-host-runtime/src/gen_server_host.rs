@@ -16,12 +16,15 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
+use dreamvm_node_substrate::{DreamSubstrateTx, ResidentHostEffects, SubstrateError};
 use dreamvm_process::{
     PendingMessage, PendingMessageTracker, PendingWorkLimits, PidGenerator, SpawnOpts,
 };
 use dreamvm_rust_process::{ExitDisposition, RustProcess, spawn_rust_process};
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{
+    ChildAdmission, ChildConfig, ChildSeat, ChildSpawnError, ResidentRuntime,
+    ResidentRuntimeReceiver, Scheduler,
+};
 use dreamvm_term::Term as DreamTerm;
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef};
 use erly_etf::Term as EtfTerm;
@@ -50,7 +53,7 @@ use crate::raw_gen_server::{self as raw, GenServer as RawGenServer};
 /// carrier. Starting named distribution publishes the selected node through
 /// the shared live identity before application services start.
 pub(crate) fn callback_can_route_pid(
-    host_op_tx: &HostOpSender,
+    host_op_tx: &crate::RuntimeHostEffects,
     _service_pid: &dreamvm_term::Pid,
     target: &dreamvm_term::Pid,
 ) -> bool {
@@ -225,11 +228,18 @@ mod bridge_accounting_tests {
 /// liveness read, so it is push-only (`wiring.query_tx` unused).
 pub(crate) trait InitFailureReason: Sized {
     fn from_etf(reason: EtfTerm) -> Self;
+    fn into_owned(self) -> dreamvm_nif::OwnedTerm;
 }
 
 impl InitFailureReason for EtfTerm {
     fn from_etf(reason: EtfTerm) -> Self {
         reason
+    }
+
+    fn into_owned(self) -> dreamvm_nif::OwnedTerm {
+        let reason = dreamvm_etf::etf_to_dream_unindexed(&self)
+            .expect("gen_server startup reasons are representable DREAM terms");
+        dreamvm_nif::OwnedTerm::from_raw(&reason)
     }
 }
 
@@ -239,11 +249,20 @@ impl InitFailureReason for OffHeapTerm {
             .expect("gen_server startup reasons are representable DREAM terms");
         OffHeapTerm::detach(&reason)
     }
+
+    fn into_owned(self) -> dreamvm_nif::OwnedTerm {
+        dreamvm_nif::OwnedTerm::from_off_heap(self)
+    }
 }
 
 pub(crate) enum GenServerBootError<R> {
     Init(R),
     ProcessLimitReached,
+}
+
+pub(crate) enum ChildGenServerBootError<R> {
+    Init(R),
+    Admission(ChildSpawnError),
 }
 
 fn standard_boot_error(error: GenServerBootError<EtfTerm>) -> GenServerError<SubstrateError> {
@@ -382,13 +401,13 @@ where
     // consuming, so calls arriving during init stay ordered and accounted.
     sched.install_rust_host(Box::new(host), "gen_server");
 
-    let wiring = SubstrateWiring {
+    let wiring = GenServerWiring::Trusted(SubstrateWiring {
         host_op_tx: sched.host_op_sender(),
         pid_gen: sched.arc_pid_gen(),
         atom_table: sched.arc_atom_table(),
         // Push-only: a gen_server answers from its own state.
         query_tx: None,
-    };
+    });
     Ok(PreparedGenServer {
         pid: supervisor_pid,
         inbound,
@@ -402,6 +421,35 @@ fn abort_prepared_gen_server(sched: &mut Scheduler, prepared: &PreparedGenServer
         sched.process_table_mut().unregister_name(name_idx);
     }
     sched.reap_failed_hosted_service_start(&prepared.pid);
+}
+
+fn prepare_child_gen_server<G, R>(
+    admission: &mut ChildAdmission<'_>,
+    registration: Option<Atom>,
+    runtime_receiver: ResidentRuntimeReceiver,
+) -> Result<PreparedChildGenServer, ChildGenServerBootError<R>>
+where
+    G: GenServer,
+    R: InitFailureReason,
+{
+    let trap_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit)).map_err(
+        |payload| ChildGenServerBootError::Init(R::from_etf(startup_panic_reason(payload))),
+    )?;
+    let (supervised, inbound) = SupervisedGenServer::new();
+    let mut config = ChildConfig::new("gen_server").trap_exit(trap_exit);
+    if let Some(name) = registration {
+        config = config.registered(name);
+    }
+    let seat = admission
+        .seat_rust_process(supervised, config)
+        .map_err(ChildGenServerBootError::Admission)?;
+    let pid = seat.pid().clone();
+    Ok(PreparedChildGenServer {
+        seat,
+        pid,
+        inbound,
+        runtime_receiver,
+    })
 }
 
 fn startup_panic_reason(payload: Box<dyn std::any::Any + Send>) -> EtfTerm {
@@ -428,7 +476,7 @@ fn startup_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 struct GenServerBoot<S> {
     pid: DreamPid,
     inbound: GenServerInbound,
-    wiring: SubstrateWiring,
+    wiring: GenServerWiring,
     state: S,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
@@ -437,8 +485,75 @@ struct GenServerBoot<S> {
 struct PreparedGenServer {
     pid: DreamPid,
     inbound: GenServerInbound,
-    wiring: SubstrateWiring,
+    wiring: GenServerWiring,
     name_idx: Option<dreamvm_term::AtomIndex>,
+}
+
+struct PreparedChildGenServer {
+    seat: ChildSeat,
+    pid: DreamPid,
+    inbound: GenServerInbound,
+    runtime_receiver: ResidentRuntimeReceiver,
+}
+
+enum GenServerWiring {
+    Trusted(SubstrateWiring),
+    Resident {
+        effects: ResidentHostEffects,
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+    },
+}
+
+impl GenServerWiring {
+    fn from_runtime(runtime: &ResidentRuntime) -> Self {
+        Self::Resident {
+            effects: runtime.resident_effects(),
+            pid_gen: runtime.pid_generator(),
+            atom_table: runtime.atom_table(),
+        }
+    }
+
+    fn exit_route(&self, pid: &DreamPid) -> crate::supervise::HostExitRoute {
+        match self {
+            Self::Trusted(wiring) => {
+                crate::supervise::HostExitRoute::new(pid.clone(), wiring.host_op_tx.clone())
+            }
+            Self::Resident { effects, .. } => {
+                debug_assert_eq!(effects.pid(), pid);
+                crate::supervise::HostExitRoute::for_resident(effects.clone())
+            }
+        }
+    }
+
+    fn into_substrate(self, pid: &DreamPid) -> (DreamSubstrateTx, Arc<AtomTable>) {
+        match self {
+            Self::Trusted(wiring) => {
+                let atom_table = Arc::clone(&wiring.atom_table);
+                (
+                    DreamSubstrateTx::with_self_pid(
+                        wiring.host_op_tx,
+                        wiring.pid_gen,
+                        wiring.atom_table,
+                        pid.clone(),
+                    ),
+                    atom_table,
+                )
+            }
+            Self::Resident {
+                effects,
+                pid_gen,
+                atom_table,
+            } => {
+                debug_assert_eq!(effects.pid(), pid);
+                let retained = Arc::clone(&atom_table);
+                (
+                    DreamSubstrateTx::with_resident(effects, pid_gen, atom_table),
+                    retained,
+                )
+            }
+        }
+    }
 }
 
 /// Callback-specific work run inside the shared hosted-service lifecycle.
@@ -876,6 +991,29 @@ pub(crate) fn spawn_raw_gen_server_with_limits<G: RawGenServer>(
     .map_err(standard_boot_error)
 }
 
+pub(crate) fn seat_raw_gen_server<G: RawGenServer>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
+    registration: Option<Atom>,
+    init_args: EtfTerm,
+    runtime: &Handle,
+) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<EtfTerm>> {
+    let init_runtime = runtime.clone();
+    seat_gen_server_with_init_reason_driver::<FacadeAdapter<G>, FacadeDriver<G>, _, EtfTerm>(
+        admission,
+        runtime_receiver,
+        registration,
+        runtime,
+        move |resident| {
+            let reply_router = raw::ReplyRouter::from_resident_runtime(resident, &init_runtime);
+            G::init(init_args).map(|inner| FacadeState {
+                inner,
+                reply_router,
+            })
+        },
+    )
+}
+
 pub(crate) fn spawn_gen_server_with_state_driver<G, D>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
@@ -911,19 +1049,14 @@ where
     let pid = boot.pid.clone();
     // P2 exit-to-peers: the supervisor pid was minted before the task starts, so
     // a callback panic exits it abnormally with `{rust_panic, Msg}`.
-    let exit_route = Some(crate::supervise::HostExitRoute::new(
-        boot.pid.clone(),
-        boot.wiring.host_op_tx.clone(),
-    ));
+    let exit_route = Some(boot.wiring.exit_route(&boot.pid));
     crate::supervise::spawn_supervised(
         runtime,
         "gen_server",
         exit_route,
         drive::<D>(
             boot.inbound.rx,
-            boot.wiring.host_op_tx,
-            boot.wiring.pid_gen,
-            boot.wiring.atom_table,
+            boot.wiring,
             boot.pid,
             boot.state,
             boot.init_timeout,
@@ -933,80 +1066,138 @@ where
     Ok(pid)
 }
 
-/// Prepare a typed host on the scheduler, then initialize and drive it on the
-/// VM-owned Tokio runtime. The returned child retains its init acknowledgement
-/// so direct starts and supervisors keep their cleanup lease armed.
-pub(crate) fn spawn_gen_server_with_async_owned_init_driver<G, D, F, Fut>(
-    sched: &mut Scheduler,
+pub(crate) fn seat_gen_server_with_init_reason_driver<G, D, F, R>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
     registration: Option<Atom>,
     runtime: &Handle,
-    pending_work_limits: PendingWorkLimits,
-    init_timeout: Option<Duration>,
     init: F,
-) -> Result<StartedChild, GenServerBootError<OffHeapTerm>>
+) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<R>>
 where
     G: GenServer<State = D::State>,
     D: HostedDriver,
-    F: FnOnce() -> Fut + Send + 'static,
+    F: FnOnce(&ResidentRuntime) -> Result<D::State, R> + Send + 'static,
+    R: InitFailureReason + Send + 'static,
+{
+    let prepared = prepare_child_gen_server::<G, R>(admission, registration, runtime_receiver)?;
+    let PreparedChildGenServer {
+        seat,
+        pid,
+        inbound,
+        runtime_receiver,
+    } = prepared;
+    let started_pid = pid.clone();
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    let runtime = runtime.clone();
+    runtime.clone().spawn(async move {
+        let Ok(runtime_authority) = runtime_receiver.wait_active().await else {
+            return;
+        };
+        let wiring = GenServerWiring::from_runtime(&runtime_authority);
+        let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let state = init(&runtime_authority)?;
+            let init_timeout = G::init_timeout(&state);
+            let init_continue = G::init_continue(&state);
+            Ok((state, init_timeout, init_continue))
+        }))
+        .unwrap_or_else(|payload| Err(R::from_etf(startup_panic_reason(payload))));
+        let (mut state, init_timeout, init_continue) = match startup {
+            Ok(startup) => startup,
+            Err(reason) => {
+                let reason = reason.into_owned();
+                let cleanup = runtime_authority.fail_initialization_claim(
+                    dreamvm_process::ExitReason::from_exit_term(reason.clone().into_raw()),
+                );
+                let _ = ack_tx.send(InitAck::Failed { reason, cleanup });
+                return;
+            }
+        };
+        D::bind_pid(&mut state, &pid);
+        let exit_route = Some(wiring.exit_route(&pid));
+        let drive = drive::<D>(inbound.rx, wiring, pid, state, init_timeout, init_continue);
+        if ack_tx.send(InitAck::Ready).is_err() {
+            return;
+        }
+        if !runtime_authority.wait_startup_ready().await {
+            return;
+        }
+        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, drive);
+    });
+    Ok((seat, StartedChild::initializing(started_pid, ack_rx, None)))
+}
+
+pub(crate) fn seat_gen_server_with_async_owned_init_driver<G, D, F, Fut>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    init_timeout: Option<Duration>,
+    init: F,
+) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<OffHeapTerm>>
+where
+    G: GenServer<State = D::State>,
+    D: HostedDriver,
+    F: FnOnce(&ResidentRuntime) -> Fut + Send + 'static,
     Fut: Future<Output = Result<D::State, OffHeapTerm>> + Send + 'static,
 {
-    let prepared = prepare_gen_server::<G, OffHeapTerm>(sched, registration, pending_work_limits)?;
-    let pid = prepared.pid.clone();
+    let prepared =
+        prepare_child_gen_server::<G, OffHeapTerm>(admission, registration, runtime_receiver)?;
+    let PreparedChildGenServer {
+        seat,
+        pid,
+        inbound,
+        runtime_receiver,
+    } = prepared;
+    let started_pid = pid.clone();
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    let exit_route = Some(crate::supervise::HostExitRoute::new(
-        pid.clone(),
-        prepared.wiring.host_op_tx.clone(),
-    ));
-    crate::supervise::spawn_supervised(runtime, "gen_server", exit_route, async move {
-        let Some(result) = await_async_owned_init(prepared.inbound.cancel_rx.clone(), init).await
-        else {
+    let runtime = runtime.clone();
+    runtime.clone().spawn(async move {
+        let Ok(runtime_authority) = runtime_receiver.wait_active().await else {
+            return;
+        };
+        let wiring = GenServerWiring::from_runtime(&runtime_authority);
+        let init = init(&runtime_authority);
+        let Some(result) = await_async_owned_init(inbound.cancel_rx.clone(), init).await else {
             return;
         };
         let mut state = match result {
             Ok(state) => state,
             Err(reason) => {
-                fail_async_init(&prepared.wiring.host_op_tx, &prepared.pid, reason, ack_tx);
+                fail_async_init(&runtime_authority, reason, ack_tx);
                 return;
             }
         };
-
-        // A reap or VM stop wins if it became visible with initialization.
-        // The mailbox receiver has not been polled, so queued work remains
-        // pending-accounted for the drive loop below.
-        if init_cancelled(&prepared.inbound.cancel_rx) {
+        if init_cancelled(&inbound.cancel_rx) {
             return;
         }
-        D::bind_pid(&mut state, &prepared.pid);
-        if init_cancelled(&prepared.inbound.cancel_rx) {
+        D::bind_pid(&mut state, &pid);
+        if init_cancelled(&inbound.cancel_rx) {
             return;
         }
-        let drive = drive::<D>(
-            prepared.inbound.rx,
-            prepared.wiring.host_op_tx,
-            prepared.wiring.pid_gen,
-            prepared.wiring.atom_table,
-            prepared.pid,
-            state,
-            Timeout::Infinity,
-            None,
-        );
+        let exit_route = Some(wiring.exit_route(&pid));
+        let drive = drive::<D>(inbound.rx, wiring, pid, state, Timeout::Infinity, None);
         if ack_tx.send(InitAck::Ready).is_err() {
             return;
         }
-        drive.await;
+        if !runtime_authority.wait_startup_ready().await {
+            return;
+        }
+        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, drive);
     });
-    Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+    Ok((
+        seat,
+        StartedChild::initializing(started_pid, ack_rx, init_timeout),
+    ))
 }
 
-async fn await_async_owned_init<S, F, Fut>(
+async fn await_async_owned_init<S, Fut>(
     mut cancel_rx: tokio::sync::watch::Receiver<()>,
-    init: F,
+    init: Fut,
 ) -> Option<Result<S, OffHeapTerm>>
 where
-    F: FnOnce() -> Fut,
     Fut: Future<Output = Result<S, OffHeapTerm>>,
 {
-    let initialization = std::panic::AssertUnwindSafe(async move { init().await }).catch_unwind();
+    let initialization = std::panic::AssertUnwindSafe(init).catch_unwind();
     let result = tokio::select! {
         biased;
         _ = cancel_rx.changed() => return None,
@@ -1031,18 +1222,17 @@ fn async_init_panic_reason(payload: Box<dyn std::any::Any + Send>) -> OffHeapTer
 }
 
 fn fail_async_init(
-    host_op_tx: &HostOpSender,
-    pid: &DreamPid,
+    runtime: &dreamvm_sched::ResidentRuntime,
     reason: OffHeapTerm,
     ack_tx: tokio::sync::oneshot::Sender<InitAck>,
 ) {
-    let _ = host_op_tx.send(dreamvm_node_substrate::HostOp::TerminateLocal {
-        pid: pid.clone(),
-        reason: Some(reason.clone()),
+    let cleanup = runtime.fail_initialization_claim(dreamvm_process::ExitReason::from_exit_term(
+        reason.clone().into_term(),
+    ));
+    let _ = ack_tx.send(InitAck::Failed {
+        reason: dreamvm_nif::OwnedTerm::from_off_heap(reason),
+        cleanup,
     });
-    let _ = ack_tx.send(InitAck::Failed(dreamvm_nif::OwnedTerm::from_off_heap(
-        reason,
-    )));
 }
 
 fn spawn_gen_server_with_init_driver<G, D, F>(
@@ -1140,6 +1330,36 @@ pub(crate) fn spawn_raw_hibernating_gen_server_with_limits<G: raw::Hibernate>(
     .map_err(standard_boot_error)
 }
 
+pub(crate) fn seat_raw_hibernating_gen_server<G: raw::Hibernate>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
+    registration: Option<Atom>,
+    init_args: EtfTerm,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<EtfTerm>> {
+    let init_runtime = runtime.clone();
+    seat_hibernating_gen_server_with_init_reason_driver::<
+        FacadeAdapter<G>,
+        FacadeDriver<G>,
+        _,
+        EtfTerm,
+    >(
+        admission,
+        runtime_receiver,
+        registration,
+        runtime,
+        hibernate_after,
+        move |resident| {
+            let reply_router = raw::ReplyRouter::from_resident_runtime(resident, &init_runtime);
+            G::init(init_args).map(|inner| FacadeState {
+                inner,
+                reply_router,
+            })
+        },
+    )
+}
+
 pub(crate) fn spawn_hibernating_gen_server_with_init_reason_driver<G, D, F, R>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
@@ -1157,19 +1377,14 @@ where
     let mut boot = boot_gen_server::<G, _, R>(sched, registration, pending_work_limits, init)?;
     D::bind_pid(&mut boot.state, &boot.pid);
     let pid = boot.pid.clone();
-    let exit_route = Some(crate::supervise::HostExitRoute::new(
-        boot.pid.clone(),
-        boot.wiring.host_op_tx.clone(),
-    ));
+    let exit_route = Some(boot.wiring.exit_route(&boot.pid));
     crate::supervise::spawn_supervised(
         runtime,
         "gen_server",
         exit_route,
         drive_hibernating::<D>(
             boot.inbound.rx,
-            boot.wiring.host_op_tx,
-            boot.wiring.pid_gen,
-            boot.wiring.atom_table,
+            boot.wiring,
             boot.pid,
             boot.state,
             boot.init_timeout,
@@ -1180,53 +1395,129 @@ where
     Ok(pid)
 }
 
-pub(crate) fn spawn_hibernating_gen_server_with_async_owned_init_driver<G, D, F, Fut>(
-    sched: &mut Scheduler,
+pub(crate) fn seat_hibernating_gen_server_with_init_reason_driver<G, D, F, R>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
     registration: Option<Atom>,
     runtime: &Handle,
     hibernate_after: HibernateAfter,
-    pending_work_limits: PendingWorkLimits,
-    init_timeout: Option<Duration>,
     init: F,
-) -> Result<StartedChild, GenServerBootError<OffHeapTerm>>
+) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<R>>
 where
     G: Hibernate<State = D::State>,
     D: HostedHibernateDriver,
-    F: FnOnce() -> Fut + Send + 'static,
+    F: FnOnce(&ResidentRuntime) -> Result<D::State, R> + Send + 'static,
+    R: InitFailureReason + Send + 'static,
+{
+    let prepared = prepare_child_gen_server::<G, R>(admission, registration, runtime_receiver)?;
+    let PreparedChildGenServer {
+        seat,
+        pid,
+        inbound,
+        runtime_receiver,
+    } = prepared;
+    let started_pid = pid.clone();
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    let runtime = runtime.clone();
+    runtime.clone().spawn(async move {
+        let Ok(runtime_authority) = runtime_receiver.wait_active().await else {
+            return;
+        };
+        let wiring = GenServerWiring::from_runtime(&runtime_authority);
+        let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let state = init(&runtime_authority)?;
+            let init_timeout = G::init_timeout(&state);
+            let init_continue = G::init_continue(&state);
+            Ok((state, init_timeout, init_continue))
+        }))
+        .unwrap_or_else(|payload| Err(R::from_etf(startup_panic_reason(payload))));
+        let (mut state, init_timeout, init_continue) = match startup {
+            Ok(startup) => startup,
+            Err(reason) => {
+                let reason = reason.into_owned();
+                let cleanup = runtime_authority.fail_initialization_claim(
+                    dreamvm_process::ExitReason::from_exit_term(reason.clone().into_raw()),
+                );
+                let _ = ack_tx.send(InitAck::Failed { reason, cleanup });
+                return;
+            }
+        };
+        D::bind_pid(&mut state, &pid);
+        let exit_route = Some(wiring.exit_route(&pid));
+        let drive = drive_hibernating::<D>(
+            inbound.rx,
+            wiring,
+            pid,
+            state,
+            init_timeout,
+            init_continue,
+            hibernate_after,
+        );
+        if ack_tx.send(InitAck::Ready).is_err() {
+            return;
+        }
+        if !runtime_authority.wait_startup_ready().await {
+            return;
+        }
+        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, drive);
+    });
+    Ok((seat, StartedChild::initializing(started_pid, ack_rx, None)))
+}
+
+pub(crate) fn seat_hibernating_gen_server_with_async_owned_init_driver<G, D, F, Fut>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    init_timeout: Option<Duration>,
+    init: F,
+) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<OffHeapTerm>>
+where
+    G: Hibernate<State = D::State>,
+    D: HostedHibernateDriver,
+    F: FnOnce(&ResidentRuntime) -> Fut + Send + 'static,
     Fut: Future<Output = Result<D::State, OffHeapTerm>> + Send + 'static,
 {
-    let prepared = prepare_gen_server::<G, OffHeapTerm>(sched, registration, pending_work_limits)?;
-    let pid = prepared.pid.clone();
+    let prepared =
+        prepare_child_gen_server::<G, OffHeapTerm>(admission, registration, runtime_receiver)?;
+    let PreparedChildGenServer {
+        seat,
+        pid,
+        inbound,
+        runtime_receiver,
+    } = prepared;
+    let started_pid = pid.clone();
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    let exit_route = Some(crate::supervise::HostExitRoute::new(
-        pid.clone(),
-        prepared.wiring.host_op_tx.clone(),
-    ));
-    crate::supervise::spawn_supervised(runtime, "gen_server", exit_route, async move {
-        let Some(result) = await_async_owned_init(prepared.inbound.cancel_rx.clone(), init).await
-        else {
+    let runtime = runtime.clone();
+    runtime.clone().spawn(async move {
+        let Ok(runtime_authority) = runtime_receiver.wait_active().await else {
+            return;
+        };
+        let wiring = GenServerWiring::from_runtime(&runtime_authority);
+        let init = init(&runtime_authority);
+        let Some(result) = await_async_owned_init(inbound.cancel_rx.clone(), init).await else {
             return;
         };
         let mut state = match result {
             Ok(state) => state,
             Err(reason) => {
-                fail_async_init(&prepared.wiring.host_op_tx, &prepared.pid, reason, ack_tx);
+                fail_async_init(&runtime_authority, reason, ack_tx);
                 return;
             }
         };
-        if init_cancelled(&prepared.inbound.cancel_rx) {
+        if init_cancelled(&inbound.cancel_rx) {
             return;
         }
-        D::bind_pid(&mut state, &prepared.pid);
-        if init_cancelled(&prepared.inbound.cancel_rx) {
+        D::bind_pid(&mut state, &pid);
+        if init_cancelled(&inbound.cancel_rx) {
             return;
         }
+        let exit_route = Some(wiring.exit_route(&pid));
         let drive = drive_hibernating::<D>(
-            prepared.inbound.rx,
-            prepared.wiring.host_op_tx,
-            prepared.wiring.pid_gen,
-            prepared.wiring.atom_table,
-            prepared.pid,
+            inbound.rx,
+            wiring,
+            pid,
             state,
             Timeout::Infinity,
             None,
@@ -1235,9 +1526,15 @@ where
         if ack_tx.send(InitAck::Ready).is_err() {
             return;
         }
-        drive.await;
+        if !runtime_authority.wait_startup_ready().await {
+            return;
+        }
+        crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, drive);
     });
-    Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+    Ok((
+        seat,
+        StartedChild::initializing(started_pid, ack_rx, init_timeout),
+    ))
 }
 
 /// Consume one inbound mailbox term (already converted to `erly_etf`) and
@@ -1523,20 +1820,13 @@ fn run_continue_chain<G: GenServer>(
 #[allow(clippy::too_many_arguments)]
 async fn drive<D: HostedDriver>(
     mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
-    host_op_tx: HostOpSender,
-    pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
+    wiring: GenServerWiring,
     pid: DreamPid,
     mut state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
 ) {
-    let mut tx = DreamSubstrateTx::with_self_pid(
-        host_op_tx,
-        Arc::clone(&pid_gen),
-        Arc::clone(&atom_table),
-        pid.clone(),
-    );
+    let (mut tx, atom_table) = wiring.into_substrate(&pid);
     let mut timer = ReceiveTimeout::new();
 
     state = match D::started(&mut tx, &mut timer, &pid, state) {
@@ -1632,21 +1922,14 @@ async fn drive<D: HostedDriver>(
 #[allow(clippy::too_many_arguments)]
 async fn drive_hibernating<D: HostedHibernateDriver>(
     mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
-    host_op_tx: HostOpSender,
-    pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
+    wiring: GenServerWiring,
     pid: DreamPid,
     state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
     hibernate_after: HibernateAfter,
 ) {
-    let mut tx = DreamSubstrateTx::with_self_pid(
-        host_op_tx,
-        Arc::clone(&pid_gen),
-        Arc::clone(&atom_table),
-        pid.clone(),
-    );
+    let (mut tx, atom_table) = wiring.into_substrate(&pid);
     let mut timer = ReceiveTimeout::new();
 
     let (mut state, mut hibernate_now) = match D::started(&mut tx, &mut timer, &pid, state) {

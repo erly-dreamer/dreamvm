@@ -133,7 +133,10 @@ process-side contract for joined admission, pending spawn, exhaustive resident
 kinds, typed host child admission, exhaustive substrate-query handling, narrow
 process services, queue-consuming run leases, per-sender-target ordering, wake
 and park, close, consuming quiescence, owner-granted movable transfer, and
-pinned final-thread terminalization. It makes no production adoption claim.
+pinned final-thread terminalization. Production now uses the generation-stamped
+PID lifecycle, call-scoped `ResidentOps`, and exact typed host child admission.
+The joined boxed resident, queue membership, complete substrate-query cutover,
+`RunLease`, and scheduler movement remain open.
 ADR 0045 selects the same-pid Rust-to-BEAM consumer across those authorities;
 its production packages remain open.
 `RootInventory` is already a production authority and precursor. The one-way

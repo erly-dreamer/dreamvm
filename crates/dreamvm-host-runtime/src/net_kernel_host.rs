@@ -270,10 +270,10 @@ impl SupervisedNetKernelHost {
         let drive_pid = supervisor_pid.clone();
         // P2 exit-to-peers: the supervisor pid was minted before this task
         // starts, so the watcher can exit it abnormally on a panic.
-        let exit_route = Some(crate::supervise::HostExitRoute {
-            pid: supervisor_pid,
-            host_op_tx: host_op_tx.clone(),
-        });
+        let exit_route = Some(crate::supervise::HostExitRoute::new(
+            supervisor_pid,
+            host_op_tx.clone(),
+        ));
         let lifecycle = inbound.lifecycle;
         let task_guard = lifecycle
             .begin_task()

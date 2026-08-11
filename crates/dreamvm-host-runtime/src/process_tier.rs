@@ -29,22 +29,27 @@ use dreamvm_fiber::{
     Fiber, FiberBuild, FiberFuture, FiberOutcome, exit_outcome, normal_result_term,
 };
 
-use crate::node::{ProcessHandle, SpawnError, VmScopeId, registered_name_collision};
+use crate::RuntimeHostEffects;
+use crate::node::{ProcessHandle, SpawnError, VmScopeId};
 use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Sig,
     classify_scoped,
 };
 use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
+#[cfg(test)]
+use dreamvm_node_substrate::HostOpSender;
 use dreamvm_node_substrate::{
-    HostMonitorTarget, HostOp, HostOpSender, ProcessEffectAck, ProcessEffectOutcome, SendDest,
+    HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectOutcome, SendDest,
 };
 use dreamvm_process::{
     ExitReason, PendingMessage, PendingMessageTracker, PendingWorkLimits, SpawnOpts,
 };
 use dreamvm_resources::ResourceOwner;
-use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::{
+    ChildAdmission, ChildConfig, ChildPlan, ChildSeat, ChildSpawnError, ProcessLinkWitness,
+};
 use dreamvm_term::{
     OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term, next_ref_counter, ref_counter_words,
 };
@@ -52,7 +57,7 @@ use erly_symbols::{Atom, NodeName};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::gen_supervisor_host::{ChildFactory, StartedChild};
+use crate::gen_supervisor_host::{ChildFactory, PlannedChild, StartedChild};
 
 /// A body's boxed async closure: `FnOnce(AsyncCtx) -> impl Future`.
 pub(crate) type AsyncBody = Box<
@@ -140,7 +145,15 @@ pub(crate) enum InitAck {
     /// The body raised (or panicked) BEFORE acking init: a typed init failure,
     /// distinguished from a running child that crashed (`proc_lib`'s
     /// init-failure-vs-crash distinction). `reason` is the exact BEAM reason.
-    Failed(OwnedTerm),
+    Failed {
+        reason: OwnedTerm,
+        cleanup: Option<dreamvm_sched::StartupCloseClaim>,
+    },
+    /// The Rust body constructor or body panicked before initialization.
+    FactoryPanicked {
+        message: String,
+        cleanup: Option<dreamvm_sched::StartupCloseClaim>,
+    },
 }
 
 /// A fire-once latch over the init-ACK sender, shared between the ctx (which
@@ -153,33 +166,118 @@ enum InitAckSender {
 }
 
 #[derive(Clone)]
-pub(crate) struct AckLatch(std::sync::Arc<Mutex<Option<InitAckSender>>>);
+pub(crate) struct AckLatch {
+    sender: std::sync::Arc<Mutex<Option<InitAckSender>>>,
+    runtime: std::sync::Arc<std::sync::OnceLock<Arc<dreamvm_sched::ResidentRuntime>>>,
+}
 
 impl AckLatch {
     pub(crate) fn new(tx: StdSender<InitAck>) -> Self {
-        Self(std::sync::Arc::new(Mutex::new(Some(
-            InitAckSender::Blocking(tx),
-        ))))
+        Self {
+            sender: std::sync::Arc::new(Mutex::new(Some(InitAckSender::Blocking(tx)))),
+            runtime: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
     }
 
     pub(crate) fn new_async(tx: tokio::sync::oneshot::Sender<InitAck>) -> Self {
-        Self(std::sync::Arc::new(Mutex::new(Some(InitAckSender::Async(
-            tx,
-        )))))
+        Self {
+            sender: std::sync::Arc::new(Mutex::new(Some(InitAckSender::Async(tx)))),
+            runtime: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    pub(crate) fn bind_runtime(&self, runtime: Arc<dreamvm_sched::ResidentRuntime>) {
+        assert!(
+            self.runtime.set(runtime).is_ok(),
+            "one init latch binds one exact resident runtime"
+        );
     }
 
     /// Fire the ACK if it has not fired yet; a no-op otherwise.
-    fn fire(&self, ack: InitAck) {
-        if let Some(tx) = self.0.lock().expect("ack latch poisoned").take() {
-            match tx {
-                InitAckSender::Blocking(tx) => {
-                    let _ = tx.send(ack);
-                }
-                InitAckSender::Async(tx) => {
-                    let _ = tx.send(ack);
-                }
+    fn fire(&self, ack: InitAck) -> bool {
+        if let Some(tx) = self.sender.lock().expect("ack latch poisoned").take() {
+            return match tx {
+                InitAckSender::Blocking(tx) => tx.send(ack).is_ok(),
+                InitAckSender::Async(tx) => tx.send(ack).is_ok(),
+            };
+        }
+        false
+    }
+
+    fn fail_initialization(&self, reason: OwnedTerm) -> bool {
+        let Some(runtime) = self.runtime.get() else {
+            return false;
+        };
+        let Some(tx) = self.sender.lock().expect("ack latch poisoned").take() else {
+            return false;
+        };
+        let exit = ExitReason::from_exit_term(reason.clone().into_raw());
+        let cleanup = runtime.fail_initialization_claim(exit);
+        let selected = cleanup.is_some();
+        match tx {
+            InitAckSender::Blocking(tx) => {
+                let _ = tx.send(InitAck::Failed { reason, cleanup });
+            }
+            InitAckSender::Async(tx) => {
+                let _ = tx.send(InitAck::Failed { reason, cleanup });
             }
         }
+        selected
+    }
+
+    fn fail_factory(&self, message: String) -> bool {
+        let Some(runtime) = self.runtime.get() else {
+            return false;
+        };
+        let Some(tx) = self.sender.lock().expect("ack latch poisoned").take() else {
+            return false;
+        };
+        let reason = dreamvm_resources::rust_panic_reason(&message);
+        let cleanup = runtime.fail_initialization_claim(ExitReason::from_exit_term(reason));
+        let selected = cleanup.is_some();
+        match tx {
+            InitAckSender::Blocking(tx) => {
+                let _ = tx.send(InitAck::FactoryPanicked { message, cleanup });
+            }
+            InitAckSender::Async(tx) => {
+                let _ = tx.send(InitAck::FactoryPanicked { message, cleanup });
+            }
+        }
+        selected
+    }
+
+    async fn wait_startup_ready(&self) -> bool {
+        let Some(runtime) = self.runtime.get() else {
+            return false;
+        };
+        runtime.wait_startup_ready().await
+    }
+
+    fn wait_startup_ready_blocking(&self) -> bool {
+        let Some(runtime) = self.runtime.get() else {
+            return false;
+        };
+        runtime.wait_startup_ready_blocking()
+    }
+
+    fn startup_ready_now(&self) -> Option<bool> {
+        self.runtime
+            .get()
+            .and_then(|runtime| runtime.startup_ready_now())
+    }
+
+    fn wait_startup_ready_fiber(&self, fiber: &mut Fiber<'_>) -> bool {
+        if self.startup_ready_now() == Some(true) {
+            return true;
+        }
+        // Park once even when Closing won before this observation. Exact owner
+        // cleanup then drops the suspended coroutine; its terminal destructor
+        // resume returns through this frame without issuing another fiber
+        // verb outside an installed scheduler channel.
+        if !fiber.park_startup_terminal() {
+            return false;
+        }
+        self.startup_ready_now() == Some(true)
     }
 }
 
@@ -278,12 +376,12 @@ pub(crate) fn duration_to_relative_ms(duration: Duration) -> u64 {
 /// Normal completion queues commit and disarms immediately before returning
 /// the reference; every earlier drop queues cancellation instead.
 struct TimerArmCancellationGuard {
-    host_op_tx: HostOpSender,
+    host_op_tx: RuntimeHostEffects,
     reference: Option<DreamRef>,
 }
 
 impl TimerArmCancellationGuard {
-    fn new(host_op_tx: HostOpSender, reference: DreamRef) -> Self {
+    fn new(host_op_tx: RuntimeHostEffects, reference: DreamRef) -> Self {
         Self {
             host_op_tx,
             reference: Some(reference),
@@ -394,7 +492,7 @@ mod async_effect_cancellation_tests {
                 pid: exact_pid,
                 inbound,
                 ack: AckLatch::new(init_tx),
-                host_op_tx,
+                host_op_tx: RuntimeHostEffects::trusted(host_op_tx),
                 kernel_mask: KernelMask::EMPTY,
                 trap_exit: false,
                 resource_owner,
@@ -936,7 +1034,7 @@ mod async_effect_cancellation_tests {
 
 pub(crate) fn send_from_process_home(
     from: &DreamPid,
-    host_op_tx: &HostOpSender,
+    host_op_tx: &RuntimeHostEffects,
     dest: impl IntoDest,
     msg: impl Encode,
 ) -> Result<(), ProcessEffectError> {
@@ -963,7 +1061,7 @@ pub(crate) fn send_from_process_home(
 
 fn reply_from_process_home(
     from: &DreamPid,
-    host_op_tx: &HostOpSender,
+    host_op_tx: &RuntimeHostEffects,
     reply_to: ReplyTo,
     value: impl Encode,
 ) -> Result<(), ProcessEffectError> {
@@ -1004,7 +1102,7 @@ pub struct AsyncCtx {
     pid: DreamPid,
     inbound: UnboundedReceiver<PendingMessage<OffHeapTerm>>,
     ack: AckLatch,
-    host_op_tx: HostOpSender,
+    host_op_tx: RuntimeHostEffects,
     kernel_mask: KernelMask,
     trap_exit: bool,
     resource_owner: ResourceOwner,
@@ -1682,7 +1780,7 @@ pub struct ThreadCtx {
     pid: DreamPid,
     inbound: StdReceiver<PendingMessage<OffHeapTerm>>,
     ack: AckLatch,
-    host_op_tx: HostOpSender,
+    host_op_tx: RuntimeHostEffects,
     kernel_mask: KernelMask,
     trap_exit: bool,
     resource_owner: ResourceOwner,
@@ -2199,8 +2297,7 @@ impl ThreadCtx {
 // The async drive + finalize
 // ---------------------------------------------------------------------------
 
-/// A tier body's terminal fault (an `Err` return or a caught panic), carried to
-/// [`finalize`].
+/// A tier body's terminal fault (an `Err` return or a caught panic).
 enum TaskFault {
     Exit(ExitReason),
     Panic(String),
@@ -2225,22 +2322,18 @@ fn task_fault_from_panic(payload: Box<dyn std::any::Any + Send>) -> TaskFault {
     }
 }
 
-/// Apply a body's outcome: fire the init ack (completion or pre-ack failure) and
-/// push the terminating [`HostOp`] so the pid exits with the exact BEAM
-/// reason (`Ok` -> `normal`; a fault -> abnormal, propagated to links/monitors).
-fn finalize(
+/// Select the one post-ready process exit, or consume a pre-ready failure.
+fn select_terminal_reason(
     outcome: Result<(), TaskFault>,
     latch: &AckLatch,
-    host_op_tx: &HostOpSender,
-    pid: &DreamPid,
     service: &str,
-) {
-    let reason = match outcome {
+) -> Option<Option<OffHeapTerm>> {
+    match outcome {
         Ok(()) => {
             // Completion acks init success (the loop-less-body case) if no recv
             // fired it first; then a clean `normal` teardown.
-            latch.fire(InitAck::Ready);
-            None
+            let _ = latch.fire(InitAck::Ready);
+            Some(None)
         }
         Err(fault) => {
             let reason = match fault {
@@ -2258,10 +2351,24 @@ fn finalize(
             };
             // Pre-ack -> InitFailed to the spawner (no-op if already acked, i.e.
             // a post-ack fault, which instead reaches peers via the exit below).
-            latch.fire(InitAck::Failed(reason.clone()));
-            Some(OffHeapTerm::detach(&reason.into_raw()))
+            if latch.fail_initialization(reason.clone()) {
+                return None;
+            }
+            Some(Some(OffHeapTerm::detach(&reason.into_raw())))
         }
-    };
+    }
+}
+
+/// Publish one already-selected body exit after ready becomes authoritative.
+async fn publish_terminal(
+    reason: Option<OffHeapTerm>,
+    latch: &AckLatch,
+    host_op_tx: &RuntimeHostEffects,
+    pid: &DreamPid,
+) {
+    if !latch.wait_startup_ready().await {
+        return;
+    }
     let _ = host_op_tx.send(HostOp::TerminateLocal {
         pid: pid.clone(),
         reason,
@@ -2273,32 +2380,24 @@ fn finalize(
 async fn drive_async(
     fut: Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>>,
     latch: AckLatch,
-    host_op_tx: HostOpSender,
+    host_op_tx: RuntimeHostEffects,
     pid: DreamPid,
     service: String,
 ) {
     use futures_util::FutureExt as _;
-    match AssertUnwindSafe(fut).catch_unwind().await {
-        Ok(Ok(())) => finalize(Ok(()), &latch, &host_op_tx, &pid, &service),
-        Ok(Err(reason)) => finalize(
-            Err(TaskFault::Exit(reason)),
-            &latch,
-            &host_op_tx,
-            &pid,
-            &service,
-        ),
-        Err(payload) => finalize(
-            Err(task_fault_from_panic(payload)),
-            &latch,
-            &host_op_tx,
-            &pid,
-            &service,
-        ),
-    }
+    let outcome = match AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => Err(TaskFault::Exit(reason)),
+        Err(payload) => Err(task_fault_from_panic(payload)),
+    };
+    let Some(reason) = select_terminal_reason(outcome, &latch, &service) else {
+        return;
+    };
+    publish_terminal(reason, &latch, &host_op_tx, &pid).await;
 }
 
 /// Render a caught panic payload to a `String` (mirrors `supervise::payload_string`).
-fn payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_owned()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -2439,9 +2538,14 @@ impl<H> ProcessSpec<H> {
 
     /// Link the spawned process to `parent` at spawn time, atomically.
     ///
-    /// The handle keeps the parent attached to its VM. Starting this spec
-    /// through another VM returns [`SpawnError::ForeignProcessHandle`] before a
-    /// child is created, even when that VM has an equal raw pid.
+    /// A handle returned by a successful DREAM spawn retains the exact live
+    /// generation needed to authorize this relationship. A handle imported
+    /// from a raw PID returns [`SpawnError::UnverifiedProcessHandle`]. Starting
+    /// through another VM returns [`SpawnError::ForeignProcessHandle`]. Both
+    /// failures happen before a child is reserved. After initialization, the
+    /// exact link commits before a successful spawn result is observable. If
+    /// that exact parent stops first, startup returns
+    /// [`SpawnError::LinkParentGone`].
     pub fn link_to_parent(mut self, parent: ProcessHandle) -> Self {
         self.link_to_parent = Some(parent);
         self
@@ -2476,7 +2580,7 @@ pub(crate) fn async_supervised_factory(
     _thread_pool: Arc<ThreadTierPool>,
     scope: VmScopeId,
 ) -> ChildFactory {
-    Arc::new(move |sched| {
+    Arc::new(move || {
         let ProcessSpec {
             registration,
             home,
@@ -2487,7 +2591,7 @@ pub(crate) fn async_supervised_factory(
         } = make_spec();
         let link_to_parent = resolve_link_parent(&scope, link_to_parent)?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        let factory = async_spawn_factory(
+        let plan = async_spawn_factory(
             home.body,
             registration,
             link_to_parent,
@@ -2495,8 +2599,9 @@ pub(crate) fn async_supervised_factory(
             AckLatch::new_async(ack_tx),
             pending_work_limits,
         );
-        let pid = factory(sched)?;
-        Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+        Ok(PlannedChild::new(plan, move |pid| {
+            StartedChild::initializing(pid, ack_rx, init_timeout)
+        }))
     })
 }
 
@@ -2505,7 +2610,7 @@ pub(crate) fn thread_supervised_factory(
     thread_pool: Arc<ThreadTierPool>,
     scope: VmScopeId,
 ) -> ChildFactory {
-    Arc::new(move |sched| {
+    Arc::new(move || {
         let ProcessSpec {
             registration,
             home,
@@ -2523,7 +2628,7 @@ pub(crate) fn thread_supervised_factory(
                 })
             })?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        let factory = thread_spawn_factory(
+        let plan = thread_spawn_factory(
             home.body,
             registration,
             link_to_parent,
@@ -2532,8 +2637,9 @@ pub(crate) fn thread_supervised_factory(
             permit,
             pending_work_limits,
         );
-        let pid = factory(sched)?;
-        Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+        Ok(PlannedChild::new(plan, move |pid| {
+            StartedChild::initializing(pid, ack_rx, init_timeout)
+        }))
     })
 }
 
@@ -2542,7 +2648,7 @@ pub(crate) fn fiber_supervised_factory(
     _thread_pool: Arc<ThreadTierPool>,
     scope: VmScopeId,
 ) -> ChildFactory {
-    Arc::new(move |sched| {
+    Arc::new(move || {
         let ProcessSpec {
             registration,
             home,
@@ -2553,7 +2659,7 @@ pub(crate) fn fiber_supervised_factory(
         } = make_spec();
         let link_to_parent = resolve_link_parent(&scope, link_to_parent)?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        let factory = sync_spawn_factory(
+        let plan = sync_spawn_factory(
             home.body,
             registration,
             link_to_parent,
@@ -2564,17 +2670,18 @@ pub(crate) fn fiber_supervised_factory(
             pending_work_limits,
         )
         .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
-        let pid = factory(sched)?;
-        Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+        Ok(PlannedChild::new(plan, move |pid| {
+            StartedChild::initializing(pid, ack_rx, init_timeout)
+        }))
     })
 }
 
 pub(crate) fn resolve_link_parent(
     scope: &VmScopeId,
     parent: Option<ProcessHandle>,
-) -> Result<Option<DreamPid>, SpawnError> {
+) -> Result<Option<ProcessLinkWitness>, SpawnError> {
     parent
-        .map(|parent| parent.into_link_parent_pid(scope))
+        .map(|parent| parent.into_link_witness(scope))
         .transpose()
 }
 
@@ -2582,54 +2689,22 @@ pub(crate) fn resolve_link_parent(
 // The spawn factory (runs on the scheduler thread)
 // ---------------------------------------------------------------------------
 
-/// Mint the tier pid, optionally register it for addressability, set `trap_exit` +
-/// the optional parent link, install the bridge host so the scheduler drives its
-/// mailbox, and hand back the pid and the host-op sender. The shared
-/// scheduler-thread setup both tier factories run before launching their
-/// task/thread.
-///
-/// When `registration` is present, a collision fails the spawn (the minted pid
-/// is torn down) with OTP's `{already_started, Pid}` posture.
-fn install_tier_bridge(
-    sched: &mut Scheduler,
+/// Seat one task or thread bridge in an exact child admission.
+fn seat_tier_bridge(
+    admission: &mut ChildAdmission<'_>,
     bridge: TaskBridge,
     registration: &Option<Atom>,
-    link_to_parent: &Option<DreamPid>,
     trap_exit: bool,
     native_type: &'static str,
-    pending_work_limits: PendingWorkLimits,
-) -> Result<(DreamPid, HostOpSender), ChildSpawnError> {
-    let opts = SpawnOpts {
-        pending_work_limits,
-        ..SpawnOpts::default()
-    };
-    let (pid, host) = spawn_rust_process(bridge, opts, sched.process_table_mut())
-        .map_err(|_| -> ChildSpawnError { Box::new(SpawnError::ProcessLimitReached) })?;
+) -> Result<ChildSeat, ChildSpawnError> {
+    let mut config = ChildConfig::new(native_type).trap_exit(trap_exit);
     if let Some(name) = registration {
-        let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
-        if sched
-            .process_table_mut()
-            .register_name(name_idx.clone(), pid.clone())
-            .is_err()
-        {
-            sched.terminate_process(&pid, dreamvm_process::ExitReason::Normal);
-            let error = registered_name_collision(sched, name)
-                .expect("a failed name registration retains its existing owner");
-            return Err(Box::new(error));
-        }
+        config = config.registered(name.clone());
     }
-    if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
-        proc.flags.trap_exit = trap_exit;
-    }
-    if let Some(parent) = link_to_parent {
-        sched.process_table_mut().link(&pid, parent);
-    }
-    sched.install_rust_host(Box::new(host), native_type);
-    let host_op_tx = sched.host_op_sender();
-    Ok((pid, host_op_tx))
+    admission.seat_rust_process(bridge, config)
 }
 
-/// Build the [`SpawnChildFactory`] for an async-tier spawn: it mints the pid,
+/// Build the [`ChildPlan`] for an async-tier spawn: it admits the child,
 /// sets flags + links, installs the bridge host, spawns the drive task on the
 /// VM's runtime, and returns the pid immediately. The scheduler-thread factory
 /// never blocks on initialization. The `latch` (built caller-side) carries the
@@ -2637,66 +2712,86 @@ fn install_tier_bridge(
 pub(crate) fn async_spawn_factory(
     body: AsyncBody,
     registration: Option<Atom>,
-    link_to_parent: Option<DreamPid>,
+    link_to_parent: Option<ProcessLinkWitness>,
     trap_exit: bool,
     latch: AckLatch,
     pending_work_limits: PendingWorkLimits,
-) -> SpawnChildFactory {
-    Box::new(
-        move |sched: &mut Scheduler| -> Result<DreamPid, ChildSpawnError> {
+) -> ChildPlan {
+    let opts = SpawnOpts {
+        pending_work_limits,
+        ..SpawnOpts::default()
+    };
+    let plan = ChildPlan::new(
+        opts,
+        Box::new(move |admission, runtime_receiver| {
             let pending = PendingMessageTracker::new();
             let (inbound_tx, inbound_rx) = unbounded_channel::<PendingMessage<OffHeapTerm>>();
-            let (pid, host_op_tx) = install_tier_bridge(
-                sched,
+            let seat = seat_tier_bridge(
+                admission,
                 TaskBridge {
                     home: TaskBridgeHome::Async(inbound_tx),
                     pending,
                 },
                 &registration,
-                &link_to_parent,
                 trap_exit,
                 "async",
-                pending_work_limits,
             )?;
-            let resource_owner = sched
-                .capture_resource_owner(&pid)
-                .expect("a newly installed async process is live");
-            let ctx = AsyncCtx {
-                pid: pid.clone(),
-                inbound: inbound_rx,
-                ack: latch.clone(),
-                host_op_tx: host_op_tx.clone(),
-                kernel_mask: KernelMask::EMPTY,
-                trap_exit,
-                resource_owner,
-            };
-            let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx))) {
-                Ok(fut) => fut,
-                Err(payload) => {
-                    sched.reap_failed_process_home_spawn(&pid);
-                    return Err(Box::new(SpawnError::FactoryPanicked {
-                        message: dreamvm_resources::truncate_panic_message(&payload_string(
-                            payload,
-                        ))
-                        .to_owned(),
-                    }));
-                }
-            };
+            let pid = seat.pid().clone();
+            let task_pid = pid.clone();
+            let task_latch = latch.clone();
+            let service = registration.as_ref().map_or_else(
+                || "async process".to_owned(),
+                |name| name.as_str().to_owned(),
+            );
             // The drive task rides the VM's own runtime (Handle::current() resolves
             // on the entered scheduler thread, exactly as spawn_gen_server relies on).
-            tokio::runtime::Handle::current().spawn(drive_async(
-                fut,
-                latch.clone(),
-                host_op_tx,
-                pid.clone(),
-                registration.as_ref().map_or_else(
-                    || "async process".to_owned(),
-                    |name| name.as_str().to_owned(),
-                ),
-            ));
-            Ok(pid)
-        },
-    )
+            tokio::runtime::Handle::current().spawn(async move {
+                let Ok(runtime) = runtime_receiver.wait_active().await else {
+                    return;
+                };
+                task_latch.bind_runtime(Arc::clone(&runtime));
+                let host_op_tx = RuntimeHostEffects::resident(runtime.resident_effects());
+                let resource_owner = runtime
+                    .take_resource_owner()
+                    .expect("an activated async process retains its resource owner");
+                let ctx = AsyncCtx {
+                    pid: task_pid.clone(),
+                    inbound: inbound_rx,
+                    ack: task_latch.clone(),
+                    host_op_tx: host_op_tx.clone(),
+                    kernel_mask: KernelMask::EMPTY,
+                    trap_exit,
+                    resource_owner,
+                };
+                let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx))) {
+                    Ok(fut) => fut,
+                    Err(payload) => {
+                        let message =
+                            dreamvm_resources::truncate_panic_message(&payload_string(payload))
+                                .to_owned();
+                        tracing::error!(
+                            service,
+                            payload = %message,
+                            "native tier process factory panicked"
+                        );
+                        if task_latch.fail_factory(message.clone()) {
+                            return;
+                        }
+                        let reason =
+                            OffHeapTerm::detach(&dreamvm_resources::rust_panic_reason(&message));
+                        publish_terminal(Some(reason), &task_latch, &host_op_tx, &task_pid).await;
+                        return;
+                    }
+                };
+                drive_async(fut, task_latch, host_op_tx, task_pid, service).await;
+            });
+            Ok(seat)
+        }),
+    );
+    match link_to_parent {
+        Some(witness) => plan.linked_to_exact(witness),
+        None => plan,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2738,7 +2833,7 @@ impl ThreadTierPool {
     }
 }
 
-/// Build the [`SpawnChildFactory`] for a thread-tier spawn: it mints the pid,
+/// Build the [`ChildPlan`] for a thread-tier spawn: it admits the child,
 /// sets flags + links, installs the bridge host, spawns the named OS thread
 /// carrying the pool `permit`, and returns the pid immediately. The thread
 /// blocks on its mailbox; on exit it returns the permit (drops it) and pushes
@@ -2746,47 +2841,38 @@ impl ThreadTierPool {
 pub(crate) fn thread_spawn_factory(
     body: ThreadBody,
     registration: Option<Atom>,
-    link_to_parent: Option<DreamPid>,
+    link_to_parent: Option<ProcessLinkWitness>,
     trap_exit: bool,
     latch: AckLatch,
     permit: OwnedSemaphorePermit,
     pending_work_limits: PendingWorkLimits,
-) -> SpawnChildFactory {
-    Box::new(
-        move |sched: &mut Scheduler| -> Result<DreamPid, ChildSpawnError> {
+) -> ChildPlan {
+    let opts = SpawnOpts {
+        pending_work_limits,
+        ..SpawnOpts::default()
+    };
+    let plan = ChildPlan::new(
+        opts,
+        Box::new(move |admission, runtime_receiver| {
             let pending = PendingMessageTracker::new();
             let (inbound_tx, inbound_rx) =
                 std::sync::mpsc::channel::<PendingMessage<OffHeapTerm>>();
-            let (pid, host_op_tx) = install_tier_bridge(
-                sched,
+            let seat = seat_tier_bridge(
+                admission,
                 TaskBridge {
                     home: TaskBridgeHome::Thread(Mutex::new(inbound_tx)),
                     pending,
                 },
                 &registration,
-                &link_to_parent,
                 trap_exit,
                 "thread",
-                pending_work_limits,
             )?;
-            let resource_owner = sched
-                .capture_resource_owner(&pid)
-                .expect("a newly installed thread process is live");
-            let ctx = ThreadCtx {
-                pid: pid.clone(),
-                inbound: inbound_rx,
-                ack: latch.clone(),
-                host_op_tx: host_op_tx.clone(),
-                kernel_mask: KernelMask::EMPTY,
-                trap_exit,
-                resource_owner,
-            };
+            let pid = seat.pid().clone();
             let service = registration.as_ref().map_or_else(
                 || "dreamvm-native-thread".to_owned(),
                 |name| name.as_str().to_owned(),
             );
             if service.as_bytes().contains(&0) {
-                sched.reap_failed_process_home_spawn(&pid);
                 return Err(Box::new(SpawnError::ThreadCreation {
                     source: std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -2795,33 +2881,56 @@ pub(crate) fn thread_spawn_factory(
                 }));
             }
             let thread_pid = pid.clone();
+            let thread_latch = latch.clone();
             let spawned = std::thread::Builder::new()
                 .name(service.clone())
                 .spawn(move || {
+                    let Ok(runtime) = runtime_receiver.wait_active_blocking() else {
+                        drop(permit);
+                        return;
+                    };
+                    thread_latch.bind_runtime(Arc::clone(&runtime));
+                    let host_op_tx = RuntimeHostEffects::resident(runtime.resident_effects());
+                    let resource_owner = runtime
+                        .take_resource_owner()
+                        .expect("an activated thread process retains its resource owner");
+                    let ctx = ThreadCtx {
+                        pid: thread_pid.clone(),
+                        inbound: inbound_rx,
+                        ack: thread_latch.clone(),
+                        host_op_tx: host_op_tx.clone(),
+                        kernel_mask: KernelMask::EMPTY,
+                        trap_exit,
+                        resource_owner,
+                    };
                     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx)));
                     // Publish termination only after replacement capacity is
                     // available. Otherwise a supervisor can observe this
                     // process's exit while its thread still holds the permit
                     // and count a spurious saturation as a failed restart.
                     drop(permit);
-                    finalize_thread(outcome, &latch, &host_op_tx, &thread_pid, &service);
+                    finalize_thread(outcome, &thread_latch, &host_op_tx, &thread_pid, &service);
                 });
             if let Err(error) = spawned {
-                sched.reap_failed_process_home_spawn(&pid);
                 return Err(Box::new(SpawnError::ThreadCreation { source: error }));
             }
-            Ok(pid)
-        },
-    )
+            Ok(seat)
+        }),
+    );
+    match link_to_parent {
+        Some(witness) => plan.linked_to_exact(witness),
+        None => plan,
+    }
 }
 
 /// Apply a thread body's outcome (its `catch_unwind` result), mapping a caught
-/// panic to the `{rust_panic, Msg}` fault, then delegating to [`finalize`] --
+/// panic to the `{rust_panic, Msg}` fault, then applying the same startup
+/// terminal fence as [`publish_terminal`].
 /// the same init-ack + terminating-host-op contract as the async tier.
 fn finalize_thread(
     outcome: std::thread::Result<Result<(), ExitReason>>,
     latch: &AckLatch,
-    host_op_tx: &HostOpSender,
+    host_op_tx: &RuntimeHostEffects,
     pid: &DreamPid,
     service: &str,
 ) {
@@ -2830,14 +2939,23 @@ fn finalize_thread(
         Ok(Err(reason)) => Err(TaskFault::Exit(reason)),
         Err(payload) => Err(task_fault_from_panic(payload)),
     };
-    finalize(mapped, latch, host_op_tx, pid, service);
+    let Some(reason) = select_terminal_reason(mapped, latch, service) else {
+        return;
+    };
+    if !latch.wait_startup_ready_blocking() {
+        return;
+    }
+    let _ = host_op_tx.send(HostOp::TerminateLocal {
+        pid: pid.clone(),
+        reason,
+    });
 }
 
 // ---------------------------------------------------------------------------
 // The fiber tier: a VM-owned coroutine stack represented by a pid
 // ---------------------------------------------------------------------------
 
-/// Build the [`SpawnChildFactory`] for a fiber (`sync`) spawn.
+/// Build the [`ChildPlan`] for a fiber (`sync`) spawn.
 ///
 /// The `FiberFuture` is built on the caller thread (wrapping the body's
 /// `Result<(), ExitReason>` into a [`FiberOutcome`] and firing the [`AckLatch`]
@@ -2858,12 +2976,47 @@ fn finalize_thread(
 pub(crate) fn sync_spawn_factory(
     body: FiberBody,
     registration: Option<Atom>,
-    link_to_parent: Option<DreamPid>,
+    link_to_parent: Option<ProcessLinkWitness>,
     trap_exit: bool,
     stack_bytes: usize,
     latch: AckLatch,
     pending_work_limits: PendingWorkLimits,
-) -> Result<SpawnChildFactory, SpawnError> {
+) -> Result<ChildPlan, SpawnError> {
+    let opts = SpawnOpts {
+        pending_work_limits,
+        ..SpawnOpts::default()
+    };
+    let plan = ChildPlan::new(
+        opts,
+        Box::new(move |admission, mut runtime_receiver| {
+            let mut config = ChildConfig::new("fiber").trap_exit(trap_exit);
+            if let Some(name) = registration {
+                config = config.registered(name);
+            }
+            let runtime_latch = latch.clone();
+            let gated_body: FiberBody = Box::new(move |fiber| {
+                let runtime = runtime_receiver
+                    .take_if_active()
+                    .expect("a fiber body runs only after exact activation");
+                runtime_latch.bind_runtime(runtime);
+                body(fiber)
+            });
+            let fiber = prepare_fiber(gated_body, None, stack_bytes, latch)?;
+            admission.seat_fiber(fiber, config)
+        }),
+    );
+    Ok(match link_to_parent {
+        Some(witness) => plan.linked_to_exact(witness),
+        None => plan,
+    })
+}
+
+pub(crate) fn prepare_fiber(
+    body: FiberBody,
+    registration: Option<&Atom>,
+    stack_bytes: usize,
+    latch: AckLatch,
+) -> Result<FiberFuture, SpawnError> {
     if stack_bytes > isize::MAX as usize {
         return Err(SpawnError::FiberStackAllocation {
             source: std::io::Error::new(
@@ -2872,75 +3025,56 @@ pub(crate) fn sync_spawn_factory(
             ),
         });
     }
-    let service = registration.as_ref().map_or_else(
+    let service = registration.map_or_else(
         || "fiber process".to_owned(),
         |name| name.as_str().to_owned(),
     );
     let ack_hook = latch.clone();
-    let fault_hook = latch.clone();
     let done_latch = latch;
     let build = FiberBuild {
         label: service,
         stack_bytes,
-        on_init_ack: Some(Box::new(move || ack_hook.fire(InitAck::Ready))),
-        on_pre_ack_fault: Some(Box::new(move |msg| fault_hook.fire(InitAck::Failed(msg)))),
+        on_init_ack: Some(Box::new(move || {
+            let _ = ack_hook.fire(InitAck::Ready);
+        })),
+        // The wrapper below catches the complete user body so it can preserve
+        // the startup terminal before the FiberFuture publishes completion.
+        on_pre_ack_fault: None,
     };
     let fiber = FiberFuture::from_body(build, move |fib: &mut Fiber| -> FiberOutcome {
-        match body(fib) {
-            Ok(()) => {
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(fib)));
+        let outcome = match outcome {
+            Ok(Ok(())) => {
                 // Completion acks init if no receive verb did (a loop-less body).
-                done_latch.fire(InitAck::Ready);
+                let _ = done_latch.fire(InitAck::Ready);
                 Ok(normal_result_term())
             }
-            Err(reason) => {
+            Ok(Err(reason)) => {
                 // Pre-ack Err -> typed InitFailed (idempotent: a no-op if a
                 // receive verb already acked, i.e. a post-ack Err); the abnormal
                 // exit reaches links/monitors via the FiberOutcome::Err.
                 let reason = exit_reason_to_owned(reason);
-                done_latch.fire(InitAck::Failed(reason.clone()));
+                let _ = done_latch.fail_initialization(reason.clone());
                 exit_outcome(reason.into_raw())
             }
-        }
+            Err(payload) => {
+                let message =
+                    dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned();
+                tracing::error!(
+                    payload = %message,
+                    "native fiber panicked; exiting {{rust_panic, Msg}}"
+                );
+                let reason = OwnedTerm::from_raw(&dreamvm_resources::rust_panic_reason(&message));
+                let _ = done_latch.fail_initialization(reason.clone());
+                exit_outcome(reason.into_raw())
+            }
+        };
+        // A false return happens only on the one destructor resume after exact
+        // owner cleanup selected Closing. Returning then unwinds the destroyed
+        // coroutine; it does not publish a competing ordinary resident exit.
+        let _ = done_latch.wait_startup_ready_fiber(fib);
+        outcome
     })
     .map_err(|source| SpawnError::FiberStackAllocation { source })?;
-    let install_resource_owner = fiber.resource_owner_setter();
-
-    Ok(Box::new(
-        move |sched: &mut Scheduler| -> Result<DreamPid, ChildSpawnError> {
-            let name_idx = registration
-                .as_ref()
-                .map(|name| dreamvm_term::AtomIndex::pack(name.clone(), 0, 0));
-            if let Some(name) = registration.as_ref() {
-                // Check before spawning so a collision cannot leave an orphan
-                // fiber behind.
-                if let Some(error) = registered_name_collision(sched, name) {
-                    return Err(Box::new(error));
-                }
-            }
-            let pid = dreamvm_sched::fiber::spawn_fiber_with_opts(
-                sched,
-                fiber,
-                SpawnOpts {
-                    pending_work_limits,
-                    ..SpawnOpts::default()
-                },
-            );
-            let resource_owner = sched
-                .capture_resource_owner(&pid)
-                .expect("a newly installed fiber process is live");
-            install_resource_owner(resource_owner);
-            if let Some(name_idx) = name_idx {
-                let _ = sched
-                    .process_table_mut()
-                    .register_name(name_idx, pid.clone());
-            }
-            if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
-                proc.flags.trap_exit = trap_exit;
-            }
-            if let Some(parent) = &link_to_parent {
-                sched.process_table_mut().link(&pid, parent);
-            }
-            Ok(pid)
-        },
-    ))
+    Ok(fiber)
 }

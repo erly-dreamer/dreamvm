@@ -29,7 +29,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_mailbox::RecvResult;
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode, OwnedTerm, Resource, resource};
-use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_process::{CurrentResident, ProcessStatus, RegName, ResidentOps, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
@@ -172,16 +172,39 @@ fn pump_until<T>(
 
 fn pump_spawn_reply(
     sched: &mut Scheduler,
-    mut reply: tokio::sync::oneshot::Receiver<dreamvm_bif_traits::NativeSpawnReply>,
+    mut reply: dreamvm_bif_traits::NativeSpawnFuture,
 ) -> dreamvm_bif_traits::NativeSpawnReply {
-    pump_until(sched, 400, |_sched| match reply.try_recv() {
-        Ok(reply) => Some(reply),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-            panic!("the native spawn reply channel closed")
-        }
-    })
-    .expect("native spawn must resolve")
+    pump_until(sched, 400, |_sched| poll_native_spawn(&mut reply))
+        .expect("native spawn must resolve")
+}
+
+fn poll_native_spawn(
+    reply: &mut dreamvm_bif_traits::NativeSpawnFuture,
+) -> Option<dreamvm_bif_traits::NativeSpawnReply> {
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    match reply.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(reply) => Some(reply),
+        std::task::Poll::Pending => None,
+    }
+}
+
+fn request_native_spawn(
+    sched: &mut Scheduler,
+    caller: &DreamPid,
+    ty: &str,
+    init_args: OffHeapTerm,
+    name: Option<Atom>,
+) -> Result<dreamvm_bif_traits::NativeSpawnFuture, dreamvm_bif_traits::NativeSpawnError> {
+    let key = sched
+        .process_table()
+        .local_pid_key(caller)
+        .expect("a native spawn caller is an exact local resident");
+    let ops = ResidentOps::bind(
+        sched.process_table_mut(),
+        Some(CurrentResident::new(caller, &key)),
+    );
+    ops.request_native_spawn(ty, init_args, name)
 }
 
 #[test]
@@ -189,33 +212,27 @@ fn typed_native_start_decodes_input_and_preserves_failure_terms() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
-    let spawner = Arc::clone(
-        sched
-            .process_table()
-            .native_spawner()
-            .expect("the native spawner is installed"),
-    );
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
 
-    let valid = spawner
-        .request_spawn(
-            "typed_planner",
-            OffHeapTerm::detach(&DreamTerm::int(7)),
-            Some(atom("typed_planner_valid")),
-            caller.clone(),
-        )
-        .expect("registered typed service issues a request");
+    let valid = request_native_spawn(
+        &mut sched,
+        &caller,
+        "typed_planner",
+        OffHeapTerm::detach(&DreamTerm::int(7)),
+        Some(atom("typed_planner_valid")),
+    )
+    .expect("registered typed service issues a request");
     let pid = pump_spawn_reply(&mut sched, valid).expect("valid typed init starts a child");
     assert_eq!(whereis(&sched, "typed_planner_valid"), Some(pid));
 
-    let decode_failure = spawner
-        .request_spawn(
-            "typed_planner",
-            OffHeapTerm::detach(&DreamTerm::atom(atom("bad"))),
-            Some(atom("typed_planner_bad_decode")),
-            caller.clone(),
-        )
-        .expect("registered typed service issues a request");
+    let decode_failure = request_native_spawn(
+        &mut sched,
+        &caller,
+        "typed_planner",
+        OffHeapTerm::detach(&DreamTerm::atom(atom("bad"))),
+        Some(atom("typed_planner_bad_decode")),
+    )
+    .expect("registered typed service issues a request");
     let decode_reason = pump_spawn_reply(&mut sched, decode_failure)
         .expect_err("an atom cannot initialize an i64 constructor");
     let expected_decode_reason = DreamTerm::tuple(vec![
@@ -230,14 +247,14 @@ fn typed_native_start_decodes_input_and_preserves_failure_terms() {
     assert_eq!(decode_reason.as_term(), &expected_decode_reason);
     assert!(whereis(&sched, "typed_planner_bad_decode").is_none());
 
-    let constructor_failure = spawner
-        .request_spawn(
-            "typed_planner",
-            OffHeapTerm::detach(&DreamTerm::int(-4)),
-            Some(atom("typed_planner_rejected")),
-            caller,
-        )
-        .expect("registered typed service issues a request");
+    let constructor_failure = request_native_spawn(
+        &mut sched,
+        &caller,
+        "typed_planner",
+        OffHeapTerm::detach(&DreamTerm::int(-4)),
+        Some(atom("typed_planner_rejected")),
+    )
+    .expect("registered typed service issues a request");
     let constructor_reason = pump_spawn_reply(&mut sched, constructor_failure)
         .expect_err("the constructor rejects negative values");
     assert_eq!(
@@ -252,12 +269,6 @@ fn typed_native_start_preserves_a_public_non_etf_resource() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
-    let spawner = Arc::clone(
-        sched
-            .process_table()
-            .native_spawner()
-            .expect("the native spawner is installed"),
-    );
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
 
     let resource = Resource::new(NativeInitProbe { value: 41 });
@@ -271,14 +282,14 @@ fn typed_native_start_preserves_a_public_non_etf_resource() {
         "a passing test must not be explainable by an ETF-compatible value"
     );
 
-    let reply = spawner
-        .request_spawn(
-            "resource_planner",
-            init.into_off_heap(),
-            Some(atom("resource_planner")),
-            caller,
-        )
-        .expect("the registered typed resource service issues a request");
+    let reply = request_native_spawn(
+        &mut sched,
+        &caller,
+        "resource_planner",
+        init.into_off_heap(),
+        Some(atom("resource_planner")),
+    )
+    .expect("the registered typed resource service issues a request");
     pump_spawn_reply(&mut sched, reply).expect("the resource initializes the service");
 
     assert_eq!(
@@ -358,21 +369,25 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
     // An unknown type never reaches the scheduler -- it fails at the registry,
     // naming what IS registered (the diagnostic a typo'd child spec needs).
     let unknown_caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    match spawner.request_spawn("nope", empty_init(), None, unknown_caller) {
+    match request_native_spawn(&mut sched, &unknown_caller, "nope", empty_init(), None) {
         Err(dreamvm_bif_traits::NativeSpawnError::UnknownType { requested, known }) => {
             assert_eq!(requested, "nope");
             assert!(known.iter().any(|t| t == "planner"));
         }
-        other => panic!("an unregistered type must fail at the registry, got {other:?}"),
+        Err(other) => panic!("an unregistered type returned the wrong error: {other:?}"),
+        Ok(_) => panic!("an unregistered type must fail before issuing a request"),
     }
 
     // The caller a supervisor would be: the child links to it.
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    let exact_caller = caller.clone();
-
-    let rx = spawner
-        .request_spawn("planner", empty_init(), Some(atom("planner")), exact_caller)
-        .expect("a registered type issues a request");
+    let rx = request_native_spawn(
+        &mut sched,
+        &caller,
+        "planner",
+        empty_init(),
+        Some(atom("planner")),
+    )
+    .expect("a registered type issues a request");
 
     // The factory runs at the scheduler's next slot boundary, NOT here: this is
     // the whole reason the BIF traps instead of blocking.
@@ -380,11 +395,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
         .expect("the drained factory must spawn and register the child");
 
     // The reply reached the channel the BIF would have trapped over.
-    let replied = rt
-        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), rx).await })
-        .expect("the reply must arrive")
-        .expect("the oneshot must not be dropped")
-        .expect("the child must start");
+    let replied = pump_spawn_reply(&mut sched, rx).expect("the child must start");
     assert_eq!(replied, pid, "the seam hands back the pid it registered");
 
     // start_link semantics: the link is established INSIDE the factory, so it
@@ -451,45 +462,29 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
 }
 
 #[test]
-fn dropping_the_native_spawn_reply_reaps_the_unclaimed_child() {
+fn dropping_a_native_spawn_before_owner_acceptance_creates_no_child() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
-    let spawner = Arc::clone(
-        sched
-            .process_table()
-            .native_spawner()
-            .expect("the hook the BIF reads through"),
-    );
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    let reply = spawner
-        .request_spawn(
-            "planner",
-            empty_init(),
-            Some(atom("abandoned_planner")),
-            caller,
-        )
-        .expect("a registered type issues a request");
+    let resident_count = sched.process_table().len();
+    let reply = request_native_spawn(
+        &mut sched,
+        &caller,
+        "planner",
+        empty_init(),
+        Some(atom("abandoned_planner")),
+    )
+    .expect("a registered type issues a request");
 
-    // A caller that exits while its BIF is trapped drops this receiver. The
-    // bridge must retain cleanup ownership until it has delivered the pid.
+    // A caller that exits before scheduler acceptance cancels the exact
+    // request. No reservation, name, body, or transient Active state exists.
     drop(reply);
-    let mut observed_child = false;
-    let mut reaped = false;
-    for _ in 0..400 {
+    for _ in 0..8 {
         let _ = sched.run_one();
-        match whereis(&sched, "abandoned_planner") {
-            Some(_) => observed_child = true,
-            None if observed_child => {
-                reaped = true;
-                break;
-            }
-            None => {}
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(observed_child, "the scheduler must have created the child");
-    assert!(reaped, "an undelivered native spawn must reap its child");
+    assert!(whereis(&sched, "abandoned_planner").is_none());
+    assert_eq!(sched.process_table().len(), resident_count);
 
     drop(rt);
 }
@@ -560,30 +555,17 @@ fn spawn_native_fiber_waits_for_the_body_init_acknowledgement() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
-    let spawner = Arc::clone(
-        sched
-            .process_table()
-            .native_spawner()
-            .expect("the hook the BIF reads through"),
-    );
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    let mut rx = spawner
-        .request_spawn(
-            "init_failing_fiber",
-            empty_init(),
-            Some(atom("init_failing_fiber")),
-            caller.clone(),
-        )
-        .expect("a registered fiber type issues a request");
+    let rx = request_native_spawn(
+        &mut sched,
+        &caller,
+        "init_failing_fiber",
+        empty_init(),
+        Some(atom("init_failing_fiber")),
+    )
+    .expect("a registered fiber type issues a request");
 
-    let reply = pump_until(&mut sched, 400, |_sched| match rx.try_recv() {
-        Ok(reply) => Some(reply),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-            panic!("the spawn reply channel closed")
-        }
-    })
-    .expect("the spawn reply must arrive after the body runs");
+    let reply = pump_spawn_reply(&mut sched, rx);
 
     let reason = reply.expect_err("a pre-ack body failure is a start failure, not a live pid");
     assert_eq!(
@@ -607,31 +589,18 @@ fn boot_deferred_fiber_uses_the_explicit_early_ack_exception() {
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     sched.set_defer_fiber_polls(true);
     install_native_spawner(&mut sched, rt.handle());
-    let spawner = Arc::clone(
-        sched
-            .process_table()
-            .native_spawner()
-            .expect("the hook the BIF reads through"),
-    );
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    let exact_caller = caller.clone();
-    let mut rx = spawner
-        .request_spawn(
-            "init_failing_fiber",
-            empty_init(),
-            Some(atom("boot_deferred_fiber")),
-            exact_caller,
-        )
-        .expect("a registered fiber type issues a request");
+    let rx = request_native_spawn(
+        &mut sched,
+        &caller,
+        "init_failing_fiber",
+        empty_init(),
+        Some(atom("boot_deferred_fiber")),
+    )
+    .expect("a registered fiber type issues a request");
 
-    let pid = pump_until(&mut sched, 400, |_sched| match rx.try_recv() {
-        Ok(reply) => Some(reply.expect("deferred boot acknowledges the installed child")),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-            panic!("the spawn reply channel closed")
-        }
-    })
-    .expect("the boot-deferred spawn must not wait for an illegal first poll");
+    let pid =
+        pump_spawn_reply(&mut sched, rx).expect("deferred boot acknowledges the installed child");
 
     assert!(sched.process_table().is_alive(&pid));
     assert!(
@@ -669,22 +638,21 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     );
 
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    let exact_caller = caller.clone();
-    let mut rx = spawner
-        .request_spawn("pinger", empty_init(), Some(atom("pinger")), exact_caller)
-        .expect("a registered fiber type issues a request");
+    let mut rx = request_native_spawn(
+        &mut sched,
+        &caller,
+        "pinger",
+        empty_init(),
+        Some(atom("pinger")),
+    )
+    .expect("a registered fiber type issues a request");
 
     let pid = pump_until(&mut sched, 400, |s| whereis(s, "pinger"))
         .expect("the drained factory must spawn and register the fiber");
 
-    let replied = pump_until(&mut sched, 400, |_sched| match rx.try_recv() {
-        Ok(reply) => Some(reply.expect("the fiber must start")),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-            panic!("the spawn reply channel closed")
-        }
-    })
-    .expect("the init acknowledgement and scheduler-side link must complete");
+    let replied = pump_until(&mut sched, 400, |_sched| poll_native_spawn(&mut rx))
+        .expect("the init acknowledgement and scheduler-side link must complete");
+    let replied = replied.expect("the fiber must start");
     assert_eq!(replied, pid, "the seam hands back the pid it registered");
 
     // The VM knows it is a FIBER, not a host-runtime task. This flag is what

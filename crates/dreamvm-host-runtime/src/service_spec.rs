@@ -5,27 +5,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_nif::{Encode, OwnedTerm};
-use dreamvm_process::PendingWorkLimits;
-use dreamvm_sched::{ChildSpawnError, Scheduler};
+use dreamvm_process::{PendingWorkLimits, SpawnOpts};
+use dreamvm_sched::ChildSpawnError;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::runtime::Handle;
 
-use crate::gen_server_host::GenServerBootError;
-use crate::gen_supervisor_host::StartedChild;
+use crate::gen_supervisor_host::PlannedChild;
 use crate::raw_gen_server::{GenServer, Hibernate};
 use crate::{HibernateAfter, SpawnError, TypedGenServer, TypedHibernate};
 
-type ServiceSource = Arc<
-    dyn Fn(
-            &mut Scheduler,
-            &Handle,
-            Option<Atom>,
-            PendingWorkLimits,
-        ) -> Result<StartedChild, ChildSpawnError>
-        + Send
-        + Sync,
->;
+type ServiceSource =
+    Arc<dyn Fn(&Handle, Option<Atom>, PendingWorkLimits) -> PlannedChild + Send + Sync>;
 
 mod sealed {
     pub trait Sealed<T> {}
@@ -101,20 +92,24 @@ impl ServiceSpec {
         F: Fn() -> O + Send + Sync + 'static,
         O: IntoServiceInit<T>,
     {
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
-            crate::typed_gen_server::spawn_typed_gen_server_with_init::<T, _>(
-                sched,
-                registration,
-                runtime,
-                limits,
-                || {
-                    factory()
-                        .into_service_init()
-                        .map_err(OwnedTerm::into_off_heap)
-                },
-            )
-            .map(StartedChild::ready)
-            .map_err(map_typed_boot_error)
+        let factory = Arc::new(factory);
+        let source: ServiceSource = Arc::new(move |runtime, registration, limits| {
+            let factory = Arc::clone(&factory);
+            let runtime = runtime.clone();
+            PlannedChild::build(spawn_opts(limits), move |admission, runtime_receiver| {
+                crate::typed_gen_server::seat_typed_gen_server_with_init::<T, _>(
+                    admission,
+                    runtime_receiver,
+                    registration,
+                    &runtime,
+                    move || {
+                        factory()
+                            .into_service_init()
+                            .map_err(OwnedTerm::into_off_heap)
+                    },
+                )
+                .map_err(map_typed_child_boot_error)
+            })
         });
         Self::new(source)
     }
@@ -160,22 +155,25 @@ impl ServiceSpec {
         O: IntoServiceInit<T>,
     {
         let factory = Arc::new(factory);
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
+        let source: ServiceSource = Arc::new(move |runtime, registration, limits| {
             let factory = Arc::clone(&factory);
-            crate::typed_gen_server::spawn_typed_gen_server_with_async_init::<T, _, _>(
-                sched,
-                registration,
-                runtime,
-                limits,
-                init_timeout,
-                move || async move {
-                    factory()
-                        .await
-                        .into_service_init()
-                        .map_err(OwnedTerm::into_off_heap)
-                },
-            )
-            .map_err(map_typed_boot_error)
+            let runtime = runtime.clone();
+            PlannedChild::build(spawn_opts(limits), move |admission, runtime_receiver| {
+                crate::typed_gen_server::seat_typed_gen_server_with_async_init::<T, _, _>(
+                    admission,
+                    runtime_receiver,
+                    registration,
+                    &runtime,
+                    init_timeout,
+                    move || async move {
+                        factory()
+                            .await
+                            .into_service_init()
+                            .map_err(OwnedTerm::into_off_heap)
+                    },
+                )
+                .map_err(map_typed_child_boot_error)
+            })
         });
         Self::new(source)
     }
@@ -187,21 +185,25 @@ impl ServiceSpec {
         F: Fn() -> O + Send + Sync + 'static,
         O: IntoServiceInit<T>,
     {
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
-            crate::typed_gen_server::spawn_hibernating_typed_gen_server_with_init::<T, _>(
-                sched,
-                registration,
-                runtime,
-                hibernate_after,
-                limits,
-                || {
-                    factory()
-                        .into_service_init()
-                        .map_err(OwnedTerm::into_off_heap)
-                },
-            )
-            .map(StartedChild::ready)
-            .map_err(map_typed_boot_error)
+        let factory = Arc::new(factory);
+        let source: ServiceSource = Arc::new(move |runtime, registration, limits| {
+            let factory = Arc::clone(&factory);
+            let runtime = runtime.clone();
+            PlannedChild::build(spawn_opts(limits), move |admission, runtime_receiver| {
+                crate::typed_gen_server::seat_hibernating_typed_gen_server_with_init::<T, _>(
+                    admission,
+                    runtime_receiver,
+                    registration,
+                    &runtime,
+                    hibernate_after,
+                    move || {
+                        factory()
+                            .into_service_init()
+                            .map_err(OwnedTerm::into_off_heap)
+                    },
+                )
+                .map_err(map_typed_child_boot_error)
+            })
         });
         Self::new(source)
     }
@@ -254,23 +256,30 @@ impl ServiceSpec {
         O: IntoServiceInit<T>,
     {
         let factory = Arc::new(factory);
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
+        let source: ServiceSource = Arc::new(move |runtime, registration, limits| {
             let factory = Arc::clone(&factory);
-            crate::typed_gen_server::spawn_hibernating_typed_gen_server_with_async_init::<T, _, _>(
-                sched,
-                registration,
-                runtime,
-                hibernate_after,
-                limits,
-                init_timeout,
-                move || async move {
-                    factory()
-                        .await
-                        .into_service_init()
-                        .map_err(OwnedTerm::into_off_heap)
-                },
-            )
-            .map_err(map_typed_boot_error)
+            let runtime = runtime.clone();
+            PlannedChild::build(spawn_opts(limits), move |admission, runtime_receiver| {
+                crate::typed_gen_server::seat_hibernating_typed_gen_server_with_async_init::<
+                    T,
+                    _,
+                    _,
+                >(
+                    admission,
+                    runtime_receiver,
+                    registration,
+                    &runtime,
+                    hibernate_after,
+                    init_timeout,
+                    move || async move {
+                        factory()
+                            .await
+                            .into_service_init()
+                            .map_err(OwnedTerm::into_off_heap)
+                    },
+                )
+                .map_err(map_typed_child_boot_error)
+            })
         });
         Self::new(source)
     }
@@ -280,16 +289,19 @@ impl ServiceSpec {
     where
         G: GenServer,
     {
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
-            crate::gen_server_host::spawn_raw_gen_server_with_limits::<G>(
-                sched,
-                registration,
-                init_args.clone(),
-                runtime,
-                limits,
-            )
-            .map(StartedChild::ready)
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
+        let source: ServiceSource = Arc::new(move |runtime, registration, limits| {
+            let init_args = init_args.clone();
+            let runtime = runtime.clone();
+            PlannedChild::build(spawn_opts(limits), move |admission, runtime_receiver| {
+                crate::gen_server_host::seat_raw_gen_server::<G>(
+                    admission,
+                    runtime_receiver,
+                    registration,
+                    init_args,
+                    &runtime,
+                )
+                .map_err(map_raw_child_boot_error)
+            })
         });
         Self::new(source)
     }
@@ -299,17 +311,20 @@ impl ServiceSpec {
     where
         G: Hibernate,
     {
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
-            crate::gen_server_host::spawn_raw_hibernating_gen_server_with_limits::<G>(
-                sched,
-                registration,
-                init_args.clone(),
-                runtime,
-                hibernate_after,
-                limits,
-            )
-            .map(StartedChild::ready)
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
+        let source: ServiceSource = Arc::new(move |runtime, registration, limits| {
+            let init_args = init_args.clone();
+            let runtime = runtime.clone();
+            PlannedChild::build(spawn_opts(limits), move |admission, runtime_receiver| {
+                crate::gen_server_host::seat_raw_hibernating_gen_server::<G>(
+                    admission,
+                    runtime_receiver,
+                    registration,
+                    init_args,
+                    &runtime,
+                    hibernate_after,
+                )
+                .map_err(map_raw_child_boot_error)
+            })
         });
         Self::new(source)
     }
@@ -334,33 +349,40 @@ impl ServiceSpec {
         }
     }
 
-    pub(crate) fn start(
-        &self,
-        sched: &mut Scheduler,
-        runtime: &Handle,
-    ) -> Result<StartedChild, ChildSpawnError> {
-        if let Some(name) = self.registration.as_ref()
-            && let Some(error) = crate::node::registered_name_collision(sched, name)
-        {
-            return Err(Box::new(error));
-        }
-        (self.source)(
-            sched,
-            runtime,
-            self.registration.clone(),
-            self.pending_work_limits,
-        )
+    pub(crate) fn start(&self, runtime: &Handle) -> PlannedChild {
+        (self.source)(runtime, self.registration.clone(), self.pending_work_limits)
     }
 }
 
-pub(crate) fn map_typed_boot_error(
-    error: GenServerBootError<dreamvm_term::OffHeapTerm>,
+fn spawn_opts(pending_work_limits: PendingWorkLimits) -> SpawnOpts {
+    SpawnOpts {
+        pending_work_limits,
+        ..SpawnOpts::default()
+    }
+}
+
+pub(crate) fn map_typed_child_boot_error(
+    error: crate::gen_server_host::ChildGenServerBootError<dreamvm_term::OffHeapTerm>,
 ) -> ChildSpawnError {
-    let error = match error {
-        GenServerBootError::Init(reason) => SpawnError::InitFailed {
-            reason: OwnedTerm::from_off_heap(reason),
-        },
-        GenServerBootError::ProcessLimitReached => SpawnError::ProcessLimitReached,
-    };
-    Box::new(error)
+    match error {
+        crate::gen_server_host::ChildGenServerBootError::Init(reason) => {
+            Box::new(SpawnError::InitFailed {
+                reason: OwnedTerm::from_off_heap(reason),
+            })
+        }
+        crate::gen_server_host::ChildGenServerBootError::Admission(source) => source,
+    }
+}
+
+fn map_raw_child_boot_error(
+    error: crate::gen_server_host::ChildGenServerBootError<EtfTerm>,
+) -> ChildSpawnError {
+    match error {
+        crate::gen_server_host::ChildGenServerBootError::Init(reason) => {
+            Box::new(erly_genserver_core::GenServerError::<
+                dreamvm_node_substrate::SubstrateError,
+            >::InitFailed { reason })
+        }
+        crate::gen_server_host::ChildGenServerBootError::Admission(source) => source,
+    }
 }

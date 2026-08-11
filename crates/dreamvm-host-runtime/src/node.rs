@@ -65,8 +65,9 @@ use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDes
 use dreamvm_process::CompletionSender;
 pub use dreamvm_process::RegName as RegisteredNameOwner;
 use dreamvm_sched::{
-    ChildFactoryPanic, ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildLease,
-    SpawnChildRequest,
+    ActiveChildReceipt as ChildReceipt, ChildFactoryPanic, ChildPlan, ChildReadyClaim,
+    ChildReceipt as PendingChildReceipt, ChildRequestSendError, ChildSpawnError,
+    ProcessLinkWitness, ResidentChildSpawner, ResidentRuntime, SpawnChildRequest,
 };
 use dreamvm_term::{
     AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term, TermTransferError,
@@ -79,7 +80,7 @@ use erly_symbols::Ref;
 use erly_symbols::{Atom, AtomError, Mfa, NodeName, Pid};
 
 use crate::gen_supervisor_host::{
-    ChildFactory, StartedChild, StartedSupervisor, SupervisorControl,
+    ChildFactory, ReadyProcess, StartedChild, SupervisorChildren, SupervisorControl,
 };
 use crate::home;
 use crate::process_tier::{
@@ -329,9 +330,27 @@ pub enum CompileError {
 pub struct Node {
     eval: EvalHandle,
     query: QueryHandle,
-    spawn_child: StdSender<SpawnChildRequest>,
+    spawn_child: Arc<ChildSpawnLane>,
     atom_table: Arc<dreamvm_atom_table::AtomTable>,
     thread_pool: Arc<ThreadTierPool>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+#[derive(Clone)]
+enum ChildSpawnLane {
+    External(StdSender<SpawnChildRequest>),
+    Resident(ResidentChildSpawner),
+}
+
+impl ChildSpawnLane {
+    fn send(&self, request: SpawnChildRequest) -> Result<(), ChildRequestSendError> {
+        match self {
+            Self::External(sender) => sender
+                .send(request)
+                .map_err(|_| ChildRequestSendError::SchedulerGone),
+            Self::Resident(sender) => sender.send(request),
+        }
+    }
 }
 
 /// Why [`Node::intern_atom`] could not create or find a dynamic atom.
@@ -396,10 +415,15 @@ pub struct VmScopeId(dreamvm_term::VmIdentityDomain);
 ///
 /// This is a scoped address, not an owning join handle. Dropping it does not
 /// stop the process; [`Self::wait`] observes process exit through a monitor.
+/// A handle returned by a successful DREAM spawn also retains private proof of
+/// that live generation and may authorize [`ProcessSpec::link_to_parent`]. A
+/// handle imported with [`Node::try_assume_pid_scope`] remains address-only and
+/// cannot authorize a spawn-time lifecycle link.
 #[derive(Clone)]
 pub struct ProcessHandle {
     node: Node,
     identity: DreamPid,
+    link_witness: Option<Arc<ProcessLinkWitness>>,
 }
 
 /// A running Rust-authored supervisor and its dynamic child controls.
@@ -514,8 +538,8 @@ impl SupervisorHandle {
         &self,
         child: Child,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
-        let pid = self.control.start_child(child).await?;
-        Ok(self.process.node.scope_identity(pid))
+        let ready = self.control.start_child(child).await?;
+        Ok(self.process.node.scope_ready_process(ready))
     }
 
     /// Blocking twin of [`Self::start_child`].
@@ -534,8 +558,8 @@ impl SupervisorHandle {
         child: Child,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
         crate::blocking::run(|| {
-            let pid = self.control.start_child_blocking(child)?;
-            Ok(self.process.node.scope_identity(pid))
+            let ready = self.control.start_child_blocking(child)?;
+            Ok(self.process.node.scope_ready_process(ready))
         })
     }
 
@@ -593,8 +617,8 @@ impl SupervisorHandle {
     /// retract it: the child is still restarted under the supervisor. Dropping
     /// earlier abandons the request.
     pub async fn restart_child(&self, id: Atom) -> Result<ProcessHandle, SupervisorOperationError> {
-        let pid = self.control.restart_child(id).await?;
-        Ok(self.process.node.scope_identity(pid))
+        let ready = self.control.restart_child(id).await?;
+        Ok(self.process.node.scope_ready_process(ready))
     }
 
     /// Blocking twin of [`Self::restart_child`].
@@ -613,8 +637,8 @@ impl SupervisorHandle {
         id: Atom,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
         crate::blocking::run(|| {
-            let pid = self.control.restart_child_blocking(id)?;
-            Ok(self.process.node.scope_identity(pid))
+            let ready = self.control.restart_child_blocking(id)?;
+            Ok(self.process.node.scope_ready_process(ready))
         })
     }
 
@@ -732,21 +756,34 @@ impl SupervisorHandle {
         })
     }
 
-    fn bind_children(
-        &self,
-        children: Vec<erly_supervisor_host_core::WhichChild>,
-    ) -> Vec<SupervisorChild> {
+    fn bind_children(&self, snapshot: SupervisorChildren) -> Vec<SupervisorChild> {
+        let SupervisorChildren {
+            children,
+            link_witnesses,
+        } = snapshot;
         children
             .into_iter()
             .map(|child| SupervisorChild {
                 id: child.id,
                 status: match child.status {
-                    ChildStatus::Running(pid) => SupervisorChildStatus::Running(
-                        self.process
+                    ChildStatus::Running(pid) => {
+                        let link_witness = link_witnesses
+                            .get(&pid)
+                            .cloned()
+                            .expect("a running supervisor child retains its ready witness");
+                        let identity = self
+                            .process
                             .node
-                            .try_assume_pid_scope(pid)
-                            .expect("a reported supervisor child PID belongs to this VM"),
-                    ),
+                            .eval
+                            .vm_identity_domain()
+                            .classify_pid(pid, None)
+                            .expect("a reported supervisor child PID belongs to this VM");
+                        SupervisorChildStatus::Running(
+                            self.process
+                                .node
+                                .scope_exact_identity(identity, link_witness),
+                        )
+                    }
                     ChildStatus::Restarting => SupervisorChildStatus::Restarting,
                     ChildStatus::NotRunning => SupervisorChildStatus::Stopped,
                 },
@@ -1180,9 +1217,16 @@ impl ProcessHandle {
         self.node.vm_scope_id() == node.vm_scope_id()
     }
 
-    pub(crate) fn into_link_parent_pid(self, scope: &VmScopeId) -> Result<DreamPid, SpawnError> {
+    pub(crate) fn into_link_witness(
+        self,
+        scope: &VmScopeId,
+    ) -> Result<ProcessLinkWitness, SpawnError> {
         if &self.node.vm_scope_id() == scope {
-            Ok(self.identity)
+            self.link_witness
+                .map(Arc::unwrap_or_clone)
+                .ok_or(SpawnError::UnverifiedProcessHandle {
+                    pid: self.identity.to_erly(),
+                })
         } else {
             Err(SpawnError::ForeignProcessHandle {
                 pid: self.identity.to_erly(),
@@ -1507,13 +1551,13 @@ pub trait ProcessHome: sealed_process_home::Sealed + Sized + 'static {
     fn spawn_leased<'a>(
         node: &'a Node,
         spec: ProcessSpec<Self>,
-    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<ChildReceipt, SpawnError>> + Send + 'a>>;
 
     #[doc(hidden)]
     fn spawn_leased_blocking(
         node: &Node,
         spec: ProcessSpec<Self>,
-    ) -> Result<SpawnChildLease, SpawnError>;
+    ) -> Result<ChildReceipt, SpawnError>;
 }
 
 pub(crate) fn supervised_process_factory<H: ProcessHome>(
@@ -1531,14 +1575,34 @@ impl Node {
         spawn_child: StdSender<SpawnChildRequest>,
         atom_table: Arc<dreamvm_atom_table::AtomTable>,
         thread_pool: Arc<ThreadTierPool>,
+        runtime: Option<tokio::runtime::Handle>,
     ) -> Self {
         Self {
             eval,
             query,
-            spawn_child,
+            spawn_child: Arc::new(ChildSpawnLane::External(spawn_child)),
             atom_table,
             thread_pool,
+            runtime,
         }
+    }
+
+    pub(crate) fn assemble_resident(
+        runtime: &ResidentRuntime,
+        thread_pool: Arc<ThreadTierPool>,
+    ) -> Self {
+        Self {
+            eval: runtime.eval_handle(),
+            query: runtime.query_handle(),
+            spawn_child: Arc::new(ChildSpawnLane::Resident(runtime.child_spawner())),
+            atom_table: runtime.atom_table(),
+            thread_pool,
+            runtime: runtime.runtime_handle(),
+        }
+    }
+
+    fn runtime_handle(&self) -> Result<tokio::runtime::Handle, SpawnError> {
+        self.runtime.clone().ok_or(SpawnError::VmStopped)
     }
 
     pub(crate) fn vm_scope_id(&self) -> VmScopeId {
@@ -1656,9 +1720,10 @@ impl Node {
     ///
     /// This does not look up the pid or check whether its process is alive or
     /// reachable. It explicitly imports the raw pid into this node's identity
-    /// domain so calls and sends are routed through this `Node`. Spawn APIs return an
-    /// already-scoped [`ProcessHandle`], so ordinary code does not need this
-    /// method.
+    /// domain so calls and sends are routed through this `Node`. It does not
+    /// mint the live-generation proof required by
+    /// [`ProcessSpec::link_to_parent`]. Spawn APIs return an already-scoped
+    /// [`ProcessHandle`], so ordinary code does not need this method.
     ///
     /// A pid on another node imports as an external identity. A canonical pid
     /// that names this node's current incarnation must satisfy the VM's local
@@ -1684,6 +1749,31 @@ impl Node {
         ProcessHandle {
             node: self.clone(),
             identity,
+            link_witness: None,
+        }
+    }
+
+    pub(crate) fn scope_ready_claim(
+        &self,
+        claim: ChildReadyClaim,
+    ) -> Result<ProcessHandle, dreamvm_sched::ChildReadyError> {
+        let (identity, link_witness) = claim.consume_with_link_witness()?;
+        Ok(self.scope_exact_identity(identity, link_witness))
+    }
+
+    fn scope_ready_process(&self, ready: ReadyProcess) -> ProcessHandle {
+        self.scope_exact_identity(ready.pid, ready.link_witness)
+    }
+
+    fn scope_exact_identity(
+        &self,
+        identity: DreamPid,
+        link_witness: ProcessLinkWitness,
+    ) -> ProcessHandle {
+        ProcessHandle {
+            node: self.clone(),
+            identity,
+            link_witness: Some(Arc::new(link_witness)),
         }
     }
 
@@ -3078,17 +3168,16 @@ impl Node {
         &self,
         spec: crate::ServiceSpec,
     ) -> Result<ProcessHandle, SpawnError> {
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            let started = spec.start(scheduler, &tokio::runtime::Handle::current())?;
-            let pid = started.pid().clone();
-            let _ = started_tx.send(started);
-            Ok(pid)
-        });
-        let lease = self.run_spawn_factory(factory).await?;
+        let planned = spec.start(&self.runtime_handle()?);
+        let (plan, started_rx) = planned.into_parts();
+        let receipt = self.run_child_plan(plan).await?;
         let started = started_rx.await.map_err(|_| SpawnError::InitInterrupted)?;
-        let lease = self.await_service_initialization(lease, started).await?;
-        Ok(self.scope_identity(lease.claim()))
+        let receipt = self.await_service_initialization(receipt, started).await?;
+        let claim = receipt
+            .finish_ready_claim()
+            .await
+            .map_err(map_ready_error)?;
+        self.scope_ready_claim(claim).map_err(map_ready_error)
     }
 
     /// Blocking twin of [`Self::spawn_service`].
@@ -3106,17 +3195,17 @@ impl Node {
         spec: crate::ServiceSpec,
     ) -> Result<ProcessHandle, SpawnError> {
         crate::blocking::run(|| {
-            let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
-            let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-                let started = spec.start(scheduler, &tokio::runtime::Handle::current())?;
-                let pid = started.pid().clone();
-                let _ = started_tx.send(started);
-                Ok(pid)
-            });
-            let lease = self.run_spawn_factory_blocking(factory)?;
-            let started = started_rx.recv().map_err(|_| SpawnError::InitInterrupted)?;
-            let lease = self.await_service_initialization_blocking(lease, started)?;
-            Ok(self.scope_identity(lease.claim()))
+            let planned = spec.start(&self.runtime_handle()?);
+            let (plan, started_rx) = planned.into_parts();
+            let receipt = self.run_child_plan_blocking(plan)?;
+            let started = started_rx
+                .blocking_recv()
+                .map_err(|_| SpawnError::InitInterrupted)?;
+            let receipt = self.await_service_initialization_blocking(receipt, started)?;
+            let claim = receipt
+                .finish_ready_claim_blocking()
+                .map_err(map_ready_error)?;
+            self.scope_ready_claim(claim).map_err(map_ready_error)
         })
     }
 
@@ -3148,11 +3237,16 @@ impl Node {
         &self,
         start: crate::ServiceStart,
     ) -> Result<ProcessHandle, SpawnError> {
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            start.start(scheduler, &tokio::runtime::Handle::current())
-        });
-        let lease = self.run_spawn_factory(factory).await?;
-        Ok(self.scope_identity(lease.claim()))
+        let planned = start.start(&self.runtime_handle()?);
+        let (plan, started_rx) = planned.into_parts();
+        let receipt = self.run_child_plan(plan).await?;
+        let started = started_rx.await.map_err(|_| SpawnError::InitInterrupted)?;
+        let receipt = self.await_service_initialization(receipt, started).await?;
+        let claim = receipt
+            .finish_ready_claim()
+            .await
+            .map_err(map_ready_error)?;
+        self.scope_ready_claim(claim).map_err(map_ready_error)
     }
 
     /// Blocking twin of [`Self::spawn_service_once`].
@@ -3170,11 +3264,17 @@ impl Node {
         start: crate::ServiceStart,
     ) -> Result<ProcessHandle, SpawnError> {
         crate::blocking::run(|| {
-            let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-                start.start(scheduler, &tokio::runtime::Handle::current())
-            });
-            let lease = self.run_spawn_factory_blocking(factory)?;
-            Ok(self.scope_identity(lease.claim()))
+            let planned = start.start(&self.runtime_handle()?);
+            let (plan, started_rx) = planned.into_parts();
+            let receipt = self.run_child_plan_blocking(plan)?;
+            let started = started_rx
+                .blocking_recv()
+                .map_err(|_| SpawnError::InitInterrupted)?;
+            let receipt = self.await_service_initialization_blocking(receipt, started)?;
+            let claim = receipt
+                .finish_ready_claim_blocking()
+                .map_err(map_ready_error)?;
+            self.scope_ready_claim(claim).map_err(map_ready_error)
         })
     }
 
@@ -3222,54 +3322,50 @@ impl Node {
         self.spawn_service_once_blocking(crate::ServiceStart::typed(service))
     }
 
-    async fn run_spawn_factory(
-        &self,
-        factory: SpawnChildFactory,
-    ) -> Result<SpawnChildLease, SpawnError> {
-        let (request, reply) = SpawnChildRequest::new_async(factory);
+    async fn run_child_plan(&self, plan: ChildPlan) -> Result<ChildReceipt, SpawnError> {
+        let (request, reply) = SpawnChildRequest::new_async(plan);
         self.spawn_child
             .send(request)
             .map_err(|_| SpawnError::VmStopped)?;
-        reply
+        let receipt: PendingChildReceipt = reply
             .await
             .map_err(|_| SpawnError::VmStopped)?
-            .map_err(map_gen_server_spawn_error)
+            .map_err(map_gen_server_spawn_error)?;
+        receipt.activate().await.map_err(map_ready_error)
     }
 
-    fn run_spawn_factory_blocking(
-        &self,
-        factory: SpawnChildFactory,
-    ) -> Result<SpawnChildLease, SpawnError> {
-        let (request, reply) = SpawnChildRequest::new_blocking(factory);
+    fn run_child_plan_blocking(&self, plan: ChildPlan) -> Result<ChildReceipt, SpawnError> {
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
         self.spawn_child
             .send(request)
             .map_err(|_| SpawnError::VmStopped)?;
-        reply
+        let receipt: PendingChildReceipt = reply
             .recv()
             .map_err(|_| SpawnError::VmStopped)?
-            .map_err(map_gen_server_spawn_error)
+            .map_err(map_gen_server_spawn_error)?;
+        receipt.activate_blocking().map_err(map_ready_error)
     }
 
     async fn await_service_initialization(
         &self,
-        lease: SpawnChildLease,
+        receipt: ChildReceipt,
         started: StartedChild,
-    ) -> Result<SpawnChildLease, SpawnError> {
-        debug_assert_eq!(lease.pid(), started.pid());
+    ) -> Result<ChildReceipt, SpawnError> {
+        debug_assert_eq!(receipt.pid(), started.pid());
         match started.into_process_initialization() {
-            None => Ok(lease),
-            Some((ack, timeout)) => self.await_init_async(lease, ack, timeout).await,
+            None => Ok(receipt),
+            Some((ack, timeout)) => self.await_init_async(receipt, ack, timeout).await,
         }
     }
 
     fn await_service_initialization_blocking(
         &self,
-        lease: SpawnChildLease,
+        receipt: ChildReceipt,
         started: StartedChild,
-    ) -> Result<SpawnChildLease, SpawnError> {
-        debug_assert_eq!(lease.pid(), started.pid());
+    ) -> Result<ChildReceipt, SpawnError> {
+        debug_assert_eq!(receipt.pid(), started.pid());
         let Some((ack, timeout)) = started.into_process_initialization() else {
-            return Ok(lease);
+            return Ok(receipt);
         };
         let ack = match timeout {
             None => ack
@@ -3282,8 +3378,19 @@ impl Node {
             },
         };
         match ack {
-            InitAck::Ready => Ok(lease),
-            InitAck::Failed(reason) => Err(SpawnError::InitFailed { reason }),
+            InitAck::Ready => Ok(receipt),
+            InitAck::Failed { reason, cleanup } => {
+                if let Some(cleanup) = cleanup {
+                    cleanup.wait_blocking();
+                }
+                Err(SpawnError::InitFailed { reason })
+            }
+            InitAck::FactoryPanicked { message, cleanup } => {
+                if let Some(cleanup) = cleanup {
+                    cleanup.wait_blocking();
+                }
+                Err(SpawnError::FactoryPanicked { message })
+            }
         }
     }
 
@@ -3321,45 +3428,24 @@ impl Node {
         spec: SupervisorSpec,
     ) -> Result<SupervisorHandle, SpecError> {
         spec.validate()?;
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
         let scope = self.vm_scope_id();
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = spec.name()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            let started = spec
-                .start_with_thread_pool(
-                    scheduler,
-                    &tokio::runtime::Handle::current(),
-                    thread_pool,
-                    scope,
-                )
-                .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
-            let pid = started.pid().clone();
-            // The pid must still reach the spawn request so a cancelled caller
-            // leaves an armed cleanup lease behind.
-            let _ = started_tx.send(started);
-            Ok(pid)
-        });
-        let (request, reply) = SpawnChildRequest::new_async(factory);
-        self.spawn_child
-            .send(request)
-            .map_err(|_| SpecError::StartFailed {
-                source: SupervisorStartError::Process {
-                    source: SpawnError::VmStopped,
-                },
-            })?;
-        let lease = reply
+        let planned = spec.plan_top_level_with_thread_pool(
+            &self
+                .runtime_handle()
+                .map_err(|source| SpecError::StartFailed {
+                    source: SupervisorStartError::Process { source },
+                })?,
+            thread_pool,
+            scope,
+        )?;
+        let (plan, started_rx) = planned.into_parts();
+        let receipt = self
+            .run_child_plan(plan)
             .await
-            .map_err(|_| SpecError::StartFailed {
-                source: SupervisorStartError::Process {
-                    source: SpawnError::VmStopped,
-                },
-            })?
-            .map_err(map_supervisor_spawn_error)?;
+            .map_err(|source| SpecError::StartFailed {
+                source: SupervisorStartError::Process { source },
+            })?;
         let started = started_rx.await.map_err(|_| SpecError::StartFailed {
             source: SupervisorStartError::Process {
                 source: SpawnError::InitInterrupted,
@@ -3369,9 +3455,26 @@ impl Node {
             .wait_async()
             .await
             .map_err(|source| SpecError::StartFailed { source })?;
-        debug_assert_eq!(&pid, lease.pid());
+        debug_assert_eq!(&pid, receipt.pid());
+        let ready_claim =
+            receipt
+                .finish_ready_claim()
+                .await
+                .map_err(|error| SpecError::StartFailed {
+                    source: SupervisorStartError::Process {
+                        source: map_ready_error(error),
+                    },
+                })?;
+        debug_assert_eq!(&pid, ready_claim.pid());
+        let process =
+            self.scope_ready_claim(ready_claim)
+                .map_err(|error| SpecError::StartFailed {
+                    source: SupervisorStartError::Process {
+                        source: map_ready_error(error),
+                    },
+                })?;
         Ok(SupervisorHandle {
-            process: self.scope_identity(lease.claim()),
+            process,
             control: control.expect("SupervisorSpec starts install dynamic child control"),
         })
     }
@@ -3391,67 +3494,58 @@ impl Node {
         spec: SupervisorSpec,
     ) -> Result<SupervisorHandle, SpecError> {
         crate::blocking::run(|| {
-            self.spawn_supervisor_leased_blocking(spec)
-                .map(|(lease, control)| SupervisorHandle {
-                    process: self.scope_identity(lease.claim()),
-                    control,
-                })
+            let (receipt, control) = self.spawn_supervisor_leased_blocking(spec)?;
+            let claim = receipt
+                .finish_ready_claim_blocking()
+                .map_err(map_ready_error)
+                .map_err(|source| SpecError::StartFailed {
+                    source: SupervisorStartError::Process { source },
+                })?;
+            let process = self
+                .scope_ready_claim(claim)
+                .map_err(map_ready_error)
+                .map_err(|source| SpecError::StartFailed {
+                    source: SupervisorStartError::Process { source },
+                })?;
+            Ok(SupervisorHandle { process, control })
         })
     }
 
     fn spawn_supervisor_leased_blocking(
         &self,
         spec: SupervisorSpec,
-    ) -> Result<(SpawnChildLease, SupervisorControl), SpecError> {
+    ) -> Result<(ChildReceipt, SupervisorControl), SpecError> {
         spec.validate()?;
-        let (started_tx, started_rx) = std::sync::mpsc::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
         let scope = self.vm_scope_id();
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = spec.name()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            let started = spec
-                .start_with_thread_pool(
-                    scheduler,
-                    &tokio::runtime::Handle::current(),
-                    thread_pool,
-                    scope,
-                )
-                .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
-            let pid = started.pid().clone();
-            let _ = started_tx.send(started);
-            Ok(pid)
-        });
-        let (request, reply_rx) = SpawnChildRequest::new_blocking(factory);
-        self.spawn_child
-            .send(request)
+        let planned = spec.plan_top_level_with_thread_pool(
+            &self
+                .runtime_handle()
+                .map_err(|source| SpecError::StartFailed {
+                    source: SupervisorStartError::Process { source },
+                })?,
+            thread_pool,
+            scope,
+        )?;
+        let (plan, started_rx) = planned.into_parts();
+        let receipt =
+            self.run_child_plan_blocking(plan)
+                .map_err(|source| SpecError::StartFailed {
+                    source: SupervisorStartError::Process { source },
+                })?;
+        let started = started_rx
+            .blocking_recv()
             .map_err(|_| SpecError::StartFailed {
                 source: SupervisorStartError::Process {
-                    source: SpawnError::VmStopped,
+                    source: SpawnError::InitInterrupted,
                 },
             })?;
-        let lease = reply_rx
-            .recv()
-            .map_err(|_| SpecError::StartFailed {
-                source: SupervisorStartError::Process {
-                    source: SpawnError::VmStopped,
-                },
-            })?
-            .map_err(map_supervisor_spawn_error)?;
-        let started = started_rx.recv().map_err(|_| SpecError::StartFailed {
-            source: SupervisorStartError::Process {
-                source: SpawnError::InitInterrupted,
-            },
-        })?;
         let (pid, control) = started
             .wait()
             .map_err(|source| SpecError::StartFailed { source })?;
-        debug_assert_eq!(&pid, lease.pid());
+        debug_assert_eq!(&pid, receipt.pid());
         Ok((
-            lease,
+            receipt,
             control.expect("SupervisorSpec starts install dynamic child control"),
         ))
     }
@@ -3469,8 +3563,11 @@ impl Node {
     /// # Errors
     ///
     /// Returns [`SpawnError::VmStopped`] if the VM's spawn channel is gone or
-    /// closes before replying, and [`SpawnError::ForeignProcessHandle`] when
-    /// `spec`'s link parent belongs to another VM. Forwards the scheduler's
+    /// closes before replying, [`SpawnError::ForeignProcessHandle`] when
+    /// `spec`'s link parent belongs to another VM, and
+    /// [`SpawnError::UnverifiedProcessHandle`] when it came from a raw PID.
+    /// [`SpawnError::LinkParentGone`] means that exact parent stopped after
+    /// admission but before the ready link committed. Forwards the scheduler's
     /// rejection of the spawn request as [`SpawnError::AlreadyStarted`] when
     /// `spec`'s registered name is already taken, or
     /// [`SpawnError::ProcessLimitReached`] when the VM has reached its
@@ -3495,8 +3592,12 @@ impl Node {
         &self,
         spec: ProcessSpec<H>,
     ) -> Result<ProcessHandle, SpawnError> {
-        let lease = H::spawn_leased(self, spec).await?;
-        Ok(self.scope_identity(lease.claim()))
+        let receipt = H::spawn_leased(self, spec).await?;
+        let claim = receipt
+            .finish_ready_claim()
+            .await
+            .map_err(map_ready_error)?;
+        self.scope_ready_claim(claim).map_err(map_ready_error)
     }
 
     /// Blocking twin of [`Self::spawn_process`].
@@ -3514,47 +3615,47 @@ impl Node {
         spec: ProcessSpec<H>,
     ) -> Result<ProcessHandle, SpawnError> {
         crate::blocking::run(|| {
-            H::spawn_leased_blocking(self, spec).map(|lease| self.scope_identity(lease.claim()))
+            let receipt = H::spawn_leased_blocking(self, spec)?;
+            let claim = receipt
+                .finish_ready_claim_blocking()
+                .map_err(map_ready_error)?;
+            self.scope_ready_claim(claim).map_err(map_ready_error)
         })
     }
 
     /// Push a built spawn factory through [`SpawnChildRequest`] and block for
     /// the minted pid (the fast half of a tier spawn: the factory
     /// returns the pid immediately, never blocking on init).
-    fn run_process_spawn_factory_blocking(
-        &self,
-        factory: SpawnChildFactory,
-    ) -> Result<SpawnChildLease, SpawnError> {
-        let (request, reply_rx) = SpawnChildRequest::new_blocking(factory);
+    fn run_process_child_plan_blocking(&self, plan: ChildPlan) -> Result<ChildReceipt, SpawnError> {
+        let (request, reply_rx) = SpawnChildRequest::new_blocking(plan);
         self.spawn_child
             .send(request)
             .map_err(|_| SpawnError::VmStopped)?;
-        reply_rx
+        let receipt: PendingChildReceipt = reply_rx
             .recv()
             .map_err(|_| SpawnError::VmStopped)?
-            .map_err(map_spawn_error)
+            .map_err(map_spawn_error)?;
+        receipt.activate_blocking().map_err(map_ready_error)
     }
 
-    async fn run_process_spawn_factory(
-        &self,
-        factory: SpawnChildFactory,
-    ) -> Result<SpawnChildLease, SpawnError> {
-        let (request, reply) = SpawnChildRequest::new_async(factory);
+    async fn run_process_child_plan(&self, plan: ChildPlan) -> Result<ChildReceipt, SpawnError> {
+        let (request, reply) = SpawnChildRequest::new_async(plan);
         self.spawn_child
             .send(request)
             .map_err(|_| SpawnError::VmStopped)?;
-        reply
+        let receipt: PendingChildReceipt = reply
             .await
             .map_err(|_| SpawnError::VmStopped)?
-            .map_err(map_spawn_error)
+            .map_err(map_spawn_error)?;
+        receipt.activate().await.map_err(map_ready_error)
     }
 
     async fn await_init_async(
         &self,
-        lease: SpawnChildLease,
+        receipt: ChildReceipt,
         ack_rx: tokio::sync::oneshot::Receiver<InitAck>,
         init_timeout: Option<Duration>,
-    ) -> Result<SpawnChildLease, SpawnError> {
+    ) -> Result<ChildReceipt, SpawnError> {
         let ack = match init_timeout {
             None => ack_rx.await.map_err(|_| SpawnError::InitInterrupted)?,
             Some(duration) => match tokio::time::timeout(duration, ack_rx).await {
@@ -3564,18 +3665,29 @@ impl Node {
             },
         };
         match ack {
-            InitAck::Ready => Ok(lease),
-            InitAck::Failed(reason) => Err(SpawnError::InitFailed { reason }),
+            InitAck::Ready => Ok(receipt),
+            InitAck::Failed { reason, cleanup } => {
+                if let Some(cleanup) = cleanup {
+                    cleanup.wait().await;
+                }
+                Err(SpawnError::InitFailed { reason })
+            }
+            InitAck::FactoryPanicked { message, cleanup } => {
+                if let Some(cleanup) = cleanup {
+                    cleanup.wait().await;
+                }
+                Err(SpawnError::FactoryPanicked { message })
+            }
         }
     }
 
     /// Block on the init handshake while retaining cleanup ownership.
     fn await_init_blocking(
         &self,
-        lease: SpawnChildLease,
+        receipt: ChildReceipt,
         ack_rx: std::sync::mpsc::Receiver<InitAck>,
         init_timeout: Option<Duration>,
-    ) -> Result<SpawnChildLease, SpawnError> {
+    ) -> Result<ChildReceipt, SpawnError> {
         let ack = match init_timeout {
             None => ack_rx.recv().map_err(|_| SpawnError::InitInterrupted)?,
             Some(dur) => match ack_rx.recv_timeout(dur) {
@@ -3589,8 +3701,19 @@ impl Node {
             },
         };
         match ack {
-            InitAck::Ready => Ok(lease),
-            InitAck::Failed(reason) => Err(SpawnError::InitFailed { reason }),
+            InitAck::Ready => Ok(receipt),
+            InitAck::Failed { reason, cleanup } => {
+                if let Some(cleanup) = cleanup {
+                    cleanup.wait_blocking();
+                }
+                Err(SpawnError::InitFailed { reason })
+            }
+            InitAck::FactoryPanicked { message, cleanup } => {
+                if let Some(cleanup) = cleanup {
+                    cleanup.wait_blocking();
+                }
+                Err(SpawnError::FactoryPanicked { message })
+            }
         }
     }
 }
@@ -3599,7 +3722,7 @@ impl ProcessHome for home::AsyncTask {
     fn spawn_leased<'a>(
         node: &'a Node,
         spec: ProcessSpec<Self>,
-    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ChildReceipt, SpawnError>> + Send + 'a>> {
         Box::pin(async move {
             let ProcessSpec {
                 registration,
@@ -3611,7 +3734,7 @@ impl ProcessHome for home::AsyncTask {
             } = spec;
             let link_to_parent = resolve_link_parent(&node.vm_scope_id(), link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let factory = async_spawn_factory(
+            let plan = async_spawn_factory(
                 home.body,
                 registration,
                 link_to_parent,
@@ -3619,15 +3742,15 @@ impl ProcessHome for home::AsyncTask {
                 AckLatch::new_async(ack_tx),
                 pending_work_limits,
             );
-            let lease = node.run_process_spawn_factory(factory).await?;
-            node.await_init_async(lease, ack_rx, init_timeout).await
+            let receipt = node.run_process_child_plan(plan).await?;
+            node.await_init_async(receipt, ack_rx, init_timeout).await
         })
     }
 
     fn spawn_leased_blocking(
         node: &Node,
         spec: ProcessSpec<Self>,
-    ) -> Result<SpawnChildLease, SpawnError> {
+    ) -> Result<ChildReceipt, SpawnError> {
         let ProcessSpec {
             registration,
             home,
@@ -3639,7 +3762,7 @@ impl ProcessHome for home::AsyncTask {
         let link_to_parent = resolve_link_parent(&node.vm_scope_id(), link_to_parent)?;
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
-        let factory = async_spawn_factory(
+        let plan = async_spawn_factory(
             home.body,
             registration,
             link_to_parent,
@@ -3647,8 +3770,8 @@ impl ProcessHome for home::AsyncTask {
             latch,
             pending_work_limits,
         );
-        let lease = node.run_process_spawn_factory_blocking(factory)?;
-        node.await_init_blocking(lease, ack_rx, init_timeout)
+        let receipt = node.run_process_child_plan_blocking(plan)?;
+        node.await_init_blocking(receipt, ack_rx, init_timeout)
     }
 }
 
@@ -3656,7 +3779,7 @@ impl ProcessHome for home::Thread {
     fn spawn_leased<'a>(
         node: &'a Node,
         spec: ProcessSpec<Self>,
-    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ChildReceipt, SpawnError>> + Send + 'a>> {
         Box::pin(async move {
             let ProcessSpec {
                 registration,
@@ -3674,7 +3797,7 @@ impl ProcessHome for home::Thread {
                         ceiling: node.thread_pool.ceiling(),
                     })?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let factory = thread_spawn_factory(
+            let plan = thread_spawn_factory(
                 home.body,
                 registration,
                 link_to_parent,
@@ -3683,15 +3806,15 @@ impl ProcessHome for home::Thread {
                 permit,
                 pending_work_limits,
             );
-            let lease = node.run_process_spawn_factory(factory).await?;
-            node.await_init_async(lease, ack_rx, init_timeout).await
+            let receipt = node.run_process_child_plan(plan).await?;
+            node.await_init_async(receipt, ack_rx, init_timeout).await
         })
     }
 
     fn spawn_leased_blocking(
         node: &Node,
         spec: ProcessSpec<Self>,
-    ) -> Result<SpawnChildLease, SpawnError> {
+    ) -> Result<ChildReceipt, SpawnError> {
         let ProcessSpec {
             registration,
             home,
@@ -3709,7 +3832,7 @@ impl ProcessHome for home::Thread {
                 })?;
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
-        let factory = thread_spawn_factory(
+        let plan = thread_spawn_factory(
             home.body,
             registration,
             link_to_parent,
@@ -3718,8 +3841,8 @@ impl ProcessHome for home::Thread {
             permit,
             pending_work_limits,
         );
-        let lease = node.run_process_spawn_factory_blocking(factory)?;
-        node.await_init_blocking(lease, ack_rx, init_timeout)
+        let receipt = node.run_process_child_plan_blocking(plan)?;
+        node.await_init_blocking(receipt, ack_rx, init_timeout)
     }
 }
 
@@ -3727,7 +3850,7 @@ impl ProcessHome for home::Fiber {
     fn spawn_leased<'a>(
         node: &'a Node,
         spec: ProcessSpec<Self>,
-    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ChildReceipt, SpawnError>> + Send + 'a>> {
         Box::pin(async move {
             let ProcessSpec {
                 registration,
@@ -3742,7 +3865,7 @@ impl ProcessHome for home::Fiber {
             let stack_bytes = home
                 .stack_bytes
                 .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES);
-            let factory = sync_spawn_factory(
+            let plan = sync_spawn_factory(
                 home.body,
                 registration,
                 link_to_parent,
@@ -3751,15 +3874,15 @@ impl ProcessHome for home::Fiber {
                 AckLatch::new_async(ack_tx),
                 pending_work_limits,
             )?;
-            let lease = node.run_process_spawn_factory(factory).await?;
-            node.await_init_async(lease, ack_rx, init_timeout).await
+            let receipt = node.run_process_child_plan(plan).await?;
+            node.await_init_async(receipt, ack_rx, init_timeout).await
         })
     }
 
     fn spawn_leased_blocking(
         node: &Node,
         spec: ProcessSpec<Self>,
-    ) -> Result<SpawnChildLease, SpawnError> {
+    ) -> Result<ChildReceipt, SpawnError> {
         let ProcessSpec {
             registration,
             home,
@@ -3774,7 +3897,7 @@ impl ProcessHome for home::Fiber {
         let stack_bytes = home
             .stack_bytes
             .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES);
-        let factory = sync_spawn_factory(
+        let plan = sync_spawn_factory(
             home.body,
             registration,
             link_to_parent,
@@ -3783,8 +3906,8 @@ impl ProcessHome for home::Fiber {
             latch,
             pending_work_limits,
         )?;
-        let lease = node.run_process_spawn_factory_blocking(factory)?;
-        node.await_init_blocking(lease, ack_rx, init_timeout)
+        let receipt = node.run_process_child_plan_blocking(plan)?;
+        node.await_init_blocking(receipt, ack_rx, init_timeout)
     }
 }
 
@@ -3803,20 +3926,6 @@ fn reply_target_to_send_dest(
             }
         }
     }
-}
-
-fn map_supervisor_spawn_error(error: ChildSpawnError) -> SpecError {
-    let error = match error.downcast::<SpecError>() {
-        Ok(error) => return *error,
-        Err(error) => error,
-    };
-    let source = match error.downcast::<SupervisorStartError>() {
-        Ok(source) => *source,
-        Err(source) => SupervisorStartError::Process {
-            source: map_spawn_error(source),
-        },
-    };
-    SpecError::StartFailed { source }
 }
 
 /// Why a Rust service or receive-loop process could not be spawned.
@@ -3856,6 +3965,13 @@ pub enum SpawnError {
         /// The canonical pid carried by the foreign handle.
         pid: Pid,
     },
+    /// A PID-imported handle has no live-generation proof for spawn linking.
+    UnverifiedProcessHandle {
+        /// The canonical pid carried by the address-only handle.
+        pid: Pid,
+    },
+    /// The exact requested link parent stopped before startup committed.
+    LinkParentGone,
     /// The OS rejected creation of a process-home thread.
     ThreadCreation {
         /// The original operating-system error.
@@ -3881,6 +3997,25 @@ pub enum SpawnError {
 pub(crate) fn map_spawn_error(error: ChildSpawnError) -> SpawnError {
     let error = match error.downcast::<SpawnError>() {
         Ok(error) => return *error,
+        Err(error) => error,
+    };
+    let error = match error.downcast::<dreamvm_sched::ChildAdmissionError>() {
+        Ok(error) => {
+            return match *error {
+                dreamvm_sched::ChildAdmissionError::ProcessLimit => SpawnError::ProcessLimitReached,
+                dreamvm_sched::ChildAdmissionError::VmStopped => SpawnError::VmStopped,
+                dreamvm_sched::ChildAdmissionError::Name {
+                    name,
+                    reason: dreamvm_process::NameRegError::NameAlreadyRegistered,
+                    existing: Some(existing),
+                } => SpawnError::AlreadyStarted { name, existing },
+                dreamvm_sched::ChildAdmissionError::RequesterGone
+                | dreamvm_sched::ChildAdmissionError::LinkFailed => SpawnError::LinkParentGone,
+                other => SpawnError::Other {
+                    source: Box::new(other),
+                },
+            };
+        }
         Err(error) => error,
     };
     let error = match error.downcast::<ChildFactoryPanic>() {
@@ -3911,19 +4046,20 @@ pub(crate) fn map_spawn_error(error: ChildSpawnError) -> SpawnError {
     }
 }
 
-fn map_gen_server_spawn_error(error: ChildSpawnError) -> SpawnError {
-    map_spawn_error(error)
+fn map_ready_error(error: dreamvm_sched::ChildReadyError) -> SpawnError {
+    match error {
+        dreamvm_sched::ChildReadyError::SchedulerGone => SpawnError::VmStopped,
+        dreamvm_sched::ChildReadyError::LinkFailed => SpawnError::LinkParentGone,
+        dreamvm_sched::ChildReadyError::StaleGeneration
+        | dreamvm_sched::ChildReadyError::ActivationFailed
+        | dreamvm_sched::ChildReadyError::AdmissionIncomplete
+        | dreamvm_sched::ChildReadyError::DeliveryFailed
+        | dreamvm_sched::ChildReadyError::StartupTerminated => SpawnError::InitInterrupted,
+    }
 }
 
-pub(crate) fn registered_name_collision(scheduler: &Scheduler, name: &Atom) -> Option<SpawnError> {
-    let name_index = AtomIndex::pack(name.clone(), 0, 0);
-    scheduler
-        .process_table()
-        .whereis_name(&name_index)
-        .map(|existing| SpawnError::AlreadyStarted {
-            name: name.clone(),
-            existing,
-        })
+fn map_gen_server_spawn_error(error: ChildSpawnError) -> SpawnError {
+    map_spawn_error(error)
 }
 
 impl std::fmt::Display for SpawnError {
@@ -3970,6 +4106,16 @@ impl std::fmt::Display for SpawnError {
             Self::ForeignProcessHandle { pid } => {
                 write!(f, "link parent {pid:?} belongs to another VM")
             }
+            Self::UnverifiedProcessHandle { pid } => write!(
+                f,
+                "link parent {pid:?} is an address-only handle without live-generation proof"
+            ),
+            Self::LinkParentGone => {
+                write!(
+                    f,
+                    "the exact link parent stopped before process startup committed"
+                )
+            }
             Self::ThreadCreation { source } => {
                 write!(f, "the process thread could not be created: {source}")
             }
@@ -3997,6 +4143,8 @@ impl std::error::Error for SpawnError {
             | Self::ThreadPoolSaturated { .. }
             | Self::ProcessLimitReached
             | Self::ForeignProcessHandle { .. }
+            | Self::UnverifiedProcessHandle { .. }
+            | Self::LinkParentGone
             | Self::FactoryPanicked { .. } => None,
         }
     }
@@ -4699,6 +4847,30 @@ mod error_contract_tests {
     use super::*;
 
     #[test]
+    fn child_ready_terminals_remain_typed_on_the_rust_surface() {
+        assert!(matches!(
+            map_ready_error(dreamvm_sched::ChildReadyError::SchedulerGone),
+            SpawnError::VmStopped
+        ));
+        assert!(matches!(
+            map_ready_error(dreamvm_sched::ChildReadyError::LinkFailed),
+            SpawnError::LinkParentGone
+        ));
+        for error in [
+            dreamvm_sched::ChildReadyError::StaleGeneration,
+            dreamvm_sched::ChildReadyError::ActivationFailed,
+            dreamvm_sched::ChildReadyError::AdmissionIncomplete,
+            dreamvm_sched::ChildReadyError::DeliveryFailed,
+            dreamvm_sched::ChildReadyError::StartupTerminated,
+        ] {
+            assert!(matches!(
+                map_ready_error(error),
+                SpawnError::InitInterrupted
+            ));
+        }
+    }
+
+    #[test]
     fn malformed_call_reply_retains_the_complete_term() {
         let malformed = Term::tuple(vec![Term::int(41)]);
 
@@ -4877,6 +5049,7 @@ mod detached_reply_tests {
             spawn_child,
             Arc::new(AtomTable::default()),
             ThreadTierPool::new(1),
+            tokio::runtime::Handle::try_current().ok(),
         );
         (node, ingress, ingress_rx, domain, scope, target)
     }

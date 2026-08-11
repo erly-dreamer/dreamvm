@@ -311,7 +311,9 @@ mint equal canonical pid projections. Passing a handle to a different VM's
 `Node` therefore returns
 `CallError::Destination(NodeDestError::ForeignProcessHandle { .. })` or the
 matching `SendError::Destination` instead of silently routing it to the wrong
-VM.
+VM. A handle returned by a successful DREAM spawn also carries private proof
+of its live generation for spawn-time linking. That proof is not part of
+address equality and does not keep a dead process alive.
 
 When a trusted protocol supplies a canonical local or remote pid, attach the
 routing scope explicitly:
@@ -326,7 +328,9 @@ become external identities; a malformed pid that claims this VM's current
 local identity returns `IdentityClassificationError`. Use `process.pid()` for
 native lifecycle operations. Use `process.erly_pid()` only when a protocol or
 diagnostic explicitly needs the canonical value; `ProcessHandle` implements
-`Encode` directly.
+`Encode` directly. An imported handle is an address only. It cannot be used as
+the parent of `ProcessSpec::link_to_parent` because it has no proof of the live
+generation.
 
 `Node::send`, `Node::cast`, and `Node::call` resolve `global` and `via`
 destinations by calling the registry's `whereis_name/1`. Their blocking forms
@@ -405,9 +409,14 @@ let worker = ProcessSpec::thread(body).registered(atom("worker"))
     .trap_exit(true);
 ```
 
-The parent is a VM-scoped `ProcessHandle`, not a raw pid. Reusing the spec with
-another VM fails with `SpawnError::ForeignProcessHandle` before the child is
-created, including when the two VMs have minted equal pid values.
+The parent is a successful DREAM-created `ProcessHandle`, not a raw pid.
+Reusing the spec with another VM fails with
+`SpawnError::ForeignProcessHandle` before the child is created, including when
+the two VMs have minted equal pid values. A handle imported from a raw pid
+fails with `SpawnError::UnverifiedProcessHandle`. DREAM validates the exact
+parent again when it commits the link, after child initialization and before a
+successful spawn result becomes observable. If that exact parent stops in the
+meantime, startup returns `SpawnError::LinkParentGone` and reaps the child.
 
 Without `trap_exit(true)`, an abnormal linked exit stops the process. With it,
 the exit arrives as `Delivery::Exit`. Processes monitoring a native process

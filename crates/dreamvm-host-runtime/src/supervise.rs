@@ -14,7 +14,7 @@
 //! native process boundaries. Tasks without a BEAM-visible pid remain
 //! log-only; DREAM does not invent an owner for them.
 
-use dreamvm_node_substrate::{HostOp, HostOpSender};
+use dreamvm_node_substrate::{HostOp, HostOpSender, ResidentHostEffects, ResidentHostOp};
 use std::any::Any;
 use std::future::Future;
 use tokio::runtime::Handle;
@@ -27,12 +27,41 @@ pub(crate) struct HostExitRoute {
     /// The BEAM pid to exit abnormally on a panic.
     pub pid: dreamvm_term::Pid,
     /// The scheduler's host-op effect channel.
-    pub host_op_tx: HostOpSender,
+    effect: HostExitEffect,
+}
+
+enum HostExitEffect {
+    Trusted(HostOpSender),
+    Resident(ResidentHostEffects),
 }
 
 impl HostExitRoute {
     pub(crate) fn new(pid: dreamvm_term::Pid, host_op_tx: HostOpSender) -> Self {
-        Self { pid, host_op_tx }
+        Self {
+            pid,
+            effect: HostExitEffect::Trusted(host_op_tx),
+        }
+    }
+
+    pub(crate) fn for_resident(effects: ResidentHostEffects) -> Self {
+        Self {
+            pid: effects.pid().clone(),
+            effect: HostExitEffect::Resident(effects),
+        }
+    }
+
+    fn terminate(self, reason: Option<dreamvm_term::OffHeapTerm>) {
+        match self.effect {
+            HostExitEffect::Trusted(host_op_tx) => {
+                let _ = host_op_tx.send(HostOp::TerminateLocal {
+                    pid: self.pid,
+                    reason,
+                });
+            }
+            HostExitEffect::Resident(effects) => {
+                let _ = effects.send(ResidentHostOp::TerminateSelf { reason });
+            }
+        }
     }
 }
 
@@ -111,10 +140,7 @@ where
                 // anyway, so the failed push is a benign no-op.
                 if let Some(route) = exit_route {
                     let reason = dreamvm_resources::rust_panic_reason(&payload);
-                    let _ = route.host_op_tx.send(HostOp::TerminateLocal {
-                        pid: route.pid,
-                        reason: Some(dreamvm_term::OffHeapTerm::detach(&reason)),
-                    });
+                    route.terminate(Some(dreamvm_term::OffHeapTerm::detach(&reason)));
                 }
             }
             // Cancellation is not a callback fault, so it stays log-quiet. A
@@ -122,10 +148,7 @@ where
             // future remains which could send the orderly completion fence.
             Err(_cancelled) => {
                 if let Some(route) = exit_route {
-                    let _ = route.host_op_tx.send(HostOp::TerminateLocal {
-                        pid: route.pid,
-                        reason: None,
-                    });
+                    route.terminate(None);
                 }
             }
         }

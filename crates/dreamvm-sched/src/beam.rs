@@ -3123,6 +3123,10 @@ impl Scheduler {
         self.kernel.eval_handle()
     }
 
+    pub(crate) fn try_eval_handle(&self) -> Option<dreamvm_node_substrate::EvalHandle> {
+        self.kernel.try_eval_handle()
+    }
+
     /// Number of transient off-VM eval runners awaiting completion.
     ///
     /// Runtime-boundary cancellation tests and diagnostics use this alongside
@@ -3480,6 +3484,16 @@ impl Scheduler {
     /// Whether this scheduler's cross-scheduler inbox is currently empty.
     pub fn cross_sched_inbox_is_empty(&self) -> bool {
         self.io.sched_inbox_rx.is_empty() && self.io.routed_pid_inbox_rx.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_cross_sched_inbox_is_empty_for_test(&self) -> bool {
+        self.io.sched_inbox_rx.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn routed_pid_inbox_is_empty_for_test(&self) -> bool {
+        self.io.routed_pid_inbox_rx.is_empty()
     }
 
     /// Park the scheduler for up to `max_wait_ms` milliseconds, waking early on

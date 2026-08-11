@@ -629,31 +629,30 @@ non-PID owner remains separate.
   `crates/dreamvm-sched/tests/host_op_cross_scheduler.rs` and process-info,
   break-info, memory, liveness, registration, and Rustler-send coverage.
 
-### P07c. Host child admission and cleanup (`CONTRACT-CLOSED`)
+### P07c. Host child admission and cleanup (`PRODUCTION`)
 
 - **Current entries:** `crates/dreamvm-sched/src/spawn_child.rs`:
-  `SpawnChildFactory`, `SpawnChildReply::{Async, Blocking}`,
-  `SpawnChildRequestKind::{Spawn, Reap}`,
-  `SpawnChildRequest::{new_async, new_blocking, reap}`, and
-  `SpawnChildLease::{claim, drop}`; scheduler and native-kernel child drains;
-  `crates/dreamvm-host-runtime/src/process_tier.rs`:
-  `install_tier_bridge`, asynchronous, thread, and fiber factories, their
-  started-child acknowledgement, failed-start cleanup, and the second
-  scheduler-native linking request.
-- **Current authority:** `SpawnChildFactory` is an unrestricted
-  `FnOnce(&mut Scheduler)` capability. It can mutate unrelated scheduler state,
-  construct several children, or return an existing PID; the drain checks only
-  that the returned PID is resident. The returned `SpawnChildLease` owns
-  cancellation cleanup after a child may already be active. Host initialization
-  and linking use additional channels or callbacks, and BEAM and native drains
-  have separate reap paths.
-- **C3 authority:** one VM-bound request capability creates one private
-  `Reserved` slot. A typed child builder with narrow `ProcessServices` seats
-  that exact generation as `PendingSpawn`, installs one complete execution kind
-  and attachment association, and activates it once. One exact reply carries a
-  move-only cleanup owner which may span either `PendingSpawn` or `Active` while
-  initialization and reply handoff complete. Successful claim transfers cleanup
-  to the ordinary active lifecycle.
+  `ChildPlan`, `ChildAdmission`, `ChildSeat`, pending-only `ChildReceipt`,
+  `ActiveChildReceipt`, `ChildActivationClaim`, `ChildReadyClaim`, the
+  sealed resident-runtime slot, and `SpawnChildRequestKind::{Admit, Activate,
+  ReleaseDrive, FinishReady, Close}`; scheduler and process-kernel child
+  drains; and the host-runtime native, process-home, gen-server, supervisor,
+  task, and fiber adapters.
+- **Current authority:** one VM-bound request capability is accepted exactly
+  once and validates any issuance-time requester generation before reserving a
+  PID or running the builder. The builder receives `ChildAdmission` plus an
+  inert one-owner runtime receiver. It has no process services, scheduler,
+  table, raw sender, registry, effect, query, or sibling-spawn authority.
+  Seating publishes `PendingSpawn`, commits any declared name, then installs
+  one execution owner behind a closed gate. Every later failure removes that
+  exact name while closing the same generation.
+- **C3 authority:** after the builder returns, one sealed runtime slot owns the
+  cleanup baton. Runtime wiring installs while the generation is pending;
+  owner activation publishes `Active` and returns an armed claim; consuming
+  that claim opens the exact gate and supplies its wake. The same baton covers
+  initialization, exact ready linking, buffered result ownership, or close.
+  Successful ready-claim consumption transfers cleanup to the ordinary active
+  lifecycle.
 - **Required law:** cancellation before owner acceptance creates no slot.
   Error or panic before seating rolls back `Reserved`; error after seating,
   initialization failure or timeout, caller cancellation, dropped reply, or
@@ -662,17 +661,21 @@ non-PID owner remains separate.
   requested linking, reply publication, and claim are fenced to the exact
   request and PID generation. No partial task runs and no child leaks or reaps
   twice.
-- **Bridge or deletion:** replace whole-scheduler factories with the typed
-  single-child admission capability. Integrate the started-child handshake and
-  relationship commit into the request transaction. Delete parallel reap paths,
-  the second unrestricted link callback, and `SpawnChildLease` as a bridge once
-  ordinary close owns every failure terminal. Do not describe the existing
-  lease as only pending-spawn ownership.
+- **Bridge or deletion:** whole-scheduler factories, direct supervisor
+  seating, parallel BEAM and native reap paths, the second unrestricted link
+  callback, and `SpawnChildLease` are deleted. The transaction exposes no
+  selector, shadow backend, or stateful compatibility adapter. Broader raw
+  substrate-query routing and the boxed-resident storage owner remain separate
+  open C3 boundaries.
 - **VM and density risk:** request, builder, initialization, reply, and cleanup
   state exist only while a host child is being created. No permanent host-spawn
   word enters ordinary process residents.
-- **Evidence:** the named sources and host-runtime process-tier spawn,
-  cancellation, timeout, initialization, link, and cleanup tests.
+- **Evidence:** scheduler transition and source-guard tests cover request
+  cancellation, exact local and routed requester observations, stale and
+  foreign requester rejection, sealed-slot installation and activation,
+  buffered claim loss, exact linking, generation-stale effects, and one-shot
+  cleanup. Host-runtime tests cover process homes, native services,
+  supervisors, timeout, initialization, typed public errors, and cancellation.
 
 ### P08. Distribution ingress and node control (`CONTRACT-CLOSED`)
 

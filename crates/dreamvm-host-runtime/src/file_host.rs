@@ -194,10 +194,10 @@ impl SupervisedFileHost {
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally on panic. Clone the pid and host-operation sender before both are
         // moved into `drive` / the device driver below.
-        let exit_route = Some(crate::supervise::HostExitRoute {
-            pid: supervisor_pid.clone(),
-            host_op_tx: host_op_tx.clone(),
-        });
+        let exit_route = Some(crate::supervise::HostExitRoute::new(
+            supervisor_pid.clone(),
+            host_op_tx.clone(),
+        ));
         crate::supervise::spawn_supervised(
             runtime,
             "file_server_2",

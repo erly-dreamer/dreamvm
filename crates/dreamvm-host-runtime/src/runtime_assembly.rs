@@ -87,5 +87,12 @@ pub fn node_from_runtime_parts(
     atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
     thread_pool: std::sync::Arc<ThreadTierPool>,
 ) -> Node {
-    Node::assemble(eval, query, spawn_child, atom_table, thread_pool)
+    Node::assemble(
+        eval,
+        query,
+        spawn_child,
+        atom_table,
+        thread_pool,
+        tokio::runtime::Handle::try_current().ok(),
+    )
 }

@@ -127,15 +127,15 @@ use erly_symbols::{Atom as ErlAtom, NodeName};
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
-use crate::live_set::{PublicationPhase, SharedLiveSet};
+use crate::live_set::{DirectoryGeneration, PublicationPhase, SharedLiveSet};
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
 use crate::pending_work_limits::{
     PendingWorkDefaultsCache, PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit,
     PendingWorkLimits,
 };
 use crate::pid_directory::{
-    ClosingPid, FreshPidReservation, MigrationPidReservation, PidDirectory, PidMigrationError,
-    ResolvedPidRoute, ResolvedPidRouteState,
+    ClosingPid, FreshPidReservation, MigrationPidReservation, PidActivationError, PidDirectory,
+    PidMigrationError, ResolvedPidRoute, ResolvedPidRouteState,
 };
 use crate::pid_gen::PidGenerator;
 use crate::process::{
@@ -517,6 +517,26 @@ pub enum NameRegError {
     /// liveness predicate rejects `ERTS_PROC_IS_EXITING`, and sets
     /// `c_p->fvalue = am_notalive` when no live process is returned.
     ProcessNotAlive,
+}
+
+/// Exact failure of a name-registration attempt made during child admission.
+///
+/// For an occupied name, `existing` is captured under the same node-global
+/// registry write lock that rejects the insert. A later lookup cannot replace
+/// this evidence with a different owner after an exit or re-registration.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRegistrationFailure {
+    reason: NameRegError,
+    existing: Option<RegName>,
+}
+
+impl NameRegistrationFailure {
+    /// Split the stable rejection reason and exact conflicting owner.
+    #[must_use]
+    pub fn into_parts(self) -> (NameRegError, Option<RegName>) {
+        (self.reason, self.existing)
+    }
 }
 
 /// A target in the local name registry: a process OR a port.
@@ -2287,6 +2307,13 @@ pub struct ProcessTableRootAuthorities {
     timer_payloads: TimerRootAuthority,
 }
 
+/// Unforgeable identity for one scheduler-local resident table.
+///
+/// Sibling tables deliberately share VM and PID-directory authorities. This
+/// separate token prevents a private admission reserved by one sibling from
+/// being seated in another merely because both accept the same local PID.
+struct ProcessTableSeatAuthority;
+
 impl ProcessTableRootAuthorities {
     /// Separate the sealed authorities for semantic inventory classification.
     #[doc(hidden)]
@@ -2331,6 +2358,8 @@ pub struct ProcessTable {
     /// infallible wrappers panic when their established capacity assumption is
     /// violated.
     pid_directory: Arc<PidDirectory>,
+    /// Exact scheduler-local seating authority for private admissions.
+    table_seat_authority: Arc<ProcessTableSeatAuthority>,
     /// Term-owned identity shared by every runtime component in this VM.
     ///
     /// A retained Rustler `LocalPid` clones this compact domain handle, never a
@@ -2889,18 +2918,47 @@ impl std::ops::Deref for MigratingProcess {
 /// then recover through a partially visible state.
 #[doc(hidden)]
 #[must_use = "dropping a reserved process returns admission and publishes nothing"]
-pub struct ReservedProcess<'table> {
-    table: &'table mut ProcessTable,
+pub struct ReservedProcess {
     process: Process,
     key: PackedLocalPidKey,
     has_pending_work_limits: bool,
     reservation: FreshPidReservation,
+    generation: DirectoryGeneration,
+    publication_phase: PublicationPhase,
+    table_seat_authority: Arc<ProcessTableSeatAuthority>,
 }
 
-impl ReservedProcess<'_> {
+impl ReservedProcess {
     /// The exact VM-domain pid owned by this still-private candidate.
     pub fn pid(&self) -> &Pid {
         &self.process.pid
+    }
+
+    /// Configure an exact native child before its first shared publication.
+    #[doc(hidden)]
+    pub fn prepare_native_child(
+        &mut self,
+        tracker: Option<crate::PendingMessageTracker>,
+        trap_exit: bool,
+        native_type: &'static str,
+    ) {
+        self.process.flags.message_queue_data_off_heap = true;
+        self.process.flags.trap_exit = trap_exit;
+        if let Some(tracker) = tracker {
+            self.process.install_pending_message_tracker(tracker);
+        }
+        self.process.initial_call = Some((
+            AtomIndex::pack(erly_symbols::Atom::known("dreamvm_native"), 0, 0),
+            AtomIndex::pack(erly_symbols::Atom::known(native_type), 0, 0),
+            0,
+        ));
+    }
+
+    /// Exact private directory generation retained by this admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn directory_generation(&self) -> DirectoryGeneration {
+        self.generation
     }
 
     /// Seat and publish the prepared process after its execution owner is ready.
@@ -2913,13 +2971,19 @@ impl ReservedProcess<'_> {
     /// Panics if internal ownership was corrupted and the fresh pid already has
     /// a resident or pending-limit entry, carries a spawn intent, or stopped
     /// being private and `Created` while this token retained the exact table.
-    pub fn publish(self) -> Pid {
+    pub fn publish(self, table: &mut ProcessTable) -> Pid {
+        assert!(
+            Arc::ptr_eq(&self.table_seat_authority, &table.table_seat_authority),
+            "a reserved process can publish only into its exact source table"
+        );
         let Self {
-            table,
             mut process,
             key,
             has_pending_work_limits,
             reservation,
+            generation: _,
+            publication_phase,
+            table_seat_authority: _,
         } = self;
         debug_assert_eq!(
             process.status,
@@ -2932,7 +2996,10 @@ impl ReservedProcess<'_> {
         );
 
         let pid = process.pid.clone();
-        process.status = ProcessStatus::Runnable;
+        process.status = match publication_phase {
+            PublicationPhase::Active => ProcessStatus::Runnable,
+            PublicationPhase::PendingSpawn => ProcessStatus::Created,
+        };
         let replaced = table.processes.insert(key, process);
         assert!(
             replaced.is_none(),
@@ -3334,6 +3401,7 @@ impl ProcessTable {
             pending_work_limited_processes: HashSet::new(),
             prepared_native_timers: HashMap::new(),
             pid_directory,
+            table_seat_authority: Arc::new(ProcessTableSeatAuthority),
             identity_domain: identity_domain.clone(),
             atom_table,
             spawn_defaults,
@@ -3666,6 +3734,7 @@ impl ProcessTable {
             pending_work_limited_processes,
             prepared_native_timers,
             pid_directory,
+            table_seat_authority,
             identity_domain,
             atom_table,
             spawn_defaults,
@@ -3712,6 +3781,7 @@ impl ProcessTable {
         let _: &HashSet<PackedLocalPidKey> = pending_work_limited_processes;
         let _: &HashMap<DreamRef, PreparedNativeTimer> = prepared_native_timers;
         let _: &Arc<PidDirectory> = pid_directory;
+        let _: &Arc<ProcessTableSeatAuthority> = table_seat_authority;
         let _: &VmIdentityDomain = identity_domain;
         let _: &Arc<AtomTable> = atom_table;
         let _: &Arc<SpawnDefaultsStore> = spawn_defaults;
@@ -6964,7 +7034,28 @@ impl ProcessTable {
     pub fn reserve_direct_process(
         &mut self,
         opts: SpawnOpts,
-    ) -> Result<ReservedProcess<'_>, SpawnLimitError> {
+    ) -> Result<ReservedProcess, SpawnLimitError> {
+        self.reserve_private_process(opts, PublicationPhase::Active)
+    }
+
+    /// Reserve one exact host child without publishing it as active.
+    ///
+    /// The child transaction publishes this candidate as `PendingSpawn` only
+    /// after its execution payload is prepared, then activates the same
+    /// directory generation after its scheduler attachment is seated.
+    #[doc(hidden)]
+    pub fn reserve_child_process(
+        &mut self,
+        opts: SpawnOpts,
+    ) -> Result<ReservedProcess, SpawnLimitError> {
+        self.reserve_private_process(opts, PublicationPhase::PendingSpawn)
+    }
+
+    fn reserve_private_process(
+        &mut self,
+        opts: SpawnOpts,
+        publication_phase: PublicationPhase,
+    ) -> Result<ReservedProcess, SpawnLimitError> {
         let has_pending_work_limits = !opts.pending_work_limits.is_empty();
         self.processes.try_reserve(1).map_err(|_| SpawnLimitError)?;
         if has_pending_work_limits {
@@ -6996,17 +7087,52 @@ impl ProcessTable {
                 .expect("an installed inbox directory requires a scheduler home");
             (home, process.inbox.producer())
         });
-        reservation
-            .prepare_publication(route, PublicationPhase::Active)
+        let generation = reservation
+            .prepare_publication(route, publication_phase)
             .map_err(|_| SpawnLimitError)?;
 
         Ok(ReservedProcess {
-            table: self,
             process,
             key,
             has_pending_work_limits,
             reservation,
+            generation,
+            publication_phase,
+            table_seat_authority: Arc::clone(&self.table_seat_authority),
         })
+    }
+
+    /// Activate one exact direct child after its scheduler attachment is seated.
+    #[doc(hidden)]
+    pub fn activate_child_process(
+        &mut self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        active_status: ProcessStatus,
+    ) -> Result<(), PidActivationError> {
+        let key = self
+            .packed_local_pid_key(pid)
+            .ok_or(PidActivationError::ForeignPid)?;
+        let activation = self
+            .pid_directory
+            .prepare_pending_spawn_activation(pid, generation)?;
+        let process = self
+            .processes
+            .get_mut_by_key(key)
+            .ok_or(PidActivationError::NotLive)?;
+        if process.status != ProcessStatus::Created {
+            return Err(PidActivationError::NotPendingSpawn);
+        }
+        assert!(
+            matches!(
+                active_status,
+                ProcessStatus::Runnable | ProcessStatus::TrapWaiting
+            ),
+            "a direct child activates only as a native host or parked fiber"
+        );
+        process.status = active_status;
+        activation.publish();
+        Ok(())
     }
 
     /// Spawn a new process with default options.
@@ -8911,6 +9037,99 @@ impl ProcessTable {
         true
     }
 
+    /// Commit one child ready-link through an issuance-time route pin.
+    ///
+    /// The observed route names the exact parent generation requested by the
+    /// child transaction. A sibling-owned parent is admitted directly through
+    /// that generation's stable producer, then paired with a routed wake that
+    /// carries the same observation. Closing either rejects the producer
+    /// admission or folds the admitted link before publishing Dead. A reused
+    /// PID has another cell and producer, so it cannot consume this link.
+    ///
+    /// The child half is reserved before target admission and inserted only
+    /// after admission succeeds. For a same-owner parent, route validation and
+    /// both link mutations run under this table's exclusive owner borrow.
+    #[doc(hidden)]
+    pub fn establish_exact_ready_link(
+        &mut self,
+        child: &Pid,
+        observed_parent: ResolvedPidRoute,
+    ) -> bool {
+        let parent = observed_parent.key().pid().clone();
+        if child == &parent
+            || child.local_parts(&self.identity_domain).is_none()
+            || parent.local_parts(&self.identity_domain).is_none()
+            || !self.contains(child)
+        {
+            return false;
+        }
+
+        let current_parent = match self.re_resolve_pid_route(&observed_parent) {
+            crate::PidRouteRelation::Current => observed_parent,
+            crate::PidRouteRelation::Superseded { current } => current,
+            crate::PidRouteRelation::NotLive
+            | crate::PidRouteRelation::StaleGeneration
+            | crate::PidRouteRelation::StaleProducer
+            | crate::PidRouteRelation::FutureEpoch
+            | crate::PidRouteRelation::CorruptTransition
+            | crate::PidRouteRelation::UnexpectedMoving => return false,
+        };
+        if !matches!(current_parent.state(), ResolvedPidRouteState::Active { .. }) {
+            return false;
+        }
+
+        if self.contains(&parent) {
+            return self.link(child, &parent);
+        }
+
+        {
+            let Some(child_process) = self.get_mut(child) else {
+                return false;
+            };
+            if child_process.rare_mut().links.try_reserve(1).is_err() {
+                return false;
+            }
+        }
+
+        let wake_home = {
+            let Some(outbox) = &self.cross_sched else {
+                return false;
+            };
+            if outbox.routed_senders.is_none() {
+                return false;
+            }
+            outbox
+                .staged_wake_home(&current_parent)
+                .expect("an exact Active ready-link route has a wake home")
+        };
+        if !current_parent
+            .producer()
+            .stage_relationship_signal(Signal::Link {
+                from: child.clone(),
+            })
+        {
+            return false;
+        }
+        self.get_mut(child)
+            .expect("the source owner retains the ready child during admission")
+            .rare_mut()
+            .links
+            .insert(parent);
+        {
+            let outbox = self
+                .cross_sched
+                .as_ref()
+                .expect("an admitted sibling ready link retains its outbox");
+            outbox.record_activity();
+            outbox.record_delivery_stage();
+            assert!(
+                outbox.post_routed_wake(wake_home, current_parent),
+                "an admitted ready link lost its exact-route wake lane"
+            );
+        }
+        true
+    }
+
     /// Mark `linker`'s half of its link to `peer` as an EEP-76 *priority* link
     /// (`erlang:link(Peer, [priority])`). When `peer` later dies, the resulting
     /// `{'EXIT', Peer, Reason}` message delivered to a `trap_exit` `linker` is
@@ -10657,6 +10876,35 @@ impl ProcessTable {
         registry.register(name, RegisteredId::Pid(pid))
     }
 
+    /// Register one admitted child while atomically retaining a collision
+    /// owner for the typed host-runtime startup terminal.
+    #[doc(hidden)]
+    pub fn register_child_name(
+        &mut self,
+        name: AtomIndex,
+        pid: Pid,
+    ) -> Result<(), NameRegistrationFailure> {
+        let mut registry = self
+            .name_registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.is_alive_observed(&pid) {
+            return Err(NameRegistrationFailure {
+                reason: NameRegError::ProcessNotAlive,
+                existing: None,
+            });
+        }
+        registry
+            .register_capturing_owner(name, RegisteredId::Pid(pid))
+            .map_err(|(reason, existing)| NameRegistrationFailure {
+                reason,
+                existing: existing.map(|owner| match owner {
+                    RegisteredId::Pid(pid) => RegName::Pid(pid),
+                    RegisteredId::Port(port) => RegName::Port(port),
+                }),
+            })
+    }
+
     /// Register `name` -> `port` in the local name table.
     ///
     /// Raises `NameRegError` if:
@@ -12207,6 +12455,39 @@ mod tests {
         let pid = t.spawn(SpawnOpts::default());
         let proc = t.get(&pid).expect("process must be in table");
         assert_eq!(proc.status, ProcessStatus::Runnable);
+    }
+
+    #[test]
+    fn private_reservation_cannot_publish_into_a_sibling_table() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        let mut sibling = sibling_table(&owner, atoms);
+        owner.set_max_processes(1);
+        let directory = owner.pid_directory_handle();
+        let reserved = owner
+            .reserve_direct_process(SpawnOpts::default())
+            .expect("the owner reserves its only process slot");
+        let pid = reserved.pid().clone();
+        assert_eq!(directory.admitted_count(), 1);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reserved.publish(&mut sibling);
+        }));
+
+        assert!(result.is_err(), "sibling seating must fail before insert");
+        assert!(!owner.contains(&pid));
+        assert!(!sibling.contains(&pid));
+        assert!(!owner.live_set_handle().directory_entry_exists(&pid));
+        assert_eq!(
+            directory.admitted_count(),
+            0,
+            "failed cross-table seating returns the exact private admission"
+        );
+        let replacement = owner
+            .reserve_direct_process(SpawnOpts::default())
+            .expect("the failed seat conserves owner admission capacity");
+        drop(replacement);
+        assert_eq!(directory.admitted_count(), 0);
     }
 
     // -- decoupled-delivery directory population (ADR 0022) ------------------

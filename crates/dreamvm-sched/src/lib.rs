@@ -120,8 +120,12 @@ mod spawn_child;
 
 pub use process_kernel::{NATIVE_SCHEDULER_STACK_SIZE, ProcessKernel};
 pub use spawn_child::{
-    ChildFactoryPanic, ChildSpawnError, SpawnChildFactory, SpawnChildLease, SpawnChildRequest,
-    SpawnChildResult,
+    ActiveChildReceipt, ChildActivationWiring, ChildAdmission, ChildAdmissionError, ChildBuilder,
+    ChildConfig, ChildFactoryPanic, ChildPlan, ChildReadyClaim, ChildReadyError, ChildReceipt,
+    ChildReplyFuture, ChildReplyReceiver, ChildRequestSendError, ChildResult, ChildSeat,
+    ChildSpawnError, ProcessLinkWitness, ResidentChildSpawner, ResidentRuntime,
+    ResidentRuntimeInstaller, ResidentRuntimeReceiver, SpawnChildRequest, StartupCloseClaim,
+    resident_runtime_slot,
 };
 
 /// Scheduler-thread observer types used by the stopped runtime packet.

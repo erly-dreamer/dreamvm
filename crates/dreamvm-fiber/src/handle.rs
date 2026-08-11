@@ -487,6 +487,23 @@ impl<'y> Fiber<'y> {
         }
     }
 
+    /// Park behind the exact child startup transaction.
+    ///
+    /// This construction-only seam intentionally does not inspect the resume
+    /// channel after suspension. Normal release is proved by the caller's
+    /// startup terminal, while coroutine destruction resumes the stack once
+    /// so it can observe Closing without issuing another fiber verb outside
+    /// an installed scheduler channel.
+    #[doc(hidden)]
+    pub fn park_startup_terminal(&mut self) -> bool {
+        if !channel::is_installed() {
+            return false;
+        }
+        channel::record_desire(Desire::StartupTerminal);
+        self.yielder.suspend(());
+        true
+    }
+
     /// This fiber's own pid.
     ///
     /// The coroutine body has no direct process access, so the scheduler

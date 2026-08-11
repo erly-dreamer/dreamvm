@@ -2,19 +2,254 @@
 //!
 //! Rust tasks cannot mutate a scheduler's process table directly. They submit a
 //! factory through [`SpawnChildRequest`] and await its result instead. A
-//! successful request returns a [`SpawnChildLease`], not a bare pid. The lease
-//! keeps cleanup ownership until the caller has finished initialization and
-//! explicitly claims the child.
+//! successful request returns a [`ChildReceipt`], not a bare pid. The receipt
+//! keeps cleanup ownership until the caller consumes the predeclared ready
+//! terminal after initialization.
 
+use std::sync::Arc;
+
+use dreamvm_process::{
+    DirectoryGeneration, LocalPidKey, NameRegError, RegName, ReservedProcess, SpawnOpts,
+};
 use dreamvm_term::Pid;
+use erly_symbols::Atom;
 
 use crate::Scheduler;
 
-/// A child factory run once on the scheduler thread.
-pub type SpawnChildFactory = Box<dyn FnOnce(&mut Scheduler) -> Result<Pid, ChildSpawnError> + Send>;
+/// Exact issuance-time authority for one requested ready link.
+///
+/// A PID's wire fields are only an address. This value also retains the PID
+/// directory and the generation that was current when the relationship was
+/// requested. Admission and the consuming ready terminal both revalidate that
+/// same generation, so a queued request cannot link a wire-equal replacement.
+pub(crate) struct ReadyLinkAuthority {
+    observed: ExactRequesterObservation,
+    directory: Arc<dreamvm_process::PidDirectory>,
+}
+
+/// Exact request-time observation of one live resident generation.
+///
+/// A routed observation pins the generation's stable arrival cell. The local
+/// form is available only while cross-scheduler routes are disabled and keeps
+/// the VM-qualified resident key needed to revalidate the single owner table.
+#[derive(Clone)]
+enum ExactRequesterObservation {
+    Routed(dreamvm_process::ResolvedPidRoute),
+    Local {
+        pid: Pid,
+        key: LocalPidKey,
+        generation: DirectoryGeneration,
+    },
+}
+
+/// Non-owning proof that one successful DREAM child generation was accepted.
+///
+/// The witness carries no route pin and therefore does not delay PID reuse.
+/// Its private fields can be minted only by a consuming ready claim. The
+/// scheduler resolves it back to an exact pinned route before admitting a
+/// linked child request.
+#[derive(Clone)]
+pub struct ProcessLinkWitness {
+    pid: Pid,
+    generation: DirectoryGeneration,
+}
+
+impl ReadyLinkAuthority {
+    fn is_current(&self) -> bool {
+        self.observed.is_current_in_directory(&self.directory)
+    }
+
+    fn pid(&self) -> &Pid {
+        self.observed.pid()
+    }
+}
+
+impl ExactRequesterObservation {
+    fn pid(&self) -> &Pid {
+        match self {
+            Self::Routed(route) => route.key().pid(),
+            Self::Local { pid, .. } => pid,
+        }
+    }
+
+    fn is_current_in_directory(&self, directory: &dreamvm_process::PidDirectory) -> bool {
+        match self {
+            Self::Routed(route) => matches!(
+                directory.re_resolve_route(route),
+                dreamvm_process::PidRouteRelation::Current
+                    | dreamvm_process::PidRouteRelation::Superseded { .. }
+            ),
+            Self::Local {
+                pid, generation, ..
+            } => {
+                matches!(
+                    directory.resolve_route(pid),
+                    Err(dreamvm_process::PidMigrationError::RoutesDisabled)
+                ) && directory.directory_generation(pid) == Some(*generation)
+            }
+        }
+    }
+
+    fn is_current_in_table(
+        &self,
+        table: &dreamvm_process::ProcessTable,
+        directory: &dreamvm_process::PidDirectory,
+    ) -> bool {
+        if !self.is_current_in_directory(directory) {
+            return false;
+        }
+        match self {
+            Self::Routed(_) => true,
+            Self::Local { pid, key, .. } => table
+                .get_by_local_key(key)
+                .is_some_and(|process| process.pid == *pid),
+        }
+    }
+}
+
+/// A typed single-child builder run once inside one exact admission.
+pub type ChildBuilder = Box<
+    dyn FnOnce(
+            &mut ChildAdmission<'_>,
+            ResidentRuntimeReceiver,
+        ) -> Result<ChildSeat, ChildSpawnError>
+        + Send,
+>;
+
+/// Complete private-admission input for one child request.
+pub struct ChildPlan {
+    opts: SpawnOpts,
+    builder: ChildBuilder,
+    runtime_installer: ResidentRuntimeInstaller,
+    runtime_receiver: ResidentRuntimeReceiver,
+    ready_link_witness: Option<ProcessLinkWitness>,
+}
+
+impl ChildPlan {
+    /// Pair process admission policy with one consuming child builder.
+    #[must_use]
+    pub fn new(opts: SpawnOpts, builder: ChildBuilder) -> Self {
+        let (runtime_installer, runtime_receiver) = resident_runtime_slot();
+        Self {
+            opts,
+            builder,
+            runtime_installer,
+            runtime_receiver,
+            ready_link_witness: None,
+        }
+    }
+
+    /// Bind a ready link proven by a previously accepted process handle.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn linked_to_exact(mut self, witness: ProcessLinkWitness) -> Self {
+        self.ready_link_witness = Some(witness);
+        self
+    }
+
+    /// Observe only the inert seat identity after the builder succeeds.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn observe_seat(mut self, observer: impl FnOnce(&ChildSeat) + Send + 'static) -> Self {
+        let builder = self.builder;
+        self.builder = Box::new(move |admission, runtime_receiver| {
+            let seat = builder(admission, runtime_receiver)?;
+            observer(&seat);
+            Ok(seat)
+        });
+        self
+    }
+}
 
 /// A typed failure returned by a child factory.
 pub type ChildSpawnError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Scheduler-owned admission failure before a child builder can complete.
+#[derive(Debug, thiserror::Error)]
+pub enum ChildAdmissionError {
+    /// VM-wide process admission or resident-map capacity was exhausted.
+    #[error("the VM process limit was reached")]
+    ProcessLimit,
+    /// The VM atom table could not admit a requested registered name.
+    #[error("the VM atom limit was reached")]
+    AtomLimit,
+    /// The exact requester generation closed before owner acceptance.
+    #[error("the child requester generation is no longer current")]
+    RequesterGone,
+    /// The VM identity retired before child runtime wiring could be prepared.
+    #[error("the VM stopped before child admission")]
+    VmStopped,
+    /// A request without exact requester authority attempted to declare a link.
+    #[error("a ready link requires an exact bound requester")]
+    UnboundLink,
+    /// The requested registered name could not be committed.
+    #[error("the child registered name `{name}` could not be committed: {reason:?}")]
+    Name {
+        /// Requested registered name.
+        name: Atom,
+        /// Stable registry rejection class.
+        reason: NameRegError,
+        /// Exact conflicting process or port for an occupied name.
+        existing: Option<RegName>,
+    },
+    /// The requested initial link could not be established.
+    #[error("the child or its requested link target was no longer live")]
+    LinkFailed,
+    /// The exact pending-spawn generation could not be activated.
+    #[error("the child pending-spawn generation could not be activated")]
+    ActivationFailed,
+    /// One request attempted to seat more than its single reserved child.
+    #[error("a child admission can seat exactly one execution kind")]
+    AlreadySeated,
+    /// A builder returned a receipt minted by another admission.
+    #[error("the child builder returned a foreign admission receipt")]
+    ForeignReceipt,
+}
+
+/// Why an exact resident child request was not queued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ChildRequestSendError {
+    /// The generation-bound requester closed before enqueue.
+    #[error("the child requester generation is no longer current")]
+    RequesterGone,
+    /// The scheduler stopped accepting child requests.
+    #[error("the scheduler stopped accepting child requests")]
+    SchedulerGone,
+}
+
+/// Complete pre-activation configuration for one native child.
+#[derive(Clone, Debug)]
+pub struct ChildConfig {
+    registration: Option<Atom>,
+    trap_exit: bool,
+    native_type: &'static str,
+}
+
+impl ChildConfig {
+    /// Configure one anonymous, unlinked native execution kind.
+    #[must_use]
+    pub const fn new(native_type: &'static str) -> Self {
+        Self {
+            registration: None,
+            trap_exit: false,
+            native_type,
+        }
+    }
+
+    /// Register the child under `name` before active publication.
+    #[must_use]
+    pub fn registered(mut self, name: Atom) -> Self {
+        self.registration = Some(name);
+        self
+    }
+
+    /// Configure `trap_exit` on the private resident.
+    #[must_use]
+    pub const fn trap_exit(mut self, enabled: bool) -> Self {
+        self.trap_exit = enabled;
+        self
+    }
+}
 
 /// A child factory panicked while running on the scheduler thread.
 ///
@@ -46,72 +281,692 @@ impl std::fmt::Display for ChildFactoryPanic {
 
 impl std::error::Error for ChildFactoryPanic {}
 
-/// Result delivered for a scheduler-owned child spawn.
-pub type SpawnChildResult = Result<SpawnChildLease, ChildSpawnError>;
+/// Result delivered for one scheduler-owned child admission.
+pub type ChildResult = Result<ChildReceipt, ChildSpawnError>;
 
-pub(crate) enum SpawnChildReply {
-    Async(tokio::sync::oneshot::Sender<SpawnChildResult>),
-    Blocking(std::sync::mpsc::Sender<SpawnChildResult>),
+/// Inert proof that one admission seated its exact child.
+///
+/// This token exposes identity only. Runtime effects, sibling spawning,
+/// resource ownership, and VM-global handles do not exist until the scheduler
+/// accepts the successful builder result and converts this token into
+/// [`ChildReceipt`].
+pub struct ChildSeat {
+    pid: Pid,
+    generation: DirectoryGeneration,
+    key: Arc<()>,
 }
 
-impl SpawnChildReply {
-    pub(crate) fn send(self, result: SpawnChildResult) {
-        match self {
-            Self::Async(reply) => {
-                let _ = reply.send(result);
-            }
-            Self::Blocking(reply) => {
-                let _ = reply.send(result);
-            }
+impl ChildSeat {
+    /// Borrow the staged child's exact PID.
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        &self.pid
+    }
+}
+
+/// Why the consuming ready terminal could not commit its exact child.
+#[derive(Debug, thiserror::Error)]
+pub enum ChildReadyError {
+    /// The scheduler stopped before it could commit the terminal.
+    #[error("the scheduler stopped before the child became ready")]
+    SchedulerGone,
+    /// The receipt no longer names the current admitted PID generation.
+    #[error("the admitted child generation is no longer current")]
+    StaleGeneration,
+    /// The exact PendingSpawn execution owner could not publish Active.
+    #[error("the admitted child generation could not be activated")]
+    ActivationFailed,
+    /// The predeclared parent was no longer linkable.
+    #[error("the predeclared parent link could not be committed")]
+    LinkFailed,
+    /// The builder tried to finish a receipt before scheduler acceptance.
+    #[error("the child receipt has not left its admission")]
+    AdmissionIncomplete,
+    /// The predeclared ready result receiver disappeared before delivery.
+    #[error("the child ready result could not be delivered")]
+    DeliveryFailed,
+    /// Another pre-ready terminal won before the caller accepted the child.
+    #[error("the child startup transaction already selected a terminal")]
+    StartupTerminated,
+}
+
+type ChildReadyResult = Result<ChildReadyClaim, ChildReadyError>;
+
+/// Buffered ownership transfer for an ordinary ready terminal.
+///
+/// Until the receiver consumes this value, dropping it closes the same PID
+/// generation. External BEAM result delivery disarms the private claim because
+/// that mailbox commit is already authoritative.
+pub struct ChildReadyClaim {
+    pid: Option<Pid>,
+    generation: DirectoryGeneration,
+    runtime_slot: Arc<ResidentRuntimeSlot>,
+    armed: bool,
+}
+
+impl ChildReadyClaim {
+    pub(crate) fn new(
+        pid: Pid,
+        generation: DirectoryGeneration,
+        runtime_slot: Arc<ResidentRuntimeSlot>,
+    ) -> Self {
+        Self {
+            pid: Some(pid),
+            generation,
+            runtime_slot,
+            armed: true,
+        }
+    }
+
+    /// Borrow the exact child PID while this claim retains cleanup ownership.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal caller observes a claim after consuming its
+    /// move-only PID.
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        self.pid
+            .as_ref()
+            .expect("a ready claim can be consumed only once")
+    }
+
+    /// Accept the child and disarm exact-generation cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildReadyError::StartupTerminated`] when failure,
+    /// cancellation, or close selected the shared startup terminal first.
+    pub fn consume(self) -> Result<Pid, ChildReadyError> {
+        self.consume_with_link_witness().map(|(pid, _)| pid)
+    }
+
+    /// Accept the child and retain its non-owning spawn-link witness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildReadyError::StartupTerminated`] when failure,
+    /// cancellation, or close selected the shared startup terminal first.
+    #[doc(hidden)]
+    pub fn consume_with_link_witness(
+        mut self,
+    ) -> Result<(Pid, ProcessLinkWitness), ChildReadyError> {
+        if !self.runtime_slot.accept_ready() {
+            self.armed = false;
+            self.pid.take();
+            return Err(ChildReadyError::StartupTerminated);
+        }
+        self.armed = false;
+        let pid = self
+            .pid
+            .take()
+            .expect("a ready claim can be consumed only once");
+        let witness = ProcessLinkWitness {
+            pid: pid.clone(),
+            generation: self.generation,
+        };
+        Ok((pid, witness))
+    }
+
+    fn disarm_for_immediate_close(&mut self) -> Option<OwnerChildClose> {
+        let close = self
+            .runtime_slot
+            .claim_close_for_owner(ChildCloseReason::Kill);
+        self.armed = false;
+        self.pid.take();
+        close
+    }
+}
+
+impl Drop for ChildReadyClaim {
+    fn drop(&mut self) {
+        if self.armed {
+            self.runtime_slot.close();
+            self.armed = false;
+        }
+        self.pid.take();
+    }
+}
+
+/// Result of the single ready terminal before its internal acknowledgement.
+///
+/// The acknowledgement carries a move-only claim. Buffering it is not caller
+/// acceptance: losing the receiver drops the claim and closes the exact
+/// generation.
+pub(crate) struct ChildReadyTerminal {
+    result: ChildReadyResult,
+    owner_close: Option<OwnerChildClose>,
+}
+
+impl ChildReadyTerminal {
+    fn failed_with_owner_close(
+        error: ChildReadyError,
+        owner_close: Option<OwnerChildClose>,
+    ) -> Self {
+        Self {
+            result: Err(error),
+            owner_close,
+        }
+    }
+
+    fn committed(claim: ChildReadyClaim) -> Self {
+        Self {
+            result: Ok(claim),
+            owner_close: None,
+        }
+    }
+
+    /// Take the failed terminal's owner-side cleanup before publishing error.
+    pub(crate) fn take_failure_close(&mut self) -> Option<OwnerChildClose> {
+        if self.result.is_err() {
+            self.owner_close.take()
+        } else {
+            None
+        }
+    }
+
+    /// Deliver the private acknowledgement and report whether the exact child
+    /// must close.
+    pub(crate) fn acknowledge(self, reply: ChildReadyReply) -> Option<OwnerChildClose> {
+        match reply.send(self.result) {
+            Ok(()) | Err(Err(_)) => self.owner_close,
+            Err(Ok(mut claim)) => claim.disarm_for_immediate_close().or(self.owner_close),
         }
     }
 }
 
+pub(crate) enum ChildReadyReply {
+    Async(tokio::sync::oneshot::Sender<ChildReadyResult>),
+    Blocking(std::sync::mpsc::Sender<ChildReadyResult>),
+}
+
+impl ChildReadyReply {
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Async(reply) => reply.is_closed(),
+            Self::Blocking(_) => false,
+        }
+    }
+
+    pub(crate) fn send(self, result: ChildReadyResult) -> Result<(), ChildReadyResult> {
+        match self {
+            Self::Async(reply) => reply.send(result),
+            Self::Blocking(reply) => reply.send(result).map_err(|error| error.0),
+        }
+    }
+}
+
+type ChildActivationResult = Result<ChildActivationClaim, ChildReadyError>;
+
+pub(crate) enum ChildActivationReply {
+    Async(tokio::sync::oneshot::Sender<ChildActivationResult>),
+    Blocking(std::sync::mpsc::Sender<ChildActivationResult>),
+}
+
+impl ChildActivationReply {
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Async(reply) => reply.is_closed(),
+            Self::Blocking(_) => false,
+        }
+    }
+
+    pub(crate) fn send(self, result: ChildActivationResult) -> Result<(), ChildActivationResult> {
+        match self {
+            Self::Async(reply) => reply.send(result),
+            Self::Blocking(reply) => reply.send(result).map_err(|error| error.0),
+        }
+    }
+}
+
+/// Buffered activation ownership for one exact PendingSpawn generation.
+///
+/// Merely sending this value does not let the installed body run. The receiver
+/// consumes it in the poll that returns the active receipt; consumption opens
+/// the drive gate and queues the owner-side release. Dropping it instead keeps
+/// the gate closed and requests exact-generation cleanup.
+pub struct ChildActivationClaim {
+    pid: Option<Pid>,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+    drive_gate: ChildDriveGate,
+    runtime_slot: Arc<ResidentRuntimeSlot>,
+    armed: bool,
+}
+
+impl ChildActivationClaim {
+    pub(crate) fn new(
+        pid: Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+        drive_gate: ChildDriveGate,
+        runtime_slot: Arc<ResidentRuntimeSlot>,
+    ) -> Self {
+        Self {
+            pid: Some(pid),
+            generation,
+            kind,
+            drive_gate,
+            runtime_slot,
+            armed: true,
+        }
+    }
+
+    fn consume(mut self, installation: ResidentRuntimeInstallation) -> Result<(), ChildReadyError> {
+        let pid = self
+            .pid
+            .as_ref()
+            .expect("an activation claim can be consumed only once");
+        if !self.runtime_slot.matches_exact(pid, self.generation) {
+            return Err(ChildReadyError::StaleGeneration);
+        }
+        self.runtime_slot
+            .send_release_drive(self.kind, self.drive_gate.clone())?;
+        if !installation.release(&self.drive_gate) {
+            return Err(ChildReadyError::ActivationFailed);
+        }
+        self.pid.take();
+        self.armed = false;
+        Ok(())
+    }
+
+    pub(crate) fn disarm_for_immediate_close(&mut self) -> Option<OwnerChildClose> {
+        self.pid.take();
+        let close = self
+            .runtime_slot
+            .claim_close_for_owner(ChildCloseReason::Kill);
+        self.armed = false;
+        close
+    }
+}
+
+impl Drop for ChildActivationClaim {
+    fn drop(&mut self) {
+        if self.armed {
+            self.runtime_slot.close();
+            self.armed = false;
+        }
+        self.pid.take();
+    }
+}
+
+const CHILD_REQUEST_PENDING: u8 = 0;
+const CHILD_REQUEST_ACCEPTED: u8 = 1;
+const CHILD_REQUEST_CANCELED: u8 = 2;
+
+pub(crate) struct ChildRequestAcceptance {
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl ChildRequestAcceptance {
+    fn pending() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::atomic::AtomicU8::new(CHILD_REQUEST_PENDING),
+        })
+    }
+
+    fn try_accept(&self) -> bool {
+        self.state
+            .compare_exchange(
+                CHILD_REQUEST_PENDING,
+                CHILD_REQUEST_ACCEPTED,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn cancel(&self) {
+        let _ = self.state.compare_exchange(
+            CHILD_REQUEST_PENDING,
+            CHILD_REQUEST_CANCELED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+}
+
+/// Awaitable result for one child admission request.
+///
+/// Dropping this value before scheduler acceptance cancels the queued request
+/// without reserving a PID or running its builder.
+#[must_use = "dropping a pending child reply cancels its admission request"]
+pub struct ChildReplyFuture {
+    receiver: tokio::sync::oneshot::Receiver<ChildResult>,
+    acceptance: Arc<ChildRequestAcceptance>,
+    runtime_installer: Option<ResidentRuntimeInstaller>,
+}
+
+impl std::future::Future for ChildReplyFuture {
+    type Output = Result<ChildResult, tokio::sync::oneshot::error::RecvError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.receiver).poll(context) {
+            std::task::Poll::Ready(Ok(Ok(mut receipt))) => {
+                if let Err(error) = receipt.bind_runtime_installer(
+                    this.runtime_installer
+                        .take()
+                        .expect("one child reply owns one runtime installer"),
+                ) {
+                    return std::task::Poll::Ready(Ok(Err(Box::new(error))));
+                }
+                std::task::Poll::Ready(Ok(Ok(receipt)))
+            }
+            std::task::Poll::Ready(result) => {
+                this.runtime_installer.take();
+                std::task::Poll::Ready(result)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl Drop for ChildReplyFuture {
+    fn drop(&mut self) {
+        self.acceptance.cancel();
+    }
+}
+
+/// Blocking result receiver for one child admission request.
+///
+/// Dropping this value before scheduler acceptance cancels the queued request
+/// without reserving a PID or running its builder.
+#[must_use = "dropping a pending child reply cancels its admission request"]
+pub struct ChildReplyReceiver {
+    receiver: std::sync::mpsc::Receiver<ChildResult>,
+    acceptance: Arc<ChildRequestAcceptance>,
+    runtime_installer: std::sync::Mutex<Option<ResidentRuntimeInstaller>>,
+}
+
+impl ChildReplyReceiver {
+    fn bind_runtime(&self, result: ChildResult) -> ChildResult {
+        match result {
+            Ok(mut receipt) => {
+                if let Err(error) = receipt.bind_runtime_installer(
+                    self.runtime_installer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .expect("one child reply owns one runtime installer"),
+                ) {
+                    Err(Box::new(error))
+                } else {
+                    Ok(receipt)
+                }
+            }
+            Err(error) => {
+                self.runtime_installer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                Err(error)
+            }
+        }
+    }
+
+    /// Wait for scheduler acceptance and the builder result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::sync::mpsc::RecvError`] when the scheduler drops the
+    /// accepted reply lane without selecting a child result.
+    pub fn recv(&self) -> Result<ChildResult, std::sync::mpsc::RecvError> {
+        self.receiver.recv().map(|result| self.bind_runtime(result))
+    }
+
+    /// Wait up to `timeout` for scheduler acceptance and the builder result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the channel's disconnected or timeout terminal when no child
+    /// result becomes available within `timeout`.
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<ChildResult, std::sync::mpsc::RecvTimeoutError> {
+        self.receiver
+            .recv_timeout(timeout)
+            .map(|result| self.bind_runtime(result))
+    }
+
+    /// Probe for a scheduler result without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns the channel's empty or disconnected terminal when no child
+    /// result is immediately available.
+    pub fn try_recv(&self) -> Result<ChildResult, std::sync::mpsc::TryRecvError> {
+        self.receiver
+            .try_recv()
+            .map(|result| self.bind_runtime(result))
+    }
+}
+
+impl Drop for ChildReplyReceiver {
+    fn drop(&mut self) {
+        self.acceptance.cancel();
+    }
+}
+
+pub(crate) enum SpawnChildReply {
+    Async {
+        reply: tokio::sync::oneshot::Sender<ChildResult>,
+        acceptance: Arc<ChildRequestAcceptance>,
+    },
+    Blocking {
+        reply: std::sync::mpsc::Sender<ChildResult>,
+        acceptance: Arc<ChildRequestAcceptance>,
+    },
+}
+
+pub(crate) enum AcceptedSpawnChildReply {
+    Async(tokio::sync::oneshot::Sender<ChildResult>),
+    Blocking(std::sync::mpsc::Sender<ChildResult>),
+}
+
+impl SpawnChildReply {
+    pub(crate) fn try_accept(self) -> Result<AcceptedSpawnChildReply, Self> {
+        let accepted = match &self {
+            Self::Async { acceptance, .. } | Self::Blocking { acceptance, .. } => {
+                acceptance.try_accept()
+            }
+        };
+        if !accepted {
+            return Err(self);
+        }
+        Ok(match self {
+            Self::Async { reply, .. } => AcceptedSpawnChildReply::Async(reply),
+            Self::Blocking { reply, .. } => AcceptedSpawnChildReply::Blocking(reply),
+        })
+    }
+}
+
+impl AcceptedSpawnChildReply {
+    /// Deliver the sole accepted result, returning its cleanup owner when the
+    /// receiver disappeared after acceptance.
+    pub(crate) fn send(self, result: ChildResult) -> Result<(), Box<ChildResult>> {
+        match self {
+            Self::Async(reply) => reply.send(result).map_err(Box::new),
+            Self::Blocking(reply) => reply.send(result).map_err(|error| Box::new(error.0)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ChildRequester {
+    observed: ExactRequesterObservation,
+    directory: Arc<dreamvm_process::PidDirectory>,
+}
+
+pub(crate) fn resolve_child_request_link(
+    table: &dreamvm_process::ProcessTable,
+    requester: Option<&ChildRequester>,
+    ready_link: Option<ReadyLinkAuthority>,
+    witness: Option<ProcessLinkWitness>,
+) -> Result<Option<ReadyLinkAuthority>, ChildAdmissionError> {
+    let directory = table.pid_directory_handle();
+    if requester.is_some_and(|requester| {
+        !Arc::ptr_eq(&requester.directory, &directory)
+            || !requester
+                .observed
+                .is_current_in_table(table, &requester.directory)
+    }) {
+        return Err(ChildAdmissionError::RequesterGone);
+    }
+    let link = match (ready_link, witness) {
+        (Some(_), Some(_)) => return Err(ChildAdmissionError::UnboundLink),
+        (Some(link), None) => link,
+        (None, Some(witness)) => {
+            if directory.directory_generation(&witness.pid) != Some(witness.generation) {
+                return Err(ChildAdmissionError::RequesterGone);
+            }
+            let observed = match directory.resolve_route(&witness.pid) {
+                Ok(route) if route.key().directory_generation() == witness.generation => {
+                    ExactRequesterObservation::Routed(route)
+                }
+                Err(dreamvm_process::PidMigrationError::RoutesDisabled) => {
+                    let key = table
+                        .local_pid_key(&witness.pid)
+                        .ok_or(ChildAdmissionError::RequesterGone)?;
+                    ExactRequesterObservation::Local {
+                        pid: witness.pid,
+                        key,
+                        generation: witness.generation,
+                    }
+                }
+                Ok(_) | Err(_) => return Err(ChildAdmissionError::RequesterGone),
+            };
+            ReadyLinkAuthority {
+                observed,
+                directory,
+            }
+        }
+        (None, None) => return Ok(None),
+    };
+    if !link.is_current() {
+        return Err(ChildAdmissionError::RequesterGone);
+    }
+    Ok(Some(link))
+}
+
 pub(crate) enum SpawnChildRequestKind {
-    Spawn {
-        factory: SpawnChildFactory,
+    Admit {
+        opts: SpawnOpts,
+        builder: ChildBuilder,
+        runtime_receiver: ResidentRuntimeReceiver,
+        ready_link: Option<ReadyLinkAuthority>,
+        ready_link_witness: Option<ProcessLinkWitness>,
+        requester: Option<Box<ChildRequester>>,
         reply: SpawnChildReply,
     },
-    Reap {
+    Close {
         pid: Pid,
+        generation: DirectoryGeneration,
+        reason: ChildCloseReason,
+        ticket: Arc<StartupCloseTicket>,
+    },
+    Activate {
+        pid: Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+        drive_gate: ChildDriveGate,
+        runtime_slot: Arc<ResidentRuntimeSlot>,
+        reply: ChildActivationReply,
+    },
+    ReleaseDrive {
+        pid: Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+        drive_gate: ChildDriveGate,
+    },
+    ReleaseStartupWait {
+        pid: Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+    },
+    FinishReady {
+        pid: Pid,
+        generation: DirectoryGeneration,
+        link_to: Option<ReadyLinkAuthority>,
+        runtime_slot: Arc<ResidentRuntimeSlot>,
+        reply: ChildReadyReply,
     },
 }
 
 /// A scheduler request to create or reap a native child process.
 ///
 /// Use [`Self::new_async`] from an async caller and [`Self::new_blocking`] from
-/// an explicitly blocking API. Successful spawn replies carry a
-/// [`SpawnChildLease`], which must be held through the child's initialization
-/// handshake.
+/// an explicitly blocking API. Successful replies carry the exact
+/// [`ChildReceipt`] cleanup owner through the initialization handshake.
 pub struct SpawnChildRequest(SpawnChildRequestKind);
 
 impl SpawnChildRequest {
     /// Build a request whose reply can be awaited without blocking a Tokio
     /// worker.
-    pub fn new_async(
-        factory: SpawnChildFactory,
-    ) -> (Self, tokio::sync::oneshot::Receiver<SpawnChildResult>) {
+    pub fn new_async(plan: ChildPlan) -> (Self, ChildReplyFuture) {
+        let ChildPlan {
+            opts,
+            builder,
+            runtime_installer,
+            runtime_receiver,
+            ready_link_witness,
+        } = plan;
         let (reply, receiver) = tokio::sync::oneshot::channel();
+        let acceptance = ChildRequestAcceptance::pending();
         (
-            Self(SpawnChildRequestKind::Spawn {
-                factory,
-                reply: SpawnChildReply::Async(reply),
+            Self(SpawnChildRequestKind::Admit {
+                opts,
+                builder,
+                runtime_receiver,
+                ready_link: None,
+                ready_link_witness,
+                requester: None,
+                reply: SpawnChildReply::Async {
+                    reply,
+                    acceptance: Arc::clone(&acceptance),
+                },
             }),
-            receiver,
+            ChildReplyFuture {
+                receiver,
+                acceptance,
+                runtime_installer: Some(runtime_installer),
+            },
         )
     }
 
     /// Build a request for an explicitly blocking caller.
-    pub fn new_blocking(
-        factory: SpawnChildFactory,
-    ) -> (Self, std::sync::mpsc::Receiver<SpawnChildResult>) {
+    pub fn new_blocking(plan: ChildPlan) -> (Self, ChildReplyReceiver) {
+        let ChildPlan {
+            opts,
+            builder,
+            runtime_installer,
+            runtime_receiver,
+            ready_link_witness,
+        } = plan;
         let (reply, receiver) = std::sync::mpsc::channel();
+        let acceptance = ChildRequestAcceptance::pending();
         (
-            Self(SpawnChildRequestKind::Spawn {
-                factory,
-                reply: SpawnChildReply::Blocking(reply),
+            Self(SpawnChildRequestKind::Admit {
+                opts,
+                builder,
+                runtime_receiver,
+                ready_link: None,
+                ready_link_witness,
+                requester: None,
+                reply: SpawnChildReply::Blocking {
+                    reply,
+                    acceptance: Arc::clone(&acceptance),
+                },
             }),
-            receiver,
+            ChildReplyReceiver {
+                receiver,
+                acceptance,
+                runtime_installer: std::sync::Mutex::new(Some(runtime_installer)),
+            },
         )
     }
 
@@ -119,59 +974,3315 @@ impl SpawnChildRequest {
         self.0
     }
 
-    pub(crate) fn reap(pid: Pid) -> Self {
-        Self(SpawnChildRequestKind::Reap { pid })
+    /// Bind a native BIF request to its exact issuing resident and ready link.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_native_origin(self, authority: dreamvm_process::NativeSpawnAuthority) -> Self {
+        let (pid, key, generation, route, directory) = authority.into_parts();
+        let observed = route.map_or_else(
+            || ExactRequesterObservation::Local {
+                pid,
+                key,
+                generation,
+            },
+            ExactRequesterObservation::Routed,
+        );
+        self.bind_requester(
+            ChildRequester {
+                observed,
+                directory,
+            },
+            true,
+        )
+    }
+
+    fn bind_requester(mut self, requester: ChildRequester, ready_link: bool) -> Self {
+        match &mut self.0 {
+            SpawnChildRequestKind::Admit {
+                requester: slot,
+                ready_link: link,
+                ..
+            } => {
+                assert!(slot.is_none(), "one child request has one exact requester");
+                assert!(
+                    link.is_none(),
+                    "an unbound request cannot carry a ready link"
+                );
+                if ready_link {
+                    *link = Some(ReadyLinkAuthority {
+                        observed: requester.observed.clone(),
+                        directory: Arc::clone(&requester.directory),
+                    });
+                }
+                *slot = Some(Box::new(requester));
+            }
+            SpawnChildRequestKind::Close { .. }
+            | SpawnChildRequestKind::Activate { .. }
+            | SpawnChildRequestKind::ReleaseDrive { .. }
+            | SpawnChildRequestKind::ReleaseStartupWait { .. }
+            | SpawnChildRequestKind::FinishReady { .. } => {
+                panic!("resident child authority applies only to admission")
+            }
+        }
+        self
+    }
+
+    fn close(
+        pid: Pid,
+        generation: DirectoryGeneration,
+        reason: ChildCloseReason,
+        ticket: Arc<StartupCloseTicket>,
+    ) -> Self {
+        Self(SpawnChildRequestKind::Close {
+            pid,
+            generation,
+            reason,
+            ticket,
+        })
+    }
+
+    fn activate(
+        pid: Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+        drive_gate: ChildDriveGate,
+        runtime_slot: Arc<ResidentRuntimeSlot>,
+        reply: ChildActivationReply,
+    ) -> Self {
+        Self(SpawnChildRequestKind::Activate {
+            pid,
+            generation,
+            kind,
+            drive_gate,
+            runtime_slot,
+            reply,
+        })
+    }
+
+    pub(crate) fn release_drive(
+        pid: Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+        drive_gate: ChildDriveGate,
+    ) -> Self {
+        Self(SpawnChildRequestKind::ReleaseDrive {
+            pid,
+            generation,
+            kind,
+            drive_gate,
+        })
+    }
+
+    fn release_startup_wait(
+        pid: Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+    ) -> Self {
+        Self(SpawnChildRequestKind::ReleaseStartupWait {
+            pid,
+            generation,
+            kind,
+        })
+    }
+
+    pub(crate) fn finish_ready(
+        pid: Pid,
+        generation: DirectoryGeneration,
+        link_to: Option<ReadyLinkAuthority>,
+        runtime_slot: Arc<ResidentRuntimeSlot>,
+        reply: ChildReadyReply,
+    ) -> Self {
+        Self(SpawnChildRequestKind::FinishReady {
+            pid,
+            generation,
+            link_to,
+            runtime_slot,
+            reply,
+        })
     }
 }
 
-/// Temporary ownership of a child created by the scheduler.
-///
-/// Dropping an unclaimed lease asks the same VM to reap the child. This covers
-/// cancellation before the reply is observed as well as cancellation during a
-/// later initialization handshake.
-#[derive(Debug)]
-pub struct SpawnChildLease {
-    pid: Option<Pid>,
-    cleanup: std::sync::mpsc::Sender<SpawnChildRequest>,
+#[derive(Clone)]
+pub(crate) enum ChildCloseReason {
+    Kill,
+    Exit(dreamvm_term::OffHeapTerm),
 }
 
-impl SpawnChildLease {
-    pub(crate) fn new(pid: Pid, cleanup: std::sync::mpsc::Sender<SpawnChildRequest>) -> Self {
-        Self {
-            pid: Some(pid),
-            cleanup,
+impl ChildCloseReason {
+    fn from_exit_reason(reason: dreamvm_process::ExitReason) -> Self {
+        match reason {
+            dreamvm_process::ExitReason::Kill => Self::Kill,
+            dreamvm_process::ExitReason::Normal => Self::Exit(dreamvm_term::OffHeapTerm::detach(
+                &dreamvm_term::Term::atom(erly_symbols::Atom::known("normal")),
+            )),
+            dreamvm_process::ExitReason::Abnormal(reason) => {
+                Self::Exit(dreamvm_term::OffHeapTerm::detach(&reason))
+            }
         }
     }
 
-    /// Borrow the child pid while the lease still owns cleanup.
+    pub(crate) fn into_exit_reason(self) -> dreamvm_process::ExitReason {
+        match self {
+            Self::Kill => dreamvm_process::ExitReason::Kill,
+            Self::Exit(reason) => dreamvm_process::ExitReason::from_exit_term(reason.into_term()),
+        }
+    }
+}
+
+/// Generation-bound child-request lane for one seated resident.
+///
+/// The raw scheduler sender remains hidden. Retaining this handle past parent
+/// exit or PID reuse cannot submit work for the replacement generation.
+#[derive(Clone)]
+pub struct ResidentChildSpawner {
+    sender: std::sync::mpsc::Sender<SpawnChildRequest>,
+    parent: ExactRequesterObservation,
+    directory: Arc<dreamvm_process::PidDirectory>,
+}
+
+impl ResidentChildSpawner {
+    fn new(
+        sender: std::sync::mpsc::Sender<SpawnChildRequest>,
+        parent: Pid,
+        parent_key: LocalPidKey,
+        generation: DirectoryGeneration,
+        directory: Arc<dreamvm_process::PidDirectory>,
+    ) -> Self {
+        let parent = match directory.resolve_route(&parent) {
+            Ok(route) => {
+                assert_eq!(
+                    route.key().directory_generation(),
+                    generation,
+                    "a seated resident runtime binds its exact directory generation"
+                );
+                ExactRequesterObservation::Routed(route)
+            }
+            Err(dreamvm_process::PidMigrationError::RoutesDisabled) => {
+                ExactRequesterObservation::Local {
+                    pid: parent,
+                    key: parent_key,
+                    generation,
+                }
+            }
+            Err(error) => panic!("a seated resident retains exact PID identity: {error:?}"),
+        };
+        Self {
+            sender,
+            parent,
+            directory,
+        }
+    }
+
+    /// Submit one exact child request while the requester generation is live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildRequestSendError::RequesterGone`] when the requester is
+    /// stale and [`ChildRequestSendError::SchedulerGone`] when the owner has
+    /// dropped its request receiver.
+    pub fn send(&self, request: SpawnChildRequest) -> Result<(), ChildRequestSendError> {
+        if !self.parent.is_current_in_directory(&self.directory) {
+            drop(request);
+            return Err(ChildRequestSendError::RequesterGone);
+        }
+        self.send_bound(request, false)
+    }
+
+    /// Submit one child whose ready terminal links it to this exact requester.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildRequestSendError::RequesterGone`] when the requester is
+    /// stale and [`ChildRequestSendError::SchedulerGone`] when the owner has
+    /// dropped its request receiver.
+    pub fn send_linked(&self, request: SpawnChildRequest) -> Result<(), ChildRequestSendError> {
+        if !self.parent.is_current_in_directory(&self.directory) {
+            drop(request);
+            return Err(ChildRequestSendError::RequesterGone);
+        }
+        self.send_bound(request, true)
+    }
+
+    fn send_bound(
+        &self,
+        request: SpawnChildRequest,
+        ready_link: bool,
+    ) -> Result<(), ChildRequestSendError> {
+        self.sender
+            .send(request.bind_requester(
+                ChildRequester {
+                    observed: self.parent.clone(),
+                    directory: Arc::clone(&self.directory),
+                },
+                ready_link,
+            ))
+            .map_err(|_| ChildRequestSendError::SchedulerGone)
+    }
+}
+
+fn establish_link(
+    table: &mut dreamvm_process::ProcessTable,
+    child: &Pid,
+    parent: ReadyLinkAuthority,
+) -> Result<(), ChildAdmissionError> {
+    if !Arc::ptr_eq(&parent.directory, &table.pid_directory_handle())
+        || !parent.directory.belongs_to_vm(table.identity_domain())
+        || parent.pid().local_parts(table.identity_domain()).is_none()
+    {
+        return Err(ChildAdmissionError::LinkFailed);
+    }
+    match parent.observed {
+        ExactRequesterObservation::Routed(route) => table
+            .establish_exact_ready_link(child, route)
+            .then_some(())
+            .ok_or(ChildAdmissionError::LinkFailed),
+        ExactRequesterObservation::Local {
+            pid,
+            key,
+            generation,
+        } => {
+            if !matches!(
+                parent.directory.resolve_route(&pid),
+                Err(dreamvm_process::PidMigrationError::RoutesDisabled)
+            ) || parent.directory.directory_generation(&pid) != Some(generation)
+                || table
+                    .get_by_local_key(&key)
+                    .is_none_or(|process| process.pid != pid)
+                || !table.link(child, &pid)
+            {
+                return Err(ChildAdmissionError::LinkFailed);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+fn scheduler_kernel_mut(scheduler: &mut Scheduler) -> &mut crate::ProcessKernel {
+    &mut scheduler.kernel
+}
+
+#[cfg(not(feature = "beam"))]
+fn scheduler_kernel_mut(scheduler: &mut Scheduler) -> &mut crate::ProcessKernel {
+    scheduler
+}
+
+pub(crate) fn finish_child_ready(
+    scheduler: &mut Scheduler,
+    pid: Pid,
+    generation: DirectoryGeneration,
+    link_to: Option<ReadyLinkAuthority>,
+    runtime_slot: Arc<ResidentRuntimeSlot>,
+) -> ChildReadyTerminal {
+    let kernel = scheduler_kernel_mut(scheduler);
+    let prepared = runtime_slot.prepare_ready(|| {
+        if kernel
+            .table
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            != Some(generation)
+            || !kernel.table.contains(&pid)
+        {
+            return Err(ChildReadyError::StaleGeneration);
+        }
+        if let Some(parent) = link_to
+            && establish_link(&mut kernel.table, &pid, parent).is_err()
+        {
+            return Err(ChildReadyError::LinkFailed);
+        }
+        Ok(())
+    });
+    if let Err((error, owner_close)) = prepared {
+        return ChildReadyTerminal::failed_with_owner_close(error, owner_close);
+    }
+    let claim = ChildReadyClaim::new(pid, generation, runtime_slot);
+    ChildReadyTerminal::committed(claim)
+}
+
+pub(crate) fn activate_child(
+    scheduler: &mut Scheduler,
+    pid: &Pid,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+    drive_gate: &ChildDriveGate,
+) -> Result<(), ChildAdmissionError> {
+    if !scheduler_kernel_mut(scheduler).child_drive_gate_matches(pid, generation, drive_gate) {
+        return Err(ChildAdmissionError::ActivationFailed);
+    }
+    match kind {
+        ChildExecutionKind::RustHost => scheduler_kernel_mut(scheduler)
+            .table
+            .activate_child_process(pid, generation, dreamvm_process::ProcessStatus::Runnable)
+            .map_err(|_| ChildAdmissionError::ActivationFailed),
+        #[cfg(feature = "beam")]
+        ChildExecutionKind::BeamFiber => scheduler.activate_pending_child_fiber(pid, generation),
+        #[cfg(not(feature = "beam"))]
+        ChildExecutionKind::NativeFiber => scheduler_kernel_mut(scheduler)
+            .table
+            .activate_child_process(pid, generation, dreamvm_process::ProcessStatus::TrapWaiting)
+            .map_err(|_| ChildAdmissionError::ActivationFailed),
+    }
+}
+
+pub(crate) fn release_child_drive(
+    scheduler: &mut Scheduler,
+    pid: &Pid,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+    drive_gate: &ChildDriveGate,
+) -> bool {
+    match kind {
+        ChildExecutionKind::RustHost => {
+            scheduler_kernel_mut(scheduler).release_child_drive_gate(pid, generation, drive_gate)
+        }
+        #[cfg(feature = "beam")]
+        ChildExecutionKind::BeamFiber => {
+            scheduler.release_pending_child_fiber(pid, generation, drive_gate)
+        }
+        #[cfg(not(feature = "beam"))]
+        ChildExecutionKind::NativeFiber => {
+            scheduler_kernel_mut(scheduler).release_child_drive_gate(pid, generation, drive_gate)
+        }
+    }
+}
+
+pub(crate) fn release_child_startup_wait(
+    scheduler: &mut Scheduler,
+    pid: &Pid,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+) -> bool {
+    match kind {
+        ChildExecutionKind::RustHost => false,
+        #[cfg(feature = "beam")]
+        ChildExecutionKind::BeamFiber => {
+            scheduler.release_pending_child_startup_wait(pid, generation)
+        }
+        #[cfg(not(feature = "beam"))]
+        ChildExecutionKind::NativeFiber => {
+            scheduler_kernel_mut(scheduler).release_child_startup_wait(pid, generation)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChildExecutionKind {
+    RustHost,
+    #[cfg(feature = "beam")]
+    BeamFiber,
+    #[cfg(not(feature = "beam"))]
+    NativeFiber,
+}
+
+/// Shared release latch between one activation claim and scheduler drive.
+///
+/// The scheduler may publish the exact directory generation as Active before
+/// the receiver polls its buffered activation result. The installed execution
+/// owner consults this latch, and therefore cannot run until the receiver
+/// consumes the claim in the same poll that returns [`ActiveChildReceipt`].
+#[derive(Clone)]
+pub(crate) struct ChildDriveGate(Arc<std::sync::atomic::AtomicBool>);
+
+impl ChildDriveGate {
+    fn closed() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+
+    fn release(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_released(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn same_gate(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+struct StagedChild {
+    pid: Pid,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+    drive_gate: ChildDriveGate,
+}
+
+/// One exact scheduler-local child admission.
+///
+/// The private reservation is created before the builder runs. Only the named
+/// seating operations can publish it. They enter `PendingSpawn`, commit any
+/// declared name, and install one execution kind behind a closed gate. The
+/// later owner activation and ready-link terminals consume the same exact
+/// generation. Dropping or aborting this value rolls back a private
+/// reservation or closes an already seated child exactly once.
+pub struct ChildAdmission<'a> {
+    scheduler: &'a mut Scheduler,
+    reserved: Option<ReservedProcess>,
+    seated: Option<StagedChild>,
+    key: Arc<()>,
+    ready_link: Option<ReadyLinkAuthority>,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    #[cfg(feature = "beam")]
+    eval_handle: Option<dreamvm_node_substrate::EvalHandle>,
+}
+
+impl<'a> ChildAdmission<'a> {
+    pub(crate) fn new(
+        scheduler: &'a mut Scheduler,
+        opts: SpawnOpts,
+        ready_link: Option<ReadyLinkAuthority>,
+    ) -> Result<Self, ChildAdmissionError> {
+        #[cfg(feature = "beam")]
+        let eval_handle = scheduler
+            .try_eval_handle()
+            .ok_or(ChildAdmissionError::VmStopped)?;
+        let reserved = Self::kernel_mut_of(scheduler)
+            .table
+            .reserve_child_process(opts)
+            .map_err(|_| ChildAdmissionError::ProcessLimit)?;
+        Ok(Self {
+            scheduler,
+            reserved: Some(reserved),
+            seated: None,
+            key: Arc::new(()),
+            ready_link,
+            runtime_handle: tokio::runtime::Handle::try_current().ok(),
+            #[cfg(feature = "beam")]
+            eval_handle: Some(eval_handle),
+        })
+    }
+
+    #[cfg(feature = "beam")]
+    fn kernel_mut_of(scheduler: &mut Scheduler) -> &mut crate::ProcessKernel {
+        &mut scheduler.kernel
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn kernel_mut_of(scheduler: &mut Scheduler) -> &mut crate::ProcessKernel {
+        scheduler
+    }
+
+    fn kernel_mut(&mut self) -> &mut crate::ProcessKernel {
+        Self::kernel_mut_of(self.scheduler)
+    }
+
+    fn publish_pending(
+        &mut self,
+        tracker: Option<dreamvm_process::PendingMessageTracker>,
+        config: &ChildConfig,
+        kind: ChildExecutionKind,
+        drive_gate: ChildDriveGate,
+    ) -> Result<(Pid, DirectoryGeneration), ChildAdmissionError> {
+        if self.seated.is_some() {
+            return Err(ChildAdmissionError::AlreadySeated);
+        }
+        let mut reserved = self
+            .reserved
+            .take()
+            .ok_or(ChildAdmissionError::AlreadySeated)?;
+        reserved.prepare_native_child(tracker, config.trap_exit, config.native_type);
+        let pid = reserved.pid().clone();
+        let generation = reserved.directory_generation();
+        let published = reserved.publish(&mut self.kernel_mut().table);
+        debug_assert_eq!(published, pid);
+        self.seated = Some(StagedChild {
+            pid: pid.clone(),
+            generation,
+            kind,
+            drive_gate,
+        });
+        self.configure_pending(&pid, config.registration.as_ref())?;
+        Ok((pid, generation))
+    }
+
+    fn configure_pending(
+        &mut self,
+        pid: &Pid,
+        registration: Option<&Atom>,
+    ) -> Result<(), ChildAdmissionError> {
+        if let Some(name) = registration {
+            let requested = name.clone();
+            let name = self
+                .scheduler
+                .atom_table()
+                .intern(name.as_str())
+                .map_err(|_| ChildAdmissionError::AtomLimit)?;
+            if let Err(failure) = self
+                .kernel_mut()
+                .table
+                .register_child_name(name.clone(), pid.clone())
+            {
+                let (reason, existing) = failure.into_parts();
+                return Err(ChildAdmissionError::Name {
+                    name: requested,
+                    reason,
+                    existing,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn accepted_receipt(
+        &mut self,
+        staged: StagedChild,
+        cleanup: std::sync::mpsc::Sender<SpawnChildRequest>,
+    ) -> ChildReceipt {
+        let resource_owner = (staged.kind == ChildExecutionKind::RustHost)
+            .then(|| self.scheduler.capture_resource_owner(&staged.pid))
+            .flatten();
+        let (directory, parent_key) = {
+            let table = &Self::kernel_mut_of(self.scheduler).table;
+            (
+                table.pid_directory_handle(),
+                table
+                    .local_pid_key(&staged.pid)
+                    .expect("an accepted child retains its exact local key"),
+            )
+        };
+        let resident_effects = dreamvm_node_substrate::ResidentHostEffects::bind(
+            self.scheduler.host_op_sender(),
+            staged.pid.clone(),
+            staged.generation,
+        );
+        let child_spawner = ResidentChildSpawner::new(
+            self.scheduler.spawn_child_sender(),
+            staged.pid.clone(),
+            parent_key,
+            staged.generation,
+            directory,
+        );
+        let runtime = Arc::new(ResidentRuntime {
+            startup_slot: std::sync::OnceLock::new(),
+            resource_owner: std::sync::Mutex::new(resource_owner),
+            resident_effects,
+            child_spawner,
+            query_handle: dreamvm_node_substrate::QueryHandle::new(
+                self.scheduler.substrate_query_sender(),
+            ),
+            pid_generator: self.scheduler.arc_pid_gen(),
+            atom_table: self.scheduler.arc_atom_table(),
+            runtime_handle: self.runtime_handle.take(),
+            #[cfg(feature = "beam")]
+            blocking_pool_accounting: Arc::clone(&self.scheduler.vm_registries().blocking_pool),
+            #[cfg(feature = "beam")]
+            os_monitor_state: Arc::clone(&self.scheduler.vm_registries().os_monitor),
+            #[cfg(feature = "beam")]
+            eval_handle: self
+                .eval_handle
+                .take()
+                .expect("one accepted child consumes prepared eval authority"),
+            #[cfg(feature = "beam")]
+            fiber_polls_deferred: self.scheduler.fiber_polls_deferred(),
+        });
+        ChildReceipt {
+            core: Some(ChildReceiptCore {
+                pid: Some(staged.pid.clone()),
+                generation: staged.generation,
+                unbound_cleanup: Some(ExactChildCleanup {
+                    pid: staged.pid,
+                    generation: staged.generation,
+                    kind: staged.kind,
+                    sender: cleanup,
+                    ticket: Arc::new(StartupCloseTicket::new()),
+                }),
+                ready_link: self.ready_link.take(),
+                deferred_fiber_init: {
+                    #[cfg(feature = "beam")]
+                    {
+                        staged.kind == ChildExecutionKind::BeamFiber
+                            && self.scheduler.fiber_polls_deferred()
+                    }
+                    #[cfg(not(feature = "beam"))]
+                    {
+                        false
+                    }
+                },
+                runtime: Some(runtime),
+                runtime_slot: None,
+            }),
+            execution_kind: staged.kind,
+            drive_gate: staged.drive_gate,
+            runtime_installer: None,
+        }
+    }
+
+    /// Seat one exact Rust host as this admission's execution kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact admission or pending-publication error when this
+    /// transaction has already seated a child or cannot publish the host.
+    pub fn seat_rust_process<T: dreamvm_rust_process::RustProcess>(
+        &mut self,
+        process: T,
+        config: ChildConfig,
+    ) -> Result<ChildSeat, ChildSpawnError> {
+        let reserved_pid = self
+            .reserved
+            .as_ref()
+            .ok_or(ChildAdmissionError::AlreadySeated)?
+            .pid()
+            .clone();
+        let (host, tracker) =
+            dreamvm_rust_process::prepare_reserved_rust_process(reserved_pid, process);
+        let gate = ChildDriveGate::closed();
+        let (pid, generation) =
+            self.publish_pending(tracker, &config, ChildExecutionKind::RustHost, gate.clone())?;
+        self.kernel_mut()
+            .install_child_drive_gate(pid.clone(), generation, gate);
+        self.kernel_mut()
+            .install_rust_host(Box::new(host), config.native_type);
+        Ok(ChildSeat {
+            pid,
+            generation,
+            key: Arc::clone(&self.key),
+        })
+    }
+
+    /// Seat one exact VM-owned fiber as this admission's execution kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact admission, publication, or resource-owner error when
+    /// the fiber cannot be installed as this transaction's pending child.
+    pub fn seat_fiber(
+        &mut self,
+        fiber: dreamvm_fiber::FiberFuture,
+        config: ChildConfig,
+    ) -> Result<ChildSeat, ChildSpawnError> {
+        let install_resource_owner = fiber.resource_owner_setter();
+        let gate = ChildDriveGate::closed();
+        #[cfg(feature = "beam")]
+        let kind = ChildExecutionKind::BeamFiber;
+        #[cfg(not(feature = "beam"))]
+        let kind = ChildExecutionKind::NativeFiber;
+        let (pid, generation) = self.publish_pending(None, &config, kind, gate.clone())?;
+        let resource_owner = self
+            .scheduler
+            .capture_resource_owner(&pid)
+            .ok_or(ChildAdmissionError::ActivationFailed)?;
+        install_resource_owner(resource_owner);
+        #[cfg(feature = "beam")]
+        self.scheduler
+            .stage_pending_child_fiber(pid.clone(), generation, fiber, gate);
+        #[cfg(not(feature = "beam"))]
+        {
+            self.kernel_mut()
+                .install_child_drive_gate(pid.clone(), generation, gate);
+            self.kernel_mut().install_reserved_fiber(pid.clone(), fiber);
+        }
+        Ok(ChildSeat {
+            pid,
+            generation,
+            key: Arc::clone(&self.key),
+        })
+    }
+
+    fn matches(&self, seat: &ChildSeat) -> bool {
+        Arc::ptr_eq(&self.key, &seat.key)
+            && self.seated.as_ref().is_some_and(|staged| {
+                seat.pid == staged.pid && seat.generation == staged.generation
+            })
+    }
+
+    pub(crate) fn accept(
+        mut self,
+        seat: ChildSeat,
+        cleanup: std::sync::mpsc::Sender<SpawnChildRequest>,
+    ) -> Result<ChildReceipt, ChildSpawnError> {
+        if !self.matches(&seat) {
+            return Err(Box::new(ChildAdmissionError::ForeignReceipt));
+        }
+        if self
+            .ready_link
+            .as_ref()
+            .is_some_and(|parent| !parent.is_current())
+        {
+            return Err(Box::new(ChildAdmissionError::LinkFailed));
+        }
+        let staged = self
+            .seated
+            .take()
+            .expect("a matching seat retains its pending child");
+        Ok(self.accepted_receipt(staged, cleanup))
+    }
+
+    pub(crate) fn abort(&mut self) {
+        self.reserved.take();
+        if let Some(staged) = self.seated.take() {
+            #[cfg(feature = "beam")]
+            if staged.kind == ChildExecutionKind::BeamFiber {
+                self.scheduler.reap_pending_fiber_bootstrap(&staged.pid);
+            }
+            self.scheduler
+                .terminate_process(&staged.pid, dreamvm_process::ExitReason::Kill);
+        }
+    }
+}
+
+impl Drop for ChildAdmission<'_> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Exact-generation runtime authority released only after activation.
+///
+/// A Pending receipt owns this value privately. Runtime wiring may install it
+/// into a sealed slot, but no effect, query, sibling-spawn, PID-mint, or eval
+/// handle is caller-visible until the activation claim is consumed.
+pub struct ResidentRuntime {
+    startup_slot: std::sync::OnceLock<Arc<ResidentRuntimeSlot>>,
+    resource_owner: std::sync::Mutex<Option<dreamvm_resources::ResourceOwner>>,
+    resident_effects: dreamvm_node_substrate::ResidentHostEffects,
+    child_spawner: ResidentChildSpawner,
+    query_handle: dreamvm_node_substrate::QueryHandle,
+    pid_generator: Arc<dreamvm_process::PidGenerator>,
+    atom_table: Arc<dreamvm_atom_table::AtomTable>,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    #[cfg(feature = "beam")]
+    blocking_pool_accounting: Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
+    #[cfg(feature = "beam")]
+    os_monitor_state: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
+    #[cfg(feature = "beam")]
+    eval_handle: dreamvm_node_substrate::EvalHandle,
+    #[cfg(feature = "beam")]
+    fiber_polls_deferred: bool,
+}
+
+impl ResidentRuntime {
+    fn bind_startup_slot(&self, slot: Arc<ResidentRuntimeSlot>) {
+        assert!(
+            self.startup_slot.set(slot).is_ok(),
+            "one resident runtime binds one startup cleanup terminal"
+        );
+    }
+
+    fn terminate_after_body_owner_loss(&self) {
+        let reason =
+            dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::atom(Atom::known("kill")));
+        let _ = self
+            .resident_effects
+            .send(dreamvm_node_substrate::ResidentHostOp::TerminateSelf {
+                reason: Some(reason),
+            });
+    }
+
+    /// Select an exact pre-ready initialization failure once.
+    ///
+    /// Returns `true` only when this call consumes the startup transaction's
+    /// cleanup baton. After ready commits, ordinary resident exit effects own
+    /// process termination instead.
+    pub fn fail_initialization(&self, reason: dreamvm_process::ExitReason) -> bool {
+        self.fail_initialization_claim(reason).is_some()
+    }
+
+    /// Select a pre-ready failure and retain cleanup-completion observation.
+    #[doc(hidden)]
+    pub fn fail_initialization_claim(
+        &self,
+        reason: dreamvm_process::ExitReason,
+    ) -> Option<StartupCloseClaim> {
+        self.startup_slot.get().and_then(|slot| {
+            slot.close_with_reason_claim(ChildCloseReason::from_exit_reason(reason))
+        })
+    }
+
+    /// Wait until the consuming ready terminal commits or startup closes.
+    ///
+    /// A body may acknowledge initialization before the spawning owner has
+    /// consumed its ready claim. Waiting at that boundary prevents a
+    /// short-lived body from publishing an ordinary exit before ready becomes
+    /// authoritative. `false` means cancellation, timeout, or initialization
+    /// failure won the same central startup terminal.
+    #[doc(hidden)]
+    pub async fn wait_startup_ready(&self) -> bool {
+        let Some(slot) = self.startup_slot.get() else {
+            return false;
+        };
+        slot.wait_startup_ready().await
+    }
+
+    /// Blocking counterpart to [`Self::wait_startup_ready`].
+    #[doc(hidden)]
+    pub fn wait_startup_ready_blocking(&self) -> bool {
+        let Some(slot) = self.startup_slot.get() else {
+            return false;
+        };
+        slot.wait_startup_ready_blocking()
+    }
+
+    /// Observe the startup terminal without blocking a scheduler-owned fiber.
+    ///
+    /// `None` means the ready-versus-close decision is still pending.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn startup_ready_now(&self) -> Option<bool> {
+        self.startup_slot
+            .get()
+            .and_then(|slot| slot.startup_ready_now())
+    }
+
+    /// Take the exact generation-bound resource owner once.
+    pub fn take_resource_owner(&self) -> Option<dreamvm_resources::ResourceOwner> {
+        self.resource_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Clone exact-generation semantic effects.
+    #[must_use]
+    pub fn resident_effects(&self) -> dreamvm_node_substrate::ResidentHostEffects {
+        self.resident_effects.clone()
+    }
+
+    /// Clone the exact parent-bound child admission lane.
+    #[must_use]
+    pub fn child_spawner(&self) -> ResidentChildSpawner {
+        self.child_spawner.clone()
+    }
+
+    /// Clone the closed read-only scheduler query handle.
+    #[must_use]
+    pub fn query_handle(&self) -> dreamvm_node_substrate::QueryHandle {
+        self.query_handle.clone()
+    }
+
+    /// Clone the VM PID generator after exact activation.
+    #[must_use]
+    pub fn pid_generator(&self) -> Arc<dreamvm_process::PidGenerator> {
+        Arc::clone(&self.pid_generator)
+    }
+
+    /// Clone the VM atom table after exact activation.
+    #[must_use]
+    pub fn atom_table(&self) -> Arc<dreamvm_atom_table::AtomTable> {
+        Arc::clone(&self.atom_table)
+    }
+
+    /// Clone the VM executor used by child runtime planning when available.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime_handle.clone()
+    }
+
+    /// Retain bounded-blocking accounting after exact activation.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn blocking_pool_accounting(
+        &self,
+    ) -> Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting> {
+        Arc::clone(&self.blocking_pool_accounting)
+    }
+
+    /// Retain OS-monitor state after exact activation.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn os_monitor_state(&self) -> Arc<dreamvm_resources::os_monitor::OsMonitorState> {
+        Arc::clone(&self.os_monitor_state)
+    }
+
+    /// Clone the off-VM evaluation handle after exact activation.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn eval_handle(&self) -> dreamvm_node_substrate::EvalHandle {
+        self.eval_handle.clone()
+    }
+
+    /// Whether this child waits for the scheduler's final drive thread.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn fiber_polls_deferred(&self) -> bool {
+        self.fiber_polls_deferred
+    }
+}
+
+/// Consuming half of a sealed child-runtime wiring slot.
+pub struct ResidentRuntimeInstaller {
+    slot: Arc<ResidentRuntimeSlot>,
+    armed: bool,
+}
+
+/// Body-side half of a sealed child-runtime wiring slot.
+///
+/// Dropping this half is sticky even before the scheduler binds exact cleanup.
+/// A later bind observes the selected close, queues that cleanup, and refuses
+/// activation instead of reviving an ownerless runtime.
+pub struct ResidentRuntimeReceiver {
+    slot: Arc<ResidentRuntimeSlot>,
+    armed: bool,
+}
+
+pub(crate) struct ResidentRuntimeSlot {
+    state: std::sync::Mutex<ResidentRuntimeSlotState>,
+    changed: tokio::sync::Notify,
+    blocked: std::sync::Condvar,
+}
+
+struct ResidentRuntimeSlotState {
+    phase: ResidentRuntimePhase,
+    cleanup: Option<ExactChildCleanup>,
+    terminal: StartupTerminalState,
+}
+
+enum StartupTerminalState {
+    Armed,
+    Ready,
+    ClosePending(ChildCloseReason),
+    Closing(SelectedChildClose),
+}
+
+#[derive(Clone)]
+struct SelectedChildClose {
+    reason: ChildCloseReason,
+    ticket: Arc<StartupCloseTicket>,
+}
+
+pub(crate) struct StartupCloseTicket {
+    claimed: std::sync::atomic::AtomicBool,
+    completed: std::sync::Mutex<bool>,
+    changed: tokio::sync::Notify,
+    blocked: std::sync::Condvar,
+}
+
+impl StartupCloseTicket {
+    fn new() -> Self {
+        Self {
+            claimed: std::sync::atomic::AtomicBool::new(false),
+            completed: std::sync::Mutex::new(false),
+            changed: tokio::sync::Notify::new(),
+            blocked: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn claim(&self) -> bool {
+        self.claimed
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn complete(&self) {
+        let mut completed = self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *completed {
+            return;
+        }
+        *completed = true;
+        drop(completed);
+        self.changed.notify_one();
+        self.blocked.notify_all();
+    }
+
+    async fn wait_completed(&self) {
+        loop {
+            let notified = self.changed.notified();
+            if *self
+                .completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn wait_completed_blocking(&self) {
+        let mut completed = self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*completed {
+            completed = self
+                .blocked
+                .wait(completed)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Receipt that waits until the scheduler owner finishes exact child cleanup.
+#[doc(hidden)]
+pub struct StartupCloseClaim {
+    ticket: Arc<StartupCloseTicket>,
+}
+
+impl StartupCloseClaim {
+    /// Wait without blocking a Tokio worker until resident cleanup completes.
+    pub async fn wait(self) {
+        self.ticket.wait_completed().await;
+    }
+
+    /// Block the current OS thread until resident cleanup completes.
+    pub fn wait_blocking(self) {
+        self.ticket.wait_completed_blocking();
+    }
+}
+
+pub(crate) struct OwnerChildClose {
+    reason: ChildCloseReason,
+    ticket: Arc<StartupCloseTicket>,
+}
+
+impl OwnerChildClose {
+    pub(crate) fn reason(&self) -> ChildCloseReason {
+        self.reason.clone()
+    }
+
+    pub(crate) fn complete(self) {
+        self.ticket.complete();
+    }
+}
+
+enum ResidentRuntimePhase {
+    Waiting,
+    Installed {
+        runtime: Arc<ResidentRuntime>,
+        drive_gate: ChildDriveGate,
+    },
+    Released {
+        runtime: Arc<ResidentRuntime>,
+    },
+    Taken,
+    Closed,
+}
+
+enum RuntimeCloseSelection {
+    AwaitingCleanup(Option<Arc<ResidentRuntime>>),
+    Bound {
+        cleanup: ExactChildCleanup,
+        runtime: Option<Arc<ResidentRuntime>>,
+    },
+}
+
+impl ResidentRuntimeSlotState {
+    fn is_armed(&self) -> bool {
+        matches!(self.terminal, StartupTerminalState::Armed)
+    }
+
+    fn select_close(&mut self, reason: ChildCloseReason) -> Option<RuntimeCloseSelection> {
+        if !self.is_armed() {
+            return None;
+        }
+        let runtime = match std::mem::replace(&mut self.phase, ResidentRuntimePhase::Closed) {
+            ResidentRuntimePhase::Installed { runtime, .. }
+            | ResidentRuntimePhase::Released { runtime } => Some(runtime),
+            ResidentRuntimePhase::Waiting
+            | ResidentRuntimePhase::Taken
+            | ResidentRuntimePhase::Closed => None,
+        };
+        let Some(cleanup) = self.cleanup.take() else {
+            self.terminal = StartupTerminalState::ClosePending(reason);
+            return Some(RuntimeCloseSelection::AwaitingCleanup(runtime));
+        };
+        self.terminal = StartupTerminalState::Closing(SelectedChildClose {
+            reason,
+            ticket: Arc::clone(&cleanup.ticket),
+        });
+        Some(RuntimeCloseSelection::Bound { cleanup, runtime })
+    }
+}
+
+struct ExactChildCleanup {
+    pid: Pid,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+    sender: std::sync::mpsc::Sender<SpawnChildRequest>,
+    ticket: Arc<StartupCloseTicket>,
+}
+
+impl ExactChildCleanup {
+    fn close(self) {
+        self.close_with_reason(ChildCloseReason::Kill);
+    }
+
+    fn close_with_reason(self, reason: ChildCloseReason) {
+        let ticket = Arc::clone(&self.ticket);
+        if self
+            .sender
+            .send(SpawnChildRequest::close(
+                self.pid,
+                self.generation,
+                reason,
+                self.ticket,
+            ))
+            .is_err()
+        {
+            // ProcessKernel drops its resident table before its request
+            // receiver. A disconnected receiver therefore means teardown has
+            // already completed the resident cleanup this ticket observes.
+            ticket.complete();
+        }
+    }
+}
+
+struct ResidentRuntimeInstallation {
+    slot: Arc<ResidentRuntimeSlot>,
+    armed: bool,
+}
+
+impl ResidentRuntimeInstallation {
+    fn release(mut self, expected_gate: &ChildDriveGate) -> bool {
+        let mut slot = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let phase = std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Closed);
+        match phase {
+            ResidentRuntimePhase::Installed {
+                runtime,
+                drive_gate,
+            } if drive_gate.same_gate(expected_gate) => {
+                let release_gate = drive_gate.clone();
+                slot.phase = ResidentRuntimePhase::Released { runtime };
+                release_gate.release();
+                self.armed = false;
+                self.slot.changed.notify_one();
+                self.slot.blocked.notify_all();
+                true
+            }
+            other => {
+                slot.phase = other;
+                false
+            }
+        }
+    }
+}
+
+impl Drop for ResidentRuntimeInstallation {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.slot.close();
+    }
+}
+
+impl ResidentRuntimeSlot {
+    fn matches_exact(&self, pid: &Pid, generation: DirectoryGeneration) -> bool {
+        let slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.cleanup
+            .as_ref()
+            .is_some_and(|cleanup| cleanup.pid == *pid && cleanup.generation == generation)
+    }
+
+    fn bind_cleanup(&self, cleanup: ExactChildCleanup) -> Result<(), ChildReadyError> {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(slot.phase, ResidentRuntimePhase::Waiting)
+            && slot.cleanup.is_none()
+            && slot.is_armed()
+        {
+            slot.cleanup = Some(cleanup);
+            return Ok(());
+        }
+        let reason = match &slot.terminal {
+            StartupTerminalState::ClosePending(reason) => reason.clone(),
+            StartupTerminalState::Armed
+            | StartupTerminalState::Ready
+            | StartupTerminalState::Closing(_) => ChildCloseReason::Kill,
+        };
+        let runtime = match std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Closed) {
+            ResidentRuntimePhase::Installed { runtime, .. }
+            | ResidentRuntimePhase::Released { runtime } => Some(runtime),
+            ResidentRuntimePhase::Waiting
+            | ResidentRuntimePhase::Taken
+            | ResidentRuntimePhase::Closed => None,
+        };
+        let selected = SelectedChildClose {
+            reason: reason.clone(),
+            ticket: Arc::clone(&cleanup.ticket),
+        };
+        if matches!(
+            slot.terminal,
+            StartupTerminalState::Armed | StartupTerminalState::ClosePending(_)
+        ) {
+            slot.terminal = StartupTerminalState::Closing(selected);
+        }
+        drop(slot);
+        self.changed.notify_one();
+        self.blocked.notify_all();
+        drop(runtime);
+        cleanup.close_with_reason(reason);
+        Err(ChildReadyError::ActivationFailed)
+    }
+
+    fn send_activation(
+        self: &Arc<Self>,
+        kind: ChildExecutionKind,
+        drive_gate: ChildDriveGate,
+        reply: ChildActivationReply,
+    ) -> Result<(), ChildReadyError> {
+        let slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cleanup = slot
+            .cleanup
+            .as_ref()
+            .filter(|_| slot.is_armed())
+            .ok_or(ChildReadyError::ActivationFailed)?;
+        cleanup
+            .sender
+            .send(SpawnChildRequest::activate(
+                cleanup.pid.clone(),
+                cleanup.generation,
+                kind,
+                drive_gate,
+                Arc::clone(self),
+                reply,
+            ))
+            .map_err(|_| ChildReadyError::SchedulerGone)
+    }
+
+    fn send_release_drive(
+        &self,
+        kind: ChildExecutionKind,
+        drive_gate: ChildDriveGate,
+    ) -> Result<(), ChildReadyError> {
+        let slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cleanup = slot
+            .cleanup
+            .as_ref()
+            .filter(|_| slot.is_armed())
+            .ok_or(ChildReadyError::ActivationFailed)?;
+        cleanup
+            .sender
+            .send(SpawnChildRequest::release_drive(
+                cleanup.pid.clone(),
+                cleanup.generation,
+                kind,
+                drive_gate,
+            ))
+            .map_err(|_| ChildReadyError::SchedulerGone)
+    }
+
+    fn send_finish_ready(
+        self: &Arc<Self>,
+        link_to: Option<ReadyLinkAuthority>,
+        reply: ChildReadyReply,
+    ) -> Result<(), ChildReadyError> {
+        let slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cleanup = slot
+            .cleanup
+            .as_ref()
+            .filter(|_| slot.is_armed())
+            .ok_or(ChildReadyError::StartupTerminated)?;
+        cleanup
+            .sender
+            .send(SpawnChildRequest::finish_ready(
+                cleanup.pid.clone(),
+                cleanup.generation,
+                link_to,
+                Arc::clone(self),
+                reply,
+            ))
+            .map_err(|_| ChildReadyError::SchedulerGone)
+    }
+
+    fn accept_ready(&self) -> bool {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot.is_armed() || slot.cleanup.is_none() {
+            return false;
+        }
+        let cleanup = slot
+            .cleanup
+            .as_ref()
+            .expect("an armed startup transaction retains cleanup");
+        let release = match cleanup.kind {
+            ChildExecutionKind::RustHost => Ok(()),
+            #[cfg(feature = "beam")]
+            ChildExecutionKind::BeamFiber => cleanup
+                .sender
+                .send(SpawnChildRequest::release_startup_wait(
+                    cleanup.pid.clone(),
+                    cleanup.generation,
+                    cleanup.kind,
+                ))
+                .map_err(|_| ()),
+            #[cfg(not(feature = "beam"))]
+            ChildExecutionKind::NativeFiber => cleanup
+                .sender
+                .send(SpawnChildRequest::release_startup_wait(
+                    cleanup.pid.clone(),
+                    cleanup.generation,
+                    cleanup.kind,
+                ))
+                .map_err(|_| ()),
+        };
+        if release.is_err() {
+            let RuntimeCloseSelection::Bound { cleanup, runtime } = slot
+                .select_close(ChildCloseReason::Kill)
+                .expect("an armed startup transaction retains cleanup")
+            else {
+                unreachable!("ready release runs only after cleanup binding")
+            };
+            drop(slot);
+            cleanup.close();
+            drop(runtime);
+            self.changed.notify_one();
+            self.blocked.notify_all();
+            return false;
+        }
+        slot.cleanup.take();
+        slot.terminal = StartupTerminalState::Ready;
+        drop(slot);
+        self.changed.notify_one();
+        self.blocked.notify_all();
+        true
+    }
+
+    fn startup_ready_now(&self) -> Option<bool> {
+        let slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &slot.terminal {
+            StartupTerminalState::Armed => None,
+            StartupTerminalState::Ready => Some(true),
+            StartupTerminalState::ClosePending(_) | StartupTerminalState::Closing(_) => Some(false),
+        }
+    }
+
+    async fn wait_startup_ready(&self) -> bool {
+        loop {
+            let notified = self.changed.notified();
+            if let Some(ready) = self.startup_ready_now() {
+                return ready;
+            }
+            notified.await;
+        }
+    }
+
+    fn wait_startup_ready_blocking(&self) -> bool {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match &slot.terminal {
+                StartupTerminalState::Armed => {
+                    slot = self
+                        .blocked
+                        .wait(slot)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                StartupTerminalState::Ready => return true,
+                StartupTerminalState::ClosePending(_) | StartupTerminalState::Closing(_) => {
+                    return false;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn claim_close_for_owner(
+        &self,
+        reason: ChildCloseReason,
+    ) -> Option<OwnerChildClose> {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut transitioned = None;
+        if slot.is_armed() {
+            match slot.select_close(reason)? {
+                RuntimeCloseSelection::AwaitingCleanup(runtime) => {
+                    drop(slot);
+                    drop(runtime);
+                    self.changed.notify_one();
+                    self.blocked.notify_all();
+                    return None;
+                }
+                RuntimeCloseSelection::Bound { cleanup, runtime } => {
+                    transitioned = Some((cleanup, runtime));
+                }
+            }
+        }
+        let selected = match &slot.terminal {
+            StartupTerminalState::Closing(selected) => selected.clone(),
+            StartupTerminalState::Armed
+            | StartupTerminalState::Ready
+            | StartupTerminalState::ClosePending(_) => return None,
+        };
+        drop(slot);
+        if let Some((cleanup, runtime)) = transitioned {
+            drop(cleanup);
+            drop(runtime);
+            self.changed.notify_one();
+            self.blocked.notify_all();
+        }
+        selected.ticket.claim().then(|| OwnerChildClose {
+            reason: selected.reason,
+            ticket: selected.ticket,
+        })
+    }
+
+    pub(crate) fn run_while_armed<R>(&self, operation: impl FnOnce() -> R) -> Option<R> {
+        let slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot.is_armed() || slot.cleanup.is_none() {
+            return None;
+        }
+        Some(operation())
+    }
+
+    fn prepare_ready(
+        &self,
+        operation: impl FnOnce() -> Result<(), ChildReadyError>,
+    ) -> Result<(), (ChildReadyError, Option<OwnerChildClose>)> {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot.is_armed() || slot.cleanup.is_none() {
+            let owner_close = match &slot.terminal {
+                StartupTerminalState::Closing(selected) if selected.ticket.claim() => {
+                    Some(OwnerChildClose {
+                        reason: selected.reason.clone(),
+                        ticket: Arc::clone(&selected.ticket),
+                    })
+                }
+                StartupTerminalState::Armed
+                | StartupTerminalState::Ready
+                | StartupTerminalState::ClosePending(_)
+                | StartupTerminalState::Closing(_) => None,
+            };
+            return Err((ChildReadyError::StartupTerminated, owner_close));
+        }
+        let Err(error) = operation() else {
+            return Ok(());
+        };
+        let reason = ChildCloseReason::Kill;
+        let RuntimeCloseSelection::Bound { cleanup, runtime } = slot
+            .select_close(reason.clone())
+            .expect("an armed startup transaction retains its cleanup baton")
+        else {
+            unreachable!("ready preparation runs only after cleanup binding")
+        };
+        let owner_close = cleanup.ticket.claim().then(|| OwnerChildClose {
+            reason,
+            ticket: Arc::clone(&cleanup.ticket),
+        });
+        drop(slot);
+        drop(cleanup);
+        drop(runtime);
+        self.changed.notify_one();
+        self.blocked.notify_all();
+        Err((error, owner_close))
+    }
+
+    fn is_closed_or_taken(&self) -> bool {
+        matches!(
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .phase,
+            ResidentRuntimePhase::Closed | ResidentRuntimePhase::Taken
+        )
+    }
+
+    fn close(&self) {
+        let _ = self.close_with_reason(ChildCloseReason::Kill);
+    }
+
+    fn receiver_lost(&self) {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(slot.terminal, StartupTerminalState::Ready) {
+            let runtime = match std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Closed) {
+                ResidentRuntimePhase::Installed { runtime, .. }
+                | ResidentRuntimePhase::Released { runtime } => Some(runtime),
+                ResidentRuntimePhase::Waiting
+                | ResidentRuntimePhase::Taken
+                | ResidentRuntimePhase::Closed => None,
+            };
+            drop(slot);
+            self.changed.notify_one();
+            self.blocked.notify_all();
+            if let Some(runtime) = runtime {
+                runtime.terminate_after_body_owner_loss();
+            }
+            return;
+        }
+        let selected = slot.select_close(ChildCloseReason::Kill);
+        let (cleanup, runtime) = match selected {
+            Some(RuntimeCloseSelection::Bound { cleanup, runtime }) => (Some(cleanup), runtime),
+            Some(RuntimeCloseSelection::AwaitingCleanup(runtime)) => (None, runtime),
+            None => return,
+        };
+        drop(slot);
+        self.changed.notify_one();
+        self.blocked.notify_all();
+        drop(runtime);
+        if let Some(cleanup) = cleanup {
+            cleanup.close();
+        }
+    }
+
+    fn close_with_reason(&self, reason: ChildCloseReason) -> bool {
+        self.close_with_reason_claim(reason).is_some()
+    }
+
+    fn close_with_reason_claim(&self, reason: ChildCloseReason) -> Option<StartupCloseClaim> {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let selected = slot.select_close(reason.clone())?;
+        let (cleanup, runtime) = match selected {
+            RuntimeCloseSelection::Bound { cleanup, runtime } => (cleanup, runtime),
+            RuntimeCloseSelection::AwaitingCleanup(runtime) => {
+                drop(slot);
+                drop(runtime);
+                self.changed.notify_one();
+                self.blocked.notify_all();
+                return None;
+            }
+        };
+        let claim = StartupCloseClaim {
+            ticket: Arc::clone(&cleanup.ticket),
+        };
+        drop(slot);
+        self.changed.notify_one();
+        self.blocked.notify_all();
+        drop(runtime);
+        cleanup.close_with_reason(reason);
+        Some(claim)
+    }
+}
+
+impl Drop for ResidentRuntimeInstaller {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.close();
+        }
+    }
+}
+
+/// Create one sealed runtime slot for a child body.
+#[doc(hidden)]
+#[must_use]
+pub fn resident_runtime_slot() -> (ResidentRuntimeInstaller, ResidentRuntimeReceiver) {
+    let slot = Arc::new(ResidentRuntimeSlot {
+        state: std::sync::Mutex::new(ResidentRuntimeSlotState {
+            phase: ResidentRuntimePhase::Waiting,
+            cleanup: None,
+            terminal: StartupTerminalState::Armed,
+        }),
+        changed: tokio::sync::Notify::new(),
+        blocked: std::sync::Condvar::new(),
+    });
+    (
+        ResidentRuntimeInstaller {
+            slot: Arc::clone(&slot),
+            armed: true,
+        },
+        ResidentRuntimeReceiver { slot, armed: true },
+    )
+}
+
+impl ResidentRuntimeReceiver {
+    /// Take the installed runtime once after the activation claim opens.
+    pub fn take_if_active(&mut self) -> Option<Arc<ResidentRuntime>> {
+        let mut slot = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Taken) {
+            ResidentRuntimePhase::Released { runtime } => {
+                self.armed = false;
+                Some(runtime)
+            }
+            other => {
+                slot.phase = other;
+                None
+            }
+        }
+    }
+
+    /// Wait until exact activation releases and then take the runtime once.
+    ///
+    /// Closing the child or dropping the activation transaction wakes the
+    /// waiter and returns [`ChildReadyError::ActivationFailed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildReadyError::ActivationFailed`] when the exact child
+    /// closes before its activation claim releases the sealed runtime.
+    pub async fn wait_active(mut self) -> Result<Arc<ResidentRuntime>, ChildReadyError> {
+        loop {
+            let slot = Arc::clone(&self.slot);
+            let notified = slot.changed.notified();
+            if let Some(runtime) = self.take_if_active() {
+                return Ok(runtime);
+            }
+            if slot.is_closed_or_taken() {
+                return Err(ChildReadyError::ActivationFailed);
+            }
+            notified.await;
+        }
+    }
+
+    /// Block until exact activation releases and then take the runtime once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildReadyError::ActivationFailed`] when the exact child
+    /// closes before its activation claim releases the sealed runtime.
+    pub fn wait_active_blocking(mut self) -> Result<Arc<ResidentRuntime>, ChildReadyError> {
+        let mut slot = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let phase = std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Taken);
+            match phase {
+                ResidentRuntimePhase::Released { runtime } => {
+                    self.armed = false;
+                    drop(slot);
+                    return Ok(runtime);
+                }
+                ResidentRuntimePhase::Closed | ResidentRuntimePhase::Taken => {
+                    slot.phase = phase;
+                    drop(slot);
+                    return Err(ChildReadyError::ActivationFailed);
+                }
+                ResidentRuntimePhase::Waiting | ResidentRuntimePhase::Installed { .. } => {
+                    slot.phase = phase;
+                    slot = self
+                        .slot
+                        .blocked
+                        .wait(slot)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ResidentRuntimeReceiver {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.receiver_lost();
+        }
+    }
+}
+
+/// Closed receiver-side wiring applied before the drive gate opens.
+#[must_use = "activation wiring must be consumed by the pending receipt"]
+pub struct ChildActivationWiring {
+    runtime: ResidentRuntimeInstaller,
+}
+
+impl ChildActivationWiring {
+    /// Bind activation to one sealed body-side runtime slot.
+    pub fn runtime(installer: ResidentRuntimeInstaller) -> Self {
+        Self { runtime: installer }
+    }
+
+    fn install(
+        mut self,
+        runtime: Arc<ResidentRuntime>,
+        drive_gate: &ChildDriveGate,
+    ) -> Result<ResidentRuntimeInstallation, ChildReadyError> {
+        let mut slot = self
+            .runtime
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &slot.phase {
+            ResidentRuntimePhase::Waiting if slot.cleanup.is_some() => {
+                slot.phase = ResidentRuntimePhase::Installed {
+                    runtime,
+                    drive_gate: drive_gate.clone(),
+                };
+            }
+            ResidentRuntimePhase::Waiting
+            | ResidentRuntimePhase::Installed { .. }
+            | ResidentRuntimePhase::Released { .. }
+            | ResidentRuntimePhase::Taken
+            | ResidentRuntimePhase::Closed => {
+                return Err(ChildReadyError::ActivationFailed);
+            }
+        }
+        drop(slot);
+        self.runtime.armed = false;
+        Ok(ResidentRuntimeInstallation {
+            slot: Arc::clone(&self.runtime.slot),
+            armed: true,
+        })
+    }
+}
+
+struct ChildReceiptCore {
+    pid: Option<Pid>,
+    generation: DirectoryGeneration,
+    unbound_cleanup: Option<ExactChildCleanup>,
+    ready_link: Option<ReadyLinkAuthority>,
+    deferred_fiber_init: bool,
+    runtime: Option<Arc<ResidentRuntime>>,
+    runtime_slot: Option<Arc<ResidentRuntimeSlot>>,
+}
+
+impl ChildReceiptCore {
+    fn pid(&self) -> &Pid {
+        self.pid.as_ref().expect("an armed receipt retains its PID")
+    }
+}
+
+impl Drop for ChildReceiptCore {
+    fn drop(&mut self) {
+        if let Some(slot) = self.runtime_slot.take() {
+            slot.close();
+            self.pid.take();
+            self.unbound_cleanup.take();
+        } else if self.pid.take().is_some()
+            && let Some(cleanup) = self.unbound_cleanup.take()
+        {
+            cleanup.close();
+        }
+    }
+}
+
+/// PendingSpawn cleanup ownership delivered after builder acceptance.
+///
+/// This type exposes identity and a consuming activation terminal only. The
+/// installed body remains undriven, and all runtime capabilities remain
+/// private until activation returns [`ActiveChildReceipt`].
+pub struct ChildReceipt {
+    core: Option<ChildReceiptCore>,
+    execution_kind: ChildExecutionKind,
+    drive_gate: ChildDriveGate,
+    runtime_installer: Option<ResidentRuntimeInstaller>,
+}
+
+impl ChildReceipt {
+    fn bind_runtime_installer(
+        &mut self,
+        installer: ResidentRuntimeInstaller,
+    ) -> Result<(), ChildReadyError> {
+        let slot = Arc::clone(&installer.slot);
+        let core = self
+            .core
+            .as_mut()
+            .expect("a pending receipt binds runtime before consumption");
+        let cleanup = core
+            .unbound_cleanup
+            .take()
+            .expect("an accepted pending receipt retains one cleanup baton");
+        if let Err(error) = slot.bind_cleanup(cleanup) {
+            core.pid.take();
+            core.runtime.take();
+            return Err(error);
+        }
+        core.runtime
+            .as_ref()
+            .expect("an accepted pending receipt retains its sealed runtime")
+            .bind_startup_slot(Arc::clone(&slot));
+        assert!(
+            self.runtime_installer.replace(installer).is_none(),
+            "one pending receipt binds one runtime installer"
+        );
+        assert!(
+            core.runtime_slot.replace(slot).is_none(),
+            "one pending receipt binds one runtime slot"
+        );
+        Ok(())
+    }
+
+    /// Borrow the exact pending child PID.
     ///
     /// # Panics
     ///
-    /// Panics if the lease has already been claimed via [`Self::claim`].
+    /// Panics only if an internal caller observes a pending receipt after its
+    /// move-only core has been consumed.
     #[must_use]
     pub fn pid(&self) -> &Pid {
-        self.pid
+        self.core
             .as_ref()
-            .expect("a claimed spawn lease cannot be inspected")
+            .expect("a pending receipt can be consumed only once")
+            .pid()
     }
 
-    /// Transfer ownership to the caller and disarm automatic cleanup.
+    pub(crate) fn disarm_for_immediate_close(
+        mut self,
+    ) -> (Pid, DirectoryGeneration, OwnerChildClose) {
+        let mut core = self
+            .core
+            .take()
+            .expect("a pending receipt can be closed only once");
+        let pid = core
+            .pid
+            .take()
+            .expect("an armed pending receipt retains its PID");
+        let close = if let Some(cleanup) = core.unbound_cleanup.take() {
+            assert!(cleanup.ticket.claim(), "an unbound cleanup ticket is fresh");
+            OwnerChildClose {
+                reason: ChildCloseReason::Kill,
+                ticket: cleanup.ticket,
+            }
+        } else if let Some(slot) = core.runtime_slot.take() {
+            slot.claim_close_for_owner(ChildCloseReason::Kill)
+                .expect("an armed pending receipt owns one cleanup terminal")
+        } else {
+            panic!("an armed pending receipt retains one cleanup terminal")
+        };
+        (pid, core.generation, close)
+    }
+
+    /// Install closed body wiring and publish the exact child Active.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact admission, activation, startup, or scheduler terminal
+    /// selected before the runtime can be released.
     ///
     /// # Panics
     ///
-    /// Panics if called more than once on the same lease.
-    #[must_use]
-    pub fn claim(mut self) -> Pid {
-        self.pid
-            .take()
-            .expect("a spawn lease can only be claimed once")
+    /// Resumes a panic raised while installing the sealed runtime after first
+    /// dropping this receipt so exact cleanup remains armed.
+    pub async fn activate(mut self) -> Result<ActiveChildReceipt, ChildReadyError> {
+        let (runtime_slot, runtime) = {
+            let core = self
+                .core
+                .as_mut()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?;
+            (
+                Arc::clone(
+                    core.runtime_slot
+                        .as_ref()
+                        .ok_or(ChildReadyError::AdmissionIncomplete)?,
+                ),
+                core.runtime
+                    .take()
+                    .ok_or(ChildReadyError::AdmissionIncomplete)?,
+            )
+        };
+        let wiring = ChildActivationWiring::runtime(
+            self.runtime_installer
+                .take()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?,
+        );
+        let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wiring.install(runtime, &self.drive_gate)
+        }));
+        let installation = match installed {
+            Ok(Ok(installation)) => installation,
+            Ok(Err(error)) => return Err(error),
+            Err(payload) => {
+                drop(self);
+                std::panic::resume_unwind(payload);
+            }
+        };
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        runtime_slot.send_activation(
+            self.execution_kind,
+            self.drive_gate.clone(),
+            ChildActivationReply::Async(reply),
+        )?;
+        let claim = receiver
+            .await
+            .map_err(|_| ChildReadyError::SchedulerGone)??;
+        claim.consume(installation)?;
+        Ok(ActiveChildReceipt {
+            core: self.core.take(),
+        })
+    }
+
+    /// Blocking counterpart to [`Self::activate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact admission, activation, startup, or scheduler terminal
+    /// selected before the runtime can be released.
+    ///
+    /// # Panics
+    ///
+    /// Resumes a panic raised while installing the sealed runtime after first
+    /// dropping this receipt so exact cleanup remains armed.
+    pub fn activate_blocking(mut self) -> Result<ActiveChildReceipt, ChildReadyError> {
+        let (runtime_slot, runtime) = {
+            let core = self
+                .core
+                .as_mut()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?;
+            (
+                Arc::clone(
+                    core.runtime_slot
+                        .as_ref()
+                        .ok_or(ChildReadyError::AdmissionIncomplete)?,
+                ),
+                core.runtime
+                    .take()
+                    .ok_or(ChildReadyError::AdmissionIncomplete)?,
+            )
+        };
+        let wiring = ChildActivationWiring::runtime(
+            self.runtime_installer
+                .take()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?,
+        );
+        let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wiring.install(runtime, &self.drive_gate)
+        }));
+        let installation = match installed {
+            Ok(Ok(installation)) => installation,
+            Ok(Err(error)) => return Err(error),
+            Err(payload) => {
+                drop(self);
+                std::panic::resume_unwind(payload);
+            }
+        };
+        let (reply, receiver) = std::sync::mpsc::channel();
+        runtime_slot.send_activation(
+            self.execution_kind,
+            self.drive_gate.clone(),
+            ChildActivationReply::Blocking(reply),
+        )?;
+        let claim = receiver
+            .recv()
+            .map_err(|_| ChildReadyError::SchedulerGone)??;
+        claim.consume(installation)?;
+        Ok(ActiveChildReceipt {
+            core: self.core.take(),
+        })
     }
 }
 
-impl Drop for SpawnChildLease {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            let _ = self.cleanup.send(SpawnChildRequest::reap(pid));
+impl std::fmt::Debug for ChildReceipt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ChildReceipt")
+            .field("pid", &self.core.as_ref().map(ChildReceiptCore::pid))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Active cleanup ownership for one exact admitted child.
+///
+/// Dropping before the consuming ready terminal closes the exact generation.
+/// Body runtime authority travels only through its sealed installed receiver;
+/// this lifecycle receipt cannot duplicate or steal that authority.
+pub struct ActiveChildReceipt {
+    core: Option<ChildReceiptCore>,
+}
+
+impl ActiveChildReceipt {
+    /// Borrow the exact active child PID.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal caller observes an active receipt after its
+    /// move-only core has been consumed.
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        self.core
+            .as_ref()
+            .expect("an active receipt can be consumed only once")
+            .pid()
+    }
+
+    /// Whether boot policy deliberately defers this fiber's first init poll.
+    ///
+    /// This is the narrow early-ready exception used while the VM pins fiber
+    /// polling to its final scheduler thread. It exposes no runtime authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn deferred_fiber_initialization(&self) -> bool {
+        self.core
+            .as_ref()
+            .is_some_and(|core| core.deferred_fiber_init)
+    }
+
+    /// Commit the predeclared ready terminal without blocking a Tokio worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact startup, link, delivery, or scheduler terminal that
+    /// wins before the ready claim is consumed.
+    pub async fn finish_ready(self) -> Result<Pid, ChildReadyError> {
+        self.finish_ready_claim()
+            .await
+            .and_then(ChildReadyClaim::consume)
+    }
+
+    /// Commit ready while retaining cleanup until a downstream owner accepts.
+    #[doc(hidden)]
+    pub async fn finish_ready_claim(mut self) -> Result<ChildReadyClaim, ChildReadyError> {
+        let core = self
+            .core
+            .as_mut()
+            .expect("an active receipt can be finished only once");
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        let runtime_slot = Arc::clone(
+            core.runtime_slot
+                .as_ref()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?,
+        );
+        runtime_slot.send_finish_ready(core.ready_link.take(), ChildReadyReply::Async(reply))?;
+        let result = receiver.await.map_err(|_| ChildReadyError::SchedulerGone)?;
+        if result.is_ok() {
+            let core = self
+                .core
+                .as_mut()
+                .expect("an active receipt can be finished only once");
+            core.pid.take();
+            core.runtime_slot.take();
+            core.unbound_cleanup.take();
         }
+        result
+    }
+
+    /// Blocking ready terminal retaining the downstream cleanup claim.
+    #[doc(hidden)]
+    pub fn finish_ready_claim_blocking(mut self) -> Result<ChildReadyClaim, ChildReadyError> {
+        let core = self
+            .core
+            .as_mut()
+            .expect("an active receipt can be finished only once");
+        let (reply, receiver) = std::sync::mpsc::channel();
+        let runtime_slot = Arc::clone(
+            core.runtime_slot
+                .as_ref()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?,
+        );
+        runtime_slot.send_finish_ready(core.ready_link.take(), ChildReadyReply::Blocking(reply))?;
+        let result = receiver
+            .recv()
+            .map_err(|_| ChildReadyError::SchedulerGone)?;
+        if result.is_ok() {
+            let core = self
+                .core
+                .as_mut()
+                .expect("an active receipt can be finished only once");
+            core.pid.take();
+            core.runtime_slot.take();
+            core.unbound_cleanup.take();
+        }
+        result
+    }
+
+    /// Blocking consuming ready terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact startup, link, delivery, or scheduler terminal that
+    /// wins before the ready claim is consumed.
+    pub fn finish_ready_blocking(self) -> Result<Pid, ChildReadyError> {
+        self.finish_ready_claim_blocking()
+            .and_then(ChildReadyClaim::consume)
+    }
+}
+
+impl std::fmt::Debug for ActiveChildReceipt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ActiveChildReceipt")
+            .field("pid", &self.core.as_ref().map(ChildReceiptCore::pid))
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_process::SpawnOpts;
+    use dreamvm_term::{OffHeapTerm, Term};
+    use erly_symbols::Atom;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct IdleProcess;
+
+    impl dreamvm_rust_process::RustProcess for IdleProcess {
+        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            Vec::new()
+        }
+    }
+
+    struct DropTrackedProcess(Arc<AtomicUsize>);
+
+    impl Drop for DropTrackedProcess {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl dreamvm_rust_process::RustProcess for DropTrackedProcess {
+        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            Vec::new()
+        }
+    }
+
+    fn armed_slot() -> (
+        Arc<ResidentRuntimeSlot>,
+        std::sync::mpsc::Receiver<SpawnChildRequest>,
+    ) {
+        armed_slot_for(ChildExecutionKind::RustHost)
+    }
+
+    fn armed_slot_for(
+        kind: ChildExecutionKind,
+    ) -> (
+        Arc<ResidentRuntimeSlot>,
+        std::sync::mpsc::Receiver<SpawnChildRequest>,
+    ) {
+        let mut kernel = crate::ProcessKernel::new();
+        let pid = kernel.process_table_mut().spawn(SpawnOpts::default());
+        let generation = kernel
+            .process_table()
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .expect("a resident test PID has one directory generation");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let slot = Arc::new(ResidentRuntimeSlot {
+            state: std::sync::Mutex::new(ResidentRuntimeSlotState {
+                phase: ResidentRuntimePhase::Waiting,
+                cleanup: None,
+                terminal: StartupTerminalState::Armed,
+            }),
+            changed: tokio::sync::Notify::new(),
+            blocked: std::sync::Condvar::new(),
+        });
+        assert!(
+            slot.bind_cleanup(ExactChildCleanup {
+                pid,
+                generation,
+                kind,
+                sender,
+                ticket: Arc::new(StartupCloseTicket::new()),
+            })
+            .is_ok()
+        );
+        (slot, receiver)
+    }
+
+    fn pending_receipt_with_config(
+        config: ChildConfig,
+    ) -> (crate::Scheduler, ChildReceipt, ResidentRuntimeReceiver) {
+        #[cfg(feature = "beam")]
+        let mut kernel = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        #[cfg(not(feature = "beam"))]
+        let mut kernel = crate::ProcessKernel::new();
+        let request_sender = kernel.spawn_child_sender();
+        let (runtime_sender, runtime_receiver) = std::sync::mpsc::channel();
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, receiver| {
+                runtime_sender
+                    .send(receiver)
+                    .expect("the test retains its runtime receiver");
+                admission.seat_rust_process(IdleProcess, config)
+            }),
+        );
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        request_sender
+            .send(request)
+            .expect("the process kernel retains child ingress");
+        let _ = kernel.run_one();
+        let receipt = reply
+            .recv()
+            .expect("the scheduler delivers admission")
+            .expect("the child is admitted");
+        let runtime_receiver = runtime_receiver
+            .recv()
+            .expect("the builder delivered its inert receiver");
+        (kernel, receipt, runtime_receiver)
+    }
+
+    fn pending_receipt() -> (crate::Scheduler, ChildReceipt, ResidentRuntimeReceiver) {
+        pending_receipt_with_config(ChildConfig::new("test-child"))
+    }
+
+    fn install_pending_runtime(
+        receipt: &mut ChildReceipt,
+    ) -> (ResidentRuntimeInstallation, Arc<ResidentRuntimeSlot>) {
+        let slot = Arc::clone(
+            receipt
+                .core
+                .as_ref()
+                .and_then(|core| core.runtime_slot.as_ref())
+                .expect("accepted receipt binds its exact runtime slot"),
+        );
+        let runtime = receipt
+            .core
+            .as_mut()
+            .and_then(|core| core.runtime.take())
+            .expect("pending receipt retains one runtime value");
+        let wiring = ChildActivationWiring::runtime(
+            receipt
+                .runtime_installer
+                .take()
+                .expect("pending receipt retains one installer"),
+        );
+        let installation = wiring
+            .install(runtime, &receipt.drive_gate)
+            .expect("a live receiver accepts the sealed runtime");
+        (installation, slot)
+    }
+
+    fn child_plan() -> (
+        ChildPlan,
+        std::sync::mpsc::Receiver<ResidentRuntimeReceiver>,
+    ) {
+        let (runtime_sender, runtime_receiver) = std::sync::mpsc::channel();
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, receiver| {
+                runtime_sender
+                    .send(receiver)
+                    .expect("the test body retains its sealed runtime receiver");
+                admission.seat_rust_process(IdleProcess, ChildConfig::new("test-child"))
+            }),
+        );
+        (plan, runtime_receiver)
+    }
+
+    fn drive_blocking<T: Send + 'static>(
+        scheduler: &mut crate::Scheduler,
+        operation: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let operation = std::thread::spawn(operation);
+        for _ in 0..1_000 {
+            let _ = scheduler.run_one();
+            if operation.is_finished() {
+                return operation
+                    .join()
+                    .expect("the transaction thread does not panic");
+            }
+            std::thread::yield_now();
+        }
+        panic!("the blocking child transaction did not complete");
+    }
+
+    fn local_resident_spawner(
+        scheduler: &mut crate::Scheduler,
+        parent: &Pid,
+    ) -> ResidentChildSpawner {
+        let table = scheduler.process_table();
+        let generation = table
+            .pid_directory_handle()
+            .directory_generation(parent)
+            .expect("the parent has one current directory generation");
+        let key = table
+            .local_pid_key(parent)
+            .expect("the parent has one VM-local resident key");
+        ResidentChildSpawner::new(
+            scheduler.spawn_child_sender(),
+            parent.clone(),
+            key,
+            generation,
+            table.pid_directory_handle(),
+        )
+    }
+
+    fn finish_linked_child(
+        scheduler: &mut crate::Scheduler,
+        spawner: &ResidentChildSpawner,
+    ) -> (Pid, ProcessLinkWitness) {
+        let (plan, runtime_receiver) = child_plan();
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        spawner
+            .send_linked(request)
+            .expect("the current resident submits one linked child");
+        let _ = scheduler.run_one();
+        let receipt = reply
+            .recv()
+            .expect("the owner returns one admission result")
+            .expect("the exact child is admitted PendingSpawn");
+        let mut runtime_receiver = runtime_receiver
+            .recv()
+            .expect("the body retains its inert runtime receiver");
+        let active = drive_blocking(scheduler, move || receipt.activate_blocking())
+            .expect("the exact PendingSpawn child activates");
+        let _ = scheduler.run_one();
+        assert!(
+            runtime_receiver.take_if_active().is_some(),
+            "runtime authority appears only after activation claim consumption"
+        );
+        let claim = drive_blocking(scheduler, move || active.finish_ready_claim_blocking())
+            .expect("the exact ready terminal commits");
+        claim
+            .consume_with_link_witness()
+            .expect("the result receiver accepts the ready child")
+    }
+
+    #[test]
+    fn atom_admission_failure_drops_body_and_releases_process_slot() {
+        const CAP: u32 = 5_000;
+        let mut scheduler = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::new(CAP),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        scheduler
+            .atom_table()
+            .intern("killed")
+            .expect("cleanup's fixed exit atom fits before saturation");
+        let mut suffix = 0u32;
+        while scheduler.atom_table().len() < CAP {
+            scheduler
+                .atom_table()
+                .intern(&format!("child_admission_cap_filler_{suffix}"))
+                .expect("the test fills the atom table to its cap");
+            suffix += 1;
+        }
+        let baseline = u32::try_from(scheduler.process_table().len())
+            .expect("the test resident count fits +P");
+        scheduler.process_table().set_max_processes(baseline + 1);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let process_drops = Arc::clone(&drops);
+        let registration = Atom::from_utf8(b"unadmitted_child_name").expect("test atom");
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, _receiver| {
+                admission.seat_rust_process(
+                    DropTrackedProcess(process_drops),
+                    ChildConfig::new("atom-limit-child").registered(registration),
+                )
+            }),
+        );
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        scheduler
+            .spawn_child_sender()
+            .send(request)
+            .expect("the scheduler retains admission ingress");
+        let _ = scheduler.run_one();
+
+        let error = reply
+            .recv()
+            .expect("atom admission returns one typed result")
+            .expect_err("a full atom table rejects the requested name");
+        assert!(matches!(
+            error.downcast_ref::<ChildAdmissionError>(),
+            Some(ChildAdmissionError::AtomLimit)
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.process_table().len(), baseline as usize);
+
+        let replacement = scheduler
+            .process_table_mut()
+            .try_spawn(SpawnOpts::default())
+            .expect("failed named admission returns its sole +P slot");
+        scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    }
+
+    #[test]
+    fn builder_failure_after_registration_reaps_name_body_and_process_slot() {
+        let mut scheduler = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let baseline = u32::try_from(scheduler.process_table().len())
+            .expect("the test resident count fits +P");
+        scheduler.process_table().set_max_processes(baseline + 1);
+        let registration = Atom::from_utf8(b"failed_registered_child").expect("test atom");
+        let name = scheduler
+            .atom_table()
+            .intern(registration.as_str())
+            .expect("the test name fits the atom table");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let process_drops = Arc::clone(&drops);
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, _receiver| {
+                let _seat = admission.seat_rust_process(
+                    DropTrackedProcess(process_drops),
+                    ChildConfig::new("failed-registered-child").registered(registration),
+                )?;
+                Err(Box::new(std::io::Error::other(
+                    "injected post-registration builder failure",
+                )) as ChildSpawnError)
+            }),
+        );
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        scheduler
+            .spawn_child_sender()
+            .send(request)
+            .expect("the scheduler retains admission ingress");
+        let _ = scheduler.run_one();
+
+        let error = reply
+            .recv()
+            .expect("builder failure returns one typed result")
+            .expect_err("the injected builder failure rejects admission");
+        assert_eq!(
+            error.to_string(),
+            "injected post-registration builder failure"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.process_table().whereis_name(&name), None);
+        assert_eq!(scheduler.process_table().len(), baseline as usize);
+
+        let replacement = scheduler
+            .process_table_mut()
+            .try_spawn(SpawnOpts::default())
+            .expect("post-registration rollback returns its sole +P slot");
+        scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    }
+
+    #[test]
+    fn prebind_receiver_loss_closes_after_late_cleanup_binding() {
+        for receiver_lost_after_seat in [false, true] {
+            let mut scheduler = crate::Scheduler::new(
+                dreamvm_atom_table::AtomTable::default(),
+                dreamvm_bif_erlang::BifTable::new(),
+            );
+            let baseline = u32::try_from(scheduler.process_table().len())
+                .expect("the test resident count fits +P");
+            scheduler.process_table().set_max_processes(baseline + 1);
+            let registration = Atom::from_utf8(if receiver_lost_after_seat {
+                b"receiver_lost_after_pending"
+            } else {
+                b"receiver_lost_before_pending"
+            })
+            .expect("test atom");
+            let name = scheduler
+                .atom_table()
+                .intern(registration.as_str())
+                .expect("the test name fits the atom table");
+            let drops = Arc::new(AtomicUsize::new(0));
+            let process_drops = Arc::clone(&drops);
+            let plan = ChildPlan::new(
+                SpawnOpts::default(),
+                Box::new(move |admission, receiver| {
+                    if receiver_lost_after_seat {
+                        let seat = admission.seat_rust_process(
+                            DropTrackedProcess(process_drops),
+                            ChildConfig::new("receiver-loss-child").registered(registration),
+                        )?;
+                        drop(receiver);
+                        Ok(seat)
+                    } else {
+                        drop(receiver);
+                        admission.seat_rust_process(
+                            DropTrackedProcess(process_drops),
+                            ChildConfig::new("receiver-loss-child").registered(registration),
+                        )
+                    }
+                }),
+            );
+            let (request, reply) = SpawnChildRequest::new_blocking(plan);
+            scheduler
+                .spawn_child_sender()
+                .send(request)
+                .expect("the scheduler retains admission ingress");
+            let _ = scheduler.run_one();
+
+            let mut receipt = reply
+                .receiver
+                .recv()
+                .expect("the owner delivers the pending receipt")
+                .expect("the builder seats its exact child");
+            let pid = receipt.pid().clone();
+            assert_eq!(
+                scheduler.process_table().whereis_name(&name),
+                Some(RegName::Pid(pid.clone()))
+            );
+            let runtime = Arc::downgrade(
+                receipt
+                    .core
+                    .as_ref()
+                    .and_then(|core| core.runtime.as_ref())
+                    .expect("the unbound receipt retains one runtime"),
+            );
+            let installer = reply
+                .runtime_installer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("the result receiver retains one installer");
+            let slot = Arc::clone(&installer.slot);
+            assert!(matches!(
+                slot.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .terminal,
+                StartupTerminalState::ClosePending(ChildCloseReason::Kill)
+            ));
+            assert!(matches!(
+                receipt.bind_runtime_installer(installer),
+                Err(ChildReadyError::ActivationFailed)
+            ));
+            drop(receipt);
+            assert!(
+                runtime.upgrade().is_none(),
+                "failed late binding cannot retain a runtime-slot cycle"
+            );
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+            let _ = scheduler.run_one();
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(scheduler.process_table().whereis_name(&name), None);
+            assert_eq!(scheduler.process_table().len(), baseline as usize);
+
+            let replacement = scheduler
+                .process_table_mut()
+                .try_spawn(SpawnOpts::default())
+                .expect("receiver loss returns the exact +P slot");
+            scheduler
+                .process_table_mut()
+                .register_child_name(name.clone(), replacement.clone())
+                .expect("receiver loss returns the exact registered name");
+            scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+            assert_eq!(scheduler.process_table().whereis_name(&name), None);
+        }
+    }
+
+    #[test]
+    fn prebind_receiver_and_result_loss_close_in_the_accepting_drain() {
+        let mut scheduler = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let baseline = u32::try_from(scheduler.process_table().len())
+            .expect("the test resident count fits +P");
+        scheduler.process_table().set_max_processes(baseline + 1);
+        let registration = Atom::from_utf8(b"lost_prebind_result").expect("test atom");
+        let name = scheduler
+            .atom_table()
+            .intern(registration.as_str())
+            .expect("the test name fits the atom table");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let process_drops = Arc::clone(&drops);
+        let (seated_tx, seated_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, receiver| {
+                drop(receiver);
+                let seat = admission.seat_rust_process(
+                    DropTrackedProcess(process_drops),
+                    ChildConfig::new("lost-prebind-result").registered(registration),
+                )?;
+                seated_tx
+                    .send(seat.pid().clone())
+                    .expect("the result-loss observer remains live");
+                continue_rx
+                    .recv()
+                    .expect("the result-loss barrier remains live");
+                Ok(seat)
+            }),
+        );
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        scheduler
+            .spawn_child_sender()
+            .send(request)
+            .expect("the scheduler retains admission ingress");
+        let dropper = std::thread::spawn(move || {
+            let pid = seated_rx.recv().expect("the builder seats one child");
+            drop(reply);
+            continue_tx
+                .send(())
+                .expect("the accepted builder remains live");
+            pid
+        });
+
+        let _ = scheduler.run_one();
+        let pid = dropper.join().expect("the result dropper does not panic");
+        assert!(!scheduler.process_table().is_alive(&pid));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.process_table().whereis_name(&name), None);
+        assert_eq!(scheduler.process_table().len(), baseline as usize);
+        let replacement = scheduler
+            .process_table_mut()
+            .try_spawn(SpawnOpts::default())
+            .expect("same-drain result loss returns the exact +P slot");
+        scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    }
+
+    #[test]
+    fn ready_and_initialization_failure_share_one_terminal_baton() {
+        let (ready_slot, ready_requests) = armed_slot();
+        assert!(ready_slot.accept_ready(), "ready wins from Armed");
+        assert!(
+            !ready_slot.close_with_reason(ChildCloseReason::Exit(OffHeapTerm::detach(
+                &Term::atom(Atom::known("late_failure")),
+            ))),
+            "a post-ready initialization failure is not a second terminal"
+        );
+        assert!(ready_requests.try_recv().is_err());
+
+        let (failed_slot, failed_requests) = armed_slot();
+        let reason = OffHeapTerm::detach(&Term::atom(Atom::known("init_failed")));
+        assert!(failed_slot.close_with_reason(ChildCloseReason::Exit(reason)));
+        assert!(
+            !failed_slot.accept_ready(),
+            "the selected failure beats ready"
+        );
+        let direct = failed_slot
+            .claim_close_for_owner(ChildCloseReason::Kill)
+            .expect("the owner can apply the selected close in its current drain");
+        assert!(matches!(
+            direct.reason(),
+            ChildCloseReason::Exit(reason)
+                if reason.as_term() == &Term::atom(Atom::known("init_failed"))
+        ));
+        direct.complete();
+        let request = failed_requests
+            .recv()
+            .expect("failure queues its exact owner request");
+        let SpawnChildRequestKind::Close { ticket, .. } = request.into_kind() else {
+            panic!("initialization failure must queue one Close request");
+        };
+        assert!(
+            !ticket.claim(),
+            "the queued request is inert after same-drain owner application"
+        );
+    }
+
+    #[test]
+    fn startup_terminal_wakes_async_and_blocking_completion_waiters() {
+        let (ready_slot, ready_requests) = armed_slot();
+        let blocking_slot = Arc::clone(&ready_slot);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let blocking = std::thread::spawn(move || {
+            started_tx.send(()).expect("test barrier remains live");
+            blocking_slot.wait_startup_ready_blocking()
+        });
+        started_rx.recv().expect("blocking waiter starts");
+        assert!(ready_slot.accept_ready());
+        assert!(blocking.join().expect("blocking waiter does not panic"));
+        assert!(ready_requests.try_recv().is_err());
+
+        let (ready_slot, ready_requests) = armed_slot();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime builds");
+        runtime.block_on(async move {
+            let waiting = {
+                let slot = Arc::clone(&ready_slot);
+                tokio::spawn(async move { slot.wait_startup_ready().await })
+            };
+            tokio::task::yield_now().await;
+            assert!(ready_slot.accept_ready());
+            assert!(waiting.await.expect("async waiter does not panic"));
+            assert!(ready_requests.try_recv().is_err());
+        });
+
+        let (closed_slot, closed_requests) = armed_slot();
+        let blocking_slot = Arc::clone(&closed_slot);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let blocking = std::thread::spawn(move || {
+            started_tx.send(()).expect("test barrier remains live");
+            blocking_slot.wait_startup_ready_blocking()
+        });
+        started_rx.recv().expect("closing waiter starts");
+        let claim = closed_slot
+            .close_with_reason_claim(ChildCloseReason::Kill)
+            .expect("cancellation selects the startup terminal");
+        assert!(!blocking.join().expect("closing waiter does not panic"));
+        let request = closed_requests.recv().expect("close reaches the owner");
+        let SpawnChildRequestKind::Close { ticket, .. } = request.into_kind() else {
+            panic!("cancellation must queue one Close request");
+        };
+        assert!(ticket.claim());
+        ticket.complete();
+        claim.wait_blocking();
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn ready_before_the_fiber_park_publishes_one_exact_cold_wake() {
+        let (slot, requests) = armed_slot_for(ChildExecutionKind::BeamFiber);
+
+        assert!(slot.accept_ready());
+        assert_eq!(slot.startup_ready_now(), Some(true));
+        let request = requests
+            .recv()
+            .expect("the ready terminal publishes its exact fiber wake");
+        assert!(matches!(
+            request.into_kind(),
+            SpawnChildRequestKind::ReleaseStartupWait {
+                kind: ChildExecutionKind::BeamFiber,
+                ..
+            }
+        ));
+        assert!(
+            !slot.accept_ready(),
+            "the central ready terminal cannot publish a duplicate wake"
+        );
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn initialization_failure_reply_waits_for_owner_cleanup_completion() {
+        let (slot, requests) = armed_slot();
+        let claim = slot
+            .close_with_reason_claim(ChildCloseReason::Kill)
+            .expect("failure selects the startup terminal");
+        assert_eq!(slot.startup_ready_now(), Some(false));
+        let request = requests.recv().expect("failure queues exact cleanup");
+        let SpawnChildRequestKind::Close { ticket, .. } = request.into_kind() else {
+            panic!("initialization failure must queue one Close request");
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            claim.wait_blocking();
+            done_tx.send(()).expect("completion observer remains live");
+        });
+        assert!(matches!(
+            done_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(ticket.claim());
+        ticket.complete();
+        done_rx.recv().expect("owner completion wakes the reply");
+        waiter.join().expect("completion waiter does not panic");
+    }
+
+    #[test]
+    fn queued_and_direct_close_race_applies_exactly_once() {
+        let (direct_slot, direct_requests) = armed_slot();
+        assert!(direct_slot.close_with_reason(ChildCloseReason::Kill));
+        let direct = direct_slot
+            .claim_close_for_owner(ChildCloseReason::Kill)
+            .expect("the direct owner claims cleanup once");
+        direct.complete();
+        let direct_request = direct_requests.recv().expect("queued close request");
+        let SpawnChildRequestKind::Close { ticket, .. } = direct_request.into_kind() else {
+            panic!("startup cleanup queues Close");
+        };
+        assert!(
+            !ticket.claim(),
+            "direct application already consumed the ticket"
+        );
+
+        let (queued_slot, queued_requests) = armed_slot();
+        assert!(queued_slot.close_with_reason(ChildCloseReason::Kill));
+        let queued_request = queued_requests.recv().expect("queued close request");
+        let SpawnChildRequestKind::Close { ticket, .. } = queued_request.into_kind() else {
+            panic!("startup cleanup queues Close");
+        };
+        assert!(ticket.claim(), "the queued application can win once");
+        ticket.complete();
+        assert!(
+            queued_slot
+                .claim_close_for_owner(ChildCloseReason::Kill)
+                .is_none(),
+            "a late direct application cannot reap twice"
+        );
+    }
+
+    #[test]
+    fn ready_setup_failure_claims_cleanup_before_reporting_error() {
+        let (slot, requests) = armed_slot();
+        let result = slot.prepare_ready(|| Err(ChildReadyError::LinkFailed));
+        let Err((ChildReadyError::LinkFailed, Some(close))) = result else {
+            panic!("link failure must return its same-drain close authority");
+        };
+        assert!(matches!(close.reason(), ChildCloseReason::Kill));
+        close.complete();
+        assert!(!slot.accept_ready());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn blocking_runtime_wait_uses_one_predicate_for_release_and_close() {
+        let (_kernel, mut receipt, mut receiver) = pending_receipt();
+        let (installation, _slot) = install_pending_runtime(&mut receipt);
+        assert!(
+            receiver.take_if_active().is_none(),
+            "installed runtime stays sealed before release"
+        );
+        assert!(installation.release(&receipt.drive_gate));
+        assert!(
+            receiver.take_if_active().is_some(),
+            "release before the body probe is retained as state"
+        );
+        assert!(
+            receiver.take_if_active().is_none(),
+            "the sealed runtime has exactly one body-side owner"
+        );
+
+        let (_kernel, mut receipt, receiver) = pending_receipt();
+        let (installation, slot) = install_pending_runtime(&mut receipt);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).expect("test barrier remains live");
+            receiver.wait_active_blocking()
+        });
+        started_rx.recv().expect("waiter reached its barrier");
+        slot.blocked.notify_all();
+        assert!(installation.release(&receipt.drive_gate));
+        assert!(
+            waiter.join().expect("waiter does not panic").is_ok(),
+            "spurious notification followed by release cannot lose the wake"
+        );
+
+        let (mut kernel, mut receipt, receiver) = pending_receipt();
+        let (_installation, slot) = install_pending_runtime(&mut receipt);
+        let pid = receipt.pid().clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).expect("test barrier remains live");
+            receiver.wait_active_blocking()
+        });
+        started_rx.recv().expect("waiter reached its barrier");
+        slot.close();
+        assert!(matches!(
+            waiter.join().expect("waiter does not panic"),
+            Err(ChildReadyError::ActivationFailed)
+        ));
+        let _ = kernel.run_one();
+        assert!(kernel.process_table().get(&pid).is_none());
+    }
+
+    #[test]
+    fn receiver_loss_before_runtime_install_closes_pending_generation() {
+        let (mut kernel, receipt, receiver) = pending_receipt();
+        let pid = receipt.pid().clone();
+        drop(receiver);
+        assert!(matches!(
+            receipt.activate_blocking(),
+            Err(ChildReadyError::ActivationFailed)
+        ));
+        let _ = kernel.run_one();
+        assert!(kernel.process_table().get(&pid).is_none());
+    }
+
+    #[test]
+    fn activation_future_cancellation_makes_the_late_owner_reply_inert() {
+        let registration = Atom::from_utf8(b"cancelled_pending_child").expect("test atom");
+        let (mut kernel, receipt, receiver) = pending_receipt_with_config(
+            ChildConfig::new("cancelled-pending-child").registered(registration.clone()),
+        );
+        let pid = receipt.pid().clone();
+        let name = kernel
+            .atom_table()
+            .intern(registration.as_str())
+            .expect("the admitted name remains interned");
+        assert_eq!(
+            kernel.process_table().whereis_name(&name),
+            Some(RegName::Pid(pid.clone()))
+        );
+        let mut activation = Box::pin(receipt.activate());
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        assert!(matches!(
+            std::future::Future::poll(activation.as_mut(), &mut context),
+            std::task::Poll::Pending
+        ));
+        drop(activation);
+
+        let _ = kernel.run_one();
+        assert!(
+            kernel.process_table().get(&pid).is_none(),
+            "failed activation delivery closes in the same owner drain"
+        );
+        assert!(matches!(
+            receiver.wait_active_blocking(),
+            Err(ChildReadyError::ActivationFailed)
+        ));
+        let _ = kernel.run_one();
+        assert!(kernel.process_table().get(&pid).is_none());
+        assert_eq!(kernel.process_table().whereis_name(&name), None);
+    }
+
+    #[test]
+    fn dropping_a_buffered_ready_claim_closes_the_exact_child() {
+        let mut scheduler = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let (plan, runtime_receiver) = child_plan();
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        scheduler
+            .spawn_child_sender()
+            .send(request)
+            .expect("the scheduler retains child ingress");
+        let _ = scheduler.run_one();
+        let receipt = reply
+            .recv()
+            .expect("the owner delivers admission")
+            .expect("the child is admitted PendingSpawn");
+        let pid = receipt.pid().clone();
+        let mut runtime_receiver = runtime_receiver
+            .recv()
+            .expect("the body retains its sealed runtime receiver");
+        let active = drive_blocking(&mut scheduler, move || receipt.activate_blocking())
+            .expect("the child activates");
+        let _ = scheduler.run_one();
+        assert!(runtime_receiver.take_if_active().is_some());
+        let claim = drive_blocking(&mut scheduler, move || active.finish_ready_claim_blocking())
+            .expect("the owner buffers one armed ready claim");
+        drop(claim);
+        let _ = scheduler.run_one();
+        assert!(
+            scheduler.process_table().get(&pid).is_none(),
+            "buffering success is not caller acceptance"
+        );
+    }
+
+    #[test]
+    fn receiver_loss_after_ready_retires_an_untaken_runtime() {
+        let mut scheduler = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let baseline = u32::try_from(scheduler.process_table().len())
+            .expect("the test resident count fits +P");
+        scheduler.process_table().set_max_processes(baseline + 1);
+        let registration = Atom::from_utf8(b"ready_receiver_lost").expect("test atom");
+        let name = scheduler
+            .atom_table()
+            .intern(registration.as_str())
+            .expect("the test name fits the atom table");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let process_drops = Arc::clone(&drops);
+        let (receiver_tx, receiver_rx) = std::sync::mpsc::channel();
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, receiver| {
+                receiver_tx
+                    .send(receiver)
+                    .expect("the test retains the sealed receiver");
+                admission.seat_rust_process(
+                    DropTrackedProcess(process_drops),
+                    ChildConfig::new("ready-receiver-lost").registered(registration),
+                )
+            }),
+        );
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        scheduler
+            .spawn_child_sender()
+            .send(request)
+            .expect("the scheduler retains admission ingress");
+        let _ = scheduler.run_one();
+        let receipt = reply
+            .recv()
+            .expect("the owner delivers admission")
+            .expect("the child is admitted PendingSpawn");
+        let pid = receipt.pid().clone();
+        let runtime = Arc::downgrade(
+            receipt
+                .core
+                .as_ref()
+                .and_then(|core| core.runtime.as_ref())
+                .expect("the pending receipt retains one runtime"),
+        );
+        let receiver = receiver_rx
+            .recv()
+            .expect("the body retains its sealed receiver");
+        let active = drive_blocking(&mut scheduler, move || receipt.activate_blocking())
+            .expect("the exact child activates");
+        let claim = drive_blocking(&mut scheduler, move || active.finish_ready_claim_blocking())
+            .expect("the owner commits one ready claim");
+        assert_eq!(claim.consume().expect("the caller accepts ready"), pid);
+        assert!(
+            runtime.upgrade().is_some(),
+            "ready alone leaves the runtime for its body receiver"
+        );
+
+        drop(receiver);
+        assert!(
+            runtime.upgrade().is_none(),
+            "post-ready receiver loss must break the sealed runtime cycle"
+        );
+        assert!(scheduler.process_table().is_alive(&pid));
+        let _ = scheduler.run_one();
+        assert!(!scheduler.process_table().is_alive(&pid));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.process_table().whereis_name(&name), None);
+        assert_eq!(scheduler.process_table().len(), baseline as usize);
+
+        let replacement = scheduler
+            .process_table_mut()
+            .try_spawn(SpawnOpts::default())
+            .expect("body-owner loss returns the exact +P slot");
+        scheduler
+            .process_table_mut()
+            .register_child_name(name.clone(), replacement.clone())
+            .expect("body-owner loss returns the exact registered name");
+        scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+        assert_eq!(scheduler.process_table().whereis_name(&name), None);
+    }
+
+    #[test]
+    fn receiver_loss_after_install_closes_pending_generation_once() {
+        let registration = Atom::from_utf8(b"lost_installed_child").expect("test atom");
+        let (mut kernel, mut receipt, receiver) = pending_receipt_with_config(
+            ChildConfig::new("lost-installed-child").registered(registration.clone()),
+        );
+        let (installation, _slot) = install_pending_runtime(&mut receipt);
+        let pid = receipt.pid().clone();
+        let name = kernel
+            .atom_table()
+            .intern(registration.as_str())
+            .expect("the admitted name remains interned");
+        assert_eq!(
+            kernel.process_table().whereis_name(&name),
+            Some(RegName::Pid(pid.clone()))
+        );
+        drop(receiver);
+        assert!(
+            !installation.release(&receipt.drive_gate),
+            "a lost body owner cannot publish runtime authority"
+        );
+        drop(receipt);
+        let _ = kernel.run_one();
+        assert!(
+            kernel.process_table().get(&pid).is_none(),
+            "the receiver's sole cleanup baton closes the pending generation"
+        );
+        let _ = kernel.run_one();
+        assert!(kernel.process_table().get(&pid).is_none());
+        assert_eq!(kernel.process_table().whereis_name(&name), None);
+    }
+
+    #[test]
+    fn single_scheduler_exact_local_request_links_before_ready() {
+        let mut scheduler = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let parent = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let spawner = local_resident_spawner(&mut scheduler, &parent);
+        assert!(matches!(
+            spawner.parent,
+            ExactRequesterObservation::Local { .. }
+        ));
+
+        let (child, _) = finish_linked_child(&mut scheduler, &spawner);
+        let parent_process = scheduler
+            .process_table()
+            .get(&parent)
+            .expect("the parent remains live");
+        let child_process = scheduler
+            .process_table()
+            .get(&child)
+            .expect("the accepted child remains live");
+        assert!(
+            parent_process
+                .rare_opt()
+                .is_some_and(|rare| rare.links.contains(&child))
+        );
+        assert!(
+            child_process
+                .rare_opt()
+                .is_some_and(|rare| rare.links.contains(&parent)),
+            "both link halves exist before the ready claim is observable"
+        );
+    }
+
+    #[test]
+    fn stale_link_witness_is_rejected_before_child_reservation() {
+        let mut scheduler = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let parent = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let generation = scheduler
+            .process_table()
+            .pid_directory_handle()
+            .directory_generation(&parent)
+            .expect("the parent has one current generation");
+        let witness = ProcessLinkWitness {
+            pid: parent.clone(),
+            generation,
+        };
+        scheduler.terminate_process(&parent, dreamvm_process::ExitReason::Kill);
+        let resident_count = scheduler.process_table().len();
+        let built = Arc::new(AtomicBool::new(false));
+        let built_by_child = Arc::clone(&built);
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, _receiver| {
+                built_by_child.store(true, Ordering::SeqCst);
+                admission.seat_rust_process(IdleProcess, ChildConfig::new("stale-link-child"))
+            }),
+        )
+        .linked_to_exact(witness);
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        scheduler
+            .spawn_child_sender()
+            .send(request)
+            .expect("the scheduler retains admission ingress");
+        let _ = scheduler.run_one();
+        let error = reply
+            .recv()
+            .expect("stale authority returns one typed result")
+            .expect_err("a dead generation cannot authorize a ready link");
+        assert!(matches!(
+            error.downcast_ref::<ChildAdmissionError>(),
+            Some(ChildAdmissionError::RequesterGone)
+        ));
+        assert!(!built.load(Ordering::SeqCst));
+        assert_eq!(scheduler.process_table().len(), resident_count);
+    }
+
+    #[test]
+    fn foreign_vm_link_witness_is_rejected_before_child_reservation() {
+        let mut source = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let parent = source.process_table_mut().spawn(SpawnOpts::default());
+        let witness = ProcessLinkWitness {
+            pid: parent.clone(),
+            generation: source
+                .process_table()
+                .pid_directory_handle()
+                .directory_generation(&parent)
+                .expect("the source parent has one current generation"),
+        };
+
+        let mut destination = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let resident_count = destination.process_table().len();
+        let built = Arc::new(AtomicBool::new(false));
+        let built_by_child = Arc::clone(&built);
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, _receiver| {
+                built_by_child.store(true, Ordering::SeqCst);
+                admission.seat_rust_process(IdleProcess, ChildConfig::new("foreign-link-child"))
+            }),
+        )
+        .linked_to_exact(witness);
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        destination
+            .spawn_child_sender()
+            .send(request)
+            .expect("the destination retains admission ingress");
+        let _ = destination.run_one();
+        let error = reply
+            .recv()
+            .expect("foreign authority returns one typed result")
+            .expect_err("a foreign VM witness cannot authorize a ready link");
+        assert!(matches!(
+            error.downcast_ref::<ChildAdmissionError>(),
+            Some(ChildAdmissionError::RequesterGone)
+        ));
+        assert!(!built.load(Ordering::SeqCst));
+        assert_eq!(destination.process_table().len(), resident_count);
+    }
+
+    #[test]
+    fn sibling_ready_link_restamps_and_wakes_the_exact_parent_owner() {
+        let mut primary = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let parent = primary.process_table_mut().spawn(SpawnOpts::default());
+        let mut schedulers = crate::SchedulerSet::build(primary, 3).into_schedulers();
+        let generation = schedulers[0]
+            .process_table()
+            .pid_directory_handle()
+            .directory_generation(&parent)
+            .expect("the parent has one current directory generation");
+        let key = schedulers[0]
+            .process_table()
+            .local_pid_key(&parent)
+            .expect("the parent has one VM-local resident key");
+        let directory = schedulers[0].process_table().pid_directory_handle();
+        let spawner = ResidentChildSpawner::new(
+            schedulers[1].spawn_child_sender(),
+            parent.clone(),
+            key,
+            generation,
+            Arc::clone(&directory),
+        );
+        let old_route = match &spawner.parent {
+            ExactRequesterObservation::Routed(route) => route.clone(),
+            ExactRequesterObservation::Local { .. } => {
+                panic!("N>1 must retain an exact routed observation")
+            }
+        };
+
+        let migrating = schedulers[0]
+            .process_table_mut()
+            .pack_for_migration(&parent)
+            .expect("the taskless parent can move between scheduler owners");
+        assert!(schedulers[0].migration_override().set(parent.clone(), 2));
+        schedulers[2]
+            .process_table_mut()
+            .install_migrated(migrating);
+        assert!(
+            matches!(
+                directory.re_resolve_route(&old_route),
+                dreamvm_process::PidRouteRelation::Superseded {
+                    current
+                } if matches!(
+                    current.state(),
+                    dreamvm_process::ResolvedPidRouteState::Active { home: 2 }
+                )
+            ),
+            "the issuance observation must become a superseded exact route"
+        );
+
+        let (child, _) = finish_linked_child(&mut schedulers[1], &spawner);
+        assert!(
+            schedulers[1]
+                .process_table()
+                .get(&child)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| rare.links.contains(&parent)),
+            "the child half commits only after exact target admission"
+        );
+        assert!(
+            schedulers[2]
+                .process_table()
+                .get(&parent)
+                .and_then(|process| process.rare_opt())
+                .is_none_or(|rare| !rare.links.contains(&child)),
+            "the sibling parent folds its staged half only after the routed wake"
+        );
+        assert!(
+            schedulers[2].raw_cross_sched_inbox_is_empty_for_test(),
+            "ready links must not use the source-erased raw wake lane"
+        );
+        assert!(
+            !schedulers[2].routed_pid_inbox_is_empty_for_test(),
+            "the exact staged relationship must post one typed routed wake"
+        );
+
+        let _ = schedulers[2].run_one();
+        assert!(schedulers[2].routed_pid_inbox_is_empty_for_test());
+        assert!(
+            schedulers[2]
+                .process_table()
+                .get(&parent)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| rare.links.contains(&child)),
+            "the destination owner folds the admitted parent half"
+        );
     }
 }

@@ -31,9 +31,9 @@ use dreamvm_messaging::{IntoDest, ProcessEffectError, ProcessMonitor, ReplyTo, R
 use dreamvm_nif::{ConvError, Decode, Encode, Inspect, OwnedTerm, TermRef, encode_owned_to_term};
 #[cfg(feature = "beam")]
 use dreamvm_nif::{ConvErrorKind, encode_to_term};
-use dreamvm_node_substrate::{
-    DreamSubstrateTx, HostMonitorTarget, HostOp, HostOpSender, SubstrateError,
-};
+#[cfg(test)]
+use dreamvm_node_substrate::HostOpSender;
+use dreamvm_node_substrate::{DreamSubstrateTx, HostMonitorTarget, HostOp, SubstrateError};
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
@@ -43,9 +43,10 @@ use erly_symbols::Atom;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Handle;
 
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{ChildAdmission, ChildSeat, ResidentRuntimeReceiver, Scheduler};
 
 use crate::HibernateAfter;
+use crate::RuntimeHostEffects;
 use crate::gen_server_host::{
     ContinueControl, HostedDriver, HostedHibernateDriver, ReceiveTimeout, ReceiveTimeoutArm,
     Served, begin_hosted_exit_term, complete_hosted_exit_term,
@@ -85,7 +86,7 @@ pub use erly_genserver_core::{CastReply, InfoReply};
 /// require_clone::<ServiceContext<'static>>();
 /// ```
 pub struct ServiceContext<'a> {
-    host_op_tx: &'a HostOpSender,
+    host_op_tx: &'a RuntimeHostEffects,
     service_pid: &'a dreamvm_term::Pid,
     _callback_scope: PhantomData<Rc<()>>,
 }
@@ -456,7 +457,7 @@ impl TypedAction {
 #[derive(Clone)]
 struct TypedReplyRouter {
     runtime: Handle,
-    host_op_tx: HostOpSender,
+    host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     service_pid: Option<dreamvm_term::Pid>,
@@ -471,9 +472,21 @@ impl TypedReplyRouter {
         let (lifetime, _receiver) = tokio::sync::watch::channel(());
         Self {
             runtime: runtime.clone(),
-            host_op_tx: sched.host_op_sender(),
+            host_op_tx: RuntimeHostEffects::trusted(sched.host_op_sender()),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
+            service_pid: None,
+            lifetime,
+        }
+    }
+
+    fn from_resident_runtime(resident: &dreamvm_sched::ResidentRuntime, runtime: &Handle) -> Self {
+        let (lifetime, _receiver) = tokio::sync::watch::channel(());
+        Self {
+            runtime: runtime.clone(),
+            host_op_tx: RuntimeHostEffects::resident(resident.resident_effects()),
+            pid_gen: resident.pid_generator(),
+            atom_table: resident.atom_table(),
             service_pid: None,
             lifetime,
         }
@@ -494,10 +507,7 @@ impl TypedReplyRouter {
 
     fn spawn<R: Encode + 'static>(&self, reply_to: ReplyTo, reply: TypedDeferredReply<R>) {
         let sink = self.sink(reply_to);
-        let exit_route = crate::supervise::HostExitRoute {
-            pid: sink.service_pid.clone(),
-            host_op_tx: sink.host_op_tx.clone(),
-        };
+        let exit_route = sink.host_op_tx.exit_route(&sink.service_pid);
         let mut lifetime = self.lifetime.subscribe();
         crate::supervise::spawn_supervised(
             &self.runtime,
@@ -518,7 +528,7 @@ impl TypedReplyRouter {
 }
 
 struct TypedReplySink {
-    host_op_tx: HostOpSender,
+    host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     service_pid: dreamvm_term::Pid,
@@ -527,12 +537,9 @@ struct TypedReplySink {
 
 impl TypedReplySink {
     fn reply(self, reply: DreamTerm) {
-        let mut tx = DreamSubstrateTx::with_self_pid(
-            self.host_op_tx,
-            self.pid_gen,
-            self.atom_table,
-            self.service_pid,
-        );
+        let mut tx =
+            self.host_op_tx
+                .into_substrate(self.pid_gen, self.atom_table, self.service_pid);
         let _ = tx.reply_term(self.reply_to, reply);
     }
 }
@@ -1075,93 +1082,33 @@ pub fn spawn_typed_gen_server<T: TypedGenServer>(
     )
 }
 
-pub(crate) fn spawn_typed_gen_server_with_init<T, F>(
-    sched: &mut Scheduler,
+pub(crate) fn seat_typed_gen_server_with_init<T, F>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
     registration: Option<Atom>,
     runtime: &Handle,
-    pending_work_limits: dreamvm_process::PendingWorkLimits,
-    init: F,
-) -> Result<DreamPid, crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>>
-where
-    T: TypedGenServer,
-    F: FnOnce() -> Result<T, dreamvm_term::OffHeapTerm>,
-{
-    let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
-    crate::gen_server_host::spawn_gen_server_with_init_reason_driver::<
-        TypedAdapter<T>,
-        TypedDriver<T>,
-        _,
-        dreamvm_term::OffHeapTerm,
-    >(sched, registration, runtime, pending_work_limits, || {
-        init().map(|service| TypedState {
-            service,
-            reply_router,
-        })
-    })
-}
-
-pub(crate) fn spawn_typed_gen_server_with_async_init<T, F, Fut>(
-    sched: &mut Scheduler,
-    registration: Option<Atom>,
-    runtime: &Handle,
-    pending_work_limits: dreamvm_process::PendingWorkLimits,
-    init_timeout: Option<Duration>,
     init: F,
 ) -> Result<
-    crate::gen_supervisor_host::StartedChild,
-    crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>,
+    (ChildSeat, crate::gen_supervisor_host::StartedChild),
+    crate::gen_server_host::ChildGenServerBootError<OffHeapTerm>,
 >
 where
     T: TypedGenServer,
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, dreamvm_term::OffHeapTerm>> + Send + 'static,
+    F: FnOnce() -> Result<T, OffHeapTerm> + Send + 'static,
 {
-    let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
-    crate::gen_server_host::spawn_gen_server_with_async_owned_init_driver::<
+    let init_runtime = runtime.clone();
+    crate::gen_server_host::seat_gen_server_with_init_reason_driver::<
         TypedAdapter<T>,
         TypedDriver<T>,
         _,
-        _,
+        OffHeapTerm,
     >(
-        sched,
+        admission,
+        runtime_receiver,
         registration,
         runtime,
-        pending_work_limits,
-        init_timeout,
-        move || async move {
-            init().await.map(|service| TypedState {
-                service,
-                reply_router,
-            })
-        },
-    )
-}
-
-pub(crate) fn spawn_hibernating_typed_gen_server_with_init<T, F>(
-    sched: &mut Scheduler,
-    registration: Option<Atom>,
-    runtime: &Handle,
-    hibernate_after: HibernateAfter,
-    pending_work_limits: dreamvm_process::PendingWorkLimits,
-    init: F,
-) -> Result<DreamPid, crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>>
-where
-    T: TypedHibernate,
-    F: FnOnce() -> Result<T, dreamvm_term::OffHeapTerm>,
-{
-    let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
-    crate::gen_server_host::spawn_hibernating_gen_server_with_init_reason_driver::<
-        TypedAdapter<T>,
-        TypedDriver<T>,
-        _,
-        dreamvm_term::OffHeapTerm,
-    >(
-        sched,
-        registration,
-        runtime,
-        hibernate_after,
-        pending_work_limits,
-        || {
+        move |resident| {
+            let reply_router = TypedReplyRouter::from_resident_runtime(resident, &init_runtime);
             init().map(|service| TypedState {
                 service,
                 reply_router,
@@ -1170,41 +1117,121 @@ where
     )
 }
 
-pub(crate) fn spawn_hibernating_typed_gen_server_with_async_init<T, F, Fut>(
-    sched: &mut Scheduler,
+pub(crate) fn seat_typed_gen_server_with_async_init<T, F, Fut>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
     registration: Option<Atom>,
     runtime: &Handle,
-    hibernate_after: HibernateAfter,
-    pending_work_limits: dreamvm_process::PendingWorkLimits,
     init_timeout: Option<Duration>,
     init: F,
 ) -> Result<
-    crate::gen_supervisor_host::StartedChild,
-    crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>,
+    (ChildSeat, crate::gen_supervisor_host::StartedChild),
+    crate::gen_server_host::ChildGenServerBootError<OffHeapTerm>,
 >
 where
-    T: TypedHibernate,
+    T: TypedGenServer,
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, dreamvm_term::OffHeapTerm>> + Send + 'static,
+    Fut: Future<Output = Result<T, OffHeapTerm>> + Send + 'static,
 {
-    let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
-    crate::gen_server_host::spawn_hibernating_gen_server_with_async_owned_init_driver::<
+    let init_runtime = runtime.clone();
+    crate::gen_server_host::seat_gen_server_with_async_owned_init_driver::<
         TypedAdapter<T>,
         TypedDriver<T>,
         _,
         _,
     >(
-        sched,
+        admission,
+        runtime_receiver,
+        registration,
+        runtime,
+        init_timeout,
+        move |resident| {
+            let reply_router = TypedReplyRouter::from_resident_runtime(resident, &init_runtime);
+            async move {
+                init().await.map(|service| TypedState {
+                    service,
+                    reply_router,
+                })
+            }
+        },
+    )
+}
+
+pub(crate) fn seat_hibernating_typed_gen_server_with_init<T, F>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    init: F,
+) -> Result<
+    (ChildSeat, crate::gen_supervisor_host::StartedChild),
+    crate::gen_server_host::ChildGenServerBootError<OffHeapTerm>,
+>
+where
+    T: TypedHibernate,
+    F: FnOnce() -> Result<T, OffHeapTerm> + Send + 'static,
+{
+    let init_runtime = runtime.clone();
+    crate::gen_server_host::seat_hibernating_gen_server_with_init_reason_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+        _,
+        OffHeapTerm,
+    >(
+        admission,
+        runtime_receiver,
         registration,
         runtime,
         hibernate_after,
-        pending_work_limits,
-        init_timeout,
-        move || async move {
-            init().await.map(|service| TypedState {
+        move |resident| {
+            let reply_router = TypedReplyRouter::from_resident_runtime(resident, &init_runtime);
+            init().map(|service| TypedState {
                 service,
                 reply_router,
             })
+        },
+    )
+}
+
+pub(crate) fn seat_hibernating_typed_gen_server_with_async_init<T, F, Fut>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    init_timeout: Option<Duration>,
+    init: F,
+) -> Result<
+    (ChildSeat, crate::gen_supervisor_host::StartedChild),
+    crate::gen_server_host::ChildGenServerBootError<OffHeapTerm>,
+>
+where
+    T: TypedHibernate,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, OffHeapTerm>> + Send + 'static,
+{
+    let init_runtime = runtime.clone();
+    crate::gen_server_host::seat_hibernating_gen_server_with_async_owned_init_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+        _,
+        _,
+    >(
+        admission,
+        runtime_receiver,
+        registration,
+        runtime,
+        hibernate_after,
+        init_timeout,
+        move |resident| {
+            let reply_router = TypedReplyRouter::from_resident_runtime(resident, &init_runtime);
+            async move {
+                init().await.map(|service| TypedState {
+                    service,
+                    reply_router,
+                })
+            }
         },
     )
 }
@@ -1246,6 +1273,64 @@ where
             })
     })
     .map_err(crate::native_spawn_host::NativeChildStartError::new)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "beam")]
+pub fn seat_registered_typed_gen_server<T, I, E, F>(
+    admission: &mut ChildAdmission<'_>,
+    runtime_receiver: ResidentRuntimeReceiver,
+    name: Atom,
+    init_args: OffHeapTerm,
+    runtime: &Handle,
+    constructor: F,
+) -> Result<
+    crate::native_spawn_host::NativeChildStart,
+    crate::native_spawn_host::NativeChildStartError,
+>
+where
+    T: TypedGenServer,
+    I: Decode,
+    E: Encode,
+    F: FnOnce(I) -> Result<T, E> + Send + 'static,
+{
+    let init_runtime = runtime.clone();
+    let (seat, started) = crate::gen_server_host::seat_gen_server_with_init_reason_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+        _,
+        OffHeapTerm,
+    >(
+        admission,
+        runtime_receiver,
+        Some(name),
+        runtime,
+        move |resident| {
+            let reply_router = TypedReplyRouter::from_resident_runtime(resident, &init_runtime);
+            let init_args = OwnedTerm::from_off_heap(init_args);
+            let decoded = init_args.decode::<I>().map_err(typed_init_decode_reason)?;
+            constructor(decoded)
+                .map_err(|reason| OwnedTerm::encode_owned(reason).into_off_heap())
+                .map(|service| TypedState {
+                    service,
+                    reply_router,
+                })
+        },
+    )
+    .map_err(|error| match error {
+        crate::gen_server_host::ChildGenServerBootError::Init(reason) => {
+            crate::native_spawn_host::NativeChildStartError::new(reason)
+        }
+        crate::gen_server_host::ChildGenServerBootError::Admission(source) => {
+            crate::native_spawn_host::NativeChildStartError::from_admission(source)
+        }
+    })?;
+    Ok(match started.into_process_initialization() {
+        Some((init_ack, _timeout)) => {
+            crate::native_spawn_host::NativeChildStart::pending(seat, init_ack)
+        }
+        None => crate::native_spawn_host::NativeChildStart::ready(seat),
+    })
 }
 
 /// Convert a codec error into the stable reason returned by
@@ -1607,7 +1692,7 @@ mod context_tests {
         (
             TypedReplyRouter {
                 runtime: Handle::current(),
-                host_op_tx,
+                host_op_tx: RuntimeHostEffects::trusted(host_op_tx),
                 pid_gen: Arc::new(PidGenerator::new()),
                 atom_table: Arc::new(AtomTable::new(1_024)),
                 service_pid: Some(pid),
