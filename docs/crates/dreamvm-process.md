@@ -1062,8 +1062,9 @@ timers, pending maps, queue membership, home or route handles, or a dereference
 back to storage. It is neither `Send` nor `Sync`, and no borrowed resident can
 escape the call. The current table remains its sole implementation; this is an
 authority cut, not a second resident backend. When the scheduler supplies a
-current resident, binding validates its exact VM-local pid and table key before
-the capability can use the self fast path. A source-erased or external pid with
+current resident, both the table bind and scoped callback constructor validate
+that its pid and key resolve to the same exact VM-local backend row before the
+capability can use the self fast path. A source-erased or external pid with
 wire-equal visible fields never gains current-resident authority. Its
 `BifCostModel` travels into the compact runtime slot and is evaluated against
 the live arguments. Its cold `BifCostMetadata` travels with the registration
@@ -1072,14 +1073,20 @@ builds that slot. The registration also keeps the declaring Cargo package and
 Rust module path as cold executable-census evidence.
 
 The selected C3 storage switch keeps concrete `ResidentOps<'scope>` at layer 6.
-This crate owns its private semantic operation table. A safe, doc-hidden
-higher-ranked callback constructor is the only cross-crate construction
-surface: its caller supplies stack-borrowed semantic callbacks and it runs a
-continuation with `&mut ResidentOps` for one fresh scope. Scheduler composition
-populates those callbacks from a scoped `&mut RunLease`; the higher-ranked scope
-prevents the facade, callbacks, or lease-derived references from escaping. The
-mechanism has no public backend trait, selector, unsafe erased pointer, or
-per-call allocation.
+This crate now owns its exhaustive private semantic backend and the safe,
+doc-hidden higher-ranked callback constructor that is the only cross-crate
+construction surface. Every `ResidentOps` method uses that one shape. The sole
+production population remains `ProcessTable`, which implements the private
+backend directly so the returning table bind stays source-compatible during
+migration. The inactive callback path borrows a typed function table and a
+caller context on the stack, then runs a continuation with `&mut ResidentOps`
+for one fresh scope. Scheduler composition will populate those callbacks from a
+scoped `&mut RunLease`; the higher-ranked scope already prevents the facade,
+callbacks, or lease-derived references from escaping. The mechanism has one
+intentional private vtable dispatch. Its shared pre-scope validation rejects a
+foreign VM, absent key, or mismatched pid and key before any continuation runs.
+It has no public backend trait, selector, unsafe erased pointer, per-call
+allocation, or retained backend state.
 
 The current table-backed population path is only the production migration
 adapter. It and all production `ResidentOps::bind(ProcessTable, ...)` sites

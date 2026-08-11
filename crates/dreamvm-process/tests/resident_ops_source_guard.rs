@@ -73,6 +73,39 @@ fn resident_ops_has_no_raw_storage_escape_surface() {
 }
 
 #[test]
+fn resident_ops_uses_one_private_allocation_free_backend_shape() {
+    let source = read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resident_ops.rs"));
+    for required in [
+        "trait ResidentBackend: ResidentSemanticBackend",
+        "impl ResidentBackend for ProcessTable",
+        "impl<C> ResidentBackend for CallbackBackend<'_, '_, C>",
+        "backend: &'a mut dyn ResidentBackend",
+        "run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R",
+        "fn validate_current(",
+        "Self::validate_current(backend, current);",
+        "Self::validate_current(table, current);",
+    ] {
+        assert!(
+            source.contains(required),
+            "ResidentOps must retain its private scoped backend contract: {required}"
+        );
+    }
+    for forbidden in [
+        "self.table",
+        "Box<dyn ResidentBackend",
+        "Arc<dyn ResidentBackend",
+        "enum ResidentBackend",
+        "ResidentBackendKind",
+        "unsafe {",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "ResidentOps must not add backend storage, selection, or erasure: {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn native_host_driving_uses_only_semantic_resident_operations() {
     let host = read(workspace_root().join("crates/dreamvm-rust-process/src/host.rs"));
     assert!(host.contains("fn drive(&mut self, residents: &mut ResidentOps<'_>)"));

@@ -701,6 +701,14 @@ join to the selected resident store without a parallel ingress owner.
   its sole implementation, return owned observations, validate exact
   current-resident provenance, and expose no resident, collection, queue,
   movement, or storage escape.
+- [x] Put every `ResidentOps` method behind one exhaustive private semantic
+  backend. Keep returning table binds on a direct `ProcessTable`
+  implementation while adding the inactive safe higher-ranked callback path
+  for a future `RunLease`. The callback table and context are borrowed stack
+  state. Both populations validate that a current pid and key name the same
+  exact VM-local resident row before exposing operations; one private vtable
+  dispatch adds no selector, allocation, retained backend state, or raw
+  resident escape.
 - [x] Replace scheduler-facing native-host table authority with one lexical
   `ResidentOps` bind. Keep reduction accounting, callback panic isolation,
   deferred-builder ordering, PID attribution, and wider scheduler exit cleanup

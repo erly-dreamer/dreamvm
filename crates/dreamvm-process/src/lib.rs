@@ -218,9 +218,15 @@ pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
 pub use resident_ops::{
-    AliasReceiveSnapshot, CurrentResident, NativeResidentSnapshot, NativeSpawnAuthority,
+    AliasReceiveSnapshot, AtomTable as ResidentAtomTableCallback, CurrentResident,
+    ExportLookupCallback as ResidentExportLookupCallback,
+    IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot, NativeSpawnAuthority,
+    NativeSpawnerCallback as ResidentNativeSpawnerCallback, ResidentCallbacks,
     ResidentExecutionSnapshot, ResidentExitSignalOutcome, ResidentExitWatch, ResidentInfoSnapshot,
-    ResidentOps, SeqTraceFlag,
+    ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag, VisitProcess as ResidentVisitProcess,
+    VisitProcessByKey as ResidentVisitProcessByKey,
+    VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,
+    VisitProcessMut as ResidentVisitProcessMut,
 };
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitEnvelope, ExitReason, MonitorRef, SignalDispatch};
