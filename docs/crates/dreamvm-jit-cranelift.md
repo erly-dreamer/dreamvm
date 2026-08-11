@@ -1473,6 +1473,16 @@ non-default `test-observability` feature used by focused generated probes.
 Default and ordinary `unsafe-jit` builds compile out both that atomic and its
 dynamic hot-path increment.
 
+Under that feature, the small-map assoc and exact helpers also report to the
+interpreter-owned fixed map-update aggregate. A handled flat update completes
+in the native row. A missing exact key, HAMT source, or non-map source records
+a native deoptimization before the interpreter reruns the pure instruction.
+Scratch and output-builder buffers have separate counts and requested-payload
+totals, so retained or promoted output construction is not attributed as
+temporary workspace.
+Ordinary `unsafe-jit` builds retain the original flat arm and catch-all deopt
+shape with no map-update observer state or branch.
+
 That feature also joins runtime entry, completion, deoptimization, and resume
 events to the shared native definition identity used by AOT and JIT
 diagnostics. Compile-owned metadata retains the exact generated role rather

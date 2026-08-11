@@ -275,15 +275,16 @@ Tokio workers remain available for asynchronous I/O, signals, and shutdown
 coordination; they do not own scheduler state.
 
 The nondefault `test-observability` feature forwards scheduler, process,
-collection, and socket-list construction counters into the assembled-host
-boundary. A `dreamvm build` executable
+collection, map-update, and socket-list construction counters into the
+assembled-host boundary. A `dreamvm build` executable
 inherits this feature only when the build-command executable itself was
 compiled with it. On the non-distributed daemon path, each scheduler thread
 returns one stopped snapshot carrying fast-resume decisions, productive and
 empty slots, migration lifecycles, cross-home signals, message admissions,
 mailbox target states, exact copy and detach work, collection requests and
-movement, socket lists built on that scheduler thread, and trap-result local
-adoptions versus home-copy operations and words. Ordinary running-process
+movement, interpreter and native map-update work, socket lists built on that
+scheduler thread, and trap-result local adoptions versus home-copy operations
+and words. Ordinary running-process
 collections additionally separate X-register, Y-stack, and other root slots,
 with their collection count and maximum extents. Collection and socket state
 is thread-local, so each scheduler takes it before returning; the owner cannot
@@ -294,6 +295,17 @@ cross-home work remain visible. If
 `DREAMVM_PERF_RUNTIME_JSON` names an absolute path, completed shutdown writes a
 deterministic `dreamvm-runtime-observation-v1` JSON report there. Missing
 scheduler snapshots, inconsistent accounting, and output failures fail loudly.
+
+Map-update rows are fixed by backend, assoc versus exact operation, and flat,
+HAMT, or non-map source. Each attempt records exactly one completed,
+deoptimized, failed, or aborted terminal plus a fixed source-size bucket. The
+report also carries source and update cardinalities, heap-backed temporary
+scratch buffers, output-builder buffers, each class's capacity-derived
+requested payload bytes, and logical source entry transfers into output
+builders. The neutral builder class covers assoc buffers that may promote
+beyond flat as well as exact-flat buffers retained by the output. Requested
+bytes exclude allocator metadata, detached HAMT payloads, and RSS. Logical
+transfers do not claim payload graph copies or reference-count operations.
 
 The collection section covers runtime passes because process heaps are owned
 and collected on scheduler threads. The socket section is narrower: it covers
@@ -863,8 +875,9 @@ The composition features are:
   be selected with `--no-default-features` and rejects both old heap authority
   and all generated native entries;
 - `test-observability`, which forwards maintainer-only scheduler, process,
-  collection, running-process root composition, trap-result ownership, and
-  socket-builder counters plus deterministic non-distributed daemon output;
+  collection, running-process root composition, trap-result ownership,
+  map-update, and socket-builder counters plus deterministic non-distributed
+  daemon output;
 - `alloc-jemalloc` and `alloc-mimalloc`, which are mutually exclusive global
   allocator choices; and
 - `oom-hook`, an off-by-default hook that still requires Rust's unstable

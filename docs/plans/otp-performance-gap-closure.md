@@ -229,8 +229,16 @@ native-boundary counters below. See the
   the expiring hook is not a prerequisite.
 - [ ] Count read-only native shim hits and term clone/drop work before adding a
   borrowed operand path. Prove source/destination alias safety per site.
-- [ ] Count interpreter and native map-update sites, sizes, scratch allocation,
-  and entry cloning before reopening the previously low-ceiling residual.
+- [x] Count interpreter and native map-update sites, sizes, temporary scratch,
+  output builders, and entry cloning before reopening the previously
+  low-ceiling residual. The
+  [scaled map-update attribution](../perf/runs/scaled-map-update-attribution-2026-08-11.md)
+  finds that native flat-map completions cover only 0.063% of EEx-200 and
+  0.268% of Plug completed update sites. Large-map native deoptimization is
+  negligible. Interpreter volume is dominated by already structurally shared
+  HAMT updates; flat-entry transfer remains C1 movement evidence. No
+  non-expiring disjoint owner clears the 2% integrated floor, so this row lands
+  backend-neutral diagnostic counters and selects no runtime optimization.
 - [ ] Distinguish the normal trapped code-service load path from the synchronous
   fallback and measure module batch size, slot duration, code-server query
   frequency, and contended lock time.

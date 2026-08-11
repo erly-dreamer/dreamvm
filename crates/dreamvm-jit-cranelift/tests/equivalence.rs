@@ -48,6 +48,11 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+#[cfg(feature = "test-observability")]
+use dreamvm_interp::map_update_observation::{
+    MapUpdateBackend, MapUpdateOperation, MapUpdateSource, reset_map_update_observation,
+    take_map_update_observation,
+};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_jit_cranelift::lattice_activations;
@@ -1481,6 +1486,8 @@ fn put_map_module(
 
 #[test]
 fn put_map_assoc_equivalence() {
+    #[cfg(feature = "test-observability")]
+    reset_map_update_observation();
     // Small-map assoc: {a:1, b:2} #{a => 10, c => 30} -> {a:10, b:2, c:30}. The
     // JIT-built map must equal the interpreter's (the small-Map sorted-Vec merge).
     let table = AtomTable::default();
@@ -1507,17 +1514,38 @@ fn put_map_assoc_equivalence() {
         (key_a.clone(), Term::int(1)),
         (key_b.clone(), Term::int(2)),
     ]);
-    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&src), &bif);
+    let r = assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&src), &bif);
     let expected = Term::map_from_pairs(vec![
         (key_a.clone(), Term::int(10)),
         (key_b.clone(), Term::int(2)),
         (key_c.clone(), Term::int(30)),
     ]);
     assert_eq!(r, expected, "put_map_assoc updates a + inserts c");
+
+    let non_map = Term::int(7);
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&non_map), &bif);
+    assert_eq!(
+        r,
+        Term::int(0),
+        "a non-map assoc source deoptimizes before the fail-label result"
+    );
+
+    #[cfg(feature = "test-observability")]
+    {
+        let snapshot = take_map_update_observation();
+        for backend in [MapUpdateBackend::Interpreter, MapUpdateBackend::Native] {
+            let site = snapshot.site(backend, MapUpdateOperation::Assoc, MapUpdateSource::Flat);
+            assert_eq!(site.scratch_allocations(), 0);
+            assert_eq!(site.output_builder_buffers(), 1);
+            assert!(site.output_builder_requested_payload_bytes() > 0);
+        }
+    }
 }
 
 #[test]
 fn put_map_exact_equivalence() {
+    #[cfg(feature = "test-observability")]
+    reset_map_update_observation();
     // Small-map exact: {a:1, b:2} #{a := 10, b := 20} (both keys exist) ->
     // {a:10, b:20}. The JIT-built map must equal the interpreter's.
     let table = AtomTable::default();
@@ -1543,12 +1571,41 @@ fn put_map_exact_equivalence() {
         (key_a.clone(), Term::int(1)),
         (key_b.clone(), Term::int(2)),
     ]);
-    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&src), &bif);
+    let r = assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&src), &bif);
     let expected = Term::map_from_pairs(vec![
         (key_a.clone(), Term::int(10)),
         (key_b.clone(), Term::int(20)),
     ]);
     assert_eq!(r, expected, "put_map_exact updates both existing keys");
+
+    let missing = Term::map_from_pairs(vec![(key_a, Term::int(1))]);
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&missing), &bif);
+    assert_eq!(
+        r,
+        Term::int(0),
+        "a missing exact key deoptimizes before the fail-label result"
+    );
+
+    #[cfg(feature = "test-observability")]
+    {
+        let snapshot = take_map_update_observation();
+        let interpreted = snapshot.site(
+            MapUpdateBackend::Interpreter,
+            MapUpdateOperation::Exact,
+            MapUpdateSource::Flat,
+        );
+        assert_eq!(interpreted.output_builder_buffers(), 1);
+        assert!(interpreted.output_builder_requested_payload_bytes() > 0);
+
+        let native = snapshot.site(
+            MapUpdateBackend::Native,
+            MapUpdateOperation::Exact,
+            MapUpdateSource::Flat,
+        );
+        assert_eq!(native.scratch_allocations(), 0);
+        assert_eq!(native.output_builder_buffers(), 2);
+        assert!(native.output_builder_requested_payload_bytes() > 0);
+    }
 }
 
 #[test]

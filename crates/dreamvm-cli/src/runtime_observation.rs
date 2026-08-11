@@ -3,6 +3,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use dreamvm_interp::map_update_observation::{
+    MapUpdateBackend, MapUpdateObservationSnapshot, MapUpdateOperation, MapUpdateOutcome,
+    MapUpdateSizeBucket, MapUpdateSource, take_map_update_observation,
+};
 use dreamvm_process::message_observation::{MailboxTargetState, MessageSnapshot};
 use dreamvm_sched::Scheduler;
 use dreamvm_sched::fast_resume_observation::{FastResumeDeclineReason, FastResumeSnapshot};
@@ -26,6 +30,7 @@ pub(crate) struct StoppedRuntimeObservation {
     socket_list_construction: SocketListConstructionCounts,
     trap_result_ownership: TrapResultOwnershipSnapshot,
     running_process_gc_roots: RunningProcessGcRootSnapshot,
+    map_updates: MapUpdateObservationSnapshot,
 }
 
 impl StoppedRuntimeObservation {
@@ -43,6 +48,7 @@ impl StoppedRuntimeObservation {
             socket_list_construction: take_socket_list_construction_counts(),
             trap_result_ownership: scheduler.trap_result_ownership_observation(),
             running_process_gc_roots: scheduler.running_process_gc_root_observation(),
+            map_updates: take_map_update_observation(),
         }
     }
 }
@@ -58,6 +64,7 @@ struct RuntimeObservationReport {
     socket_list_construction: SocketListConstructionReport,
     trap_result_ownership: TrapResultOwnershipReport,
     running_process_gc_roots: RunningProcessGcRootReport,
+    map_updates: MapUpdateReport,
     schedulers: Vec<SchedulerObservationReport>,
 }
 
@@ -71,6 +78,7 @@ struct SchedulerObservationReport {
     socket_list_construction: SocketListConstructionReport,
     trap_result_ownership: TrapResultOwnershipReport,
     running_process_gc_roots: RunningProcessGcRootReport,
+    map_updates: MapUpdateReport,
 }
 
 #[derive(Debug, Serialize)]
@@ -182,6 +190,30 @@ struct RunningProcessGcRootReport {
     running_process_root_slots: u64,
     max_x_register_extent: u64,
     max_y_stack_extent: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct MapUpdateReport {
+    sites: Vec<MapUpdateSiteReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct MapUpdateSiteReport {
+    backend: &'static str,
+    operation: &'static str,
+    source: &'static str,
+    attempts: u64,
+    outcomes: BTreeMap<&'static str, u64>,
+    source_entries: u64,
+    max_source_entries: u64,
+    update_pairs: u64,
+    max_update_pairs: u64,
+    source_size_buckets: BTreeMap<&'static str, u64>,
+    scratch_allocations: u64,
+    scratch_requested_payload_bytes: u64,
+    output_builder_buffers: u64,
+    output_builder_requested_payload_bytes: u64,
+    logical_source_entry_clones: u64,
 }
 
 fn decline_reason_name(reason: FastResumeDeclineReason) -> &'static str {
@@ -466,6 +498,73 @@ fn running_process_gc_root_report(
     report
 }
 
+fn map_update_report(snapshot: MapUpdateObservationSnapshot) -> MapUpdateReport {
+    let mut sites = Vec::with_capacity(
+        MapUpdateBackend::ALL.len() * MapUpdateOperation::ALL.len() * MapUpdateSource::ALL.len(),
+    );
+    for backend in MapUpdateBackend::ALL {
+        for operation in MapUpdateOperation::ALL {
+            for source in MapUpdateSource::ALL {
+                let site = *snapshot.site(backend, operation, source);
+                let outcomes = MapUpdateOutcome::ALL
+                    .into_iter()
+                    .map(|outcome| (outcome.name(), site.outcomes(outcome)))
+                    .collect::<BTreeMap<_, _>>();
+                let classified = outcomes.values().copied().try_fold(0_u64, u64::checked_add);
+                assert_eq!(
+                    Some(site.attempts()),
+                    classified,
+                    "map-update attempts must have exactly one terminal outcome"
+                );
+                let source_size_buckets = MapUpdateSizeBucket::ALL
+                    .into_iter()
+                    .map(|bucket| (bucket.name(), site.size_bucket(bucket)))
+                    .collect::<BTreeMap<_, _>>();
+                let bucketed = source_size_buckets
+                    .values()
+                    .copied()
+                    .try_fold(0_u64, u64::checked_add);
+                assert_eq!(
+                    Some(site.attempts()),
+                    bucketed,
+                    "map-update attempts must have exactly one source-size bucket"
+                );
+                if source == MapUpdateSource::NonMap {
+                    assert_eq!(site.source_entries(), 0, "non-map rows have no entries");
+                    assert_eq!(
+                        site.max_source_entries(),
+                        0,
+                        "non-map rows have no maximum entry count"
+                    );
+                }
+                assert!(
+                    site.logical_source_entry_clones() <= site.source_entries(),
+                    "logical source-entry clones cannot exceed presented entries"
+                );
+                sites.push(MapUpdateSiteReport {
+                    backend: backend.name(),
+                    operation: operation.name(),
+                    source: source.name(),
+                    attempts: site.attempts(),
+                    outcomes,
+                    source_entries: site.source_entries(),
+                    max_source_entries: site.max_source_entries(),
+                    update_pairs: site.update_pairs(),
+                    max_update_pairs: site.max_update_pairs(),
+                    source_size_buckets,
+                    scratch_allocations: site.scratch_allocations(),
+                    scratch_requested_payload_bytes: site.scratch_requested_payload_bytes(),
+                    output_builder_buffers: site.output_builder_buffers(),
+                    output_builder_requested_payload_bytes: site
+                        .output_builder_requested_payload_bytes(),
+                    logical_source_entry_clones: site.logical_source_entry_clones(),
+                });
+            }
+        }
+    }
+    MapUpdateReport { sites }
+}
+
 fn report_from_snapshots(
     scheduler_count: usize,
     snapshots: &[StoppedRuntimeObservation],
@@ -483,6 +582,7 @@ fn report_from_snapshots(
     let mut socket_list_construction = SocketListConstructionCounts::default();
     let mut trap_result_ownership = TrapResultOwnershipSnapshot::default();
     let mut running_process_gc_roots = RunningProcessGcRootSnapshot::default();
+    let mut map_updates = MapUpdateObservationSnapshot::default();
     for snapshot in snapshots {
         fast_resume.merge_from(snapshot.fast_resume);
         scheduler_work.merge_from(snapshot.scheduler_work);
@@ -491,6 +591,7 @@ fn report_from_snapshots(
         socket_list_construction.merge_from(snapshot.socket_list_construction);
         trap_result_ownership.merge_from(snapshot.trap_result_ownership);
         running_process_gc_roots.merge_from(snapshot.running_process_gc_roots);
+        map_updates.merge_from(snapshot.map_updates);
     }
 
     let schedulers = snapshots
@@ -509,6 +610,7 @@ fn report_from_snapshots(
             running_process_gc_roots: running_process_gc_root_report(
                 snapshot.running_process_gc_roots,
             ),
+            map_updates: map_update_report(snapshot.map_updates),
         })
         .collect();
 
@@ -522,6 +624,7 @@ fn report_from_snapshots(
         socket_list_construction: socket_list_construction_report(socket_list_construction),
         trap_result_ownership: trap_result_ownership_report(trap_result_ownership),
         running_process_gc_roots: running_process_gc_root_report(running_process_gc_roots),
+        map_updates: map_update_report(map_updates),
         schedulers,
     }
 }
@@ -570,7 +673,29 @@ mod tests {
             socket_list_construction: SocketListConstructionCounts::default(),
             trap_result_ownership: TrapResultOwnershipSnapshot::default(),
             running_process_gc_roots: RunningProcessGcRootSnapshot::default(),
+            map_updates: MapUpdateObservationSnapshot::default(),
         }
+    }
+
+    fn snapshot_with_hamt_assoc(source_entries: usize) -> StoppedRuntimeObservation {
+        use dreamvm_interp::map_update_observation::{
+            begin_map_update_observation, reset_map_update_observation,
+        };
+
+        reset_map_update_observation();
+        let attempt = begin_map_update_observation(
+            MapUpdateBackend::Interpreter,
+            MapUpdateOperation::Assoc,
+            MapUpdateSource::Hamt,
+            source_entries,
+            1,
+        );
+        attempt.record_scratch(1, 16);
+        attempt.record_output_builder(1, 64);
+        attempt.complete();
+        let mut snapshot = empty_snapshot();
+        snapshot.map_updates = take_map_update_observation();
+        snapshot
     }
 
     #[test]
@@ -607,6 +732,20 @@ mod tests {
             value["running_process_gc_roots"]["running_process_root_slots"],
             0
         );
+        let map_sites = value["map_updates"]["sites"].as_array().unwrap();
+        assert_eq!(map_sites.len(), 12);
+        assert_eq!(map_sites[0]["backend"], "interpreter");
+        assert_eq!(map_sites[0]["operation"], "assoc");
+        assert_eq!(map_sites[0]["source"], "flat");
+        assert_eq!(map_sites[0]["attempts"], 0);
+        assert_eq!(map_sites[0]["outcomes"].as_object().unwrap().len(), 4);
+        assert_eq!(
+            map_sites[0]["source_size_buckets"]
+                .as_object()
+                .unwrap()
+                .len(),
+            MapUpdateSizeBucket::ALL.len()
+        );
         assert_eq!(schedulers[0]["garbage_collection"]["minor_requests"], 0);
         assert_eq!(
             schedulers[1]["socket_list_construction"]["list_cells_constructed"],
@@ -625,6 +764,52 @@ mod tests {
                 .unwrap()
                 .len(),
             MailboxTargetState::ALL.len()
+        );
+    }
+
+    #[test]
+    fn merged_report_preserves_each_stopped_map_update_snapshot_once() {
+        let snapshots = [snapshot_with_hamt_assoc(40), snapshot_with_hamt_assoc(80)];
+        let value: serde_json::Value =
+            serde_json::from_slice(&encode_report(&report_from_snapshots(2, &snapshots))).unwrap();
+
+        let aggregate = value["map_updates"]["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|site| {
+                site["backend"] == "interpreter"
+                    && site["operation"] == "assoc"
+                    && site["source"] == "hamt"
+            })
+            .unwrap();
+        assert_eq!(aggregate["attempts"], 2);
+        assert_eq!(aggregate["outcomes"]["completed"], 2);
+        assert_eq!(aggregate["source_entries"], 120);
+        assert_eq!(aggregate["max_source_entries"], 80);
+        assert_eq!(aggregate["scratch_allocations"], 2);
+        assert_eq!(aggregate["scratch_requested_payload_bytes"], 32);
+        assert_eq!(aggregate["output_builder_buffers"], 2);
+        assert_eq!(aggregate["output_builder_requested_payload_bytes"], 128);
+
+        for scheduler in value["schedulers"].as_array().unwrap() {
+            let site = scheduler["map_updates"]["sites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|site| {
+                    site["backend"] == "interpreter"
+                        && site["operation"] == "assoc"
+                        && site["source"] == "hamt"
+                })
+                .unwrap();
+            assert_eq!(site["attempts"], 1);
+            assert_eq!(site["outcomes"]["completed"], 1);
+        }
+        assert_eq!(
+            take_map_update_observation(),
+            MapUpdateObservationSnapshot::default(),
+            "taking each stopped snapshot resets caller-thread storage"
         );
     }
 

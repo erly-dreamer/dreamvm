@@ -217,10 +217,12 @@ unsafe-jit = [
     "dreamvm-interp/unsafe-jit",
     "dreamvm-sched/unsafe-jit",
 ]
-# Maintainer-only scheduler, process, GC, and socket-construction output for
-# matched performance runs.
+# Maintainer-only scheduler, process, GC, map-update, and socket-construction
+# output for matched performance runs.
 # The output path is intentionally limited to the non-distributed daemon.
 test-observability = [
+    "dreamvm-interp/test-observability",
+    "dreamvm-jit-cranelift/test-observability",
     "dreamvm-sched/test-observability",
 ]
 # Embed the full OTP `.beam` set (lib/*/ebin, named-boot scripts, .app

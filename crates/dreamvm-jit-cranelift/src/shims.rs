@@ -41,6 +41,10 @@ mod shims_impl {
     use std::{ptr, sync::OnceLock};
 
     use dreamvm_error::NativeOutcome;
+    #[cfg(feature = "test-observability")]
+    use dreamvm_interp::map_update_observation::{
+        MapUpdateBackend, MapUpdateOperation, MapUpdateSource, begin_map_update_observation,
+    };
     use dreamvm_ir::{BsMatchCommand, Register};
     use dreamvm_term::{
         BifRef, BinaryMatchContext, OffHeapTerm, ReprView, Term,
@@ -2441,7 +2445,17 @@ mod shims_impl {
         let m = unsafe { decode_operand(frame, src_enc) };
         match m.view() {
             ReprView::Map(sm) => {
+                #[cfg(feature = "test-observability")]
+                let observation = begin_map_update_observation(
+                    MapUpdateBackend::Native,
+                    MapUpdateOperation::Assoc,
+                    MapUpdateSource::Flat,
+                    sm.as_slice().len(),
+                    count,
+                );
                 let mut merged: Vec<(Term, Term)> = sm.as_slice().to_vec();
+                #[cfg(feature = "test-observability")]
+                observation.record_logical_source_entry_clones(sm.as_slice().len());
                 let pairs: &[u64] =
                     unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
                 for i in 0..count {
@@ -2463,11 +2477,45 @@ mod shims_impl {
                         }
                     }
                 }
+                #[cfg(feature = "test-observability")]
+                observation.record_output_builder(
+                    usize::from(merged.capacity() != 0),
+                    merged
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(Term, Term)>()),
+                );
                 let new_map = Term::map_from_preserved_pairs(merged);
                 unsafe { x_write(frame, dst_idx, new_map) };
+                #[cfg(feature = "test-observability")]
+                observation.complete();
                 0
             }
-            _ => 1, // HamtMap (off-heap discipline) or non-map -> deopt to interp
+            #[cfg(feature = "test-observability")]
+            ReprView::HamtMap(hamt) => {
+                begin_map_update_observation(
+                    MapUpdateBackend::Native,
+                    MapUpdateOperation::Assoc,
+                    MapUpdateSource::Hamt,
+                    hamt.len(),
+                    count,
+                )
+                .deoptimize();
+                1
+            }
+            #[cfg(feature = "test-observability")]
+            _ => {
+                begin_map_update_observation(
+                    MapUpdateBackend::Native,
+                    MapUpdateOperation::Assoc,
+                    MapUpdateSource::NonMap,
+                    0,
+                    count,
+                )
+                .deoptimize();
+                1
+            }
+            #[cfg(not(feature = "test-observability"))]
+            _ => 1,
         }
     }
 
@@ -2490,7 +2538,24 @@ mod shims_impl {
         let m = unsafe { decode_operand(frame, src_enc) };
         match m.view() {
             ReprView::Map(sm) => {
+                #[cfg(feature = "test-observability")]
+                let observation = begin_map_update_observation(
+                    MapUpdateBackend::Native,
+                    MapUpdateOperation::Exact,
+                    MapUpdateSource::Flat,
+                    sm.as_slice().len(),
+                    count,
+                );
                 let mut merged: Vec<(Term, Term)> = sm.as_slice().to_vec();
+                #[cfg(feature = "test-observability")]
+                observation.record_output_builder(
+                    usize::from(merged.capacity() != 0),
+                    merged
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(Term, Term)>()),
+                );
+                #[cfg(feature = "test-observability")]
+                observation.record_logical_source_entry_clones(sm.as_slice().len());
                 let pairs: &[u64] =
                     unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
                 for i in 0..count {
@@ -2503,14 +2568,45 @@ mod shims_impl {
                         .or_else(|| merged.iter().position(|(candidate, _)| candidate == &k));
                     match found {
                         Some(index) => merged[index].1 = v,
-                        None => return 1, // key absent -> deopt (interp raises/fails)
+                        None => {
+                            #[cfg(feature = "test-observability")]
+                            observation.deoptimize();
+                            return 1;
+                        }
                     }
                 }
                 let new_map = Term::map_from_preserved_pairs(merged);
                 unsafe { x_write(frame, dst_idx, new_map) };
+                #[cfg(feature = "test-observability")]
+                observation.complete();
                 0
             }
-            _ => 1, // HamtMap / non-map -> deopt to interp
+            #[cfg(feature = "test-observability")]
+            ReprView::HamtMap(hamt) => {
+                begin_map_update_observation(
+                    MapUpdateBackend::Native,
+                    MapUpdateOperation::Exact,
+                    MapUpdateSource::Hamt,
+                    hamt.len(),
+                    count,
+                )
+                .deoptimize();
+                1
+            }
+            #[cfg(feature = "test-observability")]
+            _ => {
+                begin_map_update_observation(
+                    MapUpdateBackend::Native,
+                    MapUpdateOperation::Exact,
+                    MapUpdateSource::NonMap,
+                    0,
+                    count,
+                )
+                .deoptimize();
+                1
+            }
+            #[cfg(not(feature = "test-observability"))]
+            _ => 1,
         }
     }
 

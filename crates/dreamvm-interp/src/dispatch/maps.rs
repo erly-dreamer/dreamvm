@@ -13,6 +13,10 @@ use dreamvm_ir::{DreamModule, Label, Operand, Register};
 use dreamvm_term::{ReprView, Term};
 use smallvec::SmallVec;
 
+#[cfg(feature = "test-observability")]
+use crate::map_update_observation::{
+    MapUpdateBackend, MapUpdateOperation, MapUpdateSource, begin_map_update_observation,
+};
 use crate::{
     InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label, store_register,
 };
@@ -253,10 +257,36 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             // identity can make the flat map's visible order stale after a
             // node-incarnation change, and OTP preserves that enumeration.
             let entries = sm.as_slice();
+            #[cfg(feature = "test-observability")]
+            let observation = begin_map_update_observation(
+                MapUpdateBackend::Interpreter,
+                MapUpdateOperation::Assoc,
+                MapUpdateSource::Flat,
+                entries.len(),
+                pairs.len(),
+            );
             let mut replacements: SmallVec<[Option<Term>; 32]> = std::iter::repeat_with(|| None)
                 .take(entries.len())
                 .collect();
+            #[cfg(feature = "test-observability")]
+            if replacements.spilled() {
+                observation.record_scratch(
+                    1,
+                    replacements
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Option<Term>>()),
+                );
+            }
             let mut insertions: SmallVec<[(Term, Term); 8]> = SmallVec::with_capacity(pairs.len());
+            #[cfg(feature = "test-observability")]
+            if insertions.spilled() {
+                observation.record_scratch(
+                    1,
+                    insertions
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(Term, Term)>()),
+                );
+            }
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
                 let v = eval_operand(v_op, process)?;
@@ -272,6 +302,15 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             insertions.sort_by(|(left, _), (right, _)| left.cmp(right));
             let mut unique_insertions: SmallVec<[(Term, Term); 8]> =
                 SmallVec::with_capacity(insertions.len());
+            #[cfg(feature = "test-observability")]
+            if unique_insertions.spilled() {
+                observation.record_scratch(
+                    1,
+                    unique_insertions
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(Term, Term)>()),
+                );
+            }
             for (key, value) in insertions {
                 if let Some((prior_key, prior_value)) = unique_insertions.last_mut()
                     && prior_key == &key
@@ -288,6 +327,15 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             // insertion.
             let mut positioned: SmallVec<[(usize, Term, Term); 8]> =
                 SmallVec::with_capacity(unique_insertions.len());
+            #[cfg(feature = "test-observability")]
+            if positioned.spilled() {
+                observation.record_scratch(
+                    1,
+                    positioned
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(usize, Term, Term)>()),
+                );
+            }
             for (key, value) in unique_insertions {
                 let index = entries
                     .iter()
@@ -297,6 +345,15 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             }
 
             let mut merged = Vec::with_capacity(entries.len() + positioned.len());
+            #[cfg(feature = "test-observability")]
+            observation.record_output_builder(
+                usize::from(merged.capacity() != 0),
+                merged
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Term, Term)>()),
+            );
+            #[cfg(feature = "test-observability")]
+            observation.record_logical_source_entry_clones(entries.len());
             let mut positioned = positioned.into_iter().peekable();
             for (index, (key, value)) in entries.iter().enumerate() {
                 while positioned
@@ -316,8 +373,10 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             let new_map = Term::map_from_preserved_pairs(merged);
             store_register(dst, new_map, process)?;
             process.ip += 1;
+            #[cfg(feature = "test-observability")]
+            observation.complete();
         }
-        ReprView::HamtMap(_) => {
+        ReprView::HamtMap(_hamt) => {
             // Large map: HAMT -- each insert is O(log n); no sort or rebuild
             // required. The term service structurally shares the source's
             // already-detached interiors and applies the updates.
@@ -332,7 +391,23 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             // updated in a loop (an `erl_eval` bindings map threaded through a
             // long body balloons to GBs). `hamt_map_with_updates` structurally
             // shares the valid source and accepts only detached new pairs.
+            #[cfg(feature = "test-observability")]
+            let observation = begin_map_update_observation(
+                MapUpdateBackend::Interpreter,
+                MapUpdateOperation::Assoc,
+                MapUpdateSource::Hamt,
+                _hamt.len(),
+                pairs.len(),
+            );
             let mut updates = Vec::with_capacity(pairs.len());
+            #[cfg(feature = "test-observability")]
+            observation.record_scratch(
+                usize::from(updates.capacity() != 0),
+                updates.capacity().saturating_mul(std::mem::size_of::<(
+                    dreamvm_term::OffHeapTerm,
+                    dreamvm_term::OffHeapTerm,
+                )>()),
+            );
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
                 let v = eval_operand(v_op, process)?;
@@ -346,17 +421,31 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
                 .expect("matched HAMT map");
             store_register(dst, new_map, process)?;
             process.ip += 1;
+            #[cfg(feature = "test-observability")]
+            observation.complete();
         }
         _ => {
+            #[cfg(feature = "test-observability")]
+            let observation = begin_map_update_observation(
+                MapUpdateBackend::Interpreter,
+                MapUpdateOperation::Assoc,
+                MapUpdateSource::NonMap,
+                0,
+                pairs.len(),
+            );
             // src is not a map: `Map#{K => V}` on a non-map raises
             // `{badmap, Map}`, NOT badarg. OTP `erts_maps_put`/the map_assoc
             // path sets `p->fvalue = map` then raises BADMAP (erl_map.c).
             if fail == Label::NO_FAIL {
+                #[cfg(feature = "test-observability")]
+                observation.fail();
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::badmap_no_interner(src_val),
                 ));
             } else {
                 process.ip = resolve_label(module, fail)?;
+                #[cfg(feature = "test-observability")]
+                observation.fail();
             }
         }
     }
@@ -385,7 +474,22 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
             // writes), retaining exact positions so update preserves stored
             // enumeration even when visible ordering is lifecycle-stale.
             let entries = sm.as_slice();
+            #[cfg(feature = "test-observability")]
+            let observation = begin_map_update_observation(
+                MapUpdateBackend::Interpreter,
+                MapUpdateOperation::Exact,
+                MapUpdateSource::Flat,
+                entries.len(),
+                pairs.len(),
+            );
             let mut resolved: Vec<(usize, Term)> = Vec::with_capacity(pairs.len());
+            #[cfg(feature = "test-observability")]
+            observation.record_scratch(
+                usize::from(resolved.capacity() != 0),
+                resolved
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(usize, Term)>()),
+            );
             let mut missing_key: Option<Term> = None;
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
@@ -399,6 +503,8 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
             }
             if let Some(key) = missing_key {
                 if fail == Label::NO_FAIL {
+                    #[cfg(feature = "test-observability")]
+                    observation.fail();
                     // badkey: the reason carries the MISSING KEY, not the map.
                     // OTP `erts_maps_update` sets `p->fvalue = key` then raises
                     // BADKEY (erl_map.c:2249-2250 / maps_update_3).
@@ -407,20 +513,48 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                     ));
                 }
                 process.ip = resolve_label(module, fail)?;
+                #[cfg(feature = "test-observability")]
+                observation.fail();
             } else {
                 let mut merged = entries.to_vec();
+                #[cfg(feature = "test-observability")]
+                observation.record_output_builder(
+                    usize::from(merged.capacity() != 0),
+                    merged
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(Term, Term)>()),
+                );
+                #[cfg(feature = "test-observability")]
+                observation.record_logical_source_entry_clones(entries.len());
                 for (index, value) in resolved {
                     merged[index].1 = value;
                 }
                 let new_map = Term::map_from_preserved_pairs(merged);
                 store_register(dst, new_map, process)?;
                 process.ip += 1;
+                #[cfg(feature = "test-observability")]
+                observation.complete();
             }
         }
         ReprView::HamtMap(hamt) => {
             // Large map: validate all keys exist first (all-or-nothing semantics),
             // then apply updates via O(log n) HAMT insert rather than sorting.
+            #[cfg(feature = "test-observability")]
+            let observation = begin_map_update_observation(
+                MapUpdateBackend::Interpreter,
+                MapUpdateOperation::Exact,
+                MapUpdateSource::Hamt,
+                hamt.len(),
+                pairs.len(),
+            );
             let mut resolved: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
+            #[cfg(feature = "test-observability")]
+            observation.record_scratch(
+                usize::from(resolved.capacity() != 0),
+                resolved
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Term, Term)>()),
+            );
             let mut missing_key: Option<Term> = None;
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
@@ -434,12 +568,16 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
             }
             if let Some(key) = missing_key {
                 if fail == Label::NO_FAIL {
+                    #[cfg(feature = "test-observability")]
+                    observation.fail();
                     // badkey carries the missing KEY (OTP erts_maps_update).
                     return Err(InterpError::Exception(
                         dreamvm_error::Exception::badkey_no_interner(key),
                     ));
                 }
                 process.ip = resolve_label(module, fail)?;
+                #[cfg(feature = "test-observability")]
+                observation.fail();
             } else {
                 // Off-heap ONLY the freshly-inserted pairs, not the whole map
                 // (the cloned source's interiors are already off-heap). See
@@ -457,19 +595,33 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                     .expect("matched HAMT map");
                 store_register(dst, new_map, process)?;
                 process.ip += 1;
+                #[cfg(feature = "test-observability")]
+                observation.complete();
             }
         }
         _ => {
+            #[cfg(feature = "test-observability")]
+            let observation = begin_map_update_observation(
+                MapUpdateBackend::Interpreter,
+                MapUpdateOperation::Exact,
+                MapUpdateSource::NonMap,
+                0,
+                pairs.len(),
+            );
             // src is not a map: `Map#{K := V}` on a non-map raises
             // `{badmap, Map}`, NOT badarg. OTP `erts_maps_update`'s caller
             // (`maps_update_3` / the put_map_exact op) sets `fvalue = map`
             // then raises BADMAP for a non-map src (erl_map.c:2241-2243).
             if fail == Label::NO_FAIL {
+                #[cfg(feature = "test-observability")]
+                observation.fail();
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::badmap_no_interner(src_val),
                 ));
             } else {
                 process.ip = resolve_label(module, fail)?;
+                #[cfg(feature = "test-observability")]
+                observation.fail();
             }
         }
     }
@@ -896,5 +1048,87 @@ mod tests {
             }
             other => panic!("expected {{badmap, Map}} tuple, got {other:?}"),
         }
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn update_paths_classify_completed_failed_scratch_and_output_work() {
+        use crate::map_update_observation::{
+            MapUpdateBackend, MapUpdateOperation, MapUpdateOutcome, MapUpdateSource,
+            reset_map_update_observation, take_map_update_observation,
+        };
+
+        reset_map_update_observation();
+        let module = empty_module();
+
+        let flat = Term::map_from_pairs(vec![
+            (Term::int(1), Term::int(10)),
+            (Term::int(2), Term::int(20)),
+        ]);
+        let mut proc = make_proc();
+        put_map_assoc(
+            &mut proc,
+            &module,
+            Label::NO_FAIL,
+            &lit!(flat),
+            Register::X(0),
+            &[(lit!(Term::int(1)), lit!(Term::int(11)))],
+        )
+        .expect("flat assoc");
+
+        let hamt = large_hamt(50);
+        put_map_exact(
+            &mut proc,
+            &module,
+            Label::NO_FAIL,
+            &lit!(hamt),
+            Register::X(0),
+            &[(lit!(Term::int(999)), lit!(Term::int(1)))],
+        )
+        .expect_err("missing HAMT key");
+
+        put_map_assoc(
+            &mut proc,
+            &module,
+            Label::NO_FAIL,
+            &lit!(Term::int(7)),
+            Register::X(0),
+            &[(lit!(Term::int(1)), lit!(Term::int(2)))],
+        )
+        .expect_err("non-map assoc");
+
+        let snapshot = take_map_update_observation();
+        let flat_assoc = snapshot.site(
+            MapUpdateBackend::Interpreter,
+            MapUpdateOperation::Assoc,
+            MapUpdateSource::Flat,
+        );
+        assert_eq!(flat_assoc.attempts(), 1);
+        assert_eq!(flat_assoc.outcomes(MapUpdateOutcome::Completed), 1);
+        assert_eq!(flat_assoc.source_entries(), 2);
+        assert_eq!(flat_assoc.update_pairs(), 1);
+        assert_eq!(flat_assoc.logical_source_entry_clones(), 2);
+        assert_eq!(flat_assoc.scratch_allocations(), 0);
+        assert_eq!(flat_assoc.scratch_requested_payload_bytes(), 0);
+        assert_eq!(flat_assoc.output_builder_buffers(), 1);
+        assert!(flat_assoc.output_builder_requested_payload_bytes() > 0);
+
+        let hamt_exact = snapshot.site(
+            MapUpdateBackend::Interpreter,
+            MapUpdateOperation::Exact,
+            MapUpdateSource::Hamt,
+        );
+        assert_eq!(hamt_exact.attempts(), 1);
+        assert_eq!(hamt_exact.outcomes(MapUpdateOutcome::Failed), 1);
+        assert_eq!(hamt_exact.max_source_entries(), 50);
+
+        let non_map = snapshot.site(
+            MapUpdateBackend::Interpreter,
+            MapUpdateOperation::Assoc,
+            MapUpdateSource::NonMap,
+        );
+        assert_eq!(non_map.attempts(), 1);
+        assert_eq!(non_map.outcomes(MapUpdateOutcome::Failed), 1);
+        assert_eq!(non_map.source_entries(), 0);
     }
 }

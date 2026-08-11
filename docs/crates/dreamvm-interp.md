@@ -627,6 +627,16 @@ process-wide owner, and is not a production telemetry or performance surface.
 The real `subsys_counters` fixture pins the complete interpreter path and
 proves that a selector mismatch remains empty.
 
+The same feature exposes a separate caller-thread-local map-update observer.
+It classifies interpreter and native assoc and exact attempts by flat, HAMT,
+or non-map source, with exactly one terminal and one fixed size bucket per
+attempt. Its fixed aggregate records source and update cardinalities, genuine
+heap-backed scratch buffers, output-builder buffers, each class's
+capacity-derived requested payload bytes, and logical source-entry transfers
+into output builders. It retains no term, module, instruction address, process
+identity, or VM identity. The daemon takes and resets this snapshot only after
+the scheduler drive loop stops.
+
 ## Dependency boundaries
 
 The interpreter consumes lowered IR, terms, BIF registries, process tables,

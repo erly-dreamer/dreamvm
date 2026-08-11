@@ -147,6 +147,9 @@ mod code_service;
 pub mod cpu_topology;
 mod dispatch;
 mod dispatch_trace;
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub mod map_update_observation;
 
 /// Cache host facts needed by `erlang:system_info/1` before BEAM work starts.
 #[doc(hidden)]
