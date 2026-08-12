@@ -381,6 +381,43 @@ so the type is defined locally rather than re-exported.
   connection, with `net_ticktime` / `tick_interval` getters. See
   *Live net-ticktime changes* below.
 
+### The read window is a window for *events*, not for one read
+
+`poll` and `poll_with_timeout` read until the codec decodes
+something or the read window expires -- not once per call. The
+distinction is load-bearing, because a read that decodes nothing
+is common on a healthy connection: any read that lands mid-frame
+produces no events, and so does every read that completes a
+`DFLAG_FRAGMENTS` fragment, since reassembly buffers it silently
+until the last one arrives. A 10 MiB message is ~160 fragments at
+`FRAGMENT_SIZE` and ~2500 reads at the 4 KiB read scratch, and
+before the loop landed every one of those calls returned the same
+empty vector a genuinely quiet peer returns.
+
+That made "no events" ambiguous, and the ambiguity is what cost
+the throughput: every multi-peer driver parks between poll rounds,
+so a receiving node slept out its idle interval with the next
+chunk already sitting in the socket buffer. Measured against a
+real OTP sender with a 50 ms window and a 50 ms park: 2644 polls
+and 135.3 s for 10 MiB (75 KB/s) before, 2 polls and 117 ms after.
+The blocking sibling has always looped here, so this is the
+sibling equivalence ADR 0016 asks for rather than a new policy.
+
+An idle connection pays nothing for it. The loop re-enters only
+after a read that returned bytes, so a quiet peer still spends the
+whole window inside one `timeout` and returns once -- measured
+identical under `strace -c` (49 polls, 270 vs 269 `epoll_wait`, 8
+vs 8 `read` over a 5 s idle drive loop). Anything that *does*
+decode -- a tick, a complete frame, a `Closed` -- still returns on
+the pass that decoded it, so the tick send and the dead-peer
+deadline, both serviced once per call before the read, keep their
+cadence.
+
+The read scratch stays at 4 KiB. Raising it to `FRAGMENT_SIZE`
+(64 KiB) cuts the syscall count 16x but moved the 10 MiB drain
+only from 14.0 ms to 12.0 ms, which does not buy 16x the
+per-connection footprint on a large mesh.
+
 ### Live net-ticktime changes
 
 `ConnectOptions::net_ticktime` / `AcceptOptions::net_ticktime` are

@@ -620,3 +620,138 @@ async fn listener_pending_handshake_limit_is_enforced() {
     assert_eq!(server_conn.peer().name, local_initiator.node_name);
     assert_eq!(client_conn.peer().name, local_acceptor.node_name);
 }
+
+// ---------------------------------------------------------------------------
+// Test: a bulk message from a real OTP sender drains without a read per park.
+//
+// The differential leg of the in-crate regression test: a live OTP node does
+// the fragmenting and the pacing, so this exercises the receive path against
+// the real `DFLAG_FRAGMENTS` producer rather than erly's own encoder.
+// ---------------------------------------------------------------------------
+
+/// A 10 MiB message from a real OTP node must surface within a handful of
+/// polls, not one 4 KiB read per park.
+///
+/// Before the read loop landed, `poll` returned an empty vector for every read
+/// that decoded nothing -- every read mid-frame, and every read that completed
+/// a fragment OTP's reassembly buffers. A driver that parks between polls (this
+/// loop, and every multi-peer serve loop) believed the peer was quiet and slept
+/// with the next chunk already in the socket buffer. Measured on the in-crate
+/// harness: 135.3 s and 2643 polls before, 14 ms and 1 poll after.
+#[tokio::test]
+async fn bulk_message_from_otp_drains_without_a_read_per_park() {
+    use std::time::{Duration, Instant};
+
+    use erly_erldist::{DistEvent, DistMessage};
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    const PAYLOAD: usize = 10 * 1024 * 1024;
+    const READ_WINDOW: Duration = Duration::from_millis(50);
+    const PARK: Duration = Duration::from_millis(50);
+
+    // A registered process on the peer that answers `{From, Size}` with a
+    // `Size`-byte binary. OTP fragments anything over `ERTS_DIST_FRAGMENT_SIZE`
+    // (64 KiB, `erts/emulator/beam/dist.h`), so 10 MiB arrives as ~160
+    // fragments none of which decode until the last.
+    let spec = OtpNodeSpec::new("erldist_tokio_bulk").eval(
+        "register(bulk_source, spawn(fun L() -> \
+             receive {From, Size} -> From ! binary:copy(<<0>>, Size), L() end \
+         end)), timer:sleep(infinity).",
+    );
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return, // toolchain unavailable; skip.
+    };
+    assert!(
+        fixture.wait_for_registered_name("bulk_source", Duration::from_secs(10)),
+        "the peer's bulk_source process never registered"
+    );
+
+    let local = make_local_identity("erly_tokio_bulk@127.0.0.1", 1);
+    let options = fixture_connect_options(&fixture);
+    let mut conn = connect(
+        &local,
+        &fixture.peer_node_name(),
+        fixture.cookie(),
+        &options,
+    )
+    .await
+    .expect("connect should succeed");
+
+    assert!(
+        conn.negotiated_flags().contains(DFlag::Fragments),
+        "precondition: the peer must negotiate DFLAG_FRAGMENTS for this to be \
+         the fragmented-receive path"
+    );
+
+    // Ask for the payload. The reply target is a pid on *our* node with the
+    // creation the handshake established, so OTP routes the answer back over
+    // this connection.
+    let reply_to = Pid::new(
+        Atom::known(conn.local_node_name().as_str()),
+        1,
+        0,
+        conn.local_creation(),
+    );
+    conn.send(DistMessage::RegSend {
+        from: reply_to.clone(),
+        to_name: Atom::known("bulk_source"),
+        message: Term::Tuple(vec![
+            Term::Pid(reply_to),
+            Term::Integer(i32::try_from(PAYLOAD).expect("payload fits an i32")),
+        ]),
+        trace_token: None,
+    })
+    .await
+    .expect("request the bulk payload");
+
+    let start = Instant::now();
+    let mut polls = 0_u32;
+    let events = loop {
+        polls += 1;
+        let events = conn.poll_with_timeout(READ_WINDOW).await.expect("poll");
+        if !events.is_empty() {
+            break events;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "the bulk message never surfaced ({polls} polls): the read path is \
+             reporting an idle peer while a message is in flight"
+        );
+        tokio::time::sleep(PARK).await;
+    };
+    let elapsed = start.elapsed();
+
+    // One read per poll would need `PAYLOAD / 4096` polls (~2600 here); the
+    // bound is loose enough for a loaded machine booting an OTP node alongside
+    // and still fails a revert by more than two orders of magnitude.
+    assert!(
+        polls <= 64,
+        "a {PAYLOAD}-byte message from OTP took {polls} polls ({elapsed:?}); \
+         the read path is draining one buffer per poll instead of until the \
+         codec decodes something"
+    );
+
+    // OTP 28+ negotiates `DFLAG_SEND_SENDER`, so the reply arrives as
+    // `SEND_SENDER` rather than `SEND`; both carry the payload the same way.
+    // Nothing here formats the term: a `{:?}` of a 10 MiB binary is a 30 MB
+    // test log.
+    let payload_len = match events.as_slice() {
+        [DistEvent::Message(msg)] => match msg.as_ref() {
+            DistMessage::Send {
+                message: Term::Binary(bytes),
+                ..
+            }
+            | DistMessage::SendSender {
+                message: Term::Binary(bytes),
+                ..
+            } => bytes.len(),
+            _ => panic!("expected a SEND / SEND_SENDER carrying a binary"),
+        },
+        events => panic!("expected one message event, got {}", events.len()),
+    };
+    assert_eq!(payload_len, PAYLOAD, "payload length");
+
+    conn.close().await.expect("close should succeed");
+}

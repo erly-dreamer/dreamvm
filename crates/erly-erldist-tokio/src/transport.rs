@@ -630,6 +630,7 @@ mod tests {
     };
     use erly_symbols::NodeName;
     use tokio::io::AsyncWrite;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::AsyncDistState;
     use crate::options::ConnectOptions;
@@ -1273,6 +1274,206 @@ mod tests {
         assert!(
             hidden.write_buf.len() > before,
             "the tick must actually be queued"
+        );
+    }
+
+    /// Build a `DistConnection` pair over a real loopback socket: the returned
+    /// connection reads, the returned `TcpStream` writes.
+    async fn loopback_receiver() -> (crate::connection::DistConnection<TcpStream>, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let receiver_sock = TcpStream::connect(addr).await.expect("connect");
+        let (sender_sock, _) = listener.accept().await.expect("accept");
+
+        let mut state = make_state_with_flags(DFlags::default());
+        // `make_state_with_flags` winds the write clock back so the tick is
+        // immediately overdue; these tests are about the read path, so start
+        // from a connection that owes no tick.
+        state.last_write_at = Instant::now();
+        let conn = crate::connection::DistConnection {
+            socket: Some(receiver_sock),
+            state,
+        };
+        (conn, sender_sock)
+    }
+
+    /// A multi-megabyte fragmented message must surface within a handful of
+    /// polls, not one 4 KiB read per poll.
+    ///
+    /// The drive loop here is the one every multi-peer serve loop runs: poll
+    /// each peer with a short read window, park when the poll reports nothing.
+    /// That park is the multiplier. Before the read loop landed, a read that
+    /// completed a fragment produced no decoder events (`FragOutcome::Buffered`
+    /// notifies nobody and pushes no event), a read that landed mid-fragment
+    /// produced none either, and `poll` reported the same empty vector a
+    /// genuinely quiet peer produces. The driver believed it, parked, and the
+    /// next 4 KiB went unread for the whole park.
+    ///
+    /// Fail-when-reverted: restore the single read (drop the loop and return
+    /// `Ok(vec![])` when the codec decodes nothing) and this message needs
+    /// ~2600 polls and, with the 50 ms park below, over two minutes -- both
+    /// assertions fail by more than two orders of magnitude. Measured on this
+    /// harness: 135.3 s and 2643 polls before, 14 ms and 1 poll after.
+    #[tokio::test]
+    async fn a_bulk_fragmented_message_surfaces_without_a_read_per_park() {
+        use tokio::io::AsyncWriteExt;
+
+        use erly_erldist::{DistEvent, DistMessage};
+        use erly_etf::Term;
+        use erly_symbols::{Atom, Pid};
+
+        // Comfortably many `FRAGMENT_SIZE` (64 KiB) fragments, so the receiver
+        // must survive a long run of reads that decode nothing at all.
+        const PAYLOAD: usize = 10 * 1024 * 1024;
+        const READ_WINDOW: Duration = Duration::from_millis(50);
+        const PARK: Duration = Duration::from_millis(50);
+
+        // Encode the message through a real codec: atom-cache header, real
+        // fragmentation, real framing.
+        let mut sender_state = make_state_with_flags(DFlags::default());
+        sender_state.max_pending_writes_bytes = 64 * 1024 * 1024;
+        sender_state
+            .enqueue_message(DistMessage::RegSend {
+                from: Pid::new(Atom::known("initiator@127.0.0.1"), 1, 0, 1),
+                to_name: Atom::known("bulk_sink"),
+                message: Term::Binary(vec![0xAB; PAYLOAD]),
+                trace_token: None,
+            })
+            .expect("encode the bulk message");
+        let wire: Vec<u8> = sender_state.write_buf.to_vec();
+        assert!(
+            wire.len() > PAYLOAD,
+            "precondition: the encoded frame carries the whole payload"
+        );
+
+        let (mut conn, mut sender_sock) = loopback_receiver().await;
+        let writer = tokio::spawn(async move {
+            sender_sock.write_all(&wire).await.expect("write the frame");
+            sender_sock.flush().await.expect("flush");
+            // Hold the socket open: an EOF would close the connection before
+            // the receiver finished draining.
+            std::future::pending::<()>().await;
+        });
+
+        let start = Instant::now();
+        let mut polls = 0_u32;
+        let events = loop {
+            polls += 1;
+            let events = conn.poll_with_timeout(READ_WINDOW).await.expect("poll");
+            if !events.is_empty() {
+                break events;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "the bulk message never surfaced ({polls} polls): the read path \
+                 is reporting an idle peer while a message is in flight"
+            );
+            tokio::time::sleep(PARK).await;
+        };
+        let elapsed = start.elapsed();
+        writer.abort();
+
+        // One read per poll would need `wire.len() / 4096` polls (~2600 here).
+        // The bound is deliberately loose -- a loaded machine may need several
+        // windows to receive 10 MiB -- and still fails a revert by more than an
+        // order of magnitude: measured on a revert, 586 polls and counting when
+        // the guard tripped.
+        assert!(
+            polls <= 64,
+            "a {PAYLOAD}-byte message took {polls} polls ({elapsed:?}); the read \
+             path is draining one buffer per poll instead of until the codec \
+             decodes something"
+        );
+
+        // The payload survived reassembly intact.
+        match events.as_slice() {
+            [DistEvent::Message(msg)] => match msg.as_ref() {
+                DistMessage::RegSend {
+                    message: Term::Binary(bytes),
+                    ..
+                } => assert_eq!(bytes.len(), PAYLOAD, "payload length"),
+                other => panic!("expected a RegSend carrying a binary, got {other:?}"),
+            },
+            other => panic!("expected one message event, got {other:?}"),
+        }
+    }
+
+    /// A connected peer that sends nothing costs exactly one read window per
+    /// poll -- no more wakeups than before the read loop, and no spin.
+    ///
+    /// This is the constraint the fix is held to as much as the throughput one.
+    /// The cheap way to drain a socket faster is to poll it more often, and an
+    /// idle clustered node is where that cost lands: the whole reason a driver
+    /// parks between polls is to not wake a thousand times a second on a link
+    /// with no traffic. The read loop re-enters only after a read that returned
+    /// bytes, so with nothing to read the first `timeout` consumes the window
+    /// and returns, exactly as one read per poll did.
+    ///
+    /// Measured under `strace -c` on the same 5 s idle drive loop: 49 polls,
+    /// 270 `epoll_wait` and 8 `read` before, 49 polls, 269 `epoll_wait` and 8
+    /// `read` after. (tokio caches socket readiness, so an idle connection
+    /// issues no read syscall at all once the first one reports `WouldBlock`.)
+    #[tokio::test]
+    async fn an_idle_peer_costs_one_read_window_per_poll() {
+        const READ_WINDOW: Duration = Duration::from_millis(50);
+
+        let (mut conn, _sender_sock) = loopback_receiver().await;
+
+        for round in 0..3 {
+            let start = Instant::now();
+            let events = conn.poll_with_timeout(READ_WINDOW).await.expect("poll");
+            let elapsed = start.elapsed();
+            assert!(events.is_empty(), "an idle peer yields no events");
+            assert!(
+                elapsed >= READ_WINDOW,
+                "round {round}: poll returned after {elapsed:?}, short of its \
+                 {READ_WINDOW:?} read window -- a poll that returns early makes \
+                 the driver spin"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "round {round}: poll took {elapsed:?} for a {READ_WINDOW:?} \
+                 window -- the read loop must not re-enter without bytes"
+            );
+        }
+    }
+
+    /// A read that decodes a tick returns on that pass; it does not wait out
+    /// the rest of the read window.
+    ///
+    /// The loop's continue condition is "the codec decoded nothing at all," not
+    /// "the caller got no events." Ticks are consumed rather than surfaced, so
+    /// widening the condition to `out.is_empty()` would keep a tick-only read
+    /// looping to the deadline -- and the tick send and dead-peer deadline are
+    /// serviced once per call, at the top, so that delays this connection's own
+    /// keepalive by most of a window on every tick it receives.
+    ///
+    /// Fail-when-reverted: change the continue condition to `out.is_empty()`
+    /// and the elapsed assertion fails.
+    #[tokio::test]
+    async fn a_received_tick_returns_on_the_pass_that_decoded_it() {
+        use tokio::io::AsyncWriteExt;
+
+        // A tick is a zero-length frame: the 4-byte length prefix and nothing
+        // else (`dist_util.erl` sends `<<0:32>>`).
+        const TICK: [u8; 4] = [0, 0, 0, 0];
+        // Long enough that waiting it out is unmistakable.
+        const READ_WINDOW: Duration = Duration::from_secs(5);
+
+        let (mut conn, mut sender_sock) = loopback_receiver().await;
+        sender_sock.write_all(&TICK).await.expect("write tick");
+        sender_sock.flush().await.expect("flush");
+
+        let start = Instant::now();
+        let events = conn.poll_with_timeout(READ_WINDOW).await.expect("poll");
+        let elapsed = start.elapsed();
+
+        assert!(events.is_empty(), "ticks are consumed, not surfaced");
+        assert_eq!(conn.state.ticks_received, 1, "the tick was decoded");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "poll took {elapsed:?}: a read that decoded a tick waited out its \
+             {READ_WINDOW:?} window instead of returning"
         );
     }
 

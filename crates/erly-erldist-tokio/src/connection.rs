@@ -475,58 +475,107 @@ where
             return Ok(events);
         }
 
-        // Read with the given timeout, so we can service ticks even when the
-        // peer is quiet (and, with a short timeout, keep a concurrent driver
-        // responsive).
-        self.state.read_buf.clear();
+        // Read until the codec decodes something or `read_timeout` runs out,
+        // so ticks are still serviced when the peer is quiet and (with a short
+        // timeout) a concurrent driver stays responsive.
+        //
+        // One read per call is not enough, and the shortfall is not a
+        // throughput nicety -- it is a liveness bug. A read that lands in the
+        // middle of a frame, or that completes a fragment the `DFLAG_FRAGMENTS`
+        // reassembler buffers rather than decodes (`FragOutcome::Buffered`),
+        // produces no decoder events at all. Returning `Ok(vec![])` there is
+        // indistinguishable from "the peer sent nothing", so a driver that
+        // parks between polls -- every multi-peer serve loop does -- sleeps out
+        // its whole idle interval with the next chunk already sitting in the
+        // socket buffer. Inbound throughput then collapses to one read per
+        // park: a 10 MiB message is ~2500 reads at the 4 KiB read scratch and
+        // 160 fragments at the 64 KiB `FRAGMENT_SIZE`, none of which decode
+        // until the last, so a 50 ms park stretches a two-second transfer past
+        // two minutes and the connection dies on the net-tick deadline instead.
+        //
+        // The blocking sibling has always looped here (`erly-erldist-blocking`
+        // re-enters its select/read until its event queue is non-empty or the
+        // deadline passes); only the tokio adapter read exactly once. This is
+        // the sibling equivalence ADR 0016 asks for, not a new policy.
+        //
+        // What the loop does NOT change:
+        //
+        // - Idle cost. With nothing to read the first `timeout` consumes the
+        //   whole window and returns `Elapsed` -- one wakeup per call, exactly
+        //   as before. The loop only re-enters after a read that returned
+        //   bytes.
+        // - Return cadence for anything that decodes. A tick, a complete frame
+        //   or a `Closed` all return on the first pass as they used to, so the
+        //   tick send and the dead-peer deadline (both serviced once per call,
+        //   above) keep their timing.
+        let deadline = time::Instant::now() + read_timeout;
+        // The first pass always attempts a read, even for a zero-length window:
+        // callers that pass `Duration::ZERO` want an opportunistic non-blocking
+        // drain, and that is what `time::timeout` gives them (it polls the read
+        // before the timer).
+        let mut window = read_timeout;
+        loop {
+            self.state.read_buf.clear();
 
-        let n = match time::timeout(read_timeout, stream.read_buf(&mut self.state.read_buf)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(DistTokioError::Read(e)),
-            Err(_elapsed) => {
-                // Timeout: return empty (no data in this slice).
-                return Ok(vec![]);
+            let n = match time::timeout(window, stream.read_buf(&mut self.state.read_buf)).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(DistTokioError::Read(e)),
+                Err(_elapsed) => {
+                    // Timeout: return empty (no data in this slice).
+                    return Ok(vec![]);
+                }
+            };
+
+            if n == 0 {
+                // EOF: peer closed.
+                let events = self
+                    .state
+                    .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+                return Ok(events);
             }
-        };
 
-        if n == 0 {
-            // EOF: peer closed.
-            let events = self
-                .state
-                .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
-            return Ok(events);
-        }
+            // Feed bytes into the codec. `feed_read_buf` borrows the prefix
+            // instead of splitting it off, so the scratch buffer's window stays
+            // put and the next read gets the full capacity back.
+            let raw_events = self.state.feed_read_buf(n);
 
-        // Feed bytes into the codec. `feed_read_buf` borrows the prefix
-        // instead of splitting it off, so the scratch buffer's window stays
-        // put and the next read gets the full capacity back.
-        let raw_events = self.state.feed_read_buf(n);
-
-        let mut out = Vec::with_capacity(raw_events.len());
-        for event in raw_events {
-            match event {
-                DistEvent::BadFrame { source } => {
-                    return Err(self.state.signal_bad_frame(source));
+            if raw_events.is_empty() {
+                // Bytes consumed, nothing decoded: the read landed mid-frame or
+                // the codec buffered a fragment for reassembly. Keep reading
+                // within the caller's window instead of reporting a quiet peer.
+                window = deadline.saturating_duration_since(time::Instant::now());
+                if window.is_zero() {
+                    return Ok(vec![]);
                 }
-                DistEvent::Tick => {
-                    self.state.ticks_received += 1;
-                    self.state.push_lifecycle(DistConnectionEvent::TickReceived);
-                    // Ticks are not surfaced to the caller.
-                }
-                other => {
-                    if matches!(other, DistEvent::Closed { .. }) {
-                        // The codec itself emitted Closed (shouldn't happen
-                        // post-handshake, but handle defensively).
-                        self.state.closed_signaled = true;
-                    } else {
-                        self.state.messages_received += 1;
+                continue;
+            }
+
+            let mut out = Vec::with_capacity(raw_events.len());
+            for event in raw_events {
+                match event {
+                    DistEvent::BadFrame { source } => {
+                        return Err(self.state.signal_bad_frame(source));
                     }
-                    out.push(other);
+                    DistEvent::Tick => {
+                        self.state.ticks_received += 1;
+                        self.state.push_lifecycle(DistConnectionEvent::TickReceived);
+                        // Ticks are not surfaced to the caller.
+                    }
+                    other => {
+                        if matches!(other, DistEvent::Closed { .. }) {
+                            // The codec itself emitted Closed (shouldn't happen
+                            // post-handshake, but handle defensively).
+                            self.state.closed_signaled = true;
+                        } else {
+                            self.state.messages_received += 1;
+                        }
+                        out.push(other);
+                    }
                 }
             }
-        }
 
-        Ok(out)
+            return Ok(out);
+        }
     }
 
     /// Flush pending writes and close the connection gracefully.
