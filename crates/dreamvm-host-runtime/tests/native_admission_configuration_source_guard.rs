@@ -86,3 +86,40 @@ fn scheduler_constructor_chain_has_no_post_construction_setter() {
     assert!(default_constructor.contains("PendingWorkLimits::new()"));
     assert!(default_constructor.contains("with_atom_table_and_runtime_limits"));
 }
+
+#[test]
+fn native_process_kernel_exposes_no_raw_resident_storage() {
+    let root = workspace_root();
+    let source = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    for forbidden in ["pub fn process_table(", "pub fn process_table_mut("] {
+        assert!(
+            !source.contains(forbidden),
+            "native ProcessKernel regained raw resident storage: {forbidden}"
+        );
+    }
+
+    let alias_count = rust_item(
+        &source,
+        "pub fn channel_alias_count_for_runtime_observation(",
+    );
+    assert!(alias_count.contains("alias_registry_handle()"));
+    assert!(!alias_count.contains("processes"));
+    assert!(!alias_count.contains("get("));
+
+    let runtime = read(root.join("crates/dreamvm-host-runtime/src/scheduler_runtime.rs"));
+    assert_eq!(
+        runtime
+            .matches("channel_alias_count_for_runtime_observation()")
+            .count(),
+        1,
+        "the scalar cancellation census must remain the sole runtime caller"
+    );
+
+    let beam = read(root.join("crates/dreamvm-sched/src/beam.rs"));
+    for retained in ["pub fn process_table(", "pub fn process_table_mut("] {
+        assert!(
+            beam.contains(retained),
+            "the separate BEAM Scheduler composition surface disappeared: {retained}"
+        );
+    }
+}

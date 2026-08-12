@@ -3205,6 +3205,21 @@ mod tests {
     use erly_symbols::Atom;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    trait ProcessKernelTestTable {
+        fn process_table(&self) -> &dreamvm_process::ProcessTable;
+        fn process_table_mut(&mut self) -> &mut dreamvm_process::ProcessTable;
+    }
+
+    impl ProcessKernelTestTable for crate::ProcessKernel {
+        fn process_table(&self) -> &dreamvm_process::ProcessTable {
+            &self.table
+        }
+
+        fn process_table_mut(&mut self) -> &mut dreamvm_process::ProcessTable {
+            &mut self.table
+        }
+    }
+
     struct IdleProcess;
 
     impl dreamvm_rust_process::RustProcess for IdleProcess {

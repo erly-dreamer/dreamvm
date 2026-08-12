@@ -1150,8 +1150,6 @@ non-PID owner remains separate.
   `ProcessTable`, including the resident access and iteration methods in P02;
   `crates/dreamvm-sched/src/beam.rs`:
   `DirectSpawnError` and `Scheduler::{process_table, process_table_mut}`;
-  `crates/dreamvm-sched/src/process_kernel.rs`:
-  `ProcessKernel::{process_table, process_table_mut}`;
   `crates/dreamvm-sched/src/host_attachment.rs`:
   `HostAttachmentStore`, `HostAttachmentKey`, and
   `PreparedHostAttachment`;

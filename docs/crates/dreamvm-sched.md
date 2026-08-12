@@ -672,7 +672,9 @@ Its construction boundary accepts the checked process ceiling and compact
 pending-work defaults together with the atom table. The current table backend
 is born with both policies before the kernel can enter `SchedulerRuntime` or
 publish a `Node`; host runtime neither borrows raw storage nor performs a later
-setter call. Default construction uses OTP's process ceiling and unbounded
+setter call. `ProcessKernel` exposes no shared or mutable process-table borrow;
+native composition uses its typed scheduler operations and application-facing
+`Node` surface. Default construction uses OTP's process ceiling and unbounded
 pending work through the same path. The boundary adds no field or scheduler
 loop work and survives when `ResidentStore` replaces the table backend.
 

@@ -4,9 +4,23 @@
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::SchedulerRuntime;
-use dreamvm_process::SpawnOpts;
+use dreamvm_host_runtime::{ProcessHandle, ProcessSpec, SchedulerRuntime};
 use dreamvm_sched::Scheduler;
+
+fn spawn_waiting_process(
+    vm: &SchedulerRuntime,
+) -> (ProcessHandle, tokio::sync::oneshot::Sender<()>) {
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context.ready();
+            let _ = release_rx.await;
+            Ok(())
+        }))
+        .expect("test process starts");
+    (process, release_tx)
+}
 
 fn scheduler() -> Scheduler {
     #[cfg(feature = "beam")]
@@ -18,19 +32,14 @@ fn scheduler() -> Scheduler {
 
 #[test]
 fn node_reads_process_and_memory_state_without_raw_terms() {
-    let mut scheduler = scheduler();
-    let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
-    let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
-    let process = vm
-        .node()
-        .try_assume_pid_scope(pid.to_erly())
-        .expect("the test PID belongs to this VM");
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
+    let (process, release) = spawn_waiting_process(&vm);
 
     let summary = process
         .summary_blocking()
         .expect("scheduler answers")
         .expect("process is alive");
-    assert_eq!(summary.pid, pid.to_erly());
+    assert_eq!(summary.pid, process.erly_pid());
     assert_eq!(summary.message_queue_len, 0);
     assert_eq!(summary.pending_message_count, 0);
     assert_eq!(summary.pending_signal_count, 0);
@@ -41,36 +50,28 @@ fn node_reads_process_and_memory_state_without_raw_terms() {
         .expect("scheduler answers");
     assert!(memory.process_count >= 1);
     assert_eq!(memory.total_message_queue_len, 0);
+    release.send(()).expect("release test process");
 }
 
 #[test]
 fn process_handle_reads_from_its_originating_vm() {
-    let mut first = scheduler();
-    let first_pid = first.process_table_mut().spawn(SpawnOpts::default());
-    let first = SchedulerRuntime::spawn(first).expect("scheduler runtime starts");
+    let first = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
+    let (process, release) = spawn_waiting_process(&first);
 
     let _second = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
-    let process = first
-        .node()
-        .try_assume_pid_scope(first_pid.to_erly())
-        .expect("the test PID belongs to the first VM");
 
     let summary = process
         .summary_blocking()
         .expect("the handle retains its originating VM")
         .expect("process is alive");
-    assert_eq!(summary.pid, first_pid.to_erly());
+    assert_eq!(summary.pid, process.erly_pid());
+    release.send(()).expect("release test process");
 }
 
 #[test]
 fn introspection_has_async_defaults_and_guarded_blocking_twins() {
-    let mut scheduler = scheduler();
-    let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
-    let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
-    let process = vm
-        .node()
-        .try_assume_pid_scope(pid.to_erly())
-        .expect("the test PID belongs to this VM");
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
+    let (process, release) = spawn_waiting_process(&vm);
 
     let current_thread = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -102,4 +103,5 @@ fn introspection_has_async_defaults_and_guarded_blocking_twins() {
         .block_on(async { process.summary_blocking() })
         .expect("blocking query hands off the worker");
     assert!(summary.is_some());
+    release.send(()).expect("release test process");
 }

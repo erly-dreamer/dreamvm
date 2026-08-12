@@ -825,13 +825,16 @@ impl SchedulerRuntime {
                     }
                     if let Ok(request) = quiescence_rx.try_recv() {
                         drain_to_quiescence(&mut scheduler);
-                        #[cfg(test)]
+                        #[cfg(all(test, feature = "beam"))]
                         let channel_aliases = scheduler
                             .process_table()
                             .alias_registry_handle()
                             .read()
                             .expect("alias registry poisoned")
                             .len();
+                        #[cfg(all(test, not(feature = "beam")))]
+                        let channel_aliases =
+                            scheduler.channel_alias_count_for_runtime_observation();
                         #[cfg(test)]
                         let cancellation_state = RuntimeCancellationState {
                             eval_pending: scheduler.off_vm_eval_pending_count(),

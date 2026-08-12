@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_sched::Scheduler;
@@ -19,13 +21,7 @@ pub(crate) fn scheduler_on_node_creation(
     bif_table: BifTable,
     node: Option<(&str, u32)>,
 ) -> Scheduler {
-    #[cfg(feature = "beam")]
     let scheduler = Scheduler::new(atom_table, bif_table);
-    #[cfg(not(feature = "beam"))]
-    let scheduler = {
-        let _ = (atom_table, bif_table);
-        Scheduler::new()
-    };
     let Some((node, creation)) = node else {
         return scheduler;
     };

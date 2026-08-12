@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
+#[cfg(not(feature = "beam"))]
+use dreamvm_host_runtime::ProcessLimit;
 use dreamvm_host_runtime::{
     ExitReason, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec, RecvTimeout,
     SchedulerRuntime, SpawnError, TryRecvError,
@@ -40,13 +41,22 @@ fn booted_vm() -> SchedulerRuntime {
 
 fn vm_with_process_limit(limit: u32) -> SchedulerRuntime {
     #[cfg(feature = "beam")]
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = {
+        let mut sched =
+            common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+        let baseline =
+            u32::try_from(sched.process_table().len()).expect("test process count fits u32");
+        sched
+            .process_table_mut()
+            .set_max_processes(baseline + limit);
+        sched
+    };
     #[cfg(not(feature = "beam"))]
-    let mut sched = Scheduler::new();
-    let baseline = u32::try_from(sched.process_table().len()).expect("test process count fits u32");
-    sched
-        .process_table_mut()
-        .set_max_processes(baseline + limit);
+    let sched = Scheduler::with_atom_table_and_runtime_limits(
+        AtomTable::default(),
+        ProcessLimit::new(limit).expect("test process limit is nonzero"),
+        PendingWorkLimits::new(),
+    );
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 

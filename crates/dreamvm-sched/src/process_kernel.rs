@@ -828,9 +828,9 @@ impl ProcessKernel {
 
     /// Terminate a native process through every kernel-owned lifecycle seam.
     ///
-    /// Higher runtime layers use this instead of reaching through
-    /// [`Self::process_table_mut`]. The full BEAM scheduler provides the same
-    /// method name and adds its ports, ETS, application, and trace cleanup.
+    /// Higher runtime layers use this instead of reaching into resident
+    /// storage. The full BEAM scheduler provides the same method name and adds
+    /// its ports, ETS, application, and trace cleanup.
     #[doc(hidden)]
     pub fn terminate_process(&mut self, pid: &DreamPid, reason: ExitReason) {
         if pid.local_parts(self.table.identity_domain()).is_none() {
@@ -890,21 +890,24 @@ impl ProcessKernel {
         self.table.remove_process_halted(pid);
     }
 
-    /// Borrow the canonical process table.
-    #[must_use]
-    pub fn process_table(&self) -> &ProcessTable {
-        &self.table
-    }
-
-    /// Mutably borrow the canonical process table.
-    pub fn process_table_mut(&mut self) -> &mut ProcessTable {
-        &mut self.table
-    }
-
     /// Borrow the VM atom table.
     #[must_use]
     pub fn atom_table(&self) -> &AtomTable {
         &self.atom_table
+    }
+
+    /// Count the VM's live aliases without exposing resident storage.
+    ///
+    /// This scalar observation exists for the host-runtime cancellation census.
+    /// It performs no resident lookup and returns no registry or table borrow.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn channel_alias_count_for_runtime_observation(&self) -> usize {
+        self.table
+            .alias_registry_handle()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Clone the VM atom table handle.

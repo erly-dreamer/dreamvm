@@ -11,10 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-#[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
+#[cfg(not(feature = "beam"))]
+use dreamvm_host_runtime::ProcessLimit;
 use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{
     AutoShutdown, Child, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec,
@@ -38,6 +39,27 @@ fn scheduler() -> Scheduler {
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
     scheduler
+}
+
+fn scheduler_with_process_capacity(user_slots: u32) -> Scheduler {
+    #[cfg(feature = "beam")]
+    {
+        let mut scheduler = scheduler();
+        let baseline =
+            u32::try_from(scheduler.process_table().len()).expect("test process count fits u32");
+        scheduler
+            .process_table_mut()
+            .set_max_processes(baseline + user_slots);
+        scheduler
+    }
+    #[cfg(not(feature = "beam"))]
+    {
+        Scheduler::with_atom_table_and_runtime_limits(
+            AtomTable::default(),
+            ProcessLimit::new(user_slots).expect("test process capacity is nonzero"),
+            PendingWorkLimits::new(),
+        )
+    }
 }
 
 fn atom(s: &str) -> Atom {
@@ -219,10 +241,8 @@ fn user_system_limit_init_reason_is_not_process_admission() {
 
 #[test]
 fn supervisor_start_reports_process_limit_and_releases_its_own_slot() {
-    let mut sched = scheduler();
-    let baseline = u32::try_from(sched.process_table().len()).expect("test process count fits u32");
-    sched.process_table_mut().set_max_processes(baseline + 1);
-    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
+    let vm = SchedulerRuntime::spawn(scheduler_with_process_capacity(1))
+        .expect("scheduler runtime starts");
     let error = vm
         .node()
         .spawn_supervisor_blocking(
@@ -505,10 +525,8 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
 
 #[test]
 fn supervised_restart_reuses_capacity_at_the_process_limit() {
-    let mut sched = scheduler();
-    let baseline = u32::try_from(sched.process_table().len()).expect("test process count fits u32");
-    sched.process_table_mut().set_max_processes(baseline + 2);
-    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
+    let vm = SchedulerRuntime::spawn(scheduler_with_process_capacity(2))
+        .expect("scheduler runtime starts");
     let starts = Arc::new(AtomicUsize::new(0));
     let factory_starts = Arc::clone(&starts);
 
