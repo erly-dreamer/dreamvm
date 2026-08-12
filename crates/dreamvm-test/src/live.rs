@@ -21,7 +21,8 @@ use dreamvm_host_runtime::{ClockCapabilityError, Node, SchedulerRuntime, TestClo
 use dreamvm_nif::{Decode, OwnedTerm, TermRef};
 use dreamvm_node_substrate::{HostOp, HostOpSender};
 use dreamvm_process::SpawnOpts;
-use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::RootRustHostConfig;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
 use erly_symbols::Atom;
 
@@ -199,17 +200,16 @@ impl LiveVm {
         // Install the sink BEFORE the scheduler moves onto its thread: mint its
         // pid, register its name, and wire it to be driven each slot.
         let (sink_tx, sink_rx) = std::sync::mpsc::channel();
-        let (sink_pid, host) = spawn_rust_process(
-            MessageSink { tx: sink_tx },
-            SpawnOpts::default(),
-            scheduler.process_table_mut(),
-        )
-        .expect("live test VM process capacity");
+        let sink_pid = scheduler
+            .admit_root_rust_host(
+                MessageSink { tx: sink_tx },
+                RootRustHostConfig::new(SpawnOpts::default(), "test"),
+            )
+            .expect("live test VM process capacity");
         let sink_name = SINK_NAME.parse::<Atom>().expect("valid atom");
         let _ = scheduler
             .process_table_mut()
             .register_name(AtomIndex::pack(sink_name.clone(), 0, 0), sink_pid.clone());
-        scheduler.install_rust_host(Box::new(host), "test");
 
         // The kill path reaches the live scheduler off-thread through its
         // host-operation channel.
@@ -563,15 +563,14 @@ mod tests {
     fn drain_waits_for_an_accepted_delivery_behind_saturated_host_work() {
         let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
         let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (slow_pid, slow_host) = spawn_rust_process(
-            SlowHost {
-                started: Some(started_tx),
-            },
-            SpawnOpts::default(),
-            scheduler.process_table_mut(),
-        )
-        .expect("test process capacity");
-        scheduler.install_rust_host(Box::new(slow_host), "test_slow");
+        let slow_pid = scheduler
+            .admit_root_rust_host(
+                SlowHost {
+                    started: Some(started_tx),
+                },
+                RootRustHostConfig::new(SpawnOpts::default(), "test_slow"),
+            )
+            .expect("test process capacity");
 
         let vm = LiveVm::start_scheduler(scheduler);
         let node = vm.node().clone();

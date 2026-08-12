@@ -236,6 +236,19 @@ map is fiber-only. The attachment store does not grant resident mutation, add
 a selector, or make hosts movable. The resident switch places the same exact
 key in `ResidentBody` and supplies `ResidentOps` from `RunLease`.
 
+Root Rust hosts enter that store through one typed scheduler admission.
+Process reservation, off-heap mailbox policy, pending-message tracking,
+native initial-call identity, exit policy, and attachment capacity all complete
+while the candidate is private. The scheduler then publishes the resident and
+seats its prepared Active attachment before returning control. An optional root
+gen_server name is registered immediately afterward. Collision captures the
+exact active owner and synchronously tears down the candidate before user init,
+task start, or PID escape. Failed starts use the same exact-host extraction and
+full scheduler teardown, with user state dropped only after resident,
+directory, limit, tracker, and attachment authority are gone. The former
+separate `install_rust_host` production path is deleted; the doc-hidden
+bare-table spawn adapter remains only for low-level composition and tests.
+
 Boot-time native registration validation also obtains its one owned protected
 ETS caller through a scheduler semantic operation. Host runtime no longer
 binds resident storage for that cold snapshot. The current implementation

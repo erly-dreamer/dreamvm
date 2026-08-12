@@ -433,6 +433,165 @@ pub use native_validation::{NativeBootReport, validate_native_registrations};
 // is the channel-tier one, which also carries a `Closed` arm.)
 pub use dreamvm_atom_table::{AtomLimit, AtomLimitError, AtomTableError};
 pub use dreamvm_fiber::{Fiber, Timeout};
+
+#[cfg(feature = "beam")]
+fn unnamed_root_host_error(
+    error: dreamvm_sched::RootRustHostAdmissionError,
+) -> dreamvm_process::SpawnLimitError {
+    match error {
+        dreamvm_sched::RootRustHostAdmissionError::ProcessLimit
+        | dreamvm_sched::RootRustHostAdmissionError::AttachmentCapacity => {
+            dreamvm_process::SpawnLimitError
+        }
+        dreamvm_sched::RootRustHostAdmissionError::Name { .. } => {
+            unreachable!("an unnamed root Rust host cannot fail optional name registration")
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+fn finish_root_host_start<R>(
+    scheduler: &mut dreamvm_sched::Scheduler,
+    pid: &dreamvm_term::Pid,
+    start: impl FnOnce(&mut dreamvm_sched::Scheduler) -> R,
+) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start(scheduler))) {
+        Ok(result) => result,
+        Err(payload) => {
+            scheduler.reap_failed_hosted_service_start(pid);
+            std::panic::resume_unwind(payload)
+        }
+    }
+}
+
+#[cfg(all(test, feature = "beam"))]
+mod root_host_start_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_process::SpawnOpts;
+    use dreamvm_rust_process::{ExitDisposition, RustProcess};
+    use dreamvm_sched::{RootRustHostConfig, Scheduler};
+    use dreamvm_term::Term;
+
+    struct PanicExitProbe {
+        exits: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+        panic_on_drop: bool,
+    }
+
+    impl Drop for PanicExitProbe {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.panic_on_drop, "injected root-host drop panic");
+        }
+    }
+
+    impl RustProcess for PanicExitProbe {
+        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            Vec::new()
+        }
+
+        fn handle_exit(&mut self, _reason: Term) -> ExitDisposition {
+            self.exits.fetch_add(1, Ordering::SeqCst);
+            panic!("an unstarted root host must not receive an exit callback")
+        }
+    }
+
+    #[test]
+    fn start_unwind_drops_unstarted_host_without_exit_callback() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let baseline = scheduler.process_table().len();
+        scheduler
+            .process_table()
+            .set_max_processes(u32::try_from(baseline + 1).expect("small test process count"));
+        let exits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let pid = scheduler
+            .admit_root_rust_host(
+                PanicExitProbe {
+                    exits: Arc::clone(&exits),
+                    drops: Arc::clone(&drops),
+                    panic_on_drop: false,
+                },
+                RootRustHostConfig::new(SpawnOpts::default(), "start_unwind"),
+            )
+            .expect("sole process slot");
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::finish_root_host_start(&mut scheduler, &pid, |_| {
+                panic!("injected root host start failure")
+            });
+        }));
+
+        assert!(result.is_err());
+        assert!(!scheduler.process_table().is_alive(&pid));
+        assert_eq!(scheduler.process_table().len(), baseline);
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(
+            scheduler
+                .admit_root_rust_host(
+                    PanicExitProbe {
+                        exits: Arc::new(AtomicUsize::new(0)),
+                        drops: Arc::new(AtomicUsize::new(0)),
+                        panic_on_drop: false,
+                    },
+                    RootRustHostConfig::new(SpawnOpts::default(), "replacement"),
+                )
+                .is_ok(),
+            "start unwind returns the sole +P slot"
+        );
+    }
+
+    #[test]
+    fn start_unwind_cleans_authority_before_panicking_drop() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let baseline = scheduler.process_table().len();
+        scheduler
+            .process_table()
+            .set_max_processes(u32::try_from(baseline + 1).expect("small test process count"));
+        let exits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let pid = scheduler
+            .admit_root_rust_host(
+                PanicExitProbe {
+                    exits: Arc::clone(&exits),
+                    drops: Arc::clone(&drops),
+                    panic_on_drop: true,
+                },
+                RootRustHostConfig::new(SpawnOpts::default(), "start_drop_unwind"),
+            )
+            .expect("sole process slot");
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::finish_root_host_start(&mut scheduler, &pid, |_| {
+                panic!("injected root host start failure")
+            });
+        }));
+
+        assert!(result.is_err());
+        assert!(!scheduler.process_table().is_alive(&pid));
+        assert_eq!(scheduler.process_table().len(), baseline);
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(
+            scheduler
+                .admit_root_rust_host(
+                    PanicExitProbe {
+                        exits: Arc::new(AtomicUsize::new(0)),
+                        drops: Arc::new(AtomicUsize::new(0)),
+                        panic_on_drop: false,
+                    },
+                    RootRustHostConfig::new(SpawnOpts::default(), "replacement"),
+                )
+                .is_ok(),
+            "a panicking user drop cannot strand the root host's +P slot"
+        );
+    }
+}
 pub use dreamvm_process::{
     DistributedSpawnCleanupLimit, DistributedSpawnCleanupLimitError, PendingWorkLimit,
     PendingWorkLimitError, PendingWorkLimits, ProcessLimit, ProcessLimitError,

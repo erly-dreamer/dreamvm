@@ -49,6 +49,8 @@ fn runtime() -> Runtime {
 
 static TERMINATE_REASON_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<EtfTerm>>> =
     std::sync::Mutex::new(None);
+static PORT_COLLISION_INITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 // ===========================================================================
 // The test services (real `erly-genserver-core` GenServer impls).
@@ -95,6 +97,29 @@ impl GenServer for Counter {
 
     fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
+    }
+}
+
+struct PortCollisionMustNotInit;
+
+impl GenServer for PortCollisionMustNotInit {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        PORT_COLLISION_INITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("a port-held name collision must precede user initialization")
+    }
+
+    fn handle_call(state: Self::State, _call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
+        unreachable!("a rejected root host cannot receive a call with state {state:?}")
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
+        unreachable!("a rejected root host cannot receive a cast with state {state:?}")
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
+        unreachable!("a rejected root host cannot receive info with state {state:?}")
     }
 }
 
@@ -579,7 +604,7 @@ fn call_and_cast_reach_a_supervised_rust_gen_server() {
     assert_eq!(
         pid,
         whereis(&sched, "counter"),
-        "the service registers under its name atomically"
+        "the service is registered before start returns"
     );
 
     // call: {add, 5} -> 5, {add, 7} -> 12, get -> 12.
@@ -1014,10 +1039,11 @@ fn init_timeout_fires_without_any_message() {
 
 /// E3 native `process_info` contract: a real supervised gen_server home carries
 /// the native identity `initial_call = {dreamvm_native, gen_server, 0}`, stamped
-/// at `install_rust_host`. This is what makes `process_info(Pid, initial_call)`
+/// during private root-host preparation. This is what makes
+/// `process_info(Pid, initial_call)`
 /// answer the native identity through the ordinary layer-6 arm (which reads
 /// `Process::initial_call`) instead of the `undefined` a native pid returned
-/// before -- so recon / observer_cli see the type identity, not a blank.
+/// before. Recon and observer_cli therefore see the type identity, not a blank.
 #[test]
 fn a_gen_server_home_carries_the_native_initial_call() {
     let rt = runtime();
@@ -1083,6 +1109,50 @@ fn a_name_collision_fails_the_start_with_already_started() {
         first,
         whereis(&sched, "taken"),
         "the first server keeps its registration"
+    );
+    drop(rt);
+}
+
+#[test]
+fn a_port_name_collision_reports_undefined_before_init() {
+    PORT_COLLISION_INITS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let rt = runtime();
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let name = atom("port_taken");
+    let name_idx = AtomIndex::pack(name.clone(), 0, 0);
+    let port = sched
+        .process_table()
+        .identity_domain()
+        .mint_port(19)
+        .expect("mint local port fixture");
+    sched
+        .process_table_mut()
+        .register_port(name_idx.clone(), port.clone())
+        .expect("register port fixture");
+    let baseline = sched.process_table().len();
+
+    let result =
+        spawn_gen_server::<PortCollisionMustNotInit>(&mut sched, name, EtfTerm::Nil, rt.handle());
+    match result {
+        Err(erly_genserver_core::GenServerError::InitFailed { reason }) => {
+            let EtfTerm::Tuple(parts) = &reason else {
+                panic!("expected {{already_started, undefined}}, got {reason:?}");
+            };
+            assert!(matches!(&parts[0], EtfTerm::Atom(tag) if tag.as_str() == "already_started"));
+            assert!(matches!(&parts[1], EtfTerm::Atom(owner) if owner.as_str() == "undefined"));
+        }
+        other => panic!("expected InitFailed(already_started), got {other:?}"),
+    }
+
+    assert_eq!(
+        PORT_COLLISION_INITS.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(sched.process_table().len(), baseline);
+    assert_eq!(
+        sched.process_table().whereis_name(&name_idx),
+        Some(RegName::Port(port)),
+        "the original port keeps its registration"
     );
     drop(rt);
 }

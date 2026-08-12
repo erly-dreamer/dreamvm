@@ -1713,8 +1713,7 @@ impl<'a> ChildAdmission<'a> {
                 .prepare_pending_rust_host(Box::new(host), generation, gate.clone());
         let kind = ChildExecutionKind::RustHost(prepared.key());
         let (pid, published_generation) = self.publish_pending(tracker, &config, kind, gate)?;
-        self.kernel_mut()
-            .install_pending_rust_host(prepared, config.native_type);
+        self.kernel_mut().install_pending_rust_host(prepared);
         Ok(ChildSeat {
             pid,
             generation: published_generation,

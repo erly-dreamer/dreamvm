@@ -27,8 +27,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender, SubstrateQuery};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_global_host_core::GlobalHost;
@@ -50,9 +49,9 @@ const GLOBAL_NAME_SERVER: &[u8] = b"global_name_server";
 /// lifecycle owns the task's: on exit, `Drop` closes the inbound
 /// channel and the drive loop ends.
 ///
-/// Built in two steps -- [`Self::new`] (before `spawn_rust_process`, to obtain
-/// the supervisor pid) then [`Self::start`] (after, to register the name and
-/// launch the drive task). See the module doc on construction order.
+/// Built in two steps: [`Self::new`] returns the host and bridge, then
+/// [`Self::start`] receives the pid assigned by typed scheduler admission and
+/// launches the drive task.
 pub struct SupervisedGlobalHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope, as a DREAM term) is forwarded here.
@@ -70,8 +69,8 @@ impl SupervisedGlobalHost {
     /// Build the inbound bridge and return the supervisor `RustProcess` plus the
     /// inbound receiver.
     ///
-    /// No tokio task runs yet: the supervisor pid is not known until
-    /// `spawn_rust_process` registers the returned `RustProcess`. Call
+    /// No tokio task runs yet: the supervisor pid is not known until typed
+    /// scheduler admission publishes the returned `RustProcess`. Call
     /// [`Self::start`] with that pid and the returned [`GlobalHostInbound`] to
     /// launch the drive task.
     #[must_use]
@@ -88,9 +87,9 @@ impl SupervisedGlobalHost {
 
     /// Register `global_name_server -> supervisor_pid` and launch the drive task.
     ///
-    /// `supervisor_pid` is the pid `spawn_rust_process` registered the
-    /// `RustProcess` under, which is the process whose mailbox receives inbound
-    /// envelopes. `inbound` is the receiver half from [`Self::new`].
+    /// `supervisor_pid` is the pid assigned by scheduler admission, which is
+    /// the process whose mailbox receives inbound envelopes. `inbound` is the
+    /// receiver half from [`Self::new`].
     ///
     /// `wiring` bundles the scheduler-side inputs. The global host requires
     /// `wiring.query_tx = Some(sched.substrate_query_sender())`: its
@@ -190,30 +189,35 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
 ///
 /// # Errors
 ///
-/// Returns a process-limit error when the VM has no slot for the host.
+/// Returns a process-admission-capacity error when the VM cannot seat the host.
 pub fn install_global_host(
     sched: &mut Scheduler,
     runtime: &Handle,
 ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedGlobalHost::new();
-    let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "global"),
+        )
+        .map_err(crate::unnamed_root_host_error)?;
 
-    SupervisedGlobalHost::start(
-        supervisor_pid.clone(),
-        inbound,
-        SubstrateWiring {
-            host_op_tx: sched.host_op_sender(),
-            pid_gen: sched.arc_pid_gen(),
-            atom_table: sched.arc_atom_table(),
-            // The global host requires the authoritative-read query hatch so
-            // its dead-pid-frees-the-name `where/1` semantics work correctly.
-            query_tx: Some(sched.substrate_query_sender()),
-        },
-        runtime,
-    );
+    crate::finish_root_host_start(sched, &supervisor_pid, |sched| {
+        SupervisedGlobalHost::start(
+            supervisor_pid.clone(),
+            inbound,
+            SubstrateWiring {
+                host_op_tx: sched.host_op_sender(),
+                pid_gen: sched.arc_pid_gen(),
+                atom_table: sched.arc_atom_table(),
+                // The global host requires the authoritative-read query hatch so
+                // its dead-pid-frees-the-name `where/1` semantics work correctly.
+                query_tx: Some(sched.substrate_query_sender()),
+            },
+            runtime,
+        );
+    });
 
-    sched.install_rust_host(Box::new(host), "global");
     Ok(supervisor_pid)
 }
 
@@ -501,15 +505,14 @@ mod tests {
         // process-table slot, so the monitor below would have nowhere to
         // deliver its DOWN.
         let received = Arc::new(Mutex::new(Vec::new()));
-        let (host_pid, driver) = spawn_rust_process(
-            RecordingHost {
-                received: Arc::clone(&received),
-            },
-            SpawnOpts::default(),
-            sched.process_table_mut(),
-        )
-        .expect("test process capacity");
-        sched.install_rust_host(Box::new(driver), "global");
+        let host_pid = sched
+            .admit_root_rust_host(
+                RecordingHost {
+                    received: Arc::clone(&received),
+                },
+                RootRustHostConfig::new(SpawnOpts::default(), "global"),
+            )
+            .expect("test process capacity");
 
         let svc_pid = sched.process_table_mut().spawn(SpawnOpts::default());
 

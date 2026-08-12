@@ -28,8 +28,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
 use dreamvm_process::{PidGenerator, SpawnOpts};
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::Pid as DreamPid;
 use erly_erpc_host_tokio::ErpcHost;
 use erly_etf::Term as EtfTerm;
@@ -96,10 +95,10 @@ impl ErpcHostHandle {
 /// gone) so the drive loop ends. It registers no name and has no mailbox
 /// protocol -- erpc requests arrive on the typed channel, not the mailbox.
 ///
-/// Built in two steps -- [`Self::new`] (before `spawn_rust_process`) then
-/// [`Self::start`] (after, to launch the drive task) -- matching the sibling
-/// hosts' construction order, though erpc needs no name registration so the
-/// supervisor pid is used only for the `RustProcess` slot.
+/// Built in two steps: [`Self::new`] returns the host and bridge, then
+/// [`Self::start`] receives the pid assigned by typed scheduler admission and
+/// launches the task. Erpc needs no name registration, so the supervisor pid
+/// is used only for the `RustProcess` slot.
 pub struct SupervisedErpcHost {
     /// Kept alive for the process's lifetime so the channel stays open while the
     /// supervisor lives; dropped on exit to (with any handles) close it.
@@ -116,9 +115,9 @@ impl SupervisedErpcHost {
     /// Build the inbound bridge and return the supervisor `RustProcess`, the
     /// inbound receiver, and a producer [`ErpcHostHandle`].
     ///
-    /// No tokio task runs yet. Call [`Self::start`] with the supervisor pid (from
-    /// `spawn_rust_process`) + the returned [`ErpcHostInbound`] to launch the
-    /// drive task. The [`ErpcHostHandle`] is given to whoever forwards inbound
+    /// No tokio task runs yet. Call [`Self::start`] with the supervisor pid from
+    /// typed scheduler admission and the returned [`ErpcHostInbound`] to launch
+    /// the drive task. The [`ErpcHostHandle`] is given to whoever forwards inbound
     /// erpc spawn requests (the scheduler dist drain, or the test driver).
     #[must_use]
     pub fn new() -> (Self, ErpcHostInbound, ErpcHostHandle) {
@@ -134,8 +133,8 @@ impl SupervisedErpcHost {
 
     /// Launch the drive task with the consumer's async call handler.
     ///
-    /// `supervisor_pid` is the pid `spawn_rust_process` registered the
-    /// `RustProcess` under; the watcher exits it abnormally on a panic (P2
+    /// `supervisor_pid` is the pid assigned by scheduler admission; the watcher
+    /// exits it abnormally on a panic (P2
     /// exit-to-peers). `inbound` is the receiver half from [`Self::new`].
     /// `wiring` bundles the scheduler-side inputs; the erpc host is push-only (it
     /// never gates on an authoritative arbitrary-pid read), so `wiring.query_tx`
@@ -239,7 +238,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
 ///
 /// # Errors
 ///
-/// Returns a process-limit error when the VM has no slot for the host.
+/// Returns a process-admission-capacity error when the VM cannot seat the host.
 ///
 /// # Panics
 ///
@@ -251,8 +250,12 @@ pub fn install_erpc_host(
     runtime: &Handle,
 ) -> Result<(DreamPid, ErpcHostHandle), dreamvm_process::SpawnLimitError> {
     let (supervised, inbound, handle) = SupervisedErpcHost::new();
-    let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "erpc"),
+        )
+        .map_err(crate::unnamed_root_host_error)?;
 
     // The inert handler: nothing forwards inbound spawn requests onto the
     // handle, so this is never invoked. It returns an `undef`-shaped erpc error
@@ -260,23 +263,24 @@ pub fn install_erpc_host(
     // the host implements it, the result is a defined error value rather than a
     // panic. erpc decodes `{Ref, error, Reason, Stack}` via the monitor-down
     // path; an inert handler returning a bare term is never reached today.
-    SupervisedErpcHost::start(
-        supervisor_pid.clone(),
-        inbound,
-        SubstrateWiring {
-            host_op_tx: sched.host_op_sender(),
-            pid_gen: sched.arc_pid_gen(),
-            atom_table: sched.arc_atom_table(),
-            // This host sends effects but does not query scheduler-owned state.
-            query_tx: None,
-        },
-        |_call: ErpcCall| async move {
-            EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"undef").expect("static atom 'undef'"))
-        },
-        runtime,
-    );
+    crate::finish_root_host_start(sched, &supervisor_pid, |sched| {
+        SupervisedErpcHost::start(
+            supervisor_pid.clone(),
+            inbound,
+            SubstrateWiring {
+                host_op_tx: sched.host_op_sender(),
+                pid_gen: sched.arc_pid_gen(),
+                atom_table: sched.arc_atom_table(),
+                // This host sends effects but does not query scheduler-owned state.
+                query_tx: None,
+            },
+            |_call: ErpcCall| async move {
+                EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"undef").expect("static atom 'undef'"))
+            },
+            runtime,
+        );
+    });
 
-    sched.install_rust_host(Box::new(host), "erpc");
     Ok((supervisor_pid, handle))
 }
 

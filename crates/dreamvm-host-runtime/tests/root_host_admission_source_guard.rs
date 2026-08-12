@@ -1,0 +1,166 @@
+//! Source guards for the root Rust-host admission boundary.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn read(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path.as_ref())
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.as_ref().display()))
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("dreamvm-host-runtime must remain under <workspace>/crates")
+        .to_path_buf()
+}
+
+fn rust_sources(root: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(root)
+        .unwrap_or_else(|error| panic!("failed to list {}: {error}", root.display()))
+    {
+        let path = entry.expect("source directory entry").path();
+        if path.is_dir() {
+            rust_sources(&path, files);
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+}
+
+fn rust_item<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing Rust item: {marker}"));
+    let body = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("missing Rust item body: {marker}"));
+    let mut depth = 0usize;
+    for (offset, byte) in source[body..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .unwrap_or_else(|| panic!("unbalanced Rust item: {marker}"));
+                if depth == 0 {
+                    return &source[start..=body + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated Rust item: {marker}")
+}
+
+#[test]
+fn every_root_installer_uses_the_single_typed_admission() {
+    let root = workspace_root().join("crates/dreamvm-host-runtime/src");
+    let installers = [
+        ("code_host.rs", "pub fn install_code_host"),
+        ("erpc_host.rs", "pub fn install_erpc_host"),
+        ("file_host.rs", "pub fn install_file_server_2"),
+        ("gen_server_host.rs", "fn prepare_gen_server"),
+        ("global_host.rs", "pub fn install_global_host"),
+        ("io_host.rs", "pub fn install_io_host"),
+        (
+            "net_kernel_host.rs",
+            "pub fn install_net_kernel_host_with_lifecycle",
+        ),
+    ];
+
+    for (path, marker) in installers {
+        let source = read(root.join(path));
+        let installer = rust_item(&source, marker);
+        assert!(
+            installer.contains("admit_root_rust_host("),
+            "{marker} bypasses typed root-host admission"
+        );
+        for forbidden in [
+            "spawn_rust_process",
+            "install_rust_host",
+            "process_table(",
+            "process_table_mut(",
+            ".flags.trap_exit",
+        ] {
+            assert!(
+                !installer.contains(forbidden),
+                "{marker} regained raw resident authority: {forbidden}"
+            );
+        }
+        if path != "gen_server_host.rs" {
+            assert!(
+                installer.contains("finish_root_host_start("),
+                "{marker} bypasses exact failed-start rollback"
+            );
+        }
+    }
+}
+
+#[test]
+fn gen_server_uses_service_surfaces_around_typed_admission() {
+    let source = read(workspace_root().join("crates/dreamvm-host-runtime/src/gen_server_host.rs"));
+    let prepare = rust_item(&source, "fn prepare_gen_server");
+    assert!(prepare.contains("sched.atom_table()"));
+
+    let abort = rust_item(&source, "fn abort_prepared_gen_server");
+    assert!(abort.contains("sched.reap_failed_hosted_service_start("));
+    assert!(!abort.contains("unregister_name("));
+    for item in [prepare, abort] {
+        assert!(!item.contains("process_table("));
+        assert!(!item.contains("process_table_mut("));
+    }
+}
+
+#[test]
+fn deleted_parallel_installer_cannot_return() {
+    let root = workspace_root();
+    let beam = read(root.join("crates/dreamvm-sched/src/beam.rs"));
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    for source in [&beam, &kernel] {
+        assert!(!source.contains("pub fn install_rust_host"));
+    }
+
+    let spawn = read(root.join("crates/dreamvm-rust-process/src/spawn.rs"));
+    let low_level = rust_item(&spawn, "pub fn spawn_rust_process");
+    let prefix = &spawn[..spawn.find(low_level).expect("spawn item offset")];
+    assert!(
+        prefix.trim_end().ends_with("#[doc(hidden)]"),
+        "the bare-table adapter must remain hidden low-level composition"
+    );
+}
+
+#[test]
+fn production_source_has_no_raw_root_host_callers() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    for crate_name in ["dreamvm-host-runtime", "dreamvm-sched"] {
+        rust_sources(
+            &root.join("crates").join(crate_name).join("src"),
+            &mut files,
+        );
+    }
+
+    for path in files {
+        if path.file_name().and_then(|name| name.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let source = read(&path);
+        for (line_number, line) in source.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            for forbidden in ["spawn_rust_process(", "install_rust_host("] {
+                assert!(
+                    !code.contains(forbidden),
+                    "production source regained raw host admission at {}:{}: {forbidden}",
+                    path.display(),
+                    line_number + 1,
+                );
+            }
+        }
+    }
+}

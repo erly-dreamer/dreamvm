@@ -43,8 +43,7 @@ use dreamvm_node_substrate::{
 };
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_resources::connect_queue::{ConnectReq, ConnectState};
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SendTarget, SubstrateEvent};
@@ -183,8 +182,8 @@ impl SupervisedNetKernelHost {
     /// Build the inbound bridge and return the supervisor `RustProcess` plus the
     /// inbound receiver.
     ///
-    /// No tokio task runs yet: the supervisor pid is not known until
-    /// `spawn_rust_process` registers the returned `RustProcess`. Call
+    /// No tokio task runs yet: the supervisor pid is not known until typed
+    /// scheduler admission publishes the returned `RustProcess`. Call
     /// [`Self::start`] with that pid and the returned [`NetKernelHostInbound`] to
     /// launch the drive task. `connect_state` must come from the scheduler that
     /// will own the host; the inbound half carries it into the async task.
@@ -207,8 +206,8 @@ impl SupervisedNetKernelHost {
 
     /// Register `net_kernel -> supervisor_pid` and launch the drive task.
     ///
-    /// `supervisor_pid` is the pid `spawn_rust_process` registered the
-    /// `RustProcess` under -- the one with the driven mailbox, so the name binds
+    /// `supervisor_pid` is the pid assigned by scheduler admission, the one
+    /// with the driven mailbox, so the name binds
     /// where inbound envelopes and forwarded node-event sentinels actually land.
     /// `inbound` is the receiver half from [`Self::new`].
     ///
@@ -346,11 +345,12 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 /// daemon does this before installation because its BEAM shim may already own
 /// the name.
 ///
-/// Follows the same 4-step pattern as the other host installers.
+/// Follows the same typed admission and guarded-start pattern as the other
+/// host installers.
 ///
 /// # Errors
 ///
-/// Returns a process-limit error when the VM has no slot for the host.
+/// Returns a process-admission-capacity error when the VM cannot seat the host.
 pub fn install_net_kernel_host(
     sched: &mut Scheduler,
     node_name: Atom,
@@ -378,27 +378,32 @@ pub fn install_net_kernel_host_with_lifecycle(
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let net_ticktime_state = sched.net_ticktime_state();
     net_ticktime_state.publish_stable(u64::from(net_ticktime) * 1_000);
-    let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "net_kernel"),
+        )
+        .map_err(crate::unnamed_root_host_error)?;
 
-    let lifecycle = SupervisedNetKernelHost::start(
-        supervisor_pid.clone(),
-        inbound,
-        SubstrateWiring {
-            host_op_tx: sched.host_op_sender(),
-            pid_gen: sched.arc_pid_gen(),
-            atom_table: sched.arc_atom_table(),
-            // Push-only: the net_kernel host answers from its own state snapshot,
-            // not the authoritative ProcessTable (no query hatch needed).
-            query_tx: None,
-        },
-        node_name,
-        net_ticktime_state,
-        longnames,
-        runtime,
-    );
+    let lifecycle = crate::finish_root_host_start(sched, &supervisor_pid, |sched| {
+        SupervisedNetKernelHost::start(
+            supervisor_pid.clone(),
+            inbound,
+            SubstrateWiring {
+                host_op_tx: sched.host_op_sender(),
+                pid_gen: sched.arc_pid_gen(),
+                atom_table: sched.arc_atom_table(),
+                // Push-only: the net_kernel host answers from its own state snapshot,
+                // not the authoritative ProcessTable (no query hatch needed).
+                query_tx: None,
+            },
+            node_name,
+            net_ticktime_state,
+            longnames,
+            runtime,
+        )
+    });
 
-    sched.install_rust_host(Box::new(host), "net_kernel");
     Ok((supervisor_pid, lifecycle))
 }
 

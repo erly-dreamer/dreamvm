@@ -30,7 +30,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, RootRustHostConfig, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
 use dreamvm_trace::flags as trace_flags;
 
@@ -249,7 +249,7 @@ fn send_trace_event_emitted() {
 /// native pid.
 #[test]
 fn send_trace_fires_when_the_target_is_a_native_process() {
-    use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+    use dreamvm_rust_process::RustProcess;
 
     /// A trivial native process; it only needs to exist as a send target.
     struct Echo;
@@ -263,10 +263,9 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
 
     // The native host: a real pid in the same table, installed as a
     // scheduler-driven native process.
-    let (native_pid, native_host) =
-        spawn_rust_process(Echo, SpawnOpts::default(), sched.process_table_mut())
-            .expect("test process capacity");
-    sched.install_rust_host(Box::new(native_host), "test");
+    let native_pid = sched
+        .admit_root_rust_host(Echo, RootRustHostConfig::new(SpawnOpts::default(), "test"))
+        .expect("test process capacity");
     let native_term = Term::pid(native_pid.clone());
 
     // A raw tracer: never scheduled, so its mailbox accumulates the send event.
@@ -413,7 +412,7 @@ fn recv_trace_event_emitted() {
 fn recv_trace_event_emitted_for_native_process() {
     use std::sync::Mutex;
 
-    use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+    use dreamvm_rust_process::RustProcess;
 
     struct Recorder(Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>>);
     impl RustProcess for Recorder {
@@ -428,13 +427,12 @@ fn recv_trace_event_emitted_for_native_process() {
 
     let (mut sched, _module) = build_sched_with_trace_events();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (native_pid, host) = spawn_rust_process(
-        Recorder(Arc::clone(&seen)),
-        SpawnOpts::default(),
-        sched.process_table_mut(),
-    )
-    .expect("test process capacity");
-    sched.install_rust_host(Box::new(host), "trace-recorder");
+    let native_pid = sched
+        .admit_root_rust_host(
+            Recorder(Arc::clone(&seen)),
+            RootRustHostConfig::new(SpawnOpts::default(), "trace-recorder"),
+        )
+        .expect("test process capacity");
     let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
     {
         let proc = sched
@@ -479,7 +477,7 @@ fn recv_trace_event_emitted_for_native_process() {
 #[test]
 fn native_receive_installs_and_resets_seq_trace_token() {
     use dreamvm_process::{MsgToken, SeqTraceToken};
-    use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+    use dreamvm_rust_process::RustProcess;
 
     struct Sink;
     impl RustProcess for Sink {
@@ -489,10 +487,12 @@ fn native_receive_installs_and_resets_seq_trace_token() {
     }
 
     let (mut sched, _module) = build_sched_with_trace_events();
-    let (native_pid, host) =
-        spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
-            .expect("test process capacity");
-    sched.install_rust_host(Box::new(host), "seq-trace-sink");
+    let native_pid = sched
+        .admit_root_rust_host(
+            Sink,
+            RootRustHostConfig::new(SpawnOpts::default(), "seq-trace-sink"),
+        )
+        .expect("test process capacity");
     let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
     let vm = sched.vm_registries();
     assert!(

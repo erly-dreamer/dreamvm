@@ -29,8 +29,8 @@ use dreamvm_process::signal_queue::SystemTaskKind;
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef,
-    PendingWorkDefaultsStore, PendingWorkLimits, ProcessLimit, ProcessServices, ProcessStatus,
-    ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    NameRegError, PendingWorkDefaultsStore, PendingWorkLimits, ProcessLimit, ProcessServices,
+    ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
@@ -61,6 +61,67 @@ pub enum RunResult {
     Drained,
     /// At least one ingress operation, timer, host, or fiber made progress.
     Progress,
+}
+
+/// Complete private configuration for one scheduler-owned root Rust host.
+///
+/// The optional registration is an already-interned VM atom. Runtime adapters
+/// which historically register asynchronously leave it absent; the root
+/// gen-server path supplies it so collision selection precedes initialization.
+#[doc(hidden)]
+pub struct RootRustHostConfig {
+    opts: SpawnOpts,
+    trap_exit: bool,
+    native_type: &'static str,
+    registration: Option<AtomIndex>,
+}
+
+impl RootRustHostConfig {
+    /// Configure an unnamed native host with the exact spawn options.
+    #[must_use]
+    pub const fn new(opts: SpawnOpts, native_type: &'static str) -> Self {
+        Self {
+            opts,
+            trap_exit: false,
+            native_type,
+            registration: None,
+        }
+    }
+
+    /// Set the private candidate's exit-signal policy before publication.
+    #[must_use]
+    pub const fn trap_exit(mut self, enabled: bool) -> Self {
+        self.trap_exit = enabled;
+        self
+    }
+
+    /// Register an already-interned name immediately after resident and host
+    /// publication, with synchronous rollback on collision.
+    #[must_use]
+    pub fn registered(mut self, name: AtomIndex) -> Self {
+        self.registration = Some(name);
+        self
+    }
+}
+
+/// A root Rust host could not complete private admission.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RootRustHostAdmissionError {
+    /// VM-wide process admission or resident publication capacity was exhausted.
+    #[error("process admission capacity was reached")]
+    ProcessLimit,
+    /// The scheduler-local active host drive set could not retain one seat.
+    #[error("the root Rust host attachment capacity was reached")]
+    AttachmentCapacity,
+    /// The optional name could not be registered after host publication.
+    #[error("the root Rust host name could not be registered: {reason:?}")]
+    Name {
+        /// Stable registry rejection class.
+        reason: NameRegError,
+        /// Exact conflicting process or port captured under the registry lock.
+        existing: Option<RegName>,
+    },
 }
 
 /// Scheduler-owned operations for the nonresident file-device driver.
@@ -786,7 +847,21 @@ impl ProcessKernel {
         self.exit_process(&pid, reason);
     }
 
-    /// Reap a hosted-service reservation whose drive task never started.
+    /// Extract a hosted service whose drive task never started.
+    pub(crate) fn take_unstarted_hosted_service(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<Box<dyn dreamvm_rust_process::DriveRustProcess>> {
+        let resident = self.table.resident_pid(pid)?;
+        let generation = self
+            .table
+            .pid_directory_handle()
+            .directory_generation(&resident)?;
+        self.host_attachments
+            .take_unstarted_current(&resident, generation)
+    }
+
+    /// Reap a hosted service whose drive task never started.
     #[doc(hidden)]
     pub fn reap_failed_hosted_service_start(&mut self, pid: &DreamPid) {
         if pid.local_parts(self.table.identity_domain()).is_none() {
@@ -795,10 +870,14 @@ impl ProcessKernel {
         let Some(pid) = self.table.resident_pid(pid) else {
             return;
         };
+        let host = self
+            .take_unstarted_hosted_service(&pid)
+            .expect("a failed hosted-service start retains one active attachment");
         let reason = ExitReason::Normal;
         let reason_term = reason.term_clone(self.table.atom_table());
         self.terminate_native_home(&pid, reason_term);
         self.exit_process(&pid, reason);
+        drop(host);
     }
 
     /// Revoke resource ownership, then remove a halt caller without propagating
@@ -1300,33 +1379,72 @@ impl ProcessKernel {
         self.table.set_native_spawner(spawner);
     }
 
-    /// Add a native host to the kernel's drive set.
+    /// Admit one scheduler-owned root Rust host through a closed transaction.
     ///
-    /// # Panics
-    ///
-    /// Panics if the host does not name a resident process in this VM or if
-    /// that resident already owns a Rust host attachment.
-    pub fn install_rust_host(
+    /// Process and attachment preparation remains private through every
+    /// capacity failure. The consuming tail publishes the resident and installs
+    /// its active execution attachment without yielding control. An optional
+    /// root gen-server name is registered immediately afterward; a collision
+    /// synchronously reaps the candidate before initialization, task start, or
+    /// PID escape and returns the exact active owner captured under the shared
+    /// registry lock.
+    #[doc(hidden)]
+    pub fn admit_root_rust_host<T: dreamvm_rust_process::RustProcess>(
         &mut self,
-        host: Box<dyn dreamvm_rust_process::DriveRustProcess>,
-        native_type: &'static str,
-    ) {
-        let pid = host.pid().clone();
-        let generation = self
+        process: T,
+        config: RootRustHostConfig,
+    ) -> Result<DreamPid, RootRustHostAdmissionError> {
+        self.admit_root_rust_host_with(process, config, || {})
+    }
+
+    fn admit_root_rust_host_with<T, F>(
+        &mut self,
+        process: T,
+        config: RootRustHostConfig,
+        before_publish: F,
+    ) -> Result<DreamPid, RootRustHostAdmissionError>
+    where
+        T: dreamvm_rust_process::RustProcess,
+        F: FnOnce(),
+    {
+        let RootRustHostConfig {
+            opts,
+            trap_exit,
+            native_type,
+            registration,
+        } = config;
+        let mut reserved = self
             .table
-            .pid_directory_handle()
-            .directory_generation(&pid)
-            .expect("an installed Rust host retains a live directory generation");
-        if let Some(process) = self.table.get_mut(host.pid())
-            && process.initial_call.is_none()
+            .reserve_direct_process(opts)
+            .map_err(|_| RootRustHostAdmissionError::ProcessLimit)?;
+        let pid = reserved.pid().clone();
+        let generation = reserved.directory_generation();
+        let (host, tracker) =
+            dreamvm_rust_process::prepare_reserved_rust_process(pid.clone(), process);
+        reserved.prepare_native_child(tracker, trap_exit, native_type);
+        let prepared = self
+            .host_attachments
+            .prepare_active(Box::new(host), generation)
+            .map_err(|_| RootRustHostAdmissionError::AttachmentCapacity)?;
+
+        before_publish();
+        let published = reserved.publish(&mut self.table);
+        debug_assert_eq!(published, pid);
+        let attachment = self.host_attachments.install_prepared_active(prepared);
+
+        if let Some(name) = registration
+            && let Err(failure) = self.table.register_child_name(name, pid.clone())
         {
-            process.initial_call = Some((
-                AtomIndex::pack(erly_symbols::Atom::known("dreamvm_native"), 0, 0),
-                AtomIndex::pack(erly_symbols::Atom::known(native_type), 0, 0),
-                0,
-            ));
+            let (reason, existing) = failure.into_parts();
+            let host = self
+                .host_attachments
+                .take_unstarted_active(&pid, generation, attachment)
+                .expect("a rejected root name retains its exact unstarted attachment");
+            self.exit_process(&pid, ExitReason::Normal);
+            drop(host);
+            return Err(RootRustHostAdmissionError::Name { reason, existing });
         }
-        self.host_attachments.install_active(host, generation);
+        Ok(pid)
     }
 
     pub(crate) fn prepare_pending_rust_host(
@@ -1339,21 +1457,7 @@ impl ProcessKernel {
             .prepare_pending(host, generation, gate)
     }
 
-    pub(crate) fn install_pending_rust_host(
-        &mut self,
-        prepared: PreparedHostAttachment,
-        native_type: &'static str,
-    ) {
-        let pid = prepared.pid().clone();
-        if let Some(process) = self.table.get_mut(&pid)
-            && process.initial_call.is_none()
-        {
-            process.initial_call = Some((
-                AtomIndex::pack(erly_symbols::Atom::known("dreamvm_native"), 0, 0),
-                AtomIndex::pack(erly_symbols::Atom::known(native_type), 0, 0),
-                0,
-            ));
-        }
+    pub(crate) fn install_pending_rust_host(&mut self, prepared: PreparedHostAttachment) {
         self.host_attachments.install_pending(prepared);
     }
 
@@ -4156,6 +4260,62 @@ mod tests {
 
     struct EffectDropProbe(Arc<AtomicUsize>);
 
+    struct RootAdmissionProbe {
+        tracker: dreamvm_process::PendingMessageTracker,
+        exits: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+        panic_on_exit: bool,
+        panic_on_drop: bool,
+    }
+
+    impl Drop for RootAdmissionProbe {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.panic_on_drop, "injected root-host drop panic");
+        }
+    }
+
+    impl dreamvm_rust_process::RustProcess for RootAdmissionProbe {
+        fn pending_message_tracker(&self) -> Option<dreamvm_process::PendingMessageTracker> {
+            Some(self.tracker.clone())
+        }
+
+        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            Vec::new()
+        }
+
+        fn handle_exit(&mut self, _reason: Term) -> dreamvm_rust_process::ExitDisposition {
+            self.exits.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.panic_on_exit, "unstarted exit callback must not run");
+            dreamvm_rust_process::ExitDisposition::Immediate
+        }
+    }
+
+    fn root_admission_probe(
+        panic_on_exit: bool,
+    ) -> (
+        RootAdmissionProbe,
+        dreamvm_process::PendingMessageTracker,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let tracker = dreamvm_process::PendingMessageTracker::new();
+        let exits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        (
+            RootAdmissionProbe {
+                tracker: tracker.clone(),
+                exits: Arc::clone(&exits),
+                drops: Arc::clone(&drops),
+                panic_on_exit,
+                panic_on_drop: false,
+            },
+            tracker,
+            exits,
+            drops,
+        )
+    }
+
     impl Drop for EffectDropProbe {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -4193,6 +4353,258 @@ mod tests {
             .try_spawn(SpawnOpts::default())
             .expect("the configured first slot is available");
         assert!(kernel.table.try_spawn(SpawnOpts::default()).is_err());
+    }
+
+    #[test]
+    fn root_host_capacity_failure_restores_private_process_and_host() {
+        let mut kernel = ProcessKernel::with_atom_table_and_runtime_limits(
+            AtomTable::default(),
+            ProcessLimit::new(1).unwrap(),
+            PendingWorkLimits::new(),
+        );
+        kernel.host_attachments.fail_next_active_prepare();
+        let (probe, tracker, exits, drops) = root_admission_probe(true);
+        let limits = PendingWorkLimits::new().with_pending_messages(
+            dreamvm_process::PendingWorkLimit::new(1).expect("positive limit"),
+        );
+
+        assert_eq!(
+            kernel.admit_root_rust_host(
+                probe,
+                RootRustHostConfig::new(
+                    SpawnOpts {
+                        pending_work_limits: limits,
+                        ..SpawnOpts::default()
+                    },
+                    "capacity_probe",
+                ),
+            ),
+            Err(RootRustHostAdmissionError::AttachmentCapacity)
+        );
+        assert!(kernel.table.is_empty());
+        assert!(kernel.host_attachments.is_empty());
+        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert!(tracker.is_empty());
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let (replacement, _, _, _) = root_admission_probe(false);
+        assert!(
+            kernel
+                .admit_root_rust_host(
+                    replacement,
+                    RootRustHostConfig::new(SpawnOpts::default(), "replacement"),
+                )
+                .is_ok(),
+            "the failed attachment preflight returns the sole +P slot"
+        );
+        assert!(kernel.table.try_spawn(SpawnOpts::default()).is_err());
+    }
+
+    #[test]
+    fn root_host_prepublication_unwind_drops_every_private_claim() {
+        let mut kernel = ProcessKernel::with_atom_table_and_runtime_limits(
+            AtomTable::default(),
+            ProcessLimit::new(1).unwrap(),
+            PendingWorkLimits::new(),
+        );
+        let name = kernel
+            .atom_table
+            .intern("unwind_root")
+            .expect("atom capacity");
+        let (probe, tracker, exits, drops) = root_admission_probe(true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = kernel.admit_root_rust_host_with(
+                probe,
+                RootRustHostConfig::new(SpawnOpts::default(), "unwind_probe")
+                    .registered(name.clone()),
+                || panic!("injected root-host preparation unwind"),
+            );
+        }));
+
+        assert!(result.is_err());
+        assert!(kernel.table.is_empty());
+        assert!(kernel.host_attachments.is_empty());
+        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert_eq!(kernel.table.whereis_name(&name), None);
+        assert!(tracker.is_empty());
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(
+            kernel
+                .admit_root_rust_host(
+                    root_admission_probe(false).0,
+                    RootRustHostConfig::new(SpawnOpts::default(), "replacement"),
+                )
+                .is_ok(),
+            "the unwind returns the sole +P slot"
+        );
+    }
+
+    #[test]
+    fn root_host_name_collision_aborts_without_running_exit_callback() {
+        let mut kernel = ProcessKernel::with_atom_table_and_runtime_limits(
+            AtomTable::default(),
+            ProcessLimit::new(2).unwrap(),
+            PendingWorkLimits::new(),
+        );
+        let holder = kernel.table.spawn(SpawnOpts::default());
+        let name = kernel
+            .atom_table
+            .intern("occupied_root")
+            .expect("atom capacity");
+        kernel
+            .table
+            .register_name(name.clone(), holder.clone())
+            .expect("first holder registers");
+        let (probe, tracker, exits, drops) = root_admission_probe(true);
+        let limits = PendingWorkLimits::new().with_pending_messages(
+            dreamvm_process::PendingWorkLimit::new(1).expect("positive limit"),
+        );
+
+        assert_eq!(
+            kernel.admit_root_rust_host(
+                probe,
+                RootRustHostConfig::new(
+                    SpawnOpts {
+                        pending_work_limits: limits,
+                        ..SpawnOpts::default()
+                    },
+                    "collision_probe",
+                )
+                .registered(name.clone()),
+            ),
+            Err(RootRustHostAdmissionError::Name {
+                reason: NameRegError::NameAlreadyRegistered,
+                existing: Some(RegName::Pid(holder.clone())),
+            })
+        );
+        assert_eq!(kernel.table.len(), 1);
+        assert_eq!(kernel.table.whereis_name(&name), Some(RegName::Pid(holder)));
+        assert!(kernel.host_attachments.is_empty());
+        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert!(tracker.is_empty());
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        assert!(
+            kernel
+                .admit_root_rust_host(
+                    root_admission_probe(false).0,
+                    RootRustHostConfig::new(SpawnOpts::default(), "replacement"),
+                )
+                .is_ok(),
+            "collision rollback returns the candidate's +P slot"
+        );
+        assert!(kernel.table.try_spawn(SpawnOpts::default()).is_err());
+    }
+
+    #[test]
+    fn root_host_name_collision_cleans_authority_before_panicking_drop() {
+        let mut kernel = ProcessKernel::with_atom_table_and_runtime_limits(
+            AtomTable::default(),
+            ProcessLimit::new(2).unwrap(),
+            PendingWorkLimits::new(),
+        );
+        let holder = kernel.table.spawn(SpawnOpts::default());
+        let name = kernel
+            .atom_table
+            .intern("occupied_drop_root")
+            .expect("atom capacity");
+        kernel
+            .table
+            .register_name(name.clone(), holder.clone())
+            .expect("first holder registers");
+        let (mut probe, tracker, exits, drops) = root_admission_probe(true);
+        probe.panic_on_drop = true;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            kernel.admit_root_rust_host(
+                probe,
+                RootRustHostConfig::new(SpawnOpts::default(), "drop_panic_probe")
+                    .registered(name.clone()),
+            )
+        }));
+
+        assert!(
+            matches!(
+                result,
+                Ok(Err(RootRustHostAdmissionError::Name {
+                    reason: NameRegError::NameAlreadyRegistered,
+                    existing: Some(RegName::Pid(existing)),
+                })) if existing == holder
+            ),
+            "the resource boundary contains the user destructor panic"
+        );
+        assert_eq!(kernel.table.len(), 1);
+        assert_eq!(kernel.table.whereis_name(&name), Some(RegName::Pid(holder)));
+        assert!(kernel.host_attachments.is_empty());
+        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert!(tracker.is_empty());
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(
+            kernel
+                .admit_root_rust_host(
+                    root_admission_probe(false).0,
+                    RootRustHostConfig::new(SpawnOpts::default(), "replacement"),
+                )
+                .is_ok(),
+            "a panicking user drop cannot strand the candidate's +P slot"
+        );
+    }
+
+    #[test]
+    fn root_host_first_visibility_has_exact_native_fields_and_attachment() {
+        let mut kernel = ProcessKernel::new();
+        let name = kernel
+            .atom_table
+            .intern("visible_root")
+            .expect("atom capacity");
+        let (probe, tracker, _, _) = root_admission_probe(false);
+        let pid = kernel
+            .admit_root_rust_host(
+                probe,
+                RootRustHostConfig::new(SpawnOpts::default(), "visible_probe")
+                    .trap_exit(true)
+                    .registered(name.clone()),
+            )
+            .expect("root admission succeeds");
+
+        assert!(kernel.host_attachments.contains(&pid));
+        assert_eq!(
+            kernel.table.whereis_name(&name),
+            Some(RegName::Pid(pid.clone()))
+        );
+        let process = kernel.table.get(&pid).expect("published root process");
+        assert!(process.flags.message_queue_data_off_heap);
+        assert!(process.flags.trap_exit);
+        let (module, function, arity) = process
+            .initial_call
+            .as_ref()
+            .expect("native initial call is stamped privately");
+        assert_eq!(module.atom().as_str(), "dreamvm_native");
+        assert_eq!(function.atom().as_str(), "visible_probe");
+        assert_eq!(*arity, 0);
+
+        let pending = tracker.track(());
+        assert_eq!(
+            kernel
+                .table
+                .get(&pid)
+                .expect("published root process")
+                .pending_message_len(),
+            1,
+            "the exact host tracker is installed before first visibility"
+        );
+        drop(pending);
+        assert_eq!(
+            kernel
+                .table
+                .get(&pid)
+                .expect("published root process")
+                .pending_message_len(),
+            0
+        );
     }
 
     #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
@@ -4415,13 +4827,12 @@ mod tests {
         }
 
         let mut kernel = ProcessKernel::new();
-        let (pid, host) = dreamvm_rust_process::spawn_rust_process(
-            OpaqueHost,
-            SpawnOpts::default(),
-            &mut kernel.table,
-        )
-        .expect("test process capacity");
-        kernel.install_rust_host(Box::new(host), "gc_owner_test");
+        let pid = kernel
+            .admit_root_rust_host(
+                OpaqueHost,
+                RootRustHostConfig::new(SpawnOpts::default(), "gc_owner_test"),
+            )
+            .expect("test process capacity");
 
         assert!(matches!(
             kernel.split_task_gc_owner(&pid),
@@ -4446,13 +4857,12 @@ mod tests {
 
         let mut kernel = ProcessKernel::new();
         let seen = Arc::new(AtomicUsize::new(0));
-        let (pid, host) = dreamvm_rust_process::spawn_rust_process(
-            RecordingHost(Arc::clone(&seen)),
-            SpawnOpts::default(),
-            &mut kernel.table,
-        )
-        .expect("test process capacity");
-        kernel.install_rust_host(Box::new(host), "resident-ops-drive-test");
+        let pid = kernel
+            .admit_root_rust_host(
+                RecordingHost(Arc::clone(&seen)),
+                RootRustHostConfig::new(SpawnOpts::default(), "resident-ops-drive-test"),
+            )
+            .expect("test process capacity");
         assert!(kernel.table.send(&pid, Term::int(1)));
         assert!(kernel.drive_hosts());
         assert_eq!(seen.load(Ordering::SeqCst), 1);

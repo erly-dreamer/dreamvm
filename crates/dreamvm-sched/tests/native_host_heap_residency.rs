@@ -30,7 +30,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::Term;
 
 /// A native process that consumes every message and keeps nothing -- the shape
@@ -59,9 +59,12 @@ fn structured_message(n: i64) -> Term {
 #[test]
 fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let (pid, host) = spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
+    let pid = sched
+        .admit_root_rust_host(
+            Sink,
+            RootRustHostConfig::new(SpawnOpts::default(), "gen_server"),
+        )
         .expect("test process capacity");
-    sched.install_rust_host(Box::new(host), "gen_server");
 
     let mut heap_per_round = Vec::new();
     for _round in 0..10 {

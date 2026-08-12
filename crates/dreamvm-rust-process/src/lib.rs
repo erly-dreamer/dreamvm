@@ -6,18 +6,19 @@
 //! message. [`RustProcessHost`] drives that implementation: it drains the
 //! mailbox, dispatches each message through `handle_message`, and owns the
 //! resource wrapper whose closure runs `T::drop` deterministically on exit.
-//! [`spawn_rust_process`] admits a process to a `ProcessTable` and returns its
-//! VM-bound pid and host.
+//! The doc-hidden [`spawn_rust_process`] adapter admits a process directly to a
+//! `ProcessTable` for low-level composition and focused tests.
 //!
 //! Most application authors do not use this crate directly. The process and
 //! service APIs in `dreamvm-native` and the process homes in
-//! `dreamvm-host-runtime` build on this adapter; depend on it directly only
-//! for lower-level scheduler composition or focused integration tests.
+//! `dreamvm-host-runtime` build on its shared host machinery; depend on it
+//! directly only for lower-level scheduler composition or focused integration
+//! tests.
 //!
-//! # Quick start
+//! # Low-level composition
 //!
-//! Spawn an echo process into a `ProcessTable`, send it a term, and drive the
-//! host to collect its replies:
+//! A focused test can admit an echo process into a bare `ProcessTable`, send it
+//! a term, and drive the host to collect its replies:
 //!
 //! ```
 //! use std::sync::Arc;
@@ -62,13 +63,13 @@
 //! scheduler thread; work that waits on I/O or performs blocking calls belongs
 //! in the async, thread, or fiber home, not in this callback.
 //!
-//! # Main entry points
+//! # Core entry points
 //!
 //! - [`RustProcess`]: the synchronous message callback a Rust type implements.
 //! - [`RustProcessHost`]: drives one implementation against a `ProcessTable`.
 //! - [`DriveRustProcess`]: the object-safe view a scheduler uses to drive a
 //!   heterogeneous set of hosts.
-//! - [`spawn_rust_process`]: registers a native process and returns its host.
+//! - [`spawn_rust_process`]: the doc-hidden bare-table composition adapter.
 //!
 //! # Related crates
 //!
@@ -121,5 +122,6 @@ pub use host::{
     DriveOutcome, DriveRustProcess, RustProcessHost, take_native_message,
     take_native_message_with_residents,
 };
+#[doc(hidden)]
 pub use spawn::{prepare_reserved_rust_process, spawn_rust_process};
 pub use trait_def::{ExitDisposition, RustProcess};

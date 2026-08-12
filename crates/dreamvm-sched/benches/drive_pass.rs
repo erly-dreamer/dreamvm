@@ -37,8 +37,8 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_process::SpawnOpts;
-use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-use dreamvm_sched::Scheduler;
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term};
 
 /// A minimal native process: consumes each message, replies nothing. The drive
@@ -64,9 +64,9 @@ fn scheduler_with_hosts() -> (Scheduler, Vec<DreamPid>) {
     let mut sched = fresh_scheduler();
     let mut pids = Vec::with_capacity(N_HOSTS);
     for _ in 0..N_HOSTS {
-        let (pid, host) = spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
+        let pid = sched
+            .admit_root_rust_host(Sink, RootRustHostConfig::new(SpawnOpts::default(), "bench"))
             .expect("benchmark process capacity");
-        sched.install_rust_host(Box::new(host), "bench");
         pids.push(pid);
     }
     (sched, pids)

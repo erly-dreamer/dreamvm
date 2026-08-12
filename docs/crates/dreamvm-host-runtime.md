@@ -758,6 +758,19 @@ runtime-owned OTP services:
 | `install_erpc_host` | Supervised host endpoint for erpc spawn requests |
 | `PgHostHandle` | Optional pg compatibility host and peer-event bridge |
 
+The root adapters use one typed scheduler admission instead of publishing a
+bare process and installing its host later. The file, code, I/O, global,
+net-kernel, and erpc adapters admit an unnamed resident and prepared Active
+attachment before guarded task start. Root gen_server admission also applies
+its trap-exit policy and optional name before user init. Name collision remains
+an immediate operation against the live candidate, followed by exact
+synchronous rollback on failure; it does not claim simultaneous PID and name
+visibility. Start and init unwinds remove the exact unstarted attachment
+without invoking the user exit callback, run the scheduler's full process
+teardown, then drop user state. Public capacity failures keep their established
+system-limit error shape whether process reservation or attachment capacity
+rejected admission.
+
 Native child assembly builds one erased `SchedulerNativeSpawner` from the
 scheduler's exact child-request sender and runtime handle, then installs it
 through a scheduler-owned capability method. Host runtime does not reach

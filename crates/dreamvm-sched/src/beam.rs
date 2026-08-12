@@ -3085,7 +3085,12 @@ impl Scheduler {
         {
             return;
         }
+        let host = self
+            .kernel
+            .take_unstarted_hosted_service(pid)
+            .expect("a failed hosted-service start retains one active attachment");
         self.terminate_process_immediately(pid, ExitReason::Normal);
+        drop(host);
     }
 
     /// Mutable borrow of the `ProcessTable`.
@@ -3383,35 +3388,15 @@ impl Scheduler {
         self.kernel.install_native_spawner(spawner);
     }
 
-    /// Install a supervised native host so the scheduler drives its mailbox each
-    /// slot.
-    ///
-    /// `host` is the `RustProcessHost<T>` returned by `spawn_rust_process`,
-    /// erased to [`dreamvm_rust_process::DriveRustProcess`]. After this call,
-    /// every `run_one` flushes the host's `ProcessTable` mailbox through its
-    /// `handle_message` (forwarding any queued `'$gen_call'` envelope to the
-    /// host's drive task) and reaps the host once its process exits.
-    ///
-    /// This is the generic seam; the `file_server_2`-specific wiring (build the
-    /// `SupervisedFileHost`, `spawn_rust_process` it, register the name, start
-    /// the drive task, then `install_rust_host`) lives in `dreamvm-host-runtime`,
-    /// which knows both the host adapter and the `Scheduler`.
-    ///
-    /// `native_type` is the native-tier kind atom: `"gen_server"`,
-    /// `"supervisor"`, `"async"`, `"thread"`, `"fiber"`, or a specific
-    /// system-host name. Installation is the moment a native host becomes a
-    /// scheduler-driven process, so it is where the native identity is stamped:
-    /// `process_info(Pid, initial_call)` then answers
-    /// `{dreamvm_native, TypeName, 0}` through the ordinary `initial_call` arm,
-    /// with no upward dependency on the scheduler. A native process carries no
-    /// BEAM spawn MFA, so `initial_call` is `None` until this stamp; overwriting
-    /// is deliberately guarded to that case.
-    pub fn install_rust_host(
+    /// Admit one scheduler-owned root Rust host without exposing resident
+    /// storage or a separate attachment-install phase.
+    #[doc(hidden)]
+    pub fn admit_root_rust_host<T: dreamvm_rust_process::RustProcess>(
         &mut self,
-        host: Box<dyn dreamvm_rust_process::DriveRustProcess>,
-        native_type: &'static str,
-    ) {
-        self.kernel.install_rust_host(host, native_type);
+        process: T,
+        config: crate::RootRustHostConfig,
+    ) -> Result<DreamPid, crate::RootRustHostAdmissionError> {
+        self.kernel.admit_root_rust_host(process, config)
     }
 
     /// Install the scheduler-owned, nonresident file-device mailbox driver.
@@ -5663,13 +5648,12 @@ mod tests {
     #[test]
     fn rust_host_panic_reports_into_owner_aware_scheduler_teardown() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let (pid, host) = dreamvm_rust_process::spawn_rust_process(
-            PanickingRustHost,
-            SpawnOpts::default(),
-            sched.process_table_mut(),
-        )
-        .expect("test process capacity");
-        sched.install_rust_host(Box::new(host), "panic_probe");
+        let pid = sched
+            .admit_root_rust_host(
+                PanickingRustHost,
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "panic_probe"),
+            )
+            .expect("test process capacity");
         let owner = sched
             .capture_resource_owner(&pid)
             .expect("native host has an owner capability");
@@ -10320,7 +10304,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use dreamvm_process::SpawnOpts;
-        use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+        use dreamvm_rust_process::RustProcess;
 
         /// Records how many messages it has been handed.
         struct Recorder {
@@ -10343,16 +10327,15 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let seen = Arc::new(AtomicUsize::new(0));
         let observed_pid = Arc::new(Mutex::new(None));
-        let (host_pid, host) = spawn_rust_process(
-            Recorder {
-                seen: Arc::clone(&seen),
-                observed_pid: Arc::clone(&observed_pid),
-            },
-            SpawnOpts::default(),
-            sched.process_table_mut(),
-        )
-        .expect("test process capacity");
-        sched.install_rust_host(Box::new(host), "test");
+        let host_pid = sched
+            .admit_root_rust_host(
+                Recorder {
+                    seen: Arc::clone(&seen),
+                    observed_pid: Arc::clone(&observed_pid),
+                },
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "test"),
+            )
+            .expect("test process capacity");
 
         // Enqueue two messages into the host's mailbox (what a caller's send
         // does after resolving the host's registered name).
@@ -10397,7 +10380,7 @@ mod tests {
     #[test]
     fn drive_ledger_attributes_reductions_and_time_to_host_type() {
         use dreamvm_process::SpawnOpts;
-        use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+        use dreamvm_rust_process::RustProcess;
 
         /// Consumes each message; the reduction cost is one-per-message.
         struct Sink;
@@ -10408,10 +10391,12 @@ mod tests {
         }
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let (host_pid, host) =
-            spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
-                .expect("test process capacity");
-        sched.install_rust_host(Box::new(host), "test");
+        let host_pid = sched
+            .admit_root_rust_host(
+                Sink,
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "test"),
+            )
+            .expect("test process capacity");
 
         for n in 0..3 {
             assert!(
@@ -10456,7 +10441,7 @@ mod tests {
     #[test]
     fn drive_ledger_separates_two_host_types() {
         use dreamvm_process::SpawnOpts;
-        use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+        use dreamvm_rust_process::RustProcess;
 
         struct Alpha;
         impl RustProcess for Alpha {
@@ -10472,14 +10457,18 @@ mod tests {
         }
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let (alpha_pid, alpha) =
-            spawn_rust_process(Alpha, SpawnOpts::default(), sched.process_table_mut())
-                .expect("test process capacity");
-        let (beta_pid, beta) =
-            spawn_rust_process(Beta, SpawnOpts::default(), sched.process_table_mut())
-                .expect("test process capacity");
-        sched.install_rust_host(Box::new(alpha), "test");
-        sched.install_rust_host(Box::new(beta), "test");
+        let alpha_pid = sched
+            .admit_root_rust_host(
+                Alpha,
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "test"),
+            )
+            .expect("test process capacity");
+        let beta_pid = sched
+            .admit_root_rust_host(
+                Beta,
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "test"),
+            )
+            .expect("test process capacity");
 
         // Alpha gets one message, Beta gets two.
         assert!(

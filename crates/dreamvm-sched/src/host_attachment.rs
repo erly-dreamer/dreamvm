@@ -99,13 +99,19 @@ pub(crate) struct PreparedHostAttachment {
     gate: ChildDriveGate,
 }
 
+/// Capacity-complete active host prepared before resident publication.
+pub(crate) struct PreparedActiveHostAttachment {
+    key: HostAttachmentKey,
+    pid: Pid,
+    host: Box<dyn DriveRustProcess>,
+}
+
+#[derive(Debug)]
+pub(crate) struct HostAttachmentCapacityError;
+
 impl PreparedHostAttachment {
     pub(crate) const fn key(&self) -> HostAttachmentKey {
         self.key
-    }
-
-    pub(crate) fn pid(&self) -> &Pid {
-        &self.pid
     }
 }
 
@@ -117,6 +123,8 @@ impl PreparedHostAttachment {
 pub(crate) struct HostAttachmentStore {
     identity_domain: VmIdentityDomain,
     entries: Vec<HostAttachmentEntry>,
+    #[cfg(test)]
+    fail_next_active_prepare: bool,
 }
 
 impl HostAttachmentStore {
@@ -124,6 +132,8 @@ impl HostAttachmentStore {
         Self {
             identity_domain,
             entries: Vec::new(),
+            #[cfg(test)]
+            fail_next_active_prepare: false,
         }
     }
 
@@ -173,6 +183,40 @@ impl HostAttachmentStore {
         }
     }
 
+    /// Reserve the active drive-set seat before the resident becomes visible.
+    ///
+    /// The returned host remains privately owned by the token. A capacity
+    /// failure drops it without adding an attachment, while a successful
+    /// prepare leaves [`Self::install_prepared_active`] as an allocation-free
+    /// consuming tail.
+    pub(crate) fn prepare_active(
+        &mut self,
+        host: Box<dyn DriveRustProcess>,
+        directory: DirectoryGeneration,
+    ) -> Result<PreparedActiveHostAttachment, HostAttachmentCapacityError> {
+        let pid = host.pid().clone();
+        let key = self
+            .key_for(&pid, directory)
+            .expect("a Rust host attachment belongs to this VM");
+        assert!(
+            !self.has_resident(key.resident),
+            "one resident generation owns at most one Rust host attachment"
+        );
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_active_prepare) {
+            return Err(HostAttachmentCapacityError);
+        }
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| HostAttachmentCapacityError)?;
+        Ok(PreparedActiveHostAttachment { key, pid, host })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_active_prepare(&mut self) {
+        self.fail_next_active_prepare = true;
+    }
+
     /// Consume a prepared attachment after PendingSpawn publication.
     ///
     /// `prepare_pending` reserved capacity, so this publication tail does not
@@ -192,26 +236,59 @@ impl HostAttachmentStore {
         });
     }
 
-    /// Install a host for an already active process.
-    pub(crate) fn install_active(
+    /// Consume one capacity-complete host immediately after resident
+    /// publication and before any optional name registration or caller regains
+    /// control.
+    pub(crate) fn install_prepared_active(
         &mut self,
-        host: Box<dyn DriveRustProcess>,
-        directory: DirectoryGeneration,
+        prepared: PreparedActiveHostAttachment,
     ) -> HostAttachmentKey {
-        let pid = host.pid().clone();
-        let key = self
-            .key_for(&pid, directory)
-            .expect("a Rust host attachment belongs to this VM");
         assert!(
-            !self.has_resident(key.resident),
-            "one resident generation owns at most one Rust host attachment"
+            !self.has_resident(prepared.key.resident),
+            "a prepared Rust host cannot replace a live attachment"
         );
         self.entries.push(HostAttachmentEntry {
-            key,
-            pid,
-            phase: HostAttachmentPhase::Active(host),
+            key: prepared.key,
+            pid: prepared.pid,
+            phase: HostAttachmentPhase::Active(prepared.host),
         });
-        key
+        prepared.key
+    }
+
+    /// Extract an exact active root attachment whose body never started.
+    ///
+    /// The caller must clean the resident and its other runtime authority
+    /// before dropping the returned host. That ordering keeps a panicking user
+    /// destructor from stranding a published resident. No exit callback runs:
+    /// there is no execution owner to notify and no deferred completion that
+    /// could close the resident later.
+    pub(crate) fn take_unstarted_active(
+        &mut self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+    ) -> Option<Box<dyn DriveRustProcess>> {
+        if self.key_for(pid, directory) != Some(key) {
+            return None;
+        }
+        let index = self.entries.iter().position(|entry| {
+            Self::entry_matches(entry, pid, key)
+                && matches!(&entry.phase, HostAttachmentPhase::Active(_))
+        })?;
+        let entry = self.entries.remove(index);
+        match entry.phase {
+            HostAttachmentPhase::Active(host) => Some(host),
+            _ => unreachable!("the selected unstarted attachment must be active"),
+        }
+    }
+
+    pub(crate) fn take_unstarted_current(
+        &mut self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+    ) -> Option<Box<dyn DriveRustProcess>> {
+        let key = self.key_for(pid, directory)?;
+        self.take_unstarted_active(pid, directory, key)
     }
 
     pub(crate) fn contains(&self, pid: &Pid) -> bool {
@@ -505,6 +582,17 @@ mod tests {
             .expect("a resident PID has one directory generation")
     }
 
+    fn install_active(
+        store: &mut HostAttachmentStore,
+        host: Box<dyn DriveRustProcess>,
+        directory: DirectoryGeneration,
+    ) -> HostAttachmentKey {
+        let prepared = store
+            .prepare_active(host, directory)
+            .expect("test attachment capacity");
+        store.install_prepared_active(prepared)
+    }
+
     #[test]
     fn key_rejects_foreign_pid_and_stale_directory_generation() {
         let mut kernel = crate::ProcessKernel::new();
@@ -518,7 +606,8 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
-        store.install_active(
+        install_active(
+            &mut store,
             host(pid.clone(), "current", &order, &exits, &drops, false),
             directory,
         );
@@ -575,11 +664,13 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
-        store.install_active(
+        install_active(
+            &mut store,
             host(first, "first", &order, &exits, &drops, false),
             first_generation,
         );
-        store.install_active(
+        install_active(
+            &mut store,
             host(second, "second", &order, &exits, &drops, false),
             second_generation,
         );
@@ -602,13 +693,15 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
-        store.install_active(
+        install_active(
+            &mut store,
             host(pid.clone(), "first", &order, &exits, &drops, false),
             directory,
         );
 
         let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.install_active(
+            install_active(
+                &mut store,
                 host(pid, "second", &order, &exits, &drops, false),
                 directory,
             );
@@ -627,7 +720,8 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
-        let key = store.install_active(
+        let key = install_active(
+            &mut store,
             host(pid.clone(), "deferred", &order, &exits, &drops, true),
             directory,
         );
@@ -654,7 +748,8 @@ mod tests {
         let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
-        let key = store.install_active(
+        let key = install_active(
+            &mut store,
             host(
                 pid.clone(),
                 "immediate",
@@ -686,7 +781,8 @@ mod tests {
             let pid = kernel.table.spawn(SpawnOpts::default());
             let directory = generation(&kernel, &pid);
             let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
-            store.install_active(
+            install_active(
+                &mut store,
                 host(
                     pid,
                     "drop",

@@ -9,9 +9,9 @@ use crate::trait_def::RustProcess;
 
 /// Prepare one Rust host for a PID whose process admission is still private.
 ///
-/// The scheduler's typed child transaction uses this before publishing the
-/// matching `PendingSpawn` resident. The returned tracker is installed on that
-/// private resident before its directory generation becomes visible.
+/// Scheduler-owned admission uses this before publishing either a root Active
+/// resident or a child PendingSpawn resident. The returned tracker is installed
+/// on that private candidate before its directory generation becomes visible.
 #[doc(hidden)]
 pub fn prepare_reserved_rust_process<T: RustProcess>(
     pid: DreamPid,
@@ -110,6 +110,7 @@ pub fn prepare_reserved_rust_process<T: RustProcess>(
 /// Never panics. `table.get_mut(&pid)` looks up the pid that
 /// `table.try_spawn(opts)` just returned from the same `table`, so the
 /// entry is always resident at that point.
+#[doc(hidden)]
 pub fn spawn_rust_process<T: RustProcess>(
     impl_value: T,
     mut opts: SpawnOpts,

@@ -36,8 +36,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::{FileDeviceServiceContext, FileDeviceServiceDriver, Scheduler};
+use dreamvm_sched::{
+    FileDeviceServiceContext, FileDeviceServiceDriver, RootRustHostConfig, Scheduler,
+};
 use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_file_host_core::{FileHost, FileHostConfig, FileHostError, FileRoot};
 use erly_node_substrate::{
@@ -58,9 +59,9 @@ use tokio::sync::mpsc::{
 /// lifecycle owns the task's: on exit, `Drop` closes the
 /// inbound channel and the drive loop ends.
 ///
-/// Built in two steps -- [`Self::new`] (before `spawn_rust_process`, to obtain
-/// the supervisor pid) then [`Self::start`] (after, to register the name and
-/// launch the drive task). See the module doc on construction order.
+/// Built in two steps: [`Self::new`] returns the host and bridge, then
+/// [`Self::start`] receives the pid assigned by typed scheduler admission and
+/// launches the drive task.
 pub struct SupervisedFileHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope, as a DREAM term) is forwarded here.
@@ -71,9 +72,9 @@ pub struct SupervisedFileHost {
 /// The receiver half of the inbound bridge, returned by
 /// [`SupervisedFileHost::new`] and consumed by [`SupervisedFileHost::start`].
 ///
-/// Held by the caller across the `spawn_rust_process` call (which moves the
-/// [`SupervisedFileHost`] into the process table) so the drive task can be
-/// launched once the supervisor pid is known.
+/// Held by the caller across typed scheduler admission, which moves the
+/// [`SupervisedFileHost`] into runtime ownership, so the drive task can launch
+/// once the supervisor pid is known.
 pub struct FileHostInbound {
     rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
 }
@@ -112,8 +113,8 @@ impl SupervisedFileHost {
     /// Build the inbound bridge and return the supervisor `RustProcess` plus
     /// the inbound receiver.
     ///
-    /// No tokio task runs yet: the supervisor pid is not known until
-    /// `spawn_rust_process` registers the returned `RustProcess`. Call
+    /// No tokio task runs yet: the supervisor pid is not known until typed
+    /// scheduler admission publishes the returned `RustProcess`. Call
     /// [`Self::start`] with that pid and the returned [`FileHostInbound`] to
     /// launch the drive task.
     #[must_use]
@@ -131,9 +132,9 @@ impl SupervisedFileHost {
     /// Register `file_server_2 -> supervisor_pid`, launch the drive task, and
     /// return the [`FileDeviceDriver`] to install as its nonresident service.
     ///
-    /// `supervisor_pid` is the pid `spawn_rust_process` registered the
-    /// `RustProcess` under, which is the process whose mailbox receives inbound
-    /// envelopes. `inbound` is the receiver half from [`Self::new`].
+    /// `supervisor_pid` is the pid assigned by scheduler admission, which is
+    /// the process whose mailbox receives inbound envelopes. `inbound` is the
+    /// receiver half from [`Self::new`].
     ///
     /// The drive task builds its `DreamSubstrateTx` from `wiring` and uses the
     /// same host-operation sender for name registration. `root` is the sandbox
@@ -220,9 +221,9 @@ impl SupervisedFileHost {
 /// Install `file_server_2` and its nonresident device service into a live
 /// [`Scheduler`].
 ///
-/// Performs the full `SupervisedFileHost::new` -> `spawn_rust_process` ->
-/// [`SupervisedFileHost::start`] -> `Scheduler::install_rust_host` sequence so a
-/// booted scheduler has a `file_server_2` that actually serves
+/// Performs the full construction, typed scheduler admission, and
+/// [`SupervisedFileHost::start`] sequence so a booted scheduler has a
+/// `file_server_2` that actually serves
 /// `gen_server:call(file_server_2, Req)` under the normal `run_one` loop, and
 /// installs the [`FileDeviceDriver`] so the `{open, ...}` streaming-device path
 /// works (a `file:open/2` -> device-pid caller can `file:read/2` /
@@ -253,7 +254,7 @@ impl SupervisedFileHost {
 ///
 /// # Errors
 ///
-/// Returns a process-limit error when the VM has no slot for the host.
+/// Returns a process-admission-capacity error when the VM cannot seat the host.
 pub fn install_file_server_2(
     sched: &mut Scheduler,
     root: FileRoot,
@@ -261,28 +262,33 @@ pub fn install_file_server_2(
     runtime: &Handle,
 ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedFileHost::new();
-    let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "file_server"),
+        )
+        .map_err(crate::unnamed_root_host_error)?;
 
-    let device_driver = SupervisedFileHost::start(
-        supervisor_pid.clone(),
-        inbound,
-        SubstrateWiring {
-            host_op_tx: sched.host_op_sender(),
-            pid_gen: sched.arc_pid_gen(),
-            atom_table: sched.arc_atom_table(),
-            // This host answers reads from its own state.
-            query_tx: None,
-        },
-        root,
-        config,
-        runtime,
-    );
+    crate::finish_root_host_start(sched, &supervisor_pid, |sched| {
+        let device_driver = SupervisedFileHost::start(
+            supervisor_pid.clone(),
+            inbound,
+            SubstrateWiring {
+                host_op_tx: sched.host_op_sender(),
+                pid_gen: sched.arc_pid_gen(),
+                atom_table: sched.arc_atom_table(),
+                // This host answers reads from its own state.
+                query_tx: None,
+            },
+            root,
+            config,
+            runtime,
+        );
 
-    sched.install_rust_host(Box::new(host), "file_server");
-    // The nonresident device service runs after native hosts in each drive
-    // pass. It owns only device birth tracking and io_request forwarding.
-    sched.install_file_device_service(Box::new(device_driver));
+        // The nonresident device service runs after native hosts in each drive
+        // pass. It owns only device birth tracking and io_request forwarding.
+        sched.install_file_device_service(Box::new(device_driver));
+    });
     Ok(supervisor_pid)
 }
 

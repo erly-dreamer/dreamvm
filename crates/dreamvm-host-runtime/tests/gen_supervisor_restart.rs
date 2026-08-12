@@ -32,8 +32,10 @@ use dreamvm_host_runtime::{
     ChildFactory, PlannedChild, StartedChild, SupervisedChildSpec, spawn_supervisor,
 };
 use dreamvm_process::{ExitReason, RegName};
-use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-use dreamvm_sched::{ChildConfig, ChildPlan, ResidentRuntimeReceiver, Scheduler};
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::{
+    ChildConfig, ChildPlan, ResidentRuntimeReceiver, RootRustHostConfig, Scheduler,
+};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, ReprView, Term as DreamTerm};
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartType, Shutdown,
@@ -602,15 +604,17 @@ fn auto_shutdown_terminates_surviving_children() {
     );
 
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (observer_pid, observer_host) = spawn_rust_process(
-        MonitorProbe {
-            messages: Arc::clone(&observed),
-        },
-        dreamvm_process::SpawnOpts::default(),
-        sched.process_table_mut(),
-    )
-    .expect("test process capacity");
-    sched.install_rust_host(Box::new(observer_host), "supervisor-shutdown-monitor");
+    let observer_pid = sched
+        .admit_root_rust_host(
+            MonitorProbe {
+                messages: Arc::clone(&observed),
+            },
+            RootRustHostConfig::new(
+                dreamvm_process::SpawnOpts::default(),
+                "supervisor-shutdown-monitor",
+            ),
+        )
+        .expect("test process capacity");
     for (n, child) in [
         (101, &stable_pid),
         (102, &second_pid),

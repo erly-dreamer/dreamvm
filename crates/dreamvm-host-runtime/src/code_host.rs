@@ -25,8 +25,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_code_host_core::{CodeHost, ModuleEntry};
 use erly_node_substrate::{GenCallEnvelope, SubstrateEvent};
@@ -44,9 +43,9 @@ use crate::SubstrateWiring;
 /// Tokio task. Its lifecycle owns the task's: on exit,
 /// `Drop` closes the inbound channel and the drive loop ends.
 ///
-/// Built in two steps -- [`Self::new`] (before `spawn_rust_process`, to obtain
-/// the supervisor pid) then [`Self::start`] (after, to register the name and
-/// launch the drive task). See the module doc on construction order.
+/// Built in two steps: [`Self::new`] returns the host and bridge, then
+/// [`Self::start`] receives the pid assigned by typed scheduler admission and
+/// launches the drive task.
 pub struct SupervisedCodeHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope or a `{code_call, ...}` term) is forwarded here.
@@ -57,9 +56,9 @@ pub struct SupervisedCodeHost {
 /// The receiver half of the inbound bridge, returned by
 /// [`SupervisedCodeHost::new`] and consumed by [`SupervisedCodeHost::start`].
 ///
-/// Held by the caller across the `spawn_rust_process` call (which moves the
-/// [`SupervisedCodeHost`] into the process table) so the drive task can be
-/// launched once the supervisor pid is known.
+/// Held by the caller across typed scheduler admission, which moves the
+/// [`SupervisedCodeHost`] into runtime ownership, so the drive task can launch
+/// once the supervisor pid is known.
 pub struct CodeHostInbound {
     rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
 }
@@ -68,8 +67,8 @@ impl SupervisedCodeHost {
     /// Build the inbound bridge and return the supervisor `RustProcess` plus
     /// the inbound receiver.
     ///
-    /// No tokio task runs yet: the supervisor pid is not known until
-    /// `spawn_rust_process` registers the returned `RustProcess`. Call
+    /// No tokio task runs yet: the supervisor pid is not known until typed
+    /// scheduler admission publishes the returned `RustProcess`. Call
     /// [`Self::start`] with that pid and the returned [`CodeHostInbound`] to launch
     /// the drive task.
     #[must_use]
@@ -86,9 +85,9 @@ impl SupervisedCodeHost {
 
     /// Register `code_server -> supervisor_pid` and launch the drive task.
     ///
-    /// `supervisor_pid` is the pid `spawn_rust_process` registered the
-    /// `RustProcess` under, which is the process whose mailbox receives inbound
-    /// terms. `inbound` is the receiver half from [`Self::new`].
+    /// `supervisor_pid` is the pid assigned by scheduler admission, which is
+    /// the process whose mailbox receives inbound terms. `inbound` is the
+    /// receiver half from [`Self::new`].
     ///
     /// The drive task builds its `DreamSubstrateTx` from `wiring` and uses the
     /// same host-operation sender for name registration. `modules` is the
@@ -188,11 +187,12 @@ impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
 /// gen_server *query* facade for `get_object_code` / `all_loaded`.
 ///
 /// It uses the same construction order as the other runtime hosts: create the
-/// bridge, spawn its process, start the task, then let the scheduler settle.
+/// bridge, admit the process and attachment together, start the task, then let
+/// the scheduler settle.
 ///
 /// # Errors
 ///
-/// Returns a process-limit error when the VM has no slot for the host.
+/// Returns a process-admission-capacity error when the VM cannot seat the host.
 pub fn install_code_host(
     sched: &mut Scheduler,
     runtime: &Handle,
@@ -223,24 +223,29 @@ pub fn install_code_host(
         .collect();
 
     let (supervised, inbound) = SupervisedCodeHost::new();
-    let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "code_server"),
+        )
+        .map_err(crate::unnamed_root_host_error)?;
 
-    SupervisedCodeHost::start(
-        supervisor_pid.clone(),
-        inbound,
-        SubstrateWiring {
-            host_op_tx: sched.host_op_sender(),
-            pid_gen: sched.arc_pid_gen(),
-            atom_table: sched.arc_atom_table(),
-            // The code query host answers from its supplied snapshot.
-            query_tx: None,
-        },
-        modules,
-        runtime,
-    );
+    crate::finish_root_host_start(sched, &supervisor_pid, |sched| {
+        SupervisedCodeHost::start(
+            supervisor_pid.clone(),
+            inbound,
+            SubstrateWiring {
+                host_op_tx: sched.host_op_sender(),
+                pid_gen: sched.arc_pid_gen(),
+                atom_table: sched.arc_atom_table(),
+                // The code query host answers from its supplied snapshot.
+                query_tx: None,
+            },
+            modules,
+            runtime,
+        );
+    });
 
-    sched.install_rust_host(Box::new(host), "code_server");
     Ok(supervisor_pid)
 }
 

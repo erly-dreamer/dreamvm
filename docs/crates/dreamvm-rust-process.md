@@ -19,10 +19,10 @@ APIs and by DREAM's Rust implementations of OTP services.
 - `RustProcess` is the synchronous message callback. It may update its state,
   return zero or more terms to its driver, and observe a fatal VM-side exit
   through `handle_exit`.
-- `spawn_rust_process` admits a native process to a `ProcessTable`, assigns a
-  VM-owned `dreamvm_term::Pid`, and returns its typed host. It returns
-  `SpawnLimitError` without allocating a pid or resource when the configured
-  process limit is full.
+- `spawn_rust_process` is the doc-hidden bare-table adapter for low-level
+  composition and focused tests. Production scheduler roots instead use one
+  typed admission that prepares the host and tracker before joining resident
+  publication to its scheduler-owned attachment.
 - `RustProcessHost` drives one concrete implementation. Its direct `drive`
   method is useful for lower-level composition with a bare `ProcessTable` and
   binds the same semantic resident capability used by the scheduler.
@@ -65,6 +65,14 @@ tracker when they are spawned. Each forwarded envelope retains that count
 until the receiving body takes it or teardown drops it. This keeps queue limits
 and Rust introspection truthful after the scheduler-owned mailbox has drained;
 a supervised replacement starts with a fresh tracker.
+
+Root system hosts are prepared while their process reservation is private.
+The scheduler forces off-heap messages, installs the pending-message tracker,
+stamps the native initial call and exit policy, and preflights attachment
+capacity before publication. Resident publication and attachment seating then
+complete without a fallible allocation between them. Optional root gen_server
+registration follows immediately; a collision extracts the unstarted host,
+tears down the exact PID and runtime claims, and drops user state last.
 
 `RustProcess::handle_message` runs synchronously on its driver. It must not
 block a scheduler thread. Application work that waits on I/O or performs

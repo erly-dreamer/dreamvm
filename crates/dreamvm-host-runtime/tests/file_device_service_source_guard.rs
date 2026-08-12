@@ -70,7 +70,7 @@ fn file_device_driver_cannot_reenter_resident_host_authority() {
     assert!(!source.contains("impl DriveRustProcess for FileDeviceDriver"));
 
     let install = rust_item(&source, "pub fn install_file_server_2");
-    assert!(install.contains("install_rust_host(Box::new(host)"));
+    assert!(install.contains("admit_root_rust_host("));
     assert!(install.contains("install_file_device_service(Box::new(device_driver)"));
 }
 

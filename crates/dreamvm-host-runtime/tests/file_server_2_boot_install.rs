@@ -10,8 +10,8 @@
 //! scheduler's per-slot drive*, so a real boot never reached `file_server_2`
 //! (it raised `noproc`). This test closes that gap end-to-end:
 //!
-//! 1. [`install_file_server_2`] does the full new -> `spawn_rust_process` ->
-//!    `start` -> `install_rust_host` sequence against a real [`Scheduler`].
+//! 1. [`install_file_server_2`] joins typed scheduler admission with guarded
+//!    task start against a real [`Scheduler`].
 //! 2. A synthetic caller mailbox provides the reply destination.
 //! 3. The `'$gen_call'` envelope is delivered to the resolved `file_server_2`
 //!    name via `ProcessTable::send` (what `gen_server:call` does after

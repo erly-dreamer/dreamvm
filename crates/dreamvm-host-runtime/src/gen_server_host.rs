@@ -20,10 +20,10 @@ use dreamvm_node_substrate::{DreamSubstrateTx, ResidentHostEffects, SubstrateErr
 use dreamvm_process::{
     PendingMessage, PendingMessageTracker, PendingWorkLimits, PidGenerator, SpawnOpts,
 };
-use dreamvm_rust_process::{ExitDisposition, RustProcess, spawn_rust_process};
+use dreamvm_rust_process::{ExitDisposition, RustProcess};
 use dreamvm_sched::{
     ChildAdmission, ChildConfig, ChildSeat, ChildSpawnError, ResidentRuntime,
-    ResidentRuntimeReceiver, Scheduler,
+    ResidentRuntimeReceiver, RootRustHostAdmissionError, RootRustHostConfig, Scheduler,
 };
 use dreamvm_term::Term as DreamTerm;
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef};
@@ -349,7 +349,7 @@ where
     // unadmitted name would therefore make a locally callable Rust service
     // invisible to remote `{Name, Node}` sends and monitors.
     let name_idx = match registration.as_ref() {
-        Some(name) => match sched.process_table().atom_table().intern(name.as_str()) {
+        Some(name) => match sched.atom_table().intern(name.as_str()) {
             Ok(name) => Some(name),
             Err(_) => {
                 return Err(GenServerBootError::Init(R::from_etf(EtfTerm::Atom(
@@ -365,41 +365,31 @@ where
         pending_work_limits,
         ..SpawnOpts::default()
     };
-    let (supervisor_pid, host) = spawn_rust_process(supervised, opts, sched.process_table_mut())
-        .map_err(|_| GenServerBootError::ProcessLimitReached)?;
-
-    // Honour the callback's exit policy. OTP's ordinary gen_server process
-    // does not trap exits by default; callbacks that need linked exits as
-    // handle_info messages opt in through G::trap_exit.
-    if let Some(proc) = sched.process_table_mut().get_mut(&supervisor_pid) {
-        proc.flags.trap_exit = trap_exit;
+    let mut config = RootRustHostConfig::new(opts, "gen_server").trap_exit(trap_exit);
+    if let Some(name) = name_idx.clone() {
+        config = config.registered(name);
     }
-
-    if let Some(name_idx) = &name_idx {
-        // Register before init so no peer can race a call to the name. A
-        // collision fails the start without running init, matching OTP.
-        if sched
-            .process_table_mut()
-            .register_name(name_idx.clone(), supervisor_pid.clone())
-            .is_err()
-        {
-            let holder = match sched.process_table().whereis_name(name_idx) {
-                Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.to_erly()),
-                _ => erly_etf::Term::Atom(Atom::known("undefined")),
-            };
-            sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
-            return Err(GenServerBootError::Init(R::from_etf(
-                erly_etf::Term::Tuple(vec![
-                    erly_etf::Term::Atom(Atom::known("already_started")),
-                    holder,
-                ]),
-            )));
+    let supervisor_pid = match sched.admit_root_rust_host(supervised, config) {
+        Ok(pid) => pid,
+        Err(
+            RootRustHostAdmissionError::ProcessLimit
+            | RootRustHostAdmissionError::AttachmentCapacity,
+        ) => {
+            return Err(GenServerBootError::ProcessLimitReached);
         }
-    }
-
-    // Install before async initialization starts. The channel buffers without
-    // consuming, so calls arriving during init stay ordered and accounted.
-    sched.install_rust_host(Box::new(host), "gen_server");
+        Err(RootRustHostAdmissionError::Name { existing, .. }) => {
+            let holder = match existing {
+                Some(dreamvm_process::RegName::Pid(pid)) => EtfTerm::Pid(pid.to_erly()),
+                Some(dreamvm_process::RegName::Port(_)) | None => {
+                    EtfTerm::Atom(Atom::known("undefined"))
+                }
+            };
+            return Err(GenServerBootError::Init(R::from_etf(EtfTerm::Tuple(vec![
+                EtfTerm::Atom(Atom::known("already_started")),
+                holder,
+            ]))));
+        }
+    };
 
     let wiring = GenServerWiring::Trusted(SubstrateWiring {
         host_op_tx: sched.host_op_sender(),
@@ -412,14 +402,10 @@ where
         pid: supervisor_pid,
         inbound,
         wiring,
-        name_idx,
     })
 }
 
 fn abort_prepared_gen_server(sched: &mut Scheduler, prepared: &PreparedGenServer) {
-    if let Some(name_idx) = &prepared.name_idx {
-        sched.process_table_mut().unregister_name(name_idx);
-    }
     sched.reap_failed_hosted_service_start(&prepared.pid);
 }
 
@@ -486,7 +472,6 @@ struct PreparedGenServer {
     pid: DreamPid,
     inbound: GenServerInbound,
     wiring: GenServerWiring,
-    name_idx: Option<dreamvm_term::AtomIndex>,
 }
 
 struct PreparedChildGenServer {
