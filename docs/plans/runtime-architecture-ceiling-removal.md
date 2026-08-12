@@ -496,11 +496,14 @@ RegionSet convergence uses these review boundaries:
   heap-or-attached schema.
   The inactive private prerequisite now copies the empty-manifest portable
   immediate, tuple, cons, finite-float, canonical-bignum, and VM-local
-  `Ref`/`Port`/`Pid` cohort into a
-  complete replacement B5 allocation, preserves full-locus aliases, rewrites
-  the caller-supplied root cohorts, and retires its source on every terminal.
-  It does not close arbitrary families, external manifests, production holders,
-  or the exhaustive `RootInventory` join required to check this item.
+  `Ref`/`Port`/`Pid` plus self-describing NativeRecord cohort into a complete
+  replacement B5 allocation, preserves full-locus aliases, rewrites the
+  caller-supplied root cohorts, and retires its source on every terminal.
+  NativeRecord needs no definition lease in this transaction, but
+  `PersistentRoot` still rejects it until its representation-neutral semantic
+  kernel closes. This prerequisite does not close arbitrary families, external
+  manifests, production holders, or the exhaustive `RootInventory` join
+  required to check this item.
 - [ ] Account for descriptor registries and children; persistent HAMT nodes,
   roots, Fragment backings, caches, snapshots, and `Arc` operations; queued
   detached carriers; resume recipes; large nested HAMTs; and deep signal and

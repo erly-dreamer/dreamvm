@@ -7,7 +7,9 @@ use crate::execution_word::structural_fragment::{
     FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
     FragmentProjectionRejection, ResolvedFragmentRoot,
 };
-use crate::execution_word::{DecodedFragmentStorageWord, FragmentStorageWordError};
+use crate::execution_word::{
+    DecodedFragmentStorageWord, FragmentStorageWord, FragmentStorageWordError,
+};
 use crate::vm_identity::LocalIdentityMaterialization;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,13 +51,36 @@ pub(super) struct PlannedFragmentObject {
     pub(super) placement: FragmentCopyPlacement,
 }
 
+pub(super) struct PreparedFragmentNativeRecord {
+    pub(super) module: AtomIndex,
+    pub(super) name: AtomIndex,
+    pub(super) is_exported: bool,
+    pub(super) field_names: Box<[AtomIndex]>,
+    pub(super) source_children: Box<[FragmentStorageWord]>,
+    pub(super) destination_children: Vec<ExecutionWord>,
+}
+
+pub(super) enum PreparedFragmentDescriptor {
+    Resident(ResidentDescriptorInput),
+    NativeRecord(PreparedFragmentNativeRecord),
+}
+
+impl PreparedFragmentDescriptor {
+    pub(super) const fn kind(&self) -> DescriptorRecordKind {
+        match self {
+            Self::Resident(input) => input.kind(),
+            Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
+        }
+    }
+}
+
 pub(super) struct FragmentCopyPlan {
     objects: Box<[PlannedFragmentObject]>,
     by_locus: HashMap<FragmentLocus, usize>,
     exported: Box<[usize]>,
     pub(super) direct_words: usize,
     pub(super) direct_starts: Box<[DirectStartShape]>,
-    pub(super) descriptor_inputs: Box<[Option<ResidentDescriptorInput>]>,
+    pub(super) descriptor_inputs: Box<[Option<PreparedFragmentDescriptor>]>,
 }
 
 impl FragmentCopyPlan {
@@ -63,6 +88,7 @@ impl FragmentCopyPlan {
         source: &FragmentHeapCopySource,
         first_direct_index: usize,
         first_descriptor_slot: usize,
+        copy_faults: &FragmentHeapCopyFaultSelector,
     ) -> Result<Self, FragmentHeapCopyRejection> {
         let root_count = source.root_count();
         let mut roots = Vec::new();
@@ -158,6 +184,34 @@ impl FragmentCopyPlan {
                     .storage()
                     .numeric_projection(frame.root)
                     .map_err(FragmentHeapCopyRejection::Projection)?;
+            } else if frame.root.shape() == FragmentObjectShape::NativeRecord {
+                let projection = source
+                    .storage()
+                    .native_record_projection(frame.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                stack
+                    .try_reserve(projection.values.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for field in projection.values.iter().rev() {
+                    match field.decode().map_err(FragmentHeapCopyRejection::Word)? {
+                        DecodedFragmentStorageWord::Local(reference) => {
+                            let child = source
+                                .storage()
+                                .resolve_reference(reference)
+                                .map_err(FragmentHeapCopyRejection::Projection)?;
+                            stack.push(VisitFrame {
+                                root: child,
+                                exit: false,
+                            });
+                        }
+                        DecodedFragmentStorageWord::Small(_)
+                        | DecodedFragmentStorageWord::Atom(_)
+                        | DecodedFragmentStorageWord::Nil => {}
+                        DecodedFragmentStorageWord::Header(_) => {
+                            return Err(FragmentHeapCopyRejection::NonTermField);
+                        }
+                    }
+                }
             } else {
                 source
                     .storage()
@@ -188,6 +242,7 @@ impl FragmentCopyPlan {
                         | FragmentObjectShape::Ref
                         | FragmentObjectShape::Port
                         | FragmentObjectShape::Pid
+                        | FragmentObjectShape::NativeRecord
                 )
             })
             .count();
@@ -233,7 +288,8 @@ impl FragmentCopyPlan {
                 | FragmentObjectShape::BigInt
                 | FragmentObjectShape::Ref
                 | FragmentObjectShape::Port
-                | FragmentObjectShape::Pid => {
+                | FragmentObjectShape::Pid
+                | FragmentObjectShape::NativeRecord => {
                     let zero_based_slot = first_descriptor_slot
                         .checked_add(descriptor_inputs.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
@@ -245,9 +301,12 @@ impl FragmentCopyPlan {
                         {
                             FragmentNumericProjection::FloatBits(bits) => {
                                 let value = f64::from_bits(bits);
-                                ResidentDescriptorInput::Float(
-                                    ResidentFloatDescriptor::new(value)
-                                        .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
+                                PreparedFragmentDescriptor::Resident(
+                                    ResidentDescriptorInput::Float(
+                                        ResidentFloatDescriptor::new(value).map_err(|_| {
+                                            FragmentHeapCopyRejection::InvalidNumeric
+                                        })?,
+                                    ),
                                 )
                             }
                             FragmentNumericProjection::BigInt { sign, limbs } => {
@@ -263,13 +322,16 @@ impl FragmentCopyPlan {
                                     FragmentBigIntSign::Positive => ResidentBigIntSign::Positive,
                                     FragmentBigIntSign::Negative => ResidentBigIntSign::Negative,
                                 };
-                                ResidentDescriptorInput::BigInt(
-                                    ResidentBigIntDescriptor::new(
-                                        sign,
-                                        finish_exact_box(copied, limbs.len())
-                                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
-                                    )
-                                    .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
+                                PreparedFragmentDescriptor::Resident(
+                                    ResidentDescriptorInput::BigInt(
+                                        ResidentBigIntDescriptor::new(
+                                            sign,
+                                            finish_exact_box(copied, limbs.len()).map_err(
+                                                |_| FragmentHeapCopyRejection::Allocation,
+                                            )?,
+                                        )
+                                        .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
+                                    ),
                                 )
                             }
                         },
@@ -285,19 +347,29 @@ impl FragmentCopyPlan {
                                 LocalIdentityMaterialization::Ref(identity)
                                     if root.shape() == FragmentObjectShape::Ref =>
                                 {
-                                    ResidentDescriptorInput::Ref(ResidentRefDescriptor { identity })
+                                    PreparedFragmentDescriptor::Resident(
+                                        ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                                            identity,
+                                        }),
+                                    )
                                 }
                                 LocalIdentityMaterialization::Port(identity)
                                     if root.shape() == FragmentObjectShape::Port =>
                                 {
-                                    ResidentDescriptorInput::Port(ResidentPortDescriptor {
-                                        identity,
-                                    })
+                                    PreparedFragmentDescriptor::Resident(
+                                        ResidentDescriptorInput::Port(ResidentPortDescriptor {
+                                            identity,
+                                        }),
+                                    )
                                 }
                                 LocalIdentityMaterialization::Pid(identity)
                                     if root.shape() == FragmentObjectShape::Pid =>
                                 {
-                                    ResidentDescriptorInput::Pid(ResidentPidDescriptor { identity })
+                                    PreparedFragmentDescriptor::Resident(
+                                        ResidentDescriptorInput::Pid(ResidentPidDescriptor {
+                                            identity,
+                                        }),
+                                    )
                                 }
                                 LocalIdentityMaterialization::Ref(_)
                                 | LocalIdentityMaterialization::Port(_)
@@ -307,6 +379,77 @@ impl FragmentCopyPlan {
                                     ));
                                 }
                             }
+                        }
+                        FragmentObjectShape::NativeRecord => {
+                            let projection = source
+                                .storage()
+                                .native_record_projection(root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?;
+                            let field_count = projection.field_count();
+                            let mut field_names = Vec::new();
+                            field_names
+                                .try_reserve_exact(field_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            if !has_exact_capacity(&field_names, field_count) {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            for index in 0..field_count {
+                                field_names.push(projection.field_name(index).ok_or(
+                                    FragmentHeapCopyRejection::Projection(
+                                        FragmentProjectionRejection::MalformedObject,
+                                    ),
+                                )?);
+                            }
+                            if field_names.len() != field_count
+                                || field_names.capacity() != field_count
+                            {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            let mut source_children = Vec::new();
+                            source_children
+                                .try_reserve_exact(field_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            if !has_exact_capacity(&source_children, field_count) {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            source_children.extend_from_slice(projection.values);
+                            if source_children.len() != field_count
+                                || source_children.capacity() != field_count
+                            {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            let mut destination_children = Vec::new();
+                            destination_children
+                                .try_reserve_exact(field_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            if !has_exact_capacity(&destination_children, field_count) {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            PreparedFragmentDescriptor::NativeRecord(
+                                PreparedFragmentNativeRecord {
+                                    module: projection.module,
+                                    name: projection.name,
+                                    is_exported: projection.is_exported,
+                                    field_names: {
+                                        copy_faults.check_allocation(
+                                            FragmentHeapCopyFaultPoint::BeforeNativeRecordFieldNamesBox,
+                                        )?;
+                                        finish_exact_box(field_names, field_count)
+                                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?
+                                    },
+                                    source_children: finish_exact_box(
+                                        {
+                                            copy_faults.check_allocation(
+                                                FragmentHeapCopyFaultPoint::BeforeNativeRecordSourceChildrenBox,
+                                            )?;
+                                            source_children
+                                        },
+                                        field_count,
+                                    )
+                                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+                                    destination_children,
+                                },
+                            )
                         }
                         FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
                             unreachable!("term-bearing Fragment objects use direct placement")
@@ -396,7 +539,7 @@ impl FragmentCopyPlan {
         &mut self,
         zero_based_slot: usize,
         first_descriptor_slot: usize,
-    ) -> Result<ResidentDescriptorInput, FragmentHeapCopyRejection> {
+    ) -> Result<PreparedFragmentDescriptor, FragmentHeapCopyRejection> {
         let index = zero_based_slot
             .checked_sub(first_descriptor_slot)
             .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
@@ -416,6 +559,7 @@ pub(super) enum FragmentHeapCopyRejection {
     InvalidRoot,
     InvalidReference,
     InvalidNumeric,
+    InvalidNativeRecord,
     NonTermField,
     DuplicateObject,
     Cycle,
@@ -433,7 +577,11 @@ pub(super) enum FragmentHeapCopyFaultPoint {
     Existing(RelocationFaultPoint),
     BeforePlanning,
     AfterPlanning,
+    BeforeNativeRecordFieldNamesBox,
+    BeforeNativeRecordSourceChildrenBox,
+    BeforeNativeRecordDestinationChildrenBox,
     AfterImportedWord(usize),
+    AfterImportedNativeRecordChild { record: usize, child: usize },
     AfterImportedRecord(usize),
     AfterImportedSlot(usize),
     AfterImportedStartByte(usize),
@@ -485,6 +633,17 @@ impl FragmentHeapCopyFaultSelector {
                 std::panic::panic_any(FragmentHeapCopyPanicPayload);
             }
             return Err(FragmentHeapCopyRejection::Injected(point));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_allocation(
+        &self,
+        #[cfg_attr(not(test), allow(unused_variables))] point: FragmentHeapCopyFaultPoint,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        #[cfg(test)]
+        if self.selected == Some(point) {
+            return Err(FragmentHeapCopyRejection::Allocation);
         }
         Ok(())
     }

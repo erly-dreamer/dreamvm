@@ -12,8 +12,8 @@
 //! pre-swap rollback, stopped full-reachability collection, and terminal
 //! teardown for that admitted graph. An inactive private transaction also
 //! copies the empty-manifest portable immediate, tuple, cons, finite-float,
-//! canonical-bignum, and VM-local Ref/Port/Pid Fragment cohort into B5 and
-//! rewrites its supplied roots.
+//! canonical-bignum, VM-local Ref/Port/Pid, and self-describing NativeRecord
+//! Fragment cohort into B5 and rewrites its supplied roots.
 //! Broad HAMT semantic admission remains deferred until its full family
 //! adapters close. This module deliberately does not claim attachment,
 //! unrestricted fresh graph admission, or complete term-family coverage.
@@ -34,6 +34,8 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 
 use crate::{
     AtomIndex, MigrationTermFamily, NativeResourceBinaryLease, OwnerDescriptorFamilyCode, Pid,
@@ -47,7 +49,7 @@ use super::{
 
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
-    FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection,
+    FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, PreparedFragmentDescriptor,
 };
 use super::super::fragment_lifecycle::{
     FragmentHeapCopyAdmissionFailure, FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource,
@@ -2998,6 +3000,8 @@ struct TestLifecycleSnapshot {
     relocation_commits: usize,
     fragment_copy_attempts: usize,
     fragment_copy_commits: usize,
+    draft_descriptor_retirement_incidents: usize,
+    draft_header_retirement_incidents: usize,
 }
 
 #[cfg(test)]
@@ -3017,7 +3021,36 @@ thread_local! {
             relocation_commits: 0,
             fragment_copy_attempts: 0,
             fragment_copy_commits: 0,
+            draft_descriptor_retirement_incidents: 0,
+            draft_header_retirement_incidents: 0,
         }) };
+    static DRAFT_RECORD_DROP_PANIC: std::cell::RefCell<
+        Option<(DescriptorRecordKind, Arc<AtomicUsize>)>
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn arm_draft_record_drop_panic(kind: DescriptorRecordKind, payload_drops: Arc<AtomicUsize>) {
+    DRAFT_RECORD_DROP_PANIC.with(|selected| {
+        let previous = selected.borrow_mut().replace((kind, payload_drops));
+        assert!(
+            previous.is_none(),
+            "the draft record panic hook is one-shot"
+        );
+    });
+}
+
+#[cfg(test)]
+struct DraftRecordDropPanicPayload {
+    drops: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+impl Drop for DraftRecordDropPanicPayload {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("a draft-retirement panic payload must be forgotten");
+    }
 }
 
 #[cfg(test)]
@@ -3190,18 +3223,37 @@ impl Drop for B5Draft {
         let Some(base) = self.base.take() else {
             return;
         };
-        for record in self.plan.records[..self.descriptor_records_initialized]
-            .iter()
-            .rev()
-        {
-            // SAFETY: the initialized-record prefix is exact and every entry
-            // names the concrete type written at its checked offset.
-            unsafe { drop_descriptor_record(base, *record) };
+        while self.descriptor_records_initialized != 0 {
+            let index = self.descriptor_records_initialized - 1;
+            let record = self.plan.records[index];
+            self.descriptor_records_initialized = index;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: the initialized-record prefix is exact and every
+                // entry names the concrete type written at its checked offset.
+                unsafe { drop_descriptor_record(base, record) };
+            }));
+            if let Err(payload) = result {
+                #[cfg(test)]
+                update_test_lifecycle(|snapshot| {
+                    snapshot.draft_descriptor_retirement_incidents += 1;
+                });
+                core::mem::forget(payload);
+            }
         }
         if self.header_initialized {
-            // SAFETY: the header ledger flips only after the complete header,
-            // including its drop-bearing marker, has been initialized.
-            unsafe { base.as_ptr().cast::<B5Header>().drop_in_place() };
+            self.header_initialized = false;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: the header ledger flips only after the complete
+                // header, including its drop-bearing marker, was initialized.
+                unsafe { base.as_ptr().cast::<B5Header>().drop_in_place() };
+            }));
+            if let Err(payload) = result {
+                #[cfg(test)]
+                update_test_lifecycle(|snapshot| {
+                    snapshot.draft_header_retirement_incidents += 1;
+                });
+                core::mem::forget(payload);
+            }
         }
         // SAFETY: the draft retains the original trusted allocation layout;
         // rollback never reconstructs it from header or payload bytes.
@@ -3998,6 +4050,7 @@ impl RegionSetOwner {
             fragment,
             source.descriptor.young_len,
             source.descriptor.cold_len,
+            copy_faults,
         )?;
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
         for index in source.descriptor.young_len..source.descriptor.young_capacity {
@@ -6184,11 +6237,55 @@ fn initialize_fragment_copy(
                 }
             }
             FragmentCopyPlacement::Cold { zero_based_slot } => {
-                let record = plan.take_descriptor_input(zero_based_slot, first_descriptor_slot)?;
                 let imported_ordinal = zero_based_slot
                     .checked_sub(first_descriptor_slot)
                     .and_then(|index| index.checked_add(1))
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                let prepared =
+                    plan.take_descriptor_input(zero_based_slot, first_descriptor_slot)?;
+                let record = match prepared {
+                    PreparedFragmentDescriptor::Resident(record) => record,
+                    PreparedFragmentDescriptor::NativeRecord(mut record) => {
+                        let child_count = record.source_children.len();
+                        for (index, field) in record.source_children.iter().copied().enumerate() {
+                            record.destination_children.push(fragment_term_word(
+                                fragment,
+                                plan,
+                                field,
+                                draft.base(),
+                                destination,
+                            )?);
+                            copy_faults.check(
+                                FragmentHeapCopyFaultPoint::AfterImportedNativeRecordChild {
+                                    record: imported_ordinal,
+                                    child: index
+                                        .checked_add(1)
+                                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                },
+                            )?;
+                        }
+                        if record.destination_children.len() != child_count
+                            || record.destination_children.capacity() != child_count
+                        {
+                            return Err(FragmentHeapCopyRejection::Allocation);
+                        }
+                        copy_faults.check_allocation(
+                            FragmentHeapCopyFaultPoint::BeforeNativeRecordDestinationChildrenBox,
+                        )?;
+                        let children = finish_exact_box(record.destination_children, child_count)
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        ResidentDescriptorInput::NativeRecord(
+                            ResidentNativeRecordDescriptor::new(
+                                record.module,
+                                record.name,
+                                record.is_exported,
+                                record.field_names,
+                                children,
+                            )
+                            .map_err(|_| FragmentHeapCopyRejection::InvalidNativeRecord)?,
+                        )
+                    }
+                };
                 initialize_fragment_descriptor(
                     draft,
                     zero_based_slot,
@@ -7521,7 +7618,19 @@ unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) 
         }
     }
     #[cfg(test)]
-    update_test_lifecycle(|snapshot| snapshot.initialized_records_dropped += 1);
+    {
+        update_test_lifecycle(|snapshot| snapshot.initialized_records_dropped += 1);
+        let payload_drops = DRAFT_RECORD_DROP_PANIC.with(|selected| {
+            let mut selected = selected.borrow_mut();
+            match selected.as_ref() {
+                Some((kind, _)) if *kind == plan.kind => selected.take().map(|(_, drops)| drops),
+                _ => None,
+            }
+        });
+        if let Some(drops) = payload_drops {
+            std::panic::panic_any(DraftRecordDropPanicPayload { drops });
+        }
+    }
 }
 
 impl B5RetirementGuard {
@@ -8236,6 +8345,147 @@ mod tests {
                 starts,
             );
             let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_native_record_graph(&self) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let first = SegmentId::new(1).unwrap();
+            let second = SegmentId::new(2).unwrap();
+            let module = crate::atom_registry::intern("fragment_record_module").index();
+            let name = crate::atom_registry::intern("fragment_record_name").index();
+            let field_low = crate::atom_registry::intern("fragment_record_field_low").index();
+            let field_high = crate::atom_registry::intern("fragment_record_field_high").index();
+            let value_atom = crate::atom_registry::intern("fragment_record_value_atom").index();
+            assert!(field_low < field_high);
+            let first_words = vec![
+                proof.fragment_header(ObjectKind::NativeRecord, 9).unwrap(),
+                proof.fragment_atom(module).unwrap(),
+                proof.fragment_atom(name).unwrap(),
+                proof.fragment_bigint_limb(1),
+                proof.fragment_atom(field_high).unwrap(),
+                proof.fragment_atom(field_low).unwrap(),
+                proof.fragment_atom(field_high).unwrap(),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    second,
+                    WordOffset::new(0).unwrap(),
+                ),
+                proof.fragment_small(42).unwrap(),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    second,
+                    WordOffset::new(0).unwrap(),
+                ),
+                proof.fragment_header(ObjectKind::NativeRecord, 3).unwrap(),
+                proof.fragment_atom(module).unwrap(),
+                proof.fragment_atom(name).unwrap(),
+                proof.fragment_bigint_limb(0),
+            ];
+            let first_structural = proof.structural_fragment_segment(
+                first,
+                WordCount::new(first_words.len() as u64).unwrap(),
+                first_words,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::NativeRecord,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(10).unwrap(),
+                        FragmentObjectShape::NativeRecord,
+                    ),
+                ],
+            );
+            let second_words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+                proof.fragment_atom(value_atom).unwrap(),
+                proof.fragment_nil(),
+            ];
+            let second_structural = proof.structural_fragment_segment(
+                second,
+                WordCount::new(second_words.len() as u64).unwrap(),
+                second_words,
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Tuple,
+                )],
+            );
+            let roots = [(first, 0), (first, 0), (first, 10), (second, 0)]
+                .into_iter()
+                .map(|(segment, offset)| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .collect();
+            let candidate = proof
+                .fragment_storage_seal_candidate(vec![first_structural, second_structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_native_record_chain(&self, depth: usize) -> SealedUniqueFragment {
+            assert!(depth > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = crate::atom_registry::intern("fragment_chain_module").index();
+            let name = crate::atom_registry::intern("fragment_chain_name").index();
+            let field = crate::atom_registry::intern("fragment_chain_field").index();
+            let mut words = Vec::with_capacity(depth * 6);
+            let mut starts = Vec::with_capacity(depth);
+            for index in 0..depth {
+                let offset = index * 6;
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(offset as u64).unwrap(),
+                    FragmentObjectShape::NativeRecord,
+                ));
+                words.extend([
+                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                    proof.fragment_atom(module).unwrap(),
+                    proof.fragment_atom(name).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_atom(field).unwrap(),
+                    if index + 1 == depth {
+                        proof.fragment_nil()
+                    } else {
+                        proof.fragment_local(
+                            super::super::super::FragmentReferenceKind::Boxed,
+                            segment,
+                            WordOffset::new((offset + 6) as u64).unwrap(),
+                        )
+                    },
+                ]);
+            }
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                starts,
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
             let (storage, _) = candidate.seal().unwrap().into_parts();
             self.fragment_domain
                 .begin_local(
@@ -9304,6 +9554,195 @@ mod tests {
     }
 
     #[test]
+    fn fragment_heap_copy_native_record_faults_preserve_inhabited_owner() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let faults = (1..=3)
+            .map(
+                |child| FragmentHeapCopyFaultPoint::AfterImportedNativeRecordChild {
+                    record: 1,
+                    child,
+                },
+            )
+            .chain((1..=2).flat_map(|ordinal| {
+                [
+                    FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal),
+                    FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal),
+                ]
+            }))
+            .chain((1..=4).map(FragmentHeapCopyFaultPoint::AfterExportedRoot))
+            .chain([
+                FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+                FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+                FragmentHeapCopyFaultPoint::BeforeSwap,
+            ]);
+        for fault in faults {
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                    old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 4,
+                },
+            )
+            .unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                    .unwrap(),
+                ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap(),
+            ]
+            .into_boxed_slice();
+            let roots_content = roots.clone();
+            let roots_ptr = roots.as_ptr();
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(
+                    &domain.lease,
+                    fragments.sealed_native_record_graph(),
+                )
+                .unwrap();
+            let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let before = test_lifecycle();
+            let failure = match owner.install_fragment_copy_with_fault(
+                &domain.lease,
+                roots,
+                transit,
+                fault,
+            ) {
+                Ok(_) => panic!("NativeRecord fault {fault:?} must reject before publication"),
+                Err(failure) => failure,
+            };
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(failure.existing_roots, roots_content);
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                retirements + 1
+            );
+            let after = test_lifecycle();
+            assert_eq!(after.fragment_copy_commits, before.fragment_copy_commits);
+            assert_eq!(
+                after.allocations - before.allocations,
+                after.deallocations - before.deallocations
+            );
+            let expected_record_drops = match fault {
+                FragmentHeapCopyFaultPoint::AfterImportedNativeRecordChild { .. } => 1,
+                FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal)
+                | FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal) => 1 + ordinal,
+                FragmentHeapCopyFaultPoint::AfterExportedRoot(_)
+                | FragmentHeapCopyFaultPoint::AfterCandidateValidation
+                | FragmentHeapCopyFaultPoint::BeforeFinalMatch
+                | FragmentHeapCopyFaultPoint::BeforeSwap => 3,
+                _ => unreachable!("the NativeRecord fault cohort is closed"),
+            };
+            assert_eq!(
+                after.initialized_records_dropped - before.initialized_records_dropped,
+                expected_record_drops
+            );
+            failure.owner.close();
+        }
+    }
+
+    #[test]
+    fn native_record_exact_boxes_are_named_failure_atomic_sites() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for fault in [
+            FragmentHeapCopyFaultPoint::BeforeNativeRecordFieldNamesBox,
+            FragmentHeapCopyFaultPoint::BeforeNativeRecordSourceChildrenBox,
+            FragmentHeapCopyFaultPoint::BeforeNativeRecordDestinationChildrenBox,
+        ] {
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                    old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 4,
+                },
+            )
+            .unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                    .unwrap(),
+                ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap(),
+            ]
+            .into_boxed_slice();
+            let roots_content = roots.clone();
+            let roots_ptr = roots.as_ptr();
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(
+                    &domain.lease,
+                    fragments.sealed_native_record_graph(),
+                )
+                .unwrap();
+            let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let before = test_lifecycle();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, roots, transit, fault)
+                .err()
+                .expect("each exact-box site rejects before publication");
+            assert_eq!(failure.rejection, FragmentHeapCopyRejection::Allocation);
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(failure.existing_roots, roots_content);
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                retirements + 1
+            );
+            let after = test_lifecycle();
+            assert_eq!(after.fragment_copy_commits, before.fragment_copy_commits);
+            assert_eq!(
+                after.allocations - before.allocations,
+                after.deallocations - before.deallocations
+            );
+            let expected_record_drops =
+                if fault == FragmentHeapCopyFaultPoint::BeforeNativeRecordDestinationChildrenBox {
+                    1
+                } else {
+                    0
+                };
+            assert_eq!(
+                after.initialized_records_dropped - before.initialized_records_dropped,
+                expected_record_drops
+            );
+            failure.owner.close();
+        }
+
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_native_record_graph(),
+            )
+            .unwrap();
+        let success = match owner.install_fragment_copy_with_fault(
+            &domain.lease,
+            Box::new([]),
+            transit,
+            FragmentHeapCopyFaultPoint::AfterImportedNativeRecordChild {
+                record: 2,
+                child: 1,
+            },
+        ) {
+            Ok(success) => success,
+            Err(_) => panic!("an empty record has no child rewrite seam"),
+        };
+        assert_eq!(success.exported_roots.len(), 4);
+        success.owner.close();
+    }
+
+    #[test]
     fn fragment_heap_copy_cold_only_import_has_no_start_byte_fault_seam() {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
@@ -9667,6 +10106,211 @@ mod tests {
             before.retirements + 1
         );
         success.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_preserves_native_record_metadata_values_and_aliases() {
+        fn descriptor(
+            owner: &RegionSetOwner,
+            root: ExecutionWord,
+        ) -> &ResidentNativeRecordDescriptor {
+            let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                panic!("a copied NativeRecord must remain cold");
+            };
+            match owner
+                .project_descriptor(
+                    owner
+                        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            {
+                ResidentDescriptorView::NativeRecord(record) => record,
+                _ => panic!("the copied NativeRecord must retain its descriptor kind"),
+            }
+        }
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_native_record_graph(),
+            )
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("the closed NativeRecord graph must install"),
+        };
+        assert_eq!(success.exported_roots.len(), 4);
+        assert_eq!(success.exported_roots[0], success.exported_roots[1]);
+        let field_low = crate::atom_registry::intern("fragment_record_field_low").index();
+        let field_high = crate::atom_registry::intern("fragment_record_field_high").index();
+        let record = descriptor(&success.owner, success.exported_roots[0]);
+        assert_eq!(record.module.atom().as_str(), "fragment_record_module");
+        assert_eq!(record.name.atom().as_str(), "fragment_record_name");
+        assert!(record.is_exported);
+        assert_eq!(
+            record
+                .field_names
+                .iter()
+                .map(AtomIndex::index)
+                .collect::<Vec<_>>(),
+            [field_high, field_low, field_high]
+        );
+        assert_eq!(record.children.slots.len(), 3);
+        assert_eq!(record.children.slots[0], success.exported_roots[3]);
+        assert_eq!(record.children.slots[1], ExecutionWord::small(42).unwrap());
+        assert_eq!(record.children.slots[2], success.exported_roots[3]);
+        let empty = descriptor(&success.owner, success.exported_roots[2]);
+        assert!(!empty.is_exported);
+        assert!(empty.field_names.is_empty());
+        assert!(empty.children.slots.is_empty());
+
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        assert_eq!(source.descriptor.cold_len, 2);
+        let growth = B5Growth {
+            young_capacity: source.descriptor.young_capacity + 2,
+            old_capacity: source.descriptor.old_capacity + 2,
+            cold_capacity: source.descriptor.cold_capacity + 2,
+        };
+        let grown = match success.owner.grow_stopped(success.exported_roots, growth) {
+            Ok(grown) => grown,
+            Err(_) => panic!("the copied NativeRecord graph must relocate"),
+        };
+        let collected = match grown.owner.collect_stopped(grown.roots) {
+            Ok(collected) => collected,
+            Err(_) => panic!("the copied NativeRecord graph must collect"),
+        };
+        let record = descriptor(&collected.owner, collected.roots[0]);
+        assert_eq!(record.children.slots[0], collected.roots[3]);
+        assert_eq!(record.children.slots[2], collected.roots[3]);
+        assert_eq!(
+            record
+                .field_names
+                .iter()
+                .map(AtomIndex::index)
+                .collect::<Vec<_>>(),
+            [field_high, field_low, field_high]
+        );
+        collected.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_plans_deep_native_record_chains_iteratively() {
+        const DEPTH: usize = 1_024;
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_native_record_chain(DEPTH),
+            )
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("the deep NativeRecord chain must install iteratively"),
+        };
+        assert_eq!(success.exported_roots.len(), 1);
+        assert_eq!(
+            LiveB5Source::open(&success.owner)
+                .unwrap()
+                .descriptor
+                .cold_len,
+            DEPTH
+        );
+        let collected = match success.owner.collect_stopped(success.exported_roots) {
+            Ok(collected) => collected,
+            Err(_) => panic!("the deep NativeRecord chain must collect iteratively"),
+        };
+        let source = LiveB5Source::open(&collected.owner).unwrap();
+        assert_eq!(source.descriptor.cold_len, DEPTH);
+        let mut word = collected.roots[0];
+        for index in 0..DEPTH {
+            let DecodedExecutionWord::External(reference) = word.decode().unwrap() else {
+                panic!("NativeRecord chain entry {index} must remain cold");
+            };
+            let descriptor = match collected
+                .owner
+                .project_descriptor(
+                    collected
+                        .owner
+                        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            {
+                ResidentDescriptorView::NativeRecord(descriptor) => descriptor,
+                _ => panic!("NativeRecord chain entry {index} changed kind"),
+            };
+            assert_eq!(descriptor.children.slots.len(), 1);
+            word = descriptor.children.slots[0];
+        }
+        assert_eq!(word, ExecutionWord::nil());
+        collected.owner.close();
+    }
+
+    #[test]
+    fn native_record_copy_binding_rejection_and_receiver_loss_retire_source() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let source_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let destination_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let destination_before = owner_projection_state(&destination_owner);
+        let roots = vec![ExecutionWord::small(71).unwrap()].into_boxed_slice();
+        let roots_content = roots.clone();
+        let roots_ptr = roots.as_ptr();
+        let transit = source_owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_native_record_graph(),
+            )
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let failure = destination_owner
+            .install_fragment_copy(&domain.lease, roots, transit)
+            .err()
+            .expect("a sibling owner generation cannot admit the record source");
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::Admission(FragmentHeapCopyAdmissionRejection::Binding(
+                FragmentHeapCopyBindingRejection::OwnerGenerationMismatch,
+            ))
+        );
+        assert_eq!(owner_projection_state(&failure.owner), destination_before);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert_eq!(failure.existing_roots, roots_content);
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        source_owner.close();
+        failure.owner.close();
+
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let owner_before = owner_projection_state(&owner);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_native_record_graph(),
+            )
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || drop(transit))
+                .join()
+                .expect("receiver loss contains NativeRecord source retirement");
+        });
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        assert_eq!(owner_projection_state(&owner), owner_before);
+        owner.close();
     }
 
     #[test]
@@ -10161,6 +10805,111 @@ mod tests {
             2
         );
         drop(failure.owner);
+    }
+
+    #[test]
+    fn draft_rollback_contains_real_descriptor_and_nested_fragment_panics() {
+        let domain = Domain::new();
+        let manifest_drops = Arc::new(AtomicUsize::new(0));
+        let manifest_payload_drops = Arc::new(AtomicUsize::new(0));
+        let lease = panicking_native_binary_lease(
+            Arc::clone(&manifest_drops),
+            Arc::clone(&manifest_payload_drops),
+        );
+        reset_test_lifecycle();
+        let rejection = RegionSetOwner::build_with_fault(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(native_resource_binary_descriptor(
+                    BinaryLeaseGeneration::Young,
+                    lease,
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+            BuildFaultPoint::AfterDescriptorRecord(1),
+        )
+        .err()
+        .expect("the sole-edge descriptor is dropped by draft rollback");
+        assert!(matches!(
+            rejection,
+            B5BuildRejection::Injected(BuildFaultPoint::AfterDescriptorRecord(1))
+        ));
+        let snapshot = test_lifecycle();
+        assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(manifest_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(snapshot.initialized_records_dropped, 0);
+        assert_eq!(snapshot.draft_descriptor_retirement_incidents, 1);
+        assert_eq!(snapshot.draft_header_retirement_incidents, 0);
+        assert_eq!(snapshot.allocations, 1);
+        assert_eq!(snapshot.deallocations, 1);
+
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(big_int(ResidentBigIntSign::Positive, &[7, 1]))]
+                    .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 3,
+            },
+        )
+        .unwrap();
+        let projection = owner_projection_state(&owner);
+        let roots =
+            vec![ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap()].into_boxed_slice();
+        let roots_ptr = roots.as_ptr();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_native_record_graph(),
+            )
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let nested_payload_drops = Arc::new(AtomicUsize::new(0));
+        arm_draft_record_drop_panic(
+            DescriptorRecordKind::ResidentNativeRecord,
+            Arc::clone(&nested_payload_drops),
+        );
+        let before = test_lifecycle();
+        let failure = match owner.install_fragment_copy_with_fault(
+            &domain.lease,
+            roots,
+            transit,
+            FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(2),
+        ) {
+            Ok(_) => panic!("the independent preparation panic must be contained"),
+            Err(failure) => failure,
+        };
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::PreparationPanicked
+        );
+        assert_eq!(owner_projection_state(&failure.owner), projection);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert_eq!(nested_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        let after = test_lifecycle();
+        assert_eq!(
+            after.draft_descriptor_retirement_incidents,
+            before.draft_descriptor_retirement_incidents + 1
+        );
+        assert_eq!(after.draft_header_retirement_incidents, 0);
+        assert_eq!(after.deallocations, before.deallocations + 1);
+        assert_eq!(
+            after.initialized_records_dropped,
+            before.initialized_records_dropped + 3
+        );
+        DRAFT_RECORD_DROP_PANIC.with(|selected| assert!(selected.borrow().is_none()));
+        failure.owner.close();
     }
 
     #[test]
@@ -11205,11 +11954,14 @@ mod tests {
 
     #[cfg(miri)]
     #[test]
-    fn b5_miri_fragment_copy_alias_numeric_identity_rollback_and_retirement() {
+    fn b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement() {
         fragment_heap_copy_preserves_aliases_and_numeric_payloads();
         fragment_heap_copy_preserves_vm_local_identity_semantics_and_aliases();
         fragment_heap_copy_preserves_exact_reference_shells_through_relocation();
         fragment_heap_copy_identity_faults_are_import_relative_on_inhabited_owner();
+        fragment_heap_copy_preserves_native_record_metadata_values_and_aliases();
+        fragment_heap_copy_native_record_faults_preserve_inhabited_owner();
+        native_record_copy_binding_rejection_and_receiver_loss_retire_source();
         fragment_heap_copy_uses_full_segment_and_offset_loci();
         fragment_heap_copy_rejection_preserves_destination_and_retires_source();
         fragment_heap_copy_faults_preserve_destination_and_retire_source();

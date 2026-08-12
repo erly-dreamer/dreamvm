@@ -404,16 +404,23 @@ The structural graph obeys these laws:
   but no initialized word or object may remain there, and an initialized
   orphan, overlap, gap, or unclaimed word inside the extent may not.
 
-The scanner set is closed to cons, tuple, float, and bignum layouts. A cons cell
-has exactly two term-bearing words. A tuple has one canonical
+The scanner set is closed to cons, tuple, float, bignum, VM-local identity,
+and self-describing NativeRecord layouts. A cons cell has exactly two
+term-bearing words. A tuple has one canonical
 `ObjectKind::Tuple` header whose payload count is its arity, followed by exactly
 that many term-bearing words. A float has one exact finite IEEE-754 payload
 word, preserves signed-zero bits, and rejects infinities and NaNs. A bignum has
 one closed positive-or-negative sign word and one or more little-endian `u64`
 limbs. Its high limb is nonzero, and zero or a magnitude that fits canonical
 i61 is rejected. Numeric payload words are scalar data, not term-bearing
-edges. Every other `ObjectKind` remains rejected until its exact immutable
-field and descriptor scanner joins this contract.
+edges. VM-local `Ref`/`Port`/`Pid` objects validate their exact scalar shells.
+NativeRecord validates the checked `3 + 2*N` layout, canonical module, name,
+and ordered field-name atoms, and the exact `0` or `1` export word. Only its
+final `N` values are graph children. Seal resolves every Atom in tuple, cons,
+and NativeRecord value ranges through the canonical registry without
+interning; it resolves NativeRecord metadata separately without treating it as
+graph edges. Every other `ObjectKind` remains rejected until its exact
+immutable field and descriptor scanner joins this contract.
 
 Seal first validates the segment and object ledger, exact coverage, canonical
 words, roots, and every local target's bounds, object start, and shape. It then
@@ -477,7 +484,8 @@ shared capability retires the backing, root group, statically empty manifest,
 and registration. This is not the full 5b Fragment lifecycle. A separate
 inactive private `HeapCopyTransit` now consumes the empty-manifest portable
 immediate, tuple, cons, finite-float, canonical-bignum, and VM-local
-`Ref`/`Port`/`Pid` cohort into a complete replacement B5 allocation and
+`Ref`/`Port`/`Pid` plus self-describing NativeRecord cohort into a complete
+replacement B5 allocation and
 rewrites its explicitly supplied roots. Local identity shells preserve their
 numeric shape and bind to the exact Fragment VM during same-VM admission;
 external identities and `MagicRef` remain deferred.
@@ -768,12 +776,16 @@ broad HAMT admission until the remaining semantic adapters land.
 The physical join keeps detached HAMT inputs separate from resident descriptor
 inputs and validates input order and exact VM provenance before clocks or raw
 allocation. Its current admitted immediate, tuple, cons, finite-float, and
-canonical-bignum roots cannot own a binary lease, so the binary-vheap scanner
-records zero for a reachable HAMT descriptor. This is a closed-universe result:
-a future root admission that reports any external lease fails with a typed
-closure requirement until the scanner can enumerate and deduplicate exact
-qualified lease identities. Raw B5 requested bytes remain separate from the
-descriptor's one store allocation and `Arc` edge.
+canonical-bignum HAMT roots cannot own a binary lease, so the binary-vheap
+scanner records zero for a reachable HAMT descriptor. VM-local
+`Ref`/`Port`/`Pid` and self-describing NativeRecord belong only to the broader
+private Fragment-copy cohort: the HAMT adapter still rejects them for
+`IdentityLease` and `NativeRecordSemanticKernel`, respectively. The zero-lease
+result is a closed-universe result: a future root admission that reports any
+external lease fails with a typed closure requirement until the scanner can
+enumerate and deduplicate exact qualified lease identities. Raw B5 requested
+bytes remain separate from the descriptor's one store allocation and `Arc`
+edge.
 
 HAMT maps use the detached-only exception to these child-owner forms.
 `HamtDescriptor` owns one `Arc<PersistentMapStore>` and exposes no mutable
@@ -983,11 +995,13 @@ rewrite prior words. Sealing rejects process-direct values, interpreter
 non-values, transient control states, foreign segments, bounds errors, and
 wrong object shapes. It also rejects empty root tables, raw or synthetic root
 words, initialized orphan objects, local cycles, and any object kind without an
-exact immutable scanner. The first structural candidate admits only cons and
-tuple objects and performs zero seal copies or swizzles. An input that cannot
-size or remain segment-relative needs a separately measured pre-seal builder
-normalization pass before it can become that candidate. Such a pass cannot be
-hidden in structural-seal work or publication. Attachment itself is always
+exact immutable scanner. The structural candidate admits cons, tuple, finite
+float, canonical bignum, VM-local `Ref`/`Port`/`Pid`, and self-describing
+NativeRecord objects and performs zero seal copies or swizzles. An input that
+cannot size or remain segment-relative needs a separately measured pre-seal
+builder normalization pass before it can become that candidate. Such a pass
+cannot be hidden in structural-seal work or publication. Historical 5c
+attachment projection remains tuple/cons-only. Attachment itself is always
 zero-copy if 5c selects it; 5b remains heap-copy-only.
 
 Direct receiver construction is allowed only when a consuming builder owns
@@ -2173,7 +2187,8 @@ work.
   full-reachability collection over the admitted universe and alone backs the
   scheduler's shallow root-admission proof. Its inactive empty-manifest
   Fragment copy transaction installs the portable-immediate, tuple, cons,
-  finite-float, and canonical-bignum cohort into a complete replacement B5 and
+  finite-float, canonical-bignum, VM-local Ref/Port/Pid, and self-describing
+  NativeRecord cohort into a complete replacement B5 and
   rewrites an explicitly supplied root cohort. It has no production consumer
   or exhaustive `RootInventory` join. Unrestricted valid-graph and deferred
   family coverage, all five binary-vheap policy laws, final density,
@@ -2193,8 +2208,8 @@ work.
   retains the two-bit O(1) start-kind index and full checked local locus while
   returning the 592-byte report separately from runtime backing.
 - The first production-owner join now consumes that proof for descriptor-free
-  tuple, cons, finite-float, canonical-bignum, and VM-local `Ref`/`Port`/`Pid`
-  storage through `Building`,
+  tuple, cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, and
+  self-describing NativeRecord storage through `Building`,
   `SealedUnique`, `InTransit`,
   `SharedImmutableFragment`, and a destination-admitted
   `UniqueAttachmentCandidate`. It supplies VM-wide owner generation uniqueness,
@@ -2206,8 +2221,8 @@ work.
   private `AttachedUnique`. Full `SegmentId` plus `WordOffset` identity governs
   that family-neutral backing carrier, but its projection remains tuple/cons
   only. It grants no identity projection or materialization authority and does
-  not govern shared ownership; the smaller packed coordinate is only a
-  fallible 5c view.
+  not expose NativeRecord metadata or value fields. It does not govern shared
+  ownership; the smaller packed coordinate is only a fallible 5c view.
   Selected finite-float and canonical-bignum roots and descendants now project
   through the private allocation-free `PersistentRoot` semantic adapter while
   retaining that same Fragment cohort.

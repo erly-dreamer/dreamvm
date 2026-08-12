@@ -135,6 +135,55 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             "the sole full-locus planner must consume VM-local {variant}"
         );
     }
+    assert!(
+        structural.contains("FragmentObjectShape::NativeRecord"),
+        "the canonical structural vocabulary must name NativeRecord"
+    );
+    assert!(
+        planner.contains("FragmentObjectShape::NativeRecord"),
+        "the sole full-locus planner must consume NativeRecord"
+    );
+    assert_eq!(
+        structural
+            .matches("pub(super) fn native_record_projection(")
+            .count(),
+        1,
+        "one planner-only NativeRecord projection remains"
+    );
+    assert_eq!(
+        planner.matches(".native_record_projection(").count(),
+        2,
+        "the planner alone traverses and prepares NativeRecord values"
+    );
+    assert_eq!(
+        planner.matches("copy_faults.check_allocation(").count(),
+        2,
+        "field-name and source-child exact boxes retain named allocation seams"
+    );
+    assert_eq!(
+        storage.matches("copy_faults.check_allocation(").count(),
+        1,
+        "destination-child exact boxing retains its named allocation seam"
+    );
+    assert!(
+        structural.contains(
+            "FragmentObjectShape::NativeRecord => {\n                Err(FragmentProjectionRejection::NotTermContainer)"
+        ),
+        "the historical container projection must reject NativeRecord"
+    );
+    for forbidden in [
+        "fragment_native_record(",
+        "fragment_record_metadata(",
+        "pub struct FragmentNativeRecordProjection",
+        "pub enum FragmentNativeRecordProjection",
+    ] {
+        assert!(
+            !structural.contains(forbidden)
+                && !execution_word.contains(forbidden)
+                && !library.contains(forbidden),
+            "no public or parallel NativeRecord construction authority may appear: {forbidden}"
+        );
+    }
     assert_eq!(
         structural
             .matches("fn validate_local_identity_payload(")
@@ -227,7 +276,7 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     }
     assert!(
         lifecycle.contains("pub type LocalFragmentManifest = ExternalManifest<Infallible>;"),
-        "P2a must retain the empty, uninhabited Fragment manifest"
+        "the closed heap-copy cohort must retain the empty Fragment manifest"
     );
     for forbidden in ["ExternalPid", "ExternalPort", "ExternalRef", "MagicRef"] {
         assert!(
@@ -266,6 +315,16 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             assert!(
                 !source.contains(".identity_projection("),
                 "identity projection consumer escaped into {}",
+                source_path.display()
+            );
+        }
+        if source_path != manifest.join("src/execution_word/structural_fragment.rs")
+            && source_path
+                != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+        {
+            assert!(
+                !source.contains(".native_record_projection("),
+                "NativeRecord projection consumer escaped into {}",
                 source_path.display()
             );
         }

@@ -330,13 +330,18 @@ graph, or rejects before publication; the structural seal does not retain
 graph garbage.
 
 The precursor admits headerless two-word cons cells, canonical tuples, finite
-IEEE-754 floats, and canonical signed-magnitude bignums. Tuple payloads are
-term-bearing fields. A float header has exactly one scanner-owned raw payload
-word, preserves signed-zero bits, and rejects infinities and NaNs. A bignum
-header is followed by a closed positive-or-negative sign word and one or more
-little-endian `u64` limbs. It rejects an invalid sign, zero or high-zero
-magnitude, and every value representable in the canonical i61 arm. Numeric
-payload words are never decoded as term edges. Every other `ObjectKind`
+IEEE-754 floats, canonical signed-magnitude bignums, VM-local
+`Ref`/`Port`/`Pid` shells, and self-describing NativeRecord objects. Tuple
+payloads are term-bearing fields. A float header has exactly one scanner-owned
+raw payload word, preserves signed-zero bits, and rejects infinities and NaNs.
+A bignum header is followed by a closed positive-or-negative sign word and one
+or more little-endian `u64` limbs. It rejects an invalid sign, zero or high-zero
+magnitude, and every value representable in the canonical i61 arm. Numeric and
+identity payload words are never decoded as term edges. NativeRecord validates
+the exact `3 + 2*N` layout, canonical module, name, and ordered field-name
+atoms, and one `0` or `1` export word; only its final values are graph children.
+Seal resolves every term-bearing Atom and all NativeRecord atom metadata
+through the canonical registry without interning. Every other `ObjectKind`
 remains rejected until its exact immutable field and descriptor layout joins
 the seal contract.
 

@@ -16,6 +16,8 @@ use std::rc::Rc;
 #[cfg(test)]
 use std::sync::Arc;
 
+use crate::AtomIndex;
+use crate::atom_registry;
 use crate::vm_identity::ValidatedLocalIdentityPayload;
 
 use super::{
@@ -120,6 +122,8 @@ pub enum FragmentObjectShape {
     Port,
     /// Exact VM-local process identity scalar shell.
     Pid,
+    /// Self-describing OTP 29 native record with ordered value children.
+    NativeRecord,
     /// Two headerless term-bearing words.
     Cons,
 }
@@ -127,9 +131,13 @@ pub enum FragmentObjectShape {
 impl FragmentObjectShape {
     const fn root_shape(self) -> FragmentRootShape {
         match self {
-            Self::Tuple | Self::Float | Self::BigInt | Self::Ref | Self::Port | Self::Pid => {
-                FragmentRootShape::Boxed
-            }
+            Self::Tuple
+            | Self::Float
+            | Self::BigInt
+            | Self::Ref
+            | Self::Port
+            | Self::Pid
+            | Self::NativeRecord => FragmentRootShape::Boxed,
             Self::Cons => FragmentRootShape::Cons,
         }
     }
@@ -211,6 +219,8 @@ pub enum StructuralFragmentSealRejection {
     UnsupportedObjectKind,
     /// A header or term-bearing field was not canonical Fragment storage.
     MalformedWord,
+    /// A structurally valid atom word named no canonical registry entry.
+    UnknownCanonicalAtom { index: u32 },
     /// A root did not resolve to an exact object start and shape.
     RootTarget,
     /// A local field did not resolve to an exact object start and shape.
@@ -226,7 +236,7 @@ pub enum StructuralFragmentSealRejection {
 }
 
 impl StructuralFragmentSealRejection {
-    const COUNT: usize = 11;
+    const REPORT_BUCKET_WORDS: usize = 11;
 
     const fn index(self) -> usize {
         match self {
@@ -235,12 +245,23 @@ impl StructuralFragmentSealRejection {
             Self::ObjectCoverage => 2,
             Self::UnsupportedObjectKind => 3,
             Self::MalformedWord => 4,
-            Self::RootTarget => 5,
-            Self::EdgeTarget => 6,
-            Self::Cycle => 7,
-            Self::UnreachableObject => 8,
-            Self::TemporaryAllocation => 9,
-            Self::CounterOverflow => 10,
+            Self::UnknownCanonicalAtom { .. } => 5,
+            Self::RootTarget => 6,
+            Self::EdgeTarget => 7,
+            Self::Cycle => 8,
+            Self::UnreachableObject => 9,
+            Self::TemporaryAllocation => 10,
+            Self::CounterOverflow => 11,
+        }
+    }
+
+    const fn report_bucket(self) -> (usize, u32) {
+        let logical = self.index();
+        match logical {
+            0..=4 => (logical, 0),
+            5 => (4, 32),
+            6..=11 => (logical - 1, 0),
+            _ => unreachable!(),
         }
     }
 }
@@ -255,7 +276,7 @@ pub struct StructuralFragmentSealReport {
     pub seal_successes: u64,
     /// Rejected attempts represented by this report.
     pub seal_rejections: u64,
-    rejection_buckets: [u64; StructuralFragmentSealRejection::COUNT],
+    rejection_buckets: [u64; StructuralFragmentSealRejection::REPORT_BUCKET_WORDS],
     /// Segment records checked.
     pub segments_checked: u64,
     /// Packed roots checked.
@@ -384,7 +405,7 @@ impl StructuralFragmentSealReport {
             seal_attempts: 1,
             seal_successes: 0,
             seal_rejections: 0,
-            rejection_buckets: [0; StructuralFragmentSealRejection::COUNT],
+            rejection_buckets: [0; StructuralFragmentSealRejection::REPORT_BUCKET_WORDS],
             segments_checked: 0,
             roots_checked: 0,
             published_words_scanned: 0,
@@ -451,7 +472,8 @@ impl StructuralFragmentSealReport {
     /// Return the fixed rejection-bucket count for `reason`.
     #[must_use]
     pub const fn rejection_count(&self, reason: StructuralFragmentSealRejection) -> u64 {
-        self.rejection_buckets[reason.index()]
+        let (word, shift) = reason.report_bucket();
+        (self.rejection_buckets[word] >> shift) & u32::MAX as u64
     }
 }
 
@@ -498,7 +520,8 @@ impl PackedFragmentStartKind {
             | FragmentObjectShape::BigInt
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Port
-            | FragmentObjectShape::Pid => Self::Boxed,
+            | FragmentObjectShape::Pid
+            | FragmentObjectShape::NativeRecord => Self::Boxed,
             FragmentObjectShape::Cons => Self::Cons,
         }
     }
@@ -665,9 +688,67 @@ fn exact_boxed_shape_and_span(
         ObjectKind::Pid if validate_local_identity_payload(ObjectKind::Pid, payload).is_some() => {
             FragmentObjectShape::Pid
         }
+        ObjectKind::NativeRecord if native_record_layout(payload).is_some() => {
+            FragmentObjectShape::NativeRecord
+        }
         _ => return None,
     };
     Some((shape, payload_words.checked_add(1)?))
+}
+
+const NATIVE_RECORD_FIXED_METADATA_WORDS: usize = 3;
+
+#[derive(Clone, Copy)]
+struct FragmentNativeRecordLayout {
+    field_count: usize,
+    field_names_start: usize,
+    values_start: usize,
+}
+
+fn decoded_atom_index(word: FragmentStorageWord) -> Option<u32> {
+    let DecodedFragmentStorageWord::Atom(index) = word.decode().ok()? else {
+        return None;
+    };
+    Some(index)
+}
+
+fn canonical_atom_word(word: FragmentStorageWord) -> Option<&'static atom_registry::AtomEntry> {
+    atom_registry::resolve(decoded_atom_index(word)?)
+}
+
+fn require_canonical_atom_word(
+    word: FragmentStorageWord,
+) -> Result<(), StructuralFragmentSealRejection> {
+    let index = decoded_atom_index(word).ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+    atom_registry::resolve(index)
+        .map(|_| ())
+        .ok_or(StructuralFragmentSealRejection::UnknownCanonicalAtom { index })
+}
+
+fn native_record_layout(payload: &[FragmentStorageWord]) -> Option<FragmentNativeRecordLayout> {
+    let variable_words = payload
+        .len()
+        .checked_sub(NATIVE_RECORD_FIXED_METADATA_WORDS)?;
+    if variable_words % 2 != 0 {
+        return None;
+    }
+    let field_count = variable_words / 2;
+    let field_names_start = NATIVE_RECORD_FIXED_METADATA_WORDS;
+    let values_start = field_names_start.checked_add(field_count)?;
+    decoded_atom_index(*payload.first()?)?;
+    decoded_atom_index(*payload.get(1)?)?;
+    match payload.get(2)?.scalar_payload_bits() {
+        0 | 1 => {}
+        _ => return None,
+    }
+    for word in payload.get(field_names_start..values_start)? {
+        decoded_atom_index(*word)?;
+    }
+    Some(FragmentNativeRecordLayout {
+        field_count,
+        field_names_start,
+        values_start,
+    })
 }
 
 fn validate_local_identity_payload(
@@ -1069,7 +1150,10 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::BigInt
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Port
-            | FragmentObjectShape::Pid => Err(FragmentProjectionRejection::NotTermContainer),
+            | FragmentObjectShape::Pid
+            | FragmentObjectShape::NativeRecord => {
+                Err(FragmentProjectionRejection::NotTermContainer)
+            }
         }
     }
 
@@ -1144,7 +1228,10 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Cons
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Port
-            | FragmentObjectShape::Pid => Err(FragmentProjectionRejection::NotBoxedNumeric),
+            | FragmentObjectShape::Pid
+            | FragmentObjectShape::NativeRecord => {
+                Err(FragmentProjectionRejection::NotBoxedNumeric)
+            }
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
                 Err(FragmentProjectionRejection::MalformedObject)
             }
@@ -1204,6 +1291,7 @@ impl FragmentBackingV1 {
             FragmentObjectShape::Tuple
             | FragmentObjectShape::Float
             | FragmentObjectShape::BigInt
+            | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Cons => {
                 return Err(FragmentProjectionRejection::MalformedObject);
             }
@@ -1213,6 +1301,119 @@ impl FragmentBackingV1 {
         }
         validate_local_identity_payload(expected, payload)
             .ok_or(FragmentProjectionRejection::MalformedObject)
+    }
+
+    pub(super) fn native_record_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<FragmentNativeRecordProjection<'_>, FragmentProjectionRejection> {
+        let resolved = self
+            .resolve_location(resolved.location)
+            .filter(|current| current.shape == FragmentObjectShape::NativeRecord)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let segment = self.segment_for(resolved)?;
+        let offset = usize::try_from(resolved.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let payload = boxed_payload(segment, offset, ObjectKind::NativeRecord)?;
+        let layout =
+            native_record_layout(payload).ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let module = canonical_atom_word(payload[0])
+            .ok_or(FragmentProjectionRejection::MalformedObject)?
+            .atom_index()
+            .clone();
+        let name = canonical_atom_word(payload[1])
+            .ok_or(FragmentProjectionRejection::MalformedObject)?
+            .atom_index()
+            .clone();
+        let is_exported = match payload[2].scalar_payload_bits() {
+            0 => false,
+            1 => true,
+            _ => return Err(FragmentProjectionRejection::MalformedObject),
+        };
+        let field_names = payload
+            .get(layout.field_names_start..layout.values_start)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let values = payload
+            .get(layout.values_start..)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        if field_names.len() != layout.field_count || values.len() != layout.field_count {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        }
+        Ok(FragmentNativeRecordProjection {
+            module,
+            name,
+            is_exported,
+            field_names,
+            values,
+        })
+    }
+
+    fn segment_for(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<&SealedFragmentSegment, FragmentProjectionRejection> {
+        let segment_index = usize::try_from(
+            resolved
+                .segment()
+                .checked_sub(1)
+                .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?,
+        )
+        .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        self.segments
+            .get(segment_index)
+            .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)
+    }
+}
+
+fn boxed_payload(
+    segment: &SealedFragmentSegment,
+    offset: usize,
+    expected: ObjectKind,
+) -> Result<&[FragmentStorageWord], FragmentProjectionRejection> {
+    let header =
+        match segment
+            .words
+            .get(offset)
+            .copied()
+            .and_then(|word| match word.decode().ok()? {
+                DecodedFragmentStorageWord::Header(header) if header.kind() == expected => {
+                    Some(header)
+                }
+                _ => None,
+            }) {
+            Some(header) => header,
+            None => return Err(FragmentProjectionRejection::MalformedObject),
+        };
+    let first = offset
+        .checked_add(1)
+        .ok_or(FragmentProjectionRejection::MalformedObject)?;
+    let end = first
+        .checked_add(
+            usize::try_from(header.payload_words())
+                .map_err(|_| FragmentProjectionRejection::MalformedObject)?,
+        )
+        .ok_or(FragmentProjectionRejection::MalformedObject)?;
+    segment
+        .words
+        .get(first..end)
+        .ok_or(FragmentProjectionRejection::MalformedObject)
+}
+
+pub(super) struct FragmentNativeRecordProjection<'backing> {
+    pub(super) module: AtomIndex,
+    pub(super) name: AtomIndex,
+    pub(super) is_exported: bool,
+    field_names: &'backing [FragmentStorageWord],
+    pub(super) values: &'backing [FragmentStorageWord],
+}
+
+impl FragmentNativeRecordProjection<'_> {
+    pub(super) fn field_count(&self) -> usize {
+        self.field_names.len()
+    }
+
+    pub(super) fn field_name(&self, index: usize) -> Option<AtomIndex> {
+        canonical_atom_word(*self.field_names.get(index)?).map(|entry| entry.atom_index().clone())
     }
 }
 
@@ -1927,7 +2128,8 @@ fn reject(
     root_allocations: usize,
 ) -> StructuralFragmentSealError {
     report.seal_rejections = 1;
-    report.rejection_buckets[reason.index()] = 1;
+    let (word, shift) = reason.report_bucket();
+    report.rejection_buckets[word] |= 1_u64 << shift;
     report.candidates_consumed_by_rejection = 1;
     report.segment_allocations_released_after_rejection =
         u64::try_from(segment_allocations).unwrap_or(u64::MAX);
@@ -2280,6 +2482,56 @@ fn scan_object_layout(
             )?;
             (start + 1, 0, span)
         }
+        FragmentObjectShape::NativeRecord => {
+            let header_word = segment
+                .words
+                .get(start)
+                .copied()
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            add(&mut report.published_words_scanned, 1)?;
+            let header = match header_word.decode() {
+                Ok(DecodedFragmentStorageWord::Header(header)) => header,
+                _ => return Err(StructuralFragmentSealRejection::MalformedWord),
+            };
+            if header.kind() != ObjectKind::NativeRecord {
+                add(&mut report.unsupported_objects, 1)?;
+                return Err(StructuralFragmentSealRejection::UnsupportedObjectKind);
+            }
+            let payload_words = usize::try_from(header.payload_words())
+                .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?;
+            let payload_start = start
+                .checked_add(1)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            let payload_end = payload_start
+                .checked_add(payload_words)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            let payload = segment
+                .words
+                .get(payload_start..payload_end)
+                .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+            let layout = native_record_layout(payload)
+                .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+            require_canonical_atom_word(payload[0])?;
+            require_canonical_atom_word(payload[1])?;
+            for word in &payload[layout.field_names_start..layout.values_start] {
+                require_canonical_atom_word(*word)?;
+            }
+            let metadata_words = layout.values_start;
+            add(
+                &mut report.published_words_scanned,
+                usize_u64(metadata_words)?,
+            )?;
+            let span = payload_words
+                .checked_add(1)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            (
+                payload_start
+                    .checked_add(layout.values_start)
+                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?,
+                layout.field_count,
+                span,
+            )
+        }
     };
 
     let field_end = field_start
@@ -2314,11 +2566,14 @@ fn scan_all_fields(
             add(&mut report.published_words_scanned, 1)?;
             add(&mut report.fields_decoded, 1)?;
             match word.decode() {
-                Ok(
-                    DecodedFragmentStorageWord::Small(_)
-                    | DecodedFragmentStorageWord::Atom(_)
-                    | DecodedFragmentStorageWord::Nil,
-                ) => {}
+                Ok(DecodedFragmentStorageWord::Small(_) | DecodedFragmentStorageWord::Nil) => {}
+                Ok(DecodedFragmentStorageWord::Atom(index)) => {
+                    if atom_registry::resolve(index).is_none() {
+                        return Err(StructuralFragmentSealRejection::UnknownCanonicalAtom {
+                            index,
+                        });
+                    }
+                }
                 Ok(DecodedFragmentStorageWord::Local(reference)) => {
                     add(&mut report.layout_edges_examined, 1)?;
                     let expected_shape = match reference.kind() {
@@ -2548,6 +2803,37 @@ mod tests {
         proof.fragment_storage_seal_candidate(segments, roots)
     }
 
+    fn registered_atom(name: &str) -> u32 {
+        atom_registry::intern(name).index()
+    }
+
+    fn native_record_candidate(
+        proof: &ExecutionWordProof,
+        payload: Vec<FragmentStorageWord>,
+    ) -> FragmentStorageSealCandidate {
+        let mut words = Vec::with_capacity(payload.len() + 1);
+        words.push(
+            proof
+                .fragment_header(
+                    ObjectKind::NativeRecord,
+                    u64::try_from(payload.len()).unwrap(),
+                )
+                .unwrap(),
+        );
+        words.extend(payload);
+        candidate(
+            proof,
+            vec![segment(
+                proof,
+                1,
+                words,
+                vec![object(proof, 0, FragmentObjectShape::NativeRecord)],
+                0,
+            )],
+            vec![root(proof, 1, 0, FragmentRootShape::Boxed)],
+        )
+    }
+
     fn empty_tuple_candidate(
         proof: &ExecutionWordProof,
         extra_capacity_words: usize,
@@ -2742,6 +3028,163 @@ mod tests {
                 assert_eq!(limbs.get(1), Some(1));
             }
             FragmentNumericProjection::FloatBits(_) => panic!("expected exact bignum limbs"),
+        }
+    }
+
+    #[test]
+    fn native_record_scanner_preserves_order_duplicates_and_only_value_fields() {
+        let proof = super::super::execution_word_proof();
+        let module = registered_atom("fragment_native_record_module");
+        let name = registered_atom("fragment_native_record_name");
+        let field = registered_atom("fragment_native_record_field");
+        let value_atom = registered_atom("fragment_native_record_value");
+        let success = native_record_candidate(
+            &proof,
+            vec![
+                proof.fragment_atom(module).unwrap(),
+                proof.fragment_atom(name).unwrap(),
+                proof.fragment_bigint_limb(1),
+                proof.fragment_atom(field).unwrap(),
+                proof.fragment_atom(field).unwrap(),
+                proof.fragment_small(41).unwrap(),
+                proof.fragment_atom(value_atom).unwrap(),
+            ],
+        )
+        .seal()
+        .unwrap();
+        assert_eq!(success.report().layout_edges_examined, 0);
+        assert_eq!(success.report().fields_decoded, 2);
+        let (backing, roots) = success
+            .into_parts()
+            .0
+            .into_fragment_backing()
+            .unwrap()
+            .into_parts();
+        let root = backing
+            .resolve_location(roots.location(NonZeroU32::MIN).unwrap())
+            .unwrap();
+        assert_eq!(root.shape(), FragmentObjectShape::NativeRecord);
+        assert_eq!(
+            backing.object_fields(root),
+            Err(FragmentProjectionRejection::NotTermContainer)
+        );
+        let projection = backing.native_record_projection(root).unwrap();
+        assert_eq!(projection.module.index(), module);
+        assert_eq!(projection.name.index(), name);
+        assert!(projection.is_exported);
+        assert_eq!(projection.field_count(), 2);
+        assert_eq!(projection.field_name(0).unwrap().index(), field);
+        assert_eq!(projection.field_name(1).unwrap().index(), field);
+        assert_eq!(projection.values.len(), 2);
+        assert_eq!(
+            projection.values[0].decode().unwrap(),
+            DecodedFragmentStorageWord::Small(41)
+        );
+        assert_eq!(
+            projection.values[1].decode().unwrap(),
+            DecodedFragmentStorageWord::Atom(value_atom)
+        );
+    }
+
+    #[test]
+    fn native_record_scanner_rejects_malformed_metadata_before_publication() {
+        let proof = super::super::execution_word_proof();
+        let module = registered_atom("fragment_native_record_malformed_module");
+        let name = registered_atom("fragment_native_record_malformed_name");
+        let field = registered_atom("fragment_native_record_malformed_field");
+        let atom = |index| proof.fragment_atom(index).unwrap();
+        let scalar = |value| proof.fragment_bigint_limb(value);
+
+        for payload in [
+            vec![atom(module), atom(name)],
+            vec![atom(module), atom(name), scalar(0), atom(field)],
+            vec![atom(module), atom(name), scalar(2)],
+            vec![proof.fragment_small(1).unwrap(), atom(name), scalar(0)],
+            vec![atom(module), proof.fragment_nil(), scalar(0)],
+            vec![
+                atom(module),
+                atom(name),
+                scalar(0),
+                scalar(7),
+                proof.fragment_nil(),
+            ],
+        ] {
+            assert_rejection(
+                native_record_candidate(&proof, payload),
+                StructuralFragmentSealRejection::MalformedWord,
+            );
+        }
+    }
+
+    #[test]
+    fn every_term_atom_and_native_record_metadata_atom_must_be_registered() {
+        const UNUSED_INDEX: u32 = (1 << 24) - 1;
+        assert!(atom_registry::resolve(UNUSED_INDEX).is_none());
+        let proof = super::super::execution_word_proof();
+        let module = registered_atom("fragment_native_record_atom_module");
+        let name = registered_atom("fragment_native_record_atom_name");
+        let field = registered_atom("fragment_native_record_atom_field");
+        let unknown = proof.fragment_atom(UNUSED_INDEX).unwrap();
+        let rejection = StructuralFragmentSealRejection::UnknownCanonicalAtom {
+            index: UNUSED_INDEX,
+        };
+
+        let tuple = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                vec![
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    unknown,
+                ],
+                vec![object(&proof, 0, FragmentObjectShape::Tuple)],
+                0,
+            )],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        );
+        assert_rejection(tuple, rejection);
+
+        let cons = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                vec![unknown, proof.fragment_nil()],
+                vec![object(&proof, 0, FragmentObjectShape::Cons)],
+                0,
+            )],
+            vec![root(&proof, 1, 0, FragmentRootShape::Cons)],
+        );
+        assert_rejection(cons, rejection);
+
+        for payload in [
+            vec![
+                unknown,
+                proof.fragment_atom(name).unwrap(),
+                proof.fragment_bigint_limb(0),
+            ],
+            vec![
+                proof.fragment_atom(module).unwrap(),
+                unknown,
+                proof.fragment_bigint_limb(0),
+            ],
+            vec![
+                proof.fragment_atom(module).unwrap(),
+                proof.fragment_atom(name).unwrap(),
+                proof.fragment_bigint_limb(0),
+                unknown,
+                proof.fragment_nil(),
+            ],
+            vec![
+                proof.fragment_atom(module).unwrap(),
+                proof.fragment_atom(name).unwrap(),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_atom(field).unwrap(),
+                unknown,
+            ],
+        ] {
+            assert_rejection(native_record_candidate(&proof, payload), rejection);
         }
     }
 
@@ -3640,6 +4083,90 @@ mod tests {
             let error = assert_rejection(cycle, StructuralFragmentSealRejection::Cycle);
             assert_eq!(error.report().gray_cycle_edges, 1);
         }
+    }
+
+    #[test]
+    fn native_record_value_cycles_reject_and_deep_chains_remain_iterative() {
+        let proof = super::super::execution_word_proof();
+        let module = registered_atom("fragment_cycle_record_module");
+        let name = registered_atom("fragment_cycle_record_name");
+        let field = registered_atom("fragment_cycle_record_field");
+        let record = |segment_id: u32, target_segment: u32, target_offset: usize| {
+            segment(
+                &proof,
+                segment_id,
+                vec![
+                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                    proof.fragment_atom(module).unwrap(),
+                    proof.fragment_atom(name).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_atom(field).unwrap(),
+                    local(
+                        &proof,
+                        target_segment,
+                        target_offset,
+                        FragmentRootShape::Boxed,
+                    ),
+                ],
+                vec![object(&proof, 0, FragmentObjectShape::NativeRecord)],
+                0,
+            )
+        };
+        let self_cycle = candidate(
+            &proof,
+            vec![record(1, 1, 0)],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        );
+        let same_segment = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                [record(1, 1, 6).words, record(1, 1, 0).words].concat(),
+                vec![
+                    object(&proof, 0, FragmentObjectShape::NativeRecord),
+                    object(&proof, 6, FragmentObjectShape::NativeRecord),
+                ],
+                0,
+            )],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        );
+        let cross_segment = candidate(
+            &proof,
+            vec![record(1, 2, 0), record(2, 1, 0)],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        );
+        for cycle in [self_cycle, same_segment, cross_segment] {
+            assert_rejection(cycle, StructuralFragmentSealRejection::Cycle);
+        }
+
+        const OBJECTS: usize = 4_096;
+        let mut words = Vec::with_capacity(OBJECTS * 6);
+        let mut starts = Vec::with_capacity(OBJECTS);
+        for index in 0..OBJECTS {
+            starts.push(object(&proof, index * 6, FragmentObjectShape::NativeRecord));
+            words.extend([
+                proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                proof.fragment_atom(module).unwrap(),
+                proof.fragment_atom(name).unwrap(),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_atom(field).unwrap(),
+                if index + 1 == OBJECTS {
+                    proof.fragment_nil()
+                } else {
+                    local(&proof, 1, (index + 1) * 6, FragmentRootShape::Boxed)
+                },
+            ]);
+        }
+        let sealed = candidate(
+            &proof,
+            vec![segment(&proof, 1, words, starts, 0)],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        )
+        .seal()
+        .unwrap();
+        assert_eq!(sealed.report().traversal_objects_entered, OBJECTS as u64);
+        assert_eq!(sealed.report().worklist_peak_len, OBJECTS as u64);
     }
 
     #[test]

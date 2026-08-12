@@ -266,7 +266,10 @@ the root offset, and the external manifest before publication.
 
 The implemented heap-copy precursor is limited to empty manifests and the
 portable immediate, tuple, cons, finite-float, canonical-bignum, and VM-local
-`Ref`/`Port`/`Pid` families.
+`Ref`/`Port`/`Pid` plus self-describing NativeRecord families. NativeRecord
+sealing resolves module, name, ordered field-name, and value atoms through the
+canonical registry. Its exact export bit and values-only child range enter the
+existing resident descriptor without a definition lease.
 Its lexical destination stamp binds one live VM, owner generation, and scope
 epoch. Failure, cancellation, receiver loss, and unwind retire the transit
 instead of returning it, while the destination and caller-supplied roots stay

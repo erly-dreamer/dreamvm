@@ -109,7 +109,7 @@ enum PersistentMapDeferredFamily {
     NestedMapSemanticKernel,
     BinaryLease,
     MatchCursorLease,
-    NativeRecordDefinitionLease,
+    NativeRecordSemanticKernel,
 }
 
 const fn persistent_map_family_admission(
@@ -154,7 +154,7 @@ const fn persistent_map_family_admission(
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MatchCursorLease)
         }
         PersistentMapTermFamily::NativeRecord => PersistentMapFamilyAdmission::Rejected(
-            PersistentMapDeferredFamily::NativeRecordDefinitionLease,
+            PersistentMapDeferredFamily::NativeRecordSemanticKernel,
         ),
     }
 }
@@ -664,7 +664,10 @@ impl<'root> PersistentRootSemanticSource<'root> {
                     )),
                 }
             }
-            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
+            FragmentObjectShape::Ref
+            | FragmentObjectShape::Port
+            | FragmentObjectShape::Pid
+            | FragmentObjectShape::NativeRecord => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
         }
@@ -691,7 +694,10 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
-            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
+            FragmentObjectShape::Ref
+            | FragmentObjectShape::Port
+            | FragmentObjectShape::Pid
+            | FragmentObjectShape::NativeRecord => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
         }
@@ -942,7 +948,8 @@ where
                     }
                     FragmentObjectShape::Ref
                     | FragmentObjectShape::Port
-                    | FragmentObjectShape::Pid => {
+                    | FragmentObjectShape::Pid
+                    | FragmentObjectShape::NativeRecord => {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     }
                 }
@@ -2652,21 +2659,6 @@ mod tests {
             )
         }
 
-        fn atom_index_tuple(&self, atom_index: u32) -> (PersistentRoot, Weak<()>) {
-            let proof = execution_word_proof();
-            self.root(
-                vec![
-                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
-                    proof.fragment_atom(atom_index).unwrap(),
-                ],
-                vec![proof.fragment_object_start(
-                    WordOffset::new(0).unwrap(),
-                    FragmentObjectShape::Tuple,
-                )],
-                FragmentRootShape::Boxed,
-            )
-        }
-
         fn proper_list(&self, values: &[i64]) -> (PersistentRoot, Weak<()>) {
             assert!(!values.is_empty());
             let proof = execution_word_proof();
@@ -2854,6 +2846,12 @@ mod tests {
             persistent_map_family_admission(PersistentMapTermFamily::HamtMap),
             PersistentMapFamilyAdmission::Rejected(
                 PersistentMapDeferredFamily::NestedMapSemanticKernel
+            )
+        );
+        assert_eq!(
+            persistent_map_family_admission(PersistentMapTermFamily::NativeRecord),
+            PersistentMapFamilyAdmission::Rejected(
+                PersistentMapDeferredFamily::NativeRecordSemanticKernel
             )
         );
     }
@@ -3411,21 +3409,38 @@ mod tests {
     fn unknown_fragment_atom_index_is_typed_and_never_published() {
         const UNUSED_INDEX: u32 = (1 << 24) - 1;
         assert!(atom_registry::resolve(UNUSED_INDEX).is_none());
-        let domains = TestDomains::new();
-        let (key, probe) = domains.atom_index_tuple(UNUSED_INDEX);
-        let store = PersistentMapStore::new(domains.vm.clone());
-        assert_eq!(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .put(key, small(1))
-                .err()
-                .unwrap(),
-            PersistentMapRejection::UnknownCanonicalAtom {
-                index: UNUSED_INDEX
-            }
+        let proof = execution_word_proof();
+        let segment = SegmentId::new(1).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+            proof.fragment_atom(UNUSED_INDEX).unwrap(),
+        ];
+        let structural = proof.structural_fragment_segment(
+            segment,
+            WordCount::new(words.len() as u64).unwrap(),
+            words,
+            vec![
+                proof
+                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+            ],
         );
-        assert!(store.is_empty());
+        let root = proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment,
+            WordOffset::new(0).unwrap(),
+        );
+        let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+        let drop_probe = Arc::new(());
+        let probe = Arc::downgrade(&drop_probe);
+        candidate.install_drop_probe(drop_probe);
+        let error = candidate.seal().unwrap_err();
+        let rejection = StructuralFragmentSealRejection::UnknownCanonicalAtom {
+            index: UNUSED_INDEX,
+        };
+        assert_eq!(error.reason(), rejection);
+        assert_eq!(error.report().rejection_count(rejection), 1);
+        assert_eq!(error.report().seal_successes, 0);
+        assert_eq!(error.report().candidates_consumed_by_rejection, 1);
         assert!(probe.upgrade().is_none());
     }
 

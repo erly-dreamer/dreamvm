@@ -253,13 +253,21 @@ cross-segment cycles. Capacity after a segment's published extent may remain
 unused, but no initialized word or object may remain there. Initialized orphan
 objects and gaps inside the published extent also fail seal. The scanner set
 contains two-word cons cells, tuples with term-bearing payload fields, finite
-IEEE-754 floats, and canonical signed-magnitude bignums. Float payloads preserve
-exact bits, including the distinction between positive and negative zero, and
-reject infinities and NaNs. Bignums use one closed sign word and nonempty
-little-endian `u64` limbs with a nonzero high limb. Zero and values in the i61
-range are rejected rather than admitted through a noncanonical boxed arm.
-Every other `ObjectKind` remains inadmissible until its exact immutable layout
-is implemented.
+IEEE-754 floats, canonical signed-magnitude bignums, VM-local `Ref`/`Port`/`Pid`
+shells, and self-describing NativeRecord objects. Float payloads preserve exact
+bits, including the distinction between positive and negative zero, and reject
+infinities and NaNs. Bignums use one closed sign word and nonempty little-endian
+`u64` limbs with a nonzero high limb. Zero and values in the i61 range are
+rejected rather than admitted through a noncanonical boxed arm. VM-local
+identity shells retain their exact validated scalar shape and source VM.
+NativeRecord uses the exact `3 + 2*N` payload layout: canonical module and name
+atoms, one `0` or `1` export word, ordered canonical field-name atoms, then the
+ordered values. Only those final values are term-bearing children. Seal resolves
+every Atom in tuple, cons, and NativeRecord value ranges through the canonical
+registry without interning; it separately resolves NativeRecord module, name,
+and field-name metadata without treating that metadata as graph edges. Every
+other `ObjectKind` remains inadmissible until its exact immutable layout is
+implemented.
 
 The validation walk is iterative `O(S + W + E + R)`, reports exact worklist and
 temporary-memory use, and copies or swizzles zero payload words. Candidate
@@ -344,7 +352,8 @@ for the direct 5b cutover.
 
 The feature-gated term kernel also contains one inactive private 5b heap-copy
 transaction for the closed portable-immediate, tuple, cons, finite-float,
-canonical-bignum, and VM-local `Ref`/`Port`/`Pid` cohort. It consumes a
+canonical-bignum, VM-local `Ref`/`Port`/`Pid`, and self-describing
+`NativeRecord` cohort. It consumes a
 separate move-only heap-copy transit,
 copies an empty-manifest Fragment into a complete replacement B5 allocation,
 rewrites the explicitly supplied existing and exported root cohorts, and
@@ -367,6 +376,18 @@ same-VM destination admission, so node and creation continue to follow that
 live VM identity.
 External identities and `ObjectKind::MagicRef` remain outside this
 empty-manifest cohort.
+
+The NativeRecord Fragment shape stores the exact payload
+`[module, name, exported, field_names..., values...]`, with checked extent
+`3 + 2*N`. Module, name, and ordered field names resolve to canonical atom
+identities during structural seal. Export is exactly zero or one. Only the
+final `N` values are term children. Duplicate field names and definition order
+are preserved. Value aliases use full Fragment loci, while self, same-segment,
+and cross-segment cycles remain rejected by the iterative structural graph
+law. Copying builds the existing B5 resident NativeRecord descriptor off-side;
+the empty manifest gains no definition or external lease. Persistent-map roots
+still reject NativeRecord until their representation-neutral equality, hash,
+routing, and recursive value semantic kernel closes.
 
 The following destination transaction is private Slice 4 evidence for a
 possible 5c design only. It selects no 5b slot, clock, guard, receipt, or
@@ -1501,7 +1522,7 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority \
   execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact \
   execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners \
-  execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_identity_rollback_and_retirement \
+  execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement \
   execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout \
   execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \

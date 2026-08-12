@@ -187,14 +187,15 @@ Slice 4 and Slice 5a are necessary but insufficient:
 - `LocalFragmentBuilding`, `SealedUniqueFragment`,
   `InTransitUniqueFragment`, and `SharedImmutableFragment` prove the local
   tuple, cons, finite-float, canonical-bignum, and VM-local `Ref`/`Port`/`Pid`
-  lifecycle precursor. The
+  plus self-describing NativeRecord lifecycle precursor. The
   shared branch is one-way safe `Arc` ownership,
   publishes complete root-capability batches pairing the exact owner with each
   `RootId`, rolls back partial preparation, and gives final-owner drop the sole
   retirement authority. The historical unique transfer path still ends at an
   attachment candidate. A separate inactive private heap-copy transit can copy
   the empty-manifest portable-immediate, tuple, cons, finite-float,
-  canonical-bignum, and VM-local `Ref`/`Port`/`Pid` cohort into B5 while
+  canonical-bignum, VM-local `Ref`/`Port`/`Pid`, and self-describing
+  NativeRecord cohort into B5 while
   preserving a caller-supplied root cohort. Neither path supplies a production
   graph builder, public owner,
   durable holder, exhaustive runtime root join, or receiver consumer.
@@ -211,10 +212,14 @@ Slice 4 and Slice 5a are necessary but insufficient:
   It still cannot allocate production process objects or install arbitrary
   valid graphs, and no production holder supplies its exhaustive root set.
 - Portable immediates, tuple, cons, finite float, canonical bignum, and VM-local
-  `Ref`/`Port`/`Pid` have the closed Fragment storage and scanner forms used by
+  `Ref`/`Port`/`Pid`, plus self-describing NativeRecord, have the closed
+  Fragment storage and scanner forms used by
   the inactive copy cohort. Local identity payloads retain numeric shells only
   and materialize against the exact same VM. External identities remain open.
-  Every other family still needs its exact owner-level descriptor before
+  NativeRecord retains ordered canonical field-name atoms, export, and its
+  values-only child range in the existing resident descriptor. It remains
+  rejected by PersistentRoot until the representation-neutral record semantic
+  kernel closes. Every other family still needs its exact owner-level descriptor before
   arbitrary execution slots can switch to `ExecutionWord`.
 
 Every transport-specific signal, staged handoff, resume recipe, literal build,

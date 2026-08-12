@@ -695,7 +695,8 @@ const fn external_kind(shape: FragmentObjectShape) -> ExternalKind {
         | FragmentObjectShape::BigInt
         | FragmentObjectShape::Ref
         | FragmentObjectShape::Port
-        | FragmentObjectShape::Pid => ExternalKind::Boxed,
+        | FragmentObjectShape::Pid
+        | FragmentObjectShape::NativeRecord => ExternalKind::Boxed,
         FragmentObjectShape::Cons => ExternalKind::Cons,
     }
 }
@@ -1757,6 +1758,8 @@ mod tests {
             owner: &HistoricalAttachmentProofOwner,
         ) -> (UniqueAttachmentCandidate, Weak<()>) {
             let proof = execution_word_proof();
+            let atom_index =
+                crate::atom_registry::intern("historical_attachment_graph_atom").index();
             let first = SegmentId::new(1).unwrap();
             let second = SegmentId::new(2).unwrap();
             let outer = WordOffset::new(0).unwrap();
@@ -1765,7 +1768,7 @@ mod tests {
             let first_words = vec![
                 proof.fragment_header(ObjectKind::Tuple, 4).unwrap(),
                 proof.fragment_small(11).unwrap(),
-                proof.fragment_atom(7).unwrap(),
+                proof.fragment_atom(atom_index).unwrap(),
                 proof.fragment_local(FragmentReferenceKind::Cons, second, cons),
                 proof.fragment_local(FragmentReferenceKind::Boxed, first, inner),
                 proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
@@ -1838,6 +1841,40 @@ mod tests {
                 })
                 .collect();
             self.candidate(owner, vec![structural], roots)
+        }
+
+        fn native_record_candidate(
+            &self,
+            owner: &HistoricalAttachmentProofOwner,
+        ) -> (UniqueAttachmentCandidate, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = crate::atom_registry::intern("historical_record_module").index();
+            let name = crate::atom_registry::intern("historical_record_name").index();
+            let field = crate::atom_registry::intern("historical_record_field").index();
+            let words = vec![
+                proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                proof.fragment_atom(module).unwrap(),
+                proof.fragment_atom(name).unwrap(),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_atom(field).unwrap(),
+                proof.fragment_small(19).unwrap(),
+            ];
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::NativeRecord,
+                )],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            self.candidate(owner, vec![structural], vec![root])
         }
     }
 
@@ -2391,6 +2428,8 @@ mod tests {
 
     #[test]
     fn root_projection_and_field_scan_preserve_order_locality_and_sharing() {
+        let expected_atom =
+            crate::atom_registry::intern("historical_attachment_graph_atom").index();
         let context = AttachmentContext::new();
         let mut owner = context.empty_owner(2);
         let (candidate, _) = context.graph_candidate(&owner);
@@ -2423,7 +2462,7 @@ mod tests {
         ));
         assert!(matches!(
             outer_fields.next().unwrap().unwrap(),
-            AttachedField::Atom(7)
+            AttachedField::Atom(index) if index == expected_atom
         ));
         let AttachedField::Local(cons_from_outer) = outer_fields.next().unwrap().unwrap() else {
             panic!("the third tuple field is the cross-segment cons");
@@ -2482,6 +2521,30 @@ mod tests {
             ));
         }
 
+        drop(attached);
+        drop(owner);
+        assert!(probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn historical_attachment_keeps_native_record_backing_opaque() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(1);
+        let (candidate, probe) = context.native_record_candidate(&owner);
+        let attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        let root = owner.root_id(&attached, 0).unwrap();
+        let word = owner.project_root_word(&attached, &root).unwrap();
+        assert!(matches!(
+            word.decode().unwrap(),
+            DecodedExecutionWord::External(reference)
+                if reference.kind() == ExternalKind::Boxed
+        ));
+        assert!(matches!(
+            owner.project_attached(&attached, word),
+            Err(AttachedProjectionRejection::Compact(
+                FragmentProjectionRejection::NotTermContainer
+            ))
+        ));
         drop(attached);
         drop(owner);
         assert!(probe.upgrade().is_none());

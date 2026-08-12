@@ -93,14 +93,16 @@ allowed.
 
 The inactive term-only owner now has one private empty-manifest Fragment copy
 transaction for portable immediates, tuple, cons, finite float, canonical
-bignum, and VM-local `Ref`/`Port`/`Pid` graphs. It copies into a complete
-replacement B5 allocation and rewrites
+bignum, VM-local `Ref`/`Port`/`Pid`, and self-describing NativeRecord graphs.
+It copies into a complete replacement B5 allocation and rewrites
 only the explicitly supplied destination and exported roots. That proves
 full-locus alias preservation, consuming transfer retirement, inhabited-space
 replacement, and failure identity for this closed family cohort. It does not
 prove that `RootInventory` supplied every runtime root and has no process,
 mailbox, holder, or other production consumer. The atomic holder conversion
 and exhaustive root join therefore remain open.
+PersistentRoot still rejects NativeRecord because its representation-neutral
+record semantic kernel is open; this copy transaction mints no map authority.
 Resident descriptors use `ResidentChildren` execution-word slots. Immutable
 descriptors use `ImmutableChildren::Fragment` or
 `ImmutableChildren::Literal`; Fragment ranges contain
