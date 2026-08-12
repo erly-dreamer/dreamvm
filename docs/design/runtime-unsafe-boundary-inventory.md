@@ -321,9 +321,12 @@ Flags: `GATED`, `PLANNED`.
   coallocated layout, partial initialization, projection from allocation
   provenance, stopped relocation, root and interior rewriting, rollback, and
   exact retirement inside one private module. Its safe nonrecursive Fragment
-  planner and private transaction copy the closed empty-manifest immediate,
-  tuple, cons, float, bignum, VM-local Ref/Port/Pid, and self-describing
-  NativeRecord cohort into a complete replacement allocation. NativeRecord
+  planner and private transaction copy the closed immediate, tuple, cons,
+  float, bignum, VM-local Ref/Port/Pid, self-describing NativeRecord, and
+  validated Binary/BitBinary cohort into a complete replacement allocation.
+  Binary placement stays safe: inline values use direct words, while each
+  joined leased locus adds one direct window and one fresh cold support slot.
+  NativeRecord
   metadata and value planning remains safe and adds no raw authority.
   The existing audited retirement boundary now uses an allocation-free plan to
   contain each descriptor and header destructor and complete deallocation after

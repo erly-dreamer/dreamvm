@@ -529,6 +529,11 @@ impl BinaryOwnerLease {
     }
 
     #[cfg(test)]
+    pub(crate) fn into_fragment_source_storage(self) -> BinaryStorage {
+        self.storage
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(crate) fn storage(&self) -> &BinaryStorage {
         &self.storage

@@ -40,6 +40,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::VmIdentityDomain;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExternalManifestStorageReport {
+    pub(crate) requested_bytes: u64,
+    pub(crate) requested_allocations: u64,
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_COUNTER_RMWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -163,6 +170,11 @@ impl ManifestLeaseId {
     pub const fn get(self) -> NonZeroU32 {
         self.0
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) const fn from_raw_for_fragment_join(value: NonZeroU32) -> Self {
+        Self(value)
+    }
 }
 
 /// Nonzero generation of one manifest or attachment table.
@@ -194,6 +206,7 @@ pub enum ManifestAuthorityLocation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ManifestAttachmentTransitionRejection {
     AlreadyAttached,
+    NonEmptyManifest,
 }
 
 /// Why a manifest domain could not mint a new authority generation.
@@ -670,6 +683,20 @@ impl<L> LeaseBatch<L> {
             .expect("a live lease batch retains its entries")
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn retained_storage_report(&self) -> Option<ExternalManifestStorageReport> {
+        let capacity = self
+            .entries
+            .as_ref()
+            .expect("a live lease batch retains its entries")
+            .capacity();
+        let requested_bytes = capacity.checked_mul(std::mem::size_of::<LeaseEntry<L>>())?;
+        Some(ExternalManifestStorageReport {
+            requested_bytes: u64::try_from(requested_bytes).ok()?,
+            requested_allocations: u64::from(capacity != 0),
+        })
+    }
+
     fn into_parts(mut self) -> (ExternalManifestDomain, Vec<LeaseEntry<L>>) {
         let domain = self.domain.clone();
         let entries = self
@@ -950,6 +977,21 @@ impl<L> ExternalManifest<L> {
             .entries()
             .iter()
             .map(|entry| ManifestLeaseRef { entry })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn lease(&self, id: ManifestLeaseId) -> Option<ManifestLeaseRef<'_, L>> {
+        let index = usize::try_from(id.get().get().checked_sub(1)?).ok()?;
+        self.batch
+            .entries()
+            .get(index)
+            .filter(|entry| entry.id == id)
+            .map(|entry| ManifestLeaseRef { entry })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn retained_storage_report(&self) -> Option<ExternalManifestStorageReport> {
+        self.batch.retained_storage_report()
     }
 
     /// Partition this owner through one complete, duplicate-free plan.

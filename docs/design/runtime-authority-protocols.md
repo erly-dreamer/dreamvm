@@ -264,9 +264,13 @@ Building -> SealedUnique -> HeapCopyTransit -> Retired after heap-copy installat
 entry already recorded. Sealing validates graph bounds, directed reachability,
 the root offset, and the external manifest before publication.
 
-The implemented heap-copy precursor is limited to empty manifests and the
-portable immediate, tuple, cons, finite-float, canonical-bignum, and VM-local
-`Ref`/`Port`/`Pid` plus self-describing NativeRecord families. NativeRecord
+The implemented heap-copy precursor admits the portable immediate, tuple,
+cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
+self-describing NativeRecord, and validated Binary/BitBinary families.
+Binary manifest entries join exact structural loci to frozen owners before the
+copy reacquires each distinct locus into a fresh B5 support slot. Inline
+binaries need no manifest entry. Historical 5c transfer and attachment remain
+empty-manifest-only. NativeRecord
 sealing resolves module, name, ordered field-name, and value atoms through the
 canonical registry. Its exact export bit and values-only child range enter the
 existing resident descriptor without a definition lease.
@@ -321,9 +325,13 @@ real fragment header, mailbox attachment, collector policy, and lease APIs.
 
 The feature-gated
 [unique Fragment lifecycle precursor](../perf/experiments/term-fragment-unique-lifecycle.md)
-joins the real tuple and cons structural backing to VM-wide owner generation
-and an exact statically empty manifest. Its consuming owner reaches `Building`,
-`SealedUnique`, `InTransit`, and `UniqueAttachmentCandidate`. The final state
+joins the real structural backing to VM-wide owner generation and an exact
+validated local manifest. Private proof builders can populate it only with
+joined binary owner entries; ordinary admitted graphs keep it empty. Its
+consuming owner reaches `Building` and `SealedUnique`; a nonempty binary
+manifest may then enter only `SharedImmutable` or the private heap-copy
+transit. The historical empty-manifest branch reaches `InTransit` and
+`UniqueAttachmentCandidate`. The final state
 is pre-install evidence, not `AttachedUnique`: it reserves no production
 `RegionSetOwner` slot and grants no projection. Slice 4's focused append-only
 installation and private `AttachedUnique` mint are historical 5c candidate

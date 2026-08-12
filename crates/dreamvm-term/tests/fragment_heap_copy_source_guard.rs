@@ -157,9 +157,22 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert_eq!(
         planner.matches("copy_faults.check_allocation(").count(),
-        2,
-        "field-name and source-child exact boxes retain named allocation seams"
+        3,
+        "binary data, field-name, and source-child boxes retain named allocation seams"
     );
+    for site in [
+        "BeforeBinaryInlineDataBox",
+        "BeforeNativeRecordFieldNamesBox",
+        "BeforeNativeRecordSourceChildrenBox",
+    ] {
+        assert_eq!(
+            planner
+                .matches(&format!("FragmentHeapCopyFaultPoint::{site}"))
+                .count(),
+            1,
+            "the planner must retain exactly one {site} allocation seam"
+        );
+    }
     assert_eq!(
         storage.matches("copy_faults.check_allocation(").count(),
         1,
@@ -167,9 +180,9 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert!(
         structural.contains(
-            "FragmentObjectShape::NativeRecord => {\n                Err(FragmentProjectionRejection::NotTermContainer)"
+            "FragmentObjectShape::NativeRecord\n            | FragmentObjectShape::Binary\n            | FragmentObjectShape::BitBinary"
         ),
-        "the historical container projection must reject NativeRecord"
+        "historical container projection must reject records and binaries"
     );
     for forbidden in [
         "fragment_native_record(",
@@ -274,10 +287,56 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             "no specialized public scalar constructor may appear: {forbidden}"
         );
     }
-    assert!(
-        lifecycle.contains("pub type LocalFragmentManifest = ExternalManifest<Infallible>;"),
-        "the closed heap-copy cohort must retain the empty Fragment manifest"
+    assert!(lifecycle.contains("pub struct LocalFragmentManifest {"));
+    assert!(lifecycle.contains("inner: ExternalManifest<FragmentBinaryLeaseCarrier>"));
+    assert!(!lifecycle.contains("impl Clone for LocalFragmentManifest"));
+    for forbidden in [
+        "pub struct FragmentBinaryLeaseCarrier",
+        "pub struct FragmentBinarySourceGroup",
+        "pub struct FragmentBinaryManifestBuilder",
+    ] {
+        assert!(
+            !lifecycle.contains(forbidden),
+            "private carrier escaped: {forbidden}"
+        );
+        assert!(!execution_word.contains(forbidden) && !library.contains(forbidden));
+    }
+    assert_eq!(
+        lifecycle.matches("fn joined_binary_projection(").count(),
+        2,
+        "one backing join and one heap-copy source forwarding seam remain"
     );
+    assert_eq!(
+        lifecycle.matches(".binary_projection(").count(),
+        1,
+        "lifecycle alone joins structural binary projection to its carrier"
+    );
+    assert_eq!(
+        lifecycle
+            .matches("self.backing().joined_binary_projection(root)")
+            .count(),
+        1,
+        "the heap-copy source forwards exactly once to the proven backing join"
+    );
+    assert_eq!(
+        planner
+            .matches(".joined_binary_projection(frame.root)")
+            .count(),
+        1,
+        "the planner has one joined owner-bearing binary projection consumer"
+    );
+    assert!(!planner.contains(".leases()") && !planner.contains(".lease("));
+    assert!(!planner.contains(".binary_projection("));
+    assert!(lifecycle.contains("NonEmptyManifestUnsupported"));
+    assert!(lifecycle.contains("transition_for_fragment_attachment"));
+    assert!(lifecycle.contains("arm_contained_binary_owner_drop_fault"));
+    assert!(lifecycle.contains("core::mem::forget(payload)"));
+    for forbidden in ["ProcessHeap", "OffHeapTerm", "MatchContext"] {
+        assert!(
+            !lifecycle.contains(forbidden),
+            "binary manifest gained {forbidden}"
+        );
+    }
     for forbidden in ["ExternalPid", "ExternalPort", "ExternalRef", "MagicRef"] {
         assert!(
             !planner.contains(forbidden),
@@ -325,6 +384,16 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             assert!(
                 !source.contains(".native_record_projection("),
                 "NativeRecord projection consumer escaped into {}",
+                source_path.display()
+            );
+        }
+        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+            && source_path
+                != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+        {
+            assert!(
+                !source.contains(".joined_binary_projection("),
+                "joined binary projection consumer escaped into {}",
                 source_path.display()
             );
         }

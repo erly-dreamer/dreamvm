@@ -91,9 +91,11 @@ and has no production or mailbox consumer. Slice 5b atomically replaces the
 legacy heap authorities with this owner; no optional or parallel sidecar is
 allowed.
 
-The inactive term-only owner now has one private empty-manifest Fragment copy
-transaction for portable immediates, tuple, cons, finite float, canonical
-bignum, VM-local `Ref`/`Port`/`Pid`, and self-describing NativeRecord graphs.
+The inactive term-only owner now has one private Fragment copy transaction for
+portable immediates, tuple, cons, finite float, canonical bignum, VM-local
+`Ref`/`Port`/`Pid`, self-describing NativeRecord, and validated
+Binary/BitBinary graphs. Inline binary windows remain direct. Each joined
+leased locus receives one fresh B5 support slot without pointer deduplication.
 It copies into a complete replacement B5 allocation and rewrites
 only the explicitly supplied destination and exported roots. That proves
 full-locus alias preservation, consuming transfer retirement, inhabited-space

@@ -3,23 +3,28 @@
 Status: implemented C1 production-owner precursor through destination
 admission; the precursor remains candidate-only and the private Slice 4
 RegionSet consumer is implemented in its own packet; immutable sharing and
-exact full-locus shared root capabilities cover local cons, tuple,
-finite-float, and canonical-bignum storage
+exact full-locus shared root capabilities cover the closed local scanner
+cohort, including proof-only Binary/BitBinary carriers
 
 ## Outcome
 
 The admitted local structural proof now moves into `FragmentBackingV1` and
 joins an exact VM identity, one VM-wide nonzero
 Fragment owner generation, one complete nonempty root group, and one real
-statically empty external manifest.
+validated external manifest. Ordinary admitted graphs keep it empty. Private
+proof builders may populate it with one frozen binary owner per leased object
+locus.
 The resulting owner follows one of these consuming paths:
 
 ```text
-Building -> SealedUnique -> InTransit -> UniqueAttachmentCandidate
 Building -> SealedUnique -> SharedImmutableFragment -> SharedFragmentRoot
+                         -> HeapCopyTransit -> replacement B5 and retirement
+                         -> InTransit -> UniqueAttachmentCandidate (empty only)
 ```
 
-`UniqueAttachmentCandidate` is intentionally not ADR 0041
+The heap-copy branch admits the validated binary manifest and remains private
+and production-unreachable. The historical `InTransit` branch requires an
+empty manifest. Its `UniqueAttachmentCandidate` is intentionally not ADR 0041
 `AttachedUnique`. It proves that one in-transit owner, transfer ticket, and
 observed destination claim agree. It reserves no RegionSet slot, exposes no
 root or word projection, and grants no integration authority. The private
@@ -115,27 +120,28 @@ group is that same checked vector, so commit performs no second allocation.
 Individual capabilities may then be cloned or dropped in any order without
 splitting backing or manifest authority.
 
-## Exact empty manifest
+## Exact validated manifest
 
 The admitted scanner set contains two-word cons cells, tuples whose payload is
 entirely term-bearing Fragment words, exact finite floats, and canonical
-signed-magnitude bignums. `fragment-word-v1` uses its boxed and cons reference
+signed-magnitude bignums, VM-local identities, self-describing NativeRecord,
+and inline or leased Binary/BitBinary windows. `fragment-word-v1` uses its
+boxed and cons reference
 classes for Fragment-local segment and word offsets. Numeric payload words are
-scanner-owned scalar data rather than term edges. None of these families has an
-owner-descriptor position or external lease edge.
+scanner-owned scalar data rather than term edges. Only leased Binary/BitBinary
+loci have an external owner edge in this closed cohort.
 
-The exact manifest is still present. Its carrier type is
-`ExternalManifest<Infallible>`, which cannot acquire an entry in safe Rust.
-Build admission also requires the exact manifest protocol domain bound to the
-Fragment domain and checks that the manifest is empty. A manifest from another
+The exact manifest is an opaque move-only `LocalFragmentManifest` over a
+private binary carrier. Build admission requires the exact manifest protocol
+domain bound to the Fragment domain and proves a complete bijection between
+leased structural loci and manifest entries. A manifest from another
 protocol domain is retired and rejected before a Fragment generation or live
-registration is created. Compile-time evidence rejects substituting a
-carrier-capable manifest.
+registration is created. Inline and nonbinary graphs retain the empty case.
 
-This zero-entry contract is limited to the admitted local descriptor-free
-families. It does not authorize binary, resource, magic, identity, literal,
-deferred, or other object layouts. Each such family still needs its descriptor
-location, closed concrete lease carrier, and one-to-one manifest seal check.
+The carrier authority is limited to Binary/BitBinary. It does not authorize
+resource, magic, literal, deferred, or other owner families. Each such family
+still needs its descriptor location, closed concrete lease carrier, and
+one-to-one manifest seal check.
 
 ## Destination admission
 
@@ -192,8 +198,10 @@ allocation for the exact root count. Its two accounting updates are
 transactional; exhaustion of the second rolls back the first before the
 private capability batch drops.
 
-The owner stores the real empty manifest and calls its explicit retirement
-terminal from every final drop path. Tests establish:
+The owner stores the real validated manifest and calls its explicit retirement
+terminal from every final drop path. The following zero-carrier equations are
+the original empty fixture; populated binary fixtures additionally prove exact
+per-entry acquisition and release:
 
 ```text
 live registrations after final drop = 0
@@ -226,8 +234,9 @@ ID, partial publication restores the original strong-owner count, both
 accounting-exhaustion branches roll back the batch, and arbitrary root clone
 and drop order reaches one final retirement. The final-root test holds the
 Fragment admission mutex while retirement runs, proving that teardown does not
-reacquire that lock; the statically empty manifest has no carrier callback to
-invoke. A valid 513-segment proof shares and retires through the full locus;
+reacquire that lock. Populated binary tests separately prove contained carrier
+destruction and completion after a hostile caught payload. A valid 513-segment
+proof shares and retires through the full locus;
 only its historical compact 5c attachment view rejects. Compile-fail evidence
 prevents safe root-ID or backing reconstruction, keeps `RootGroup` and shared
 root batches move-only, consumes unique sharing, and rejects transfer or

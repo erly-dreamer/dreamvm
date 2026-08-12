@@ -21,7 +21,8 @@ use crate::atom_registry;
 use crate::vm_identity::ValidatedLocalIdentityPayload;
 
 use super::{
-    DecodedFragmentStorageWord, ExecutionWordProof, FragmentReferenceKind, FragmentStorageWord,
+    BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, DecodedFragmentStorageWord, ExecutionWordProof,
+    FragmentReferenceKind, FragmentStorageWord, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
     MAX_FRAGMENT_SEGMENT_ID, ObjectKind, SMALL_MAX, SMALL_MIN, SegmentId, WordCount, WordOffset,
 };
 
@@ -124,6 +125,10 @@ pub enum FragmentObjectShape {
     Pid,
     /// Self-describing OTP 29 native record with ordered value children.
     NativeRecord,
+    /// Canonical binary value, either inline or backed by one manifest edge.
+    Binary,
+    /// Canonical non-byte-aligned bitstring with inline or leased storage.
+    BitBinary,
     /// Two headerless term-bearing words.
     Cons,
 }
@@ -137,7 +142,9 @@ impl FragmentObjectShape {
             | Self::Ref
             | Self::Port
             | Self::Pid
-            | Self::NativeRecord => FragmentRootShape::Boxed,
+            | Self::NativeRecord
+            | Self::Binary
+            | Self::BitBinary => FragmentRootShape::Boxed,
             Self::Cons => FragmentRootShape::Cons,
         }
     }
@@ -145,6 +152,29 @@ impl FragmentObjectShape {
     const fn is_boxed(self) -> bool {
         !matches!(self, Self::Cons)
     }
+}
+
+const FRAGMENT_BINARY_INLINE_BITS_LIMIT: u64 = 512;
+const FRAGMENT_BINARY_LEASED_PAYLOAD_WORDS: usize = 4;
+
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "the next bounded checkpoint consumes inline bytes in the B5 copy planner"
+)]
+pub(super) enum FragmentBinaryProjection<'backing> {
+    Inline {
+        kind: ObjectKind,
+        bit_len: u64,
+        data: &'backing [FragmentStorageWord],
+    },
+    Leased {
+        kind: ObjectKind,
+        bit_len: u64,
+        bit_start: u64,
+        lease_id: NonZeroU32,
+        lease_word_offset: u64,
+    },
 }
 
 /// Closed sign code in one immutable Fragment bignum payload.
@@ -521,7 +551,9 @@ impl PackedFragmentStartKind {
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
-            | FragmentObjectShape::NativeRecord => Self::Boxed,
+            | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::Binary
+            | FragmentObjectShape::BitBinary => Self::Boxed,
             FragmentObjectShape::Cons => Self::Cons,
         }
     }
@@ -691,9 +723,96 @@ fn exact_boxed_shape_and_span(
         ObjectKind::NativeRecord if native_record_layout(payload).is_some() => {
             FragmentObjectShape::NativeRecord
         }
+        ObjectKind::Binary | ObjectKind::BitBinary => {
+            match fragment_binary_payload(header.kind(), payload, offset).ok()? {
+                FragmentBinaryProjection::Inline { kind, .. }
+                | FragmentBinaryProjection::Leased { kind, .. } => match kind {
+                    ObjectKind::Binary => FragmentObjectShape::Binary,
+                    ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
+                    _ => unreachable!("binary validation returns a binary family"),
+                },
+            }
+        }
         _ => return None,
     };
     Some((shape, payload_words.checked_add(1)?))
+}
+
+fn fragment_binary_payload(
+    kind: ObjectKind,
+    payload: &[FragmentStorageWord],
+    object_offset: usize,
+) -> Result<FragmentBinaryProjection<'_>, FragmentProjectionRejection> {
+    if !matches!(kind, ObjectKind::Binary | ObjectKind::BitBinary) || payload.len() < 2 {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    }
+    let mode = payload[0].scalar_payload_bits();
+    let bit_len = payload[1].scalar_payload_bits();
+    let canonical_family = match kind {
+        ObjectKind::Binary => bit_len.is_multiple_of(8),
+        ObjectKind::BitBinary => !bit_len.is_multiple_of(8),
+        _ => false,
+    };
+    if !canonical_family {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    }
+    match mode {
+        BINARY_WINDOW_INLINE => {
+            if bit_len > FRAGMENT_BINARY_INLINE_BITS_LIMIT {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            let data_words = usize::try_from(bit_len.div_ceil(64))
+                .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+            if payload.len() != data_words + 2 {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            let data = &payload[2..];
+            let tail = bit_len % 64;
+            if tail != 0 {
+                let last = data
+                    .last()
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?
+                    .scalar_payload_bits();
+                let significant = u64::MAX << (64 - tail);
+                if last & !significant != 0 {
+                    return Err(FragmentProjectionRejection::MalformedObject);
+                }
+            }
+            Ok(FragmentBinaryProjection::Inline {
+                kind,
+                bit_len,
+                data,
+            })
+        }
+        BINARY_WINDOW_LEASED => {
+            if payload.len() != FRAGMENT_BINARY_LEASED_PAYLOAD_WORDS {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            let bit_start = payload[2].scalar_payload_bits();
+            if kind == ObjectKind::Binary && !bit_start.is_multiple_of(8) {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            let raw_id = u32::try_from(payload[3].scalar_payload_bits())
+                .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+            if raw_id > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            let lease_id =
+                NonZeroU32::new(raw_id).ok_or(FragmentProjectionRejection::MalformedObject)?;
+            let lease_word_offset = u64::try_from(object_offset)
+                .ok()
+                .and_then(|offset| offset.checked_add(4))
+                .ok_or(FragmentProjectionRejection::MalformedObject)?;
+            Ok(FragmentBinaryProjection::Leased {
+                kind,
+                bit_len,
+                bit_start,
+                lease_id,
+                lease_word_offset,
+            })
+        }
+        _ => Err(FragmentProjectionRejection::MalformedObject),
+    }
 }
 
 const NATIVE_RECORD_FIXED_METADATA_WORDS: usize = 3;
@@ -877,6 +996,41 @@ impl fmt::Debug for FragmentBackingV1 {
 impl FragmentBackingV1 {
     pub(super) fn retained_requested_allocations(&self) -> u64 {
         segment_backing_allocation_count(&self.segments)
+    }
+
+    pub(super) fn visit_binary_projections(
+        &self,
+        mut visit: impl FnMut(
+            ResolvedFragmentRoot,
+            FragmentBinaryProjection<'_>,
+        ) -> Result<(), FragmentProjectionRejection>,
+    ) -> Result<(), FragmentProjectionRejection> {
+        for segment in &self.segments {
+            let extent = usize::try_from(segment._extent.get())
+                .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+            for offset in 0..extent {
+                let offset_word = WordOffset::new(
+                    u64::try_from(offset)
+                        .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?,
+                )
+                .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+                let Some(shape @ (FragmentObjectShape::Binary | FragmentObjectShape::BitBinary)) =
+                    segment.exact_start_shape(offset_word)
+                else {
+                    continue;
+                };
+                let resolved = ResolvedFragmentRoot {
+                    location: FragmentRootLocation::new(
+                        FragmentRootShape::Boxed,
+                        segment._id,
+                        offset_word,
+                    ),
+                    shape,
+                };
+                visit(resolved, self.binary_projection(resolved)?)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1151,9 +1305,9 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
-            | FragmentObjectShape::NativeRecord => {
-                Err(FragmentProjectionRejection::NotTermContainer)
-            }
+            | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::Binary
+            | FragmentObjectShape::BitBinary => Err(FragmentProjectionRejection::NotTermContainer),
         }
     }
 
@@ -1229,9 +1383,9 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
-            | FragmentObjectShape::NativeRecord => {
-                Err(FragmentProjectionRejection::NotBoxedNumeric)
-            }
+            | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::Binary
+            | FragmentObjectShape::BitBinary => Err(FragmentProjectionRejection::NotBoxedNumeric),
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
                 Err(FragmentProjectionRejection::MalformedObject)
             }
@@ -1292,6 +1446,8 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Float
             | FragmentObjectShape::BigInt
             | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::Binary
+            | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Cons => {
                 return Err(FragmentProjectionRejection::MalformedObject);
             }
@@ -1346,6 +1502,25 @@ impl FragmentBackingV1 {
             field_names,
             values,
         })
+    }
+
+    pub(super) fn binary_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<FragmentBinaryProjection<'_>, FragmentProjectionRejection> {
+        let resolved = self
+            .resolve_location(resolved.location)
+            .filter(|current| current.shape == resolved.shape)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let expected = match resolved.shape {
+            FragmentObjectShape::Binary => ObjectKind::Binary,
+            FragmentObjectShape::BitBinary => ObjectKind::BitBinary,
+            _ => return Err(FragmentProjectionRejection::MalformedObject),
+        };
+        let segment = self.segment_for(resolved)?;
+        let offset = usize::try_from(resolved.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        fragment_binary_payload(expected, boxed_payload(segment, offset, expected)?, offset)
     }
 
     fn segment_for(
@@ -1427,13 +1602,13 @@ impl ValidatedFragmentRootTable {
         self.count
     }
 
+    pub(super) fn retained_requested_allocations(&self) -> u64 {
+        root_table_allocation_count(&self.roots)
+    }
+
     pub(super) fn location(&self, ordinal: NonZeroU32) -> Option<FragmentRootLocation> {
         let index = usize::try_from(ordinal.get().checked_sub(1)?).ok()?;
         self.roots.get(index).copied()
-    }
-
-    pub(super) fn retained_requested_allocations(&self) -> u64 {
-        root_table_allocation_count(&self.roots)
     }
 
     #[cfg(test)]
@@ -2444,7 +2619,9 @@ fn scan_object_layout(
         | FragmentObjectShape::BigInt
         | FragmentObjectShape::Ref
         | FragmentObjectShape::Port
-        | FragmentObjectShape::Pid => {
+        | FragmentObjectShape::Pid
+        | FragmentObjectShape::Binary
+        | FragmentObjectShape::BitBinary => {
             let header_word = segment
                 .words
                 .get(start)
@@ -2461,6 +2638,8 @@ fn scan_object_layout(
                 ObjectKind::Ref => FragmentObjectShape::Ref,
                 ObjectKind::Port => FragmentObjectShape::Port,
                 ObjectKind::Pid => FragmentObjectShape::Pid,
+                ObjectKind::Binary => FragmentObjectShape::Binary,
+                ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
                 ObjectKind::Tuple => FragmentObjectShape::Tuple,
                 _ => {
                     add(&mut report.unsupported_objects, 1)?;
@@ -2845,6 +3024,162 @@ mod tests {
             vec![segment(proof, 1, words, starts, extra_capacity_words)],
             vec![root(proof, 1, 0, FragmentRootShape::Boxed)],
         )
+    }
+
+    fn binary_candidate(
+        proof: &ExecutionWordProof,
+        kind: ObjectKind,
+        shape: FragmentObjectShape,
+        payload: &[u64],
+    ) -> FragmentStorageSealCandidate {
+        let mut words = vec![proof.fragment_header(kind, payload.len() as u64).unwrap()];
+        words.extend(
+            payload
+                .iter()
+                .copied()
+                .map(|word| proof.fragment_bigint_limb(word)),
+        );
+        candidate(
+            proof,
+            vec![segment(proof, 1, words, vec![object(proof, 0, shape)], 0)],
+            vec![root(proof, 1, 0, FragmentRootShape::Boxed)],
+        )
+    }
+
+    #[test]
+    fn binary_modes_preserve_b5_tags_and_exact_shell_loci() {
+        assert_eq!(BINARY_WINDOW_INLINE, 0x4249_4e41_5259_0001);
+        assert_eq!(BINARY_WINDOW_LEASED, 0x4249_4e41_5259_0002);
+        let proof = super::super::execution_word_proof();
+        let inline = binary_candidate(
+            &proof,
+            ObjectKind::BitBinary,
+            FragmentObjectShape::BitBinary,
+            &[BINARY_WINDOW_INLINE, 1, 1_u64 << 63],
+        )
+        .seal()
+        .unwrap()
+        .into_parts()
+        .0
+        .into_fragment_backing()
+        .unwrap()
+        .into_parts()
+        .0;
+        let inline_root = inline
+            .resolve_location(root(&proof, 1, 0, FragmentRootShape::Boxed))
+            .unwrap();
+        assert!(matches!(
+            inline.binary_projection(inline_root).unwrap(),
+            FragmentBinaryProjection::Inline {
+                kind: ObjectKind::BitBinary,
+                bit_len: 1,
+                data
+            } if data.len() == 1 && data[0].scalar_payload_bits() == 1_u64 << 63
+        ));
+
+        let leased = binary_candidate(
+            &proof,
+            ObjectKind::Binary,
+            FragmentObjectShape::Binary,
+            &[BINARY_WINDOW_LEASED, 520, 8, 1],
+        )
+        .seal()
+        .unwrap()
+        .into_parts()
+        .0
+        .into_fragment_backing()
+        .unwrap()
+        .into_parts()
+        .0;
+        let leased_root = leased
+            .resolve_location(root(&proof, 1, 0, FragmentRootShape::Boxed))
+            .unwrap();
+        assert!(matches!(
+            leased.binary_projection(leased_root).unwrap(),
+            FragmentBinaryProjection::Leased {
+                kind: ObjectKind::Binary,
+                bit_len: 520,
+                bit_start: 8,
+                lease_id,
+                lease_word_offset: 4,
+            } if lease_id.get() == 1
+        ));
+    }
+
+    #[test]
+    fn binary_shells_reject_padding_family_extent_and_lease_id_errors() {
+        let proof = super::super::execution_word_proof();
+        for (kind, shape, payload) in [
+            (
+                ObjectKind::BitBinary,
+                FragmentObjectShape::BitBinary,
+                vec![BINARY_WINDOW_INLINE, 1, 1],
+            ),
+            (
+                ObjectKind::Binary,
+                FragmentObjectShape::Binary,
+                vec![BINARY_WINDOW_INLINE, 1, 1_u64 << 63],
+            ),
+            (
+                ObjectKind::Binary,
+                FragmentObjectShape::Binary,
+                vec![BINARY_WINDOW_LEASED, 520, 1, 1],
+            ),
+            (
+                ObjectKind::Binary,
+                FragmentObjectShape::Binary,
+                vec![BINARY_WINDOW_LEASED, 520, 0, 0],
+            ),
+            (
+                ObjectKind::Binary,
+                FragmentObjectShape::Binary,
+                vec![
+                    BINARY_WINDOW_LEASED,
+                    520,
+                    0,
+                    u64::from(MAX_EXECUTION_EXTERNAL_OWNER_SLOT) + 1,
+                ],
+            ),
+            (
+                ObjectKind::Binary,
+                FragmentObjectShape::Binary,
+                vec![BINARY_WINDOW_INLINE, 520],
+            ),
+            (
+                ObjectKind::Binary,
+                FragmentObjectShape::Binary,
+                vec![BINARY_WINDOW_INLINE, 64],
+            ),
+            (
+                ObjectKind::Binary,
+                FragmentObjectShape::Binary,
+                vec![0xdead_beef, 520, 0, 1],
+            ),
+            (
+                ObjectKind::BitBinary,
+                FragmentObjectShape::BitBinary,
+                vec![BINARY_WINDOW_LEASED, 520, 0, 1],
+            ),
+        ] {
+            assert_rejection(
+                binary_candidate(&proof, kind, shape, &payload),
+                StructuralFragmentSealRejection::MalformedWord,
+            );
+        }
+
+        binary_candidate(
+            &proof,
+            ObjectKind::Binary,
+            FragmentObjectShape::Binary,
+            &[
+                BINARY_WINDOW_LEASED,
+                520,
+                0,
+                u64::from(MAX_EXECUTION_EXTERNAL_OWNER_SLOT),
+            ],
+        )
+        .seal()
+        .expect("the exact 28-bit manifest ID ceiling is admitted");
     }
 
     fn with_drop_probe(

@@ -1,13 +1,12 @@
 //! Local immutable `fragment-v1` ownership joined to the structural proof.
 //!
-//! This packet admits tuple, cons, finite-float, canonical boxed-bignum, and
-//! VM-local Ref/Port/Pid scanners. None has an external descriptor position,
-//! so the exact manifest is statically empty. Unique ownership can enter the
-//! historical attachment precursor, enter the private B5 heap-copy precursor,
-//! or irreversibly become immutable shared ownership. A shared root capability
-//! always carries both the exact shared owner and its opaque [`RootId`]. The
-//! last shared capability is the sole authority that retires the backing, root
-//! group, manifest, and lifecycle registration.
+//! This packet admits tuple, cons, numeric, VM-local identity, NativeRecord,
+//! and Binary/BitBinary scanners. Leased binary loci bind bijectively to
+//! private frozen-owner manifest entries; every other admitted family keeps
+//! the manifest empty. Unique ownership can enter the private B5 heap-copy
+//! precursor or irreversibly become immutable shared ownership. Historical 5c
+//! attachment remains empty-manifest only. A shared root capability always
+//! carries the exact shared owner and its opaque [`RootId`].
 //!
 //! The historical attachment transfer stops at [`UniqueAttachmentCandidate`].
 //! That value remains destination admission evidence, not an attached
@@ -17,7 +16,6 @@
 //! compact-coordinate, publication-guard, or witness authority. Shared owners
 //! have neither transfer path.
 
-use core::convert::Infallible;
 use core::marker::PhantomData;
 #[cfg(test)]
 use std::cell::Cell;
@@ -28,25 +26,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::VmIdentityDomain;
+use crate::binary_storage::BinaryOwnerLease;
+#[cfg(test)]
+use crate::binary_storage::{BinaryOwnerLeaseRejection, BinaryStorage};
 #[cfg(test)]
 use crate::external_manifest::ManifestAuthorityLocation;
 use crate::external_manifest::{
-    ExternalManifest, ExternalManifestDomain, ManifestAttachmentTransitionRejection,
-    ManifestDomainError, ManifestGeneration,
+    ExternalLeaseKind, ExternalManifest, ExternalManifestDomain, ExternalOwnerGeneration,
+    ManifestAttachmentTransitionRejection, ManifestDomainError, ManifestGeneration,
+    ManifestLeaseId,
+};
+#[cfg(test)]
+use crate::external_manifest::{
+    ManifestAcquireFailure, ManifestBuilder, ManifestLeaseMetadata, ManifestSegment,
 };
 use crate::vm_identity::FragmentGenerationMintError;
 
 #[cfg(test)]
+use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
+#[cfg(test)]
 use super::StructuralFragmentSealReport;
 use super::structural_fragment::{
-    FragmentNumericProjection, FragmentProjectionRejection, ResolvedFragmentRoot,
-    ValidatedFragmentRootTable,
+    FragmentBinaryProjection, FragmentNumericProjection, FragmentProjectionRejection,
+    ResolvedFragmentRoot, ValidatedFragmentRootTable,
 };
 use super::term_domain::{
     FragmentHeapCopyBinding, FragmentHeapCopyBindingRejection, FragmentHeapCopyDestination,
     PublicationTargetClaim, RegionOwnerGeneration, TermDomainClockRejection, TermScopeEpoch,
 };
 use super::{FragmentBackingRejection, FragmentBackingV1, ValidatedFragmentStorageProof};
+use super::{ObjectKind, SegmentId, WordOffset};
 
 fn increment(counter: &AtomicU64, name: &str) {
     counter
@@ -76,6 +85,41 @@ fn subtract(counter: &AtomicU64, amount: u64, name: &str) {
 std::thread_local! {
     static POST_JOIN_LIFECYCLE_FAULT: Cell<bool> = const { Cell::new(false) };
     static SHARED_ROOT_PUBLICATION_FAULT_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    static BINARY_MANIFEST_JOIN_STORAGE_FAULT: Cell<bool> = const { Cell::new(false) };
+    static CONTAINED_BINARY_OWNER_DROP_FAULT: std::cell::RefCell<Option<Arc<AtomicU64>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+struct ContainedOwnerPanicPayload(Arc<AtomicU64>);
+
+#[cfg(test)]
+impl Drop for ContainedOwnerPanicPayload {
+    fn drop(&mut self) {
+        increment(&self.0, "contained owner panic payload drop");
+        panic!("hostile contained owner panic payload drop");
+    }
+}
+
+#[cfg(test)]
+fn arm_contained_binary_owner_drop_fault(payload_drops: Arc<AtomicU64>) {
+    CONTAINED_BINARY_OWNER_DROP_FAULT.with(|armed| {
+        assert!(
+            armed.borrow_mut().replace(payload_drops).is_none(),
+            "contained owner fault already armed"
+        );
+    });
+}
+
+#[cfg(test)]
+fn arm_binary_manifest_join_storage_fault() {
+    BINARY_MANIFEST_JOIN_STORAGE_FAULT.with(|armed| {
+        assert!(
+            !armed.replace(true),
+            "binary manifest join fault already armed"
+        );
+    });
 }
 
 #[cfg(test)]
@@ -114,12 +158,301 @@ fn inject_shared_root_publication_fault(published: usize) -> bool {
     })
 }
 
-/// Exact empty manifest for the admitted local Fragment families.
-///
-/// `Infallible` makes acquiring a carrier impossible in safe Rust. The
-/// lifecycle still owns and retires a real manifest generation.
+struct ContainedBinaryOwner(Option<BinaryOwnerLease>);
+
+impl ContainedBinaryOwner {
+    #[cfg(test)]
+    fn new(owner: BinaryOwnerLease) -> Self {
+        Self(Some(owner))
+    }
+
+    fn get(&self) -> &BinaryOwnerLease {
+        self.0.as_ref().expect("live contained binary owner")
+    }
+
+    #[cfg(test)]
+    fn clone_exact(&self) -> Self {
+        Self::new(self.get().clone_exact())
+    }
+}
+
+impl Drop for ContainedBinaryOwner {
+    fn drop(&mut self) {
+        let Some(owner) = self.0.take() else {
+            return;
+        };
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(owner);
+            #[cfg(test)]
+            CONTAINED_BINARY_OWNER_DROP_FAULT.with(|armed| {
+                if let Some(payload_drops) = armed.borrow_mut().take() {
+                    std::panic::panic_any(ContainedOwnerPanicPayload(payload_drops));
+                }
+            });
+        })) {
+            core::mem::forget(payload);
+        }
+    }
+}
+
+struct FragmentBinaryLeaseCarrier {
+    owner: ContainedBinaryOwner,
+    owner_generation: ExternalOwnerGeneration,
+    segment: SegmentId,
+    lease_word_offset: WordOffset,
+}
+
+/// Opaque local manifest for one structural Fragment proof.
 #[doc(hidden)]
-pub type LocalFragmentManifest = ExternalManifest<Infallible>;
+#[must_use = "a local Fragment manifest must join or retire"]
+pub struct LocalFragmentManifest {
+    inner: ExternalManifest<FragmentBinaryLeaseCarrier>,
+}
+
+impl LocalFragmentManifest {
+    /// Exact manifest generation bound by the Fragment lifecycle join.
+    #[must_use]
+    pub const fn generation(&self) -> ManifestGeneration {
+        self.inner.generation()
+    }
+
+    /// Whether this manifest retains no external owner capabilities.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    fn domain(&self) -> &ExternalManifestDomain {
+        self.inner.domain()
+    }
+
+    fn retained_storage_report(&self) -> Option<(u64, u64)> {
+        self.inner
+            .retained_storage_report()
+            .map(|report| (report.requested_bytes, report.requested_allocations))
+    }
+
+    fn retained_binary_charge(&self) -> Option<u64> {
+        self.inner.leases().try_fold(0_u64, |total, lease| {
+            let charge = u64::try_from(lease.carrier().owner.get().retained_byte_charge()).ok()?;
+            total.checked_add(charge)
+        })
+    }
+
+    fn retire(self) {
+        self.inner.retire();
+    }
+
+    fn transition_for_fragment_attachment(
+        &mut self,
+    ) -> Result<(), ManifestAttachmentTransitionRejection> {
+        if !self.is_empty() {
+            return Err(ManifestAttachmentTransitionRejection::NonEmptyManifest);
+        }
+        self.inner.transition_standalone_to_attached()
+    }
+}
+
+#[cfg(test)]
+impl FragmentBinaryManifestBuilder {
+    pub(super) fn acquire(
+        &mut self,
+        source: &FragmentBinarySourceGroup,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<ManifestLeaseId, FragmentBinaryManifestAcquireRejection> {
+        if source
+            .domain
+            .upgrade()
+            .is_none_or(|domain| !Arc::ptr_eq(&domain, &self.domain.0))
+        {
+            return Err(FragmentBinaryManifestAcquireRejection::ForeignDomain);
+        }
+        let carrier = FragmentBinaryLeaseCarrier {
+            owner: source.owner.clone_exact(),
+            owner_generation: source.owner_generation,
+            segment,
+            lease_word_offset,
+        };
+        let metadata = ManifestLeaseMetadata::new(
+            ExternalLeaseKind::Binary,
+            source.owner_generation,
+            ManifestSegment::new(segment.get() - 1),
+        );
+        self.inner.acquire(metadata, carrier).map_err(|error| {
+            let reason = match error.reason() {
+                ManifestAcquireFailure::EntryLimit => {
+                    FragmentBinaryManifestAcquireRejection::EntryLimit
+                }
+                ManifestAcquireFailure::Storage => FragmentBinaryManifestAcquireRejection::Storage,
+            };
+            drop(error.into_carrier());
+            reason
+        })
+    }
+
+    pub(super) fn seal(self) -> LocalFragmentManifest {
+        LocalFragmentManifest {
+            inner: self.inner.seal(),
+        }
+    }
+}
+
+impl fmt::Debug for LocalFragmentManifest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalFragmentManifest")
+            .field("generation", &self.generation())
+            .field("entries", &self.inner.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+pub(super) struct FragmentBinarySourceGroup {
+    owner: ContainedBinaryOwner,
+    owner_generation: ExternalOwnerGeneration,
+    domain: Weak<FragmentDomainState>,
+}
+
+#[cfg(test)]
+pub(super) struct FragmentBinaryManifestBuilder {
+    inner: ManifestBuilder<FragmentBinaryLeaseCarrier>,
+    domain: FragmentVmDomain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub(super) enum FragmentBinarySourceRejection {
+    DomainClosed,
+    VmTerminal,
+    GenerationExhausted,
+    Owner(BinaryOwnerLeaseRejection),
+}
+
+#[cfg(test)]
+pub(super) struct FragmentBinarySourceFailure {
+    pub(super) storage: BinaryStorage,
+    pub(super) rejection: FragmentBinarySourceRejection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub(super) enum FragmentBinaryManifestAcquireRejection {
+    ForeignDomain,
+    EntryLimit,
+    Storage,
+}
+
+pub(super) enum JoinedFragmentBinaryProjection<'backing> {
+    Inline {
+        kind: ObjectKind,
+        bit_len: u64,
+        data: &'backing [super::FragmentStorageWord],
+    },
+    Leased {
+        kind: ObjectKind,
+        bit_len: u64,
+        bit_start: u64,
+        owner: &'backing BinaryOwnerLease,
+    },
+}
+
+fn validate_binary_manifest(
+    backing: &FragmentBackingV1,
+    manifest: &LocalFragmentManifest,
+) -> Result<(), FragmentBuildRejection> {
+    let entry_count = manifest.inner.len();
+    let mut seen = Vec::new();
+    #[cfg(test)]
+    if BINARY_MANIFEST_JOIN_STORAGE_FAULT.with(|armed| armed.replace(false)) {
+        return Err(FragmentBuildRejection::BinaryManifestStorage);
+    }
+    seen.try_reserve_exact(entry_count)
+        .map_err(|_| FragmentBuildRejection::BinaryManifestStorage)?;
+    seen.resize(entry_count, false);
+    let mut rejection = None;
+    backing
+        .visit_binary_projections(|resolved, projection| {
+            if rejection.is_some() {
+                return Ok(());
+            }
+            let FragmentBinaryProjection::Leased {
+                kind,
+                bit_len,
+                bit_start,
+                lease_id,
+                lease_word_offset,
+            } = projection
+            else {
+                return Ok(());
+            };
+            let Some(index) = usize::try_from(lease_id.get() - 1).ok() else {
+                rejection = Some(FragmentBuildRejection::BinaryManifestLeaseId);
+                return Ok(());
+            };
+            let Some(mark) = seen.get_mut(index) else {
+                rejection = Some(FragmentBuildRejection::BinaryManifestLeaseId);
+                return Ok(());
+            };
+            if core::mem::replace(mark, true) {
+                rejection = Some(FragmentBuildRejection::BinaryManifestDuplicateLease);
+                return Ok(());
+            }
+            let manifest_id = ManifestLeaseId::from_raw_for_fragment_join(lease_id);
+            let Some(entry) = manifest.inner.lease(manifest_id) else {
+                rejection = Some(FragmentBuildRejection::BinaryManifestLeaseId);
+                return Ok(());
+            };
+            let carrier = entry.carrier();
+            let metadata = entry.metadata();
+            if entry.id().get() != lease_id
+                || metadata.kind() != ExternalLeaseKind::Binary
+                || metadata.owner_generation() != carrier.owner_generation
+                || metadata.segment().get() != resolved.segment() - 1
+            {
+                rejection = Some(FragmentBuildRejection::BinaryManifestMetadata);
+                return Ok(());
+            }
+            if carrier.segment.get() != resolved.segment()
+                || carrier.lease_word_offset.get() != lease_word_offset
+            {
+                rejection = Some(FragmentBuildRejection::BinaryManifestLocus);
+                return Ok(());
+            }
+            let owner = carrier.owner.get();
+            if owner.validate().is_err() {
+                rejection = Some(FragmentBuildRejection::BinaryManifestOwner);
+                return Ok(());
+            }
+            let Some(accessible_bits) = owner.accessible_bit_len() else {
+                rejection = Some(FragmentBuildRejection::BinaryManifestOwner);
+                return Ok(());
+            };
+            let Some(end) = bit_start.checked_add(bit_len) else {
+                rejection = Some(FragmentBuildRejection::BinaryManifestWindow);
+                return Ok(());
+            };
+            let small_is_exact_forced = bit_len > 512
+                || (owner.is_forced_retained() && bit_start == 0 && bit_len == accessible_bits);
+            if end > accessible_bits
+                || !small_is_exact_forced
+                || (kind == ObjectKind::Binary
+                    && (!bit_start.is_multiple_of(8) || !bit_len.is_multiple_of(8)))
+            {
+                rejection = Some(FragmentBuildRejection::BinaryManifestWindow);
+            }
+            Ok(())
+        })
+        .map_err(|_| FragmentBuildRejection::BinaryManifestLocus)?;
+    if let Some(rejection) = rejection {
+        return Err(rejection);
+    }
+    if seen.iter().any(|seen| !seen) {
+        return Err(FragmentBuildRejection::BinaryManifestUnusedLease);
+    }
+    Ok(())
+}
 
 /// Nonzero owner generation unique within one VM identity domain.
 #[doc(hidden)]
@@ -360,8 +693,22 @@ pub enum FragmentBuildRejection {
     ManifestVmMismatch,
     /// The supplied manifest came from another protocol domain.
     ManifestDomainMismatch,
-    /// Local storage was paired with a nonempty manifest.
-    NonEmptyManifest,
+    /// A leased binary shell names no manifest entry.
+    BinaryManifestLeaseId,
+    /// Two distinct binary loci name the same manifest entry.
+    BinaryManifestDuplicateLease,
+    /// A manifest entry is not named by exactly one leased binary locus.
+    BinaryManifestUnusedLease,
+    /// Binary lease family, generation, or segment metadata disagrees.
+    BinaryManifestMetadata,
+    /// The carrier does not name the shell's exact lease-ID word.
+    BinaryManifestLocus,
+    /// The leased window is outside its owner or violates small-value policy.
+    BinaryManifestWindow,
+    /// The frozen binary owner no longer validates exactly.
+    BinaryManifestOwner,
+    /// Join scratch storage could not be reserved exactly.
+    BinaryManifestStorage,
     /// The VM-lifetime Fragment owner has closed admission.
     DomainClosed,
     /// The VM identity is terminal.
@@ -372,7 +719,7 @@ pub enum FragmentBuildRejection {
     AccountingOverflow,
     /// A structural proof could not enter canonical Fragment backing.
     Backing(FragmentBackingRejection),
-    /// The external-manifest domain could not mint an empty manifest.
+    /// The external-manifest domain could not mint a new local manifest.
     ManifestDomain(ManifestDomainError),
 }
 
@@ -385,8 +732,29 @@ impl fmt::Display for FragmentBuildRejection {
             Self::ManifestDomainMismatch => {
                 formatter.write_str("local Fragment manifest belongs to another protocol domain")
             }
-            Self::NonEmptyManifest => {
-                formatter.write_str("local Fragment manifest must be exactly empty")
+            Self::BinaryManifestLeaseId => {
+                formatter.write_str("Fragment binary shell names no manifest entry")
+            }
+            Self::BinaryManifestDuplicateLease => {
+                formatter.write_str("distinct Fragment binary loci share one manifest entry")
+            }
+            Self::BinaryManifestUnusedLease => {
+                formatter.write_str("Fragment binary manifest entry has no exact shell locus")
+            }
+            Self::BinaryManifestMetadata => {
+                formatter.write_str("Fragment binary manifest metadata is not exact")
+            }
+            Self::BinaryManifestLocus => {
+                formatter.write_str("Fragment binary carrier locus is not exact")
+            }
+            Self::BinaryManifestWindow => {
+                formatter.write_str("Fragment binary window is not canonical for its owner")
+            }
+            Self::BinaryManifestOwner => {
+                formatter.write_str("Fragment binary owner capability is invalid")
+            }
+            Self::BinaryManifestStorage => {
+                formatter.write_str("Fragment binary manifest validation could not reserve storage")
             }
             Self::DomainClosed => formatter.write_str("Fragment VM domain is closed"),
             Self::VmTerminal => formatter.write_str("Fragment VM identity is terminal"),
@@ -408,6 +776,8 @@ impl std::error::Error for FragmentBuildRejection {}
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UniqueFragmentTransferRejection {
+    /// Historical attachment has no external binary-carrier authority.
+    NonEmptyManifestUnsupported,
     /// Cross-VM transfer requires a destination rebuild and lease reacquisition.
     DestinationVmMismatch,
     /// The intended destination VM is terminal.
@@ -422,13 +792,15 @@ pub(super) enum FragmentHeapCopyAdmissionRejection {
     Binding(FragmentHeapCopyBindingRejection),
     SourceVmMismatch,
     SourceVmTerminal,
-    NonEmptyManifest,
     AccountingPanicked,
 }
 
 impl fmt::Display for UniqueFragmentTransferRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NonEmptyManifestUnsupported => {
+                formatter.write_str("unique Fragment attachment rejects external binary manifests")
+            }
             Self::DestinationVmMismatch => {
                 formatter.write_str("unique Fragment transfer targets another VM")
             }
@@ -588,6 +960,12 @@ pub struct FragmentLifecycleSnapshot {
     pub live_backing_requested_bytes: u64,
     /// Live allocations retained by currently registered structural backings.
     pub live_backing_requested_allocations: u64,
+    /// Requested bytes retained by live external-manifest entry vectors.
+    pub live_manifest_requested_bytes: u64,
+    /// Live external-manifest entry-vector allocations.
+    pub live_manifest_requested_allocations: u64,
+    /// Semantic retained-binary byte charge across live manifest entries.
+    pub live_manifest_retained_binary_bytes: u64,
 }
 
 #[cfg(test)]
@@ -649,6 +1027,9 @@ struct FragmentDomainCounters {
     live_registrations: AtomicU64,
     live_backing_requested_bytes: AtomicU64,
     live_backing_requested_allocations: AtomicU64,
+    live_manifest_requested_bytes: AtomicU64,
+    live_manifest_requested_allocations: AtomicU64,
+    live_manifest_retained_binary_bytes: AtomicU64,
 }
 
 /// Cloneable handle to one VM's minimum Fragment protocol domain.
@@ -679,18 +1060,90 @@ impl FragmentVmDomain {
         }
         self.0
             .manifest
-            .begin_manifest::<Infallible>()
-            .map(|builder| builder.seal())
+            .begin_manifest::<FragmentBinaryLeaseCarrier>()
+            .map(|builder| LocalFragmentManifest {
+                inner: builder.seal(),
+            })
+            .map_err(FragmentBuildRejection::ManifestDomain)
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_binary_source(
+        &self,
+        storage: BinaryStorage,
+    ) -> Result<FragmentBinarySourceGroup, FragmentBinarySourceFailure> {
+        let admission_open = self
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission_open {
+            return Err(FragmentBinarySourceFailure {
+                storage,
+                rejection: FragmentBinarySourceRejection::DomainClosed,
+            });
+        }
+        let owner = BinaryOwnerLease::try_from_storage(storage).map_err(|failure| {
+            FragmentBinarySourceFailure {
+                storage: failure.storage,
+                rejection: FragmentBinarySourceRejection::Owner(failure.rejection),
+            }
+        })?;
+        let owner_generation = match self.0.vm.mint_fragment_external_owner_generation() {
+            Ok(generation) => generation,
+            Err(FragmentGenerationMintError::Terminal) => {
+                return Err(FragmentBinarySourceFailure {
+                    storage: owner.into_fragment_source_storage(),
+                    rejection: FragmentBinarySourceRejection::VmTerminal,
+                });
+            }
+            Err(FragmentGenerationMintError::Exhausted) => {
+                return Err(FragmentBinarySourceFailure {
+                    storage: owner.into_fragment_source_storage(),
+                    rejection: FragmentBinarySourceRejection::GenerationExhausted,
+                });
+            }
+        };
+        Ok(FragmentBinarySourceGroup {
+            owner: ContainedBinaryOwner::new(owner),
+            owner_generation,
+            domain: Arc::downgrade(&self.0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_binary_manifest(
+        &self,
+    ) -> Result<FragmentBinaryManifestBuilder, FragmentBuildRejection> {
+        let admission_open = self
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission_open {
+            return Err(FragmentBuildRejection::DomainClosed);
+        }
+        if !self.0.vm.accepts_fragment_publication() {
+            return Err(FragmentBuildRejection::VmTerminal);
+        }
+        self.0
+            .manifest
+            .begin_manifest_with_limit::<FragmentBinaryLeaseCarrier>(
+                MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+            )
+            .map(|inner| FragmentBinaryManifestBuilder {
+                inner,
+                domain: self.clone(),
+            })
             .map_err(FragmentBuildRejection::ManifestDomain)
     }
 
     /// Consume a structural proof and exact manifest into real Building state.
     ///
-    /// The admitted local scanners have no descriptor positions. Safe code
-    /// cannot populate `LocalFragmentManifest`, and this join also checks
-    /// the exact bound manifest domain before registering storage. The
-    /// structural attempt report remains with the caller and never enters this
-    /// lifecycle.
+    /// Private proof-only builders may populate binary owner entries. This
+    /// join proves their complete locus-to-entry bijection and exact bound
+    /// manifest domain before registering storage. The structural attempt
+    /// report remains with the caller and never enters this lifecycle.
     ///
     /// # Errors
     ///
@@ -707,10 +1160,6 @@ impl FragmentVmDomain {
             manifest.retire();
             return Err(FragmentBuildRejection::ManifestDomainMismatch);
         }
-        if !manifest.is_empty() {
-            manifest.retire();
-            return Err(FragmentBuildRejection::NonEmptyManifest);
-        }
         let backing_parts = match proof.into_fragment_backing() {
             Ok(parts) => parts,
             Err(error) => {
@@ -724,6 +1173,35 @@ impl FragmentVmDomain {
         };
         let backing_requested_bytes = backing_report.requested_bytes();
         let backing_requested_allocations = backing_report.requested_allocations();
+        let Some((manifest_requested_bytes, manifest_requested_allocations)) =
+            manifest.retained_storage_report()
+        else {
+            manifest.retire();
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        };
+        let Some(manifest_retained_binary_bytes) = manifest.retained_binary_charge() else {
+            manifest.retire();
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        };
+        if backing_requested_bytes
+            .checked_add(manifest_requested_bytes)
+            .is_none()
+        {
+            manifest.retire();
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if backing_requested_allocations
+            .checked_add(manifest_requested_allocations)
+            .is_none()
+        {
+            manifest.retire();
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        let (fragment_storage, roots) = backing_parts.into_parts();
+        if let Err(rejection) = validate_binary_manifest(&fragment_storage, &manifest) {
+            manifest.retire();
+            return Err(rejection);
+        }
 
         let admission_open = self
             .0
@@ -745,7 +1223,6 @@ impl FragmentVmDomain {
                 return Err(FragmentBuildRejection::GenerationExhausted);
             }
         };
-        let (fragment_storage, roots) = backing_parts.into_parts();
         let root_group = RootGroup::mint(self, generation, roots);
         if !try_add(
             &self.0.counters.live_backing_requested_allocations,
@@ -758,6 +1235,72 @@ impl FragmentVmDomain {
             &self.0.counters.live_backing_requested_bytes,
             backing_requested_bytes,
         ) {
+            subtract(
+                &self.0.counters.live_backing_requested_allocations,
+                backing_requested_allocations,
+                "Fragment backing allocation rollback",
+            );
+            manifest.retire();
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(
+            &self.0.counters.live_manifest_requested_allocations,
+            manifest_requested_allocations,
+        ) {
+            subtract(
+                &self.0.counters.live_backing_requested_bytes,
+                backing_requested_bytes,
+                "Fragment backing byte rollback",
+            );
+            subtract(
+                &self.0.counters.live_backing_requested_allocations,
+                backing_requested_allocations,
+                "Fragment backing allocation rollback",
+            );
+            manifest.retire();
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(
+            &self.0.counters.live_manifest_requested_bytes,
+            manifest_requested_bytes,
+        ) {
+            subtract(
+                &self.0.counters.live_manifest_requested_allocations,
+                manifest_requested_allocations,
+                "Fragment manifest allocation rollback",
+            );
+            subtract(
+                &self.0.counters.live_backing_requested_bytes,
+                backing_requested_bytes,
+                "Fragment backing byte rollback",
+            );
+            subtract(
+                &self.0.counters.live_backing_requested_allocations,
+                backing_requested_allocations,
+                "Fragment backing allocation rollback",
+            );
+            manifest.retire();
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(
+            &self.0.counters.live_manifest_retained_binary_bytes,
+            manifest_retained_binary_bytes,
+        ) {
+            subtract(
+                &self.0.counters.live_manifest_requested_bytes,
+                manifest_requested_bytes,
+                "Fragment manifest byte rollback",
+            );
+            subtract(
+                &self.0.counters.live_manifest_requested_allocations,
+                manifest_requested_allocations,
+                "Fragment manifest allocation rollback",
+            );
+            subtract(
+                &self.0.counters.live_backing_requested_bytes,
+                backing_requested_bytes,
+                "Fragment backing byte rollback",
+            );
             subtract(
                 &self.0.counters.live_backing_requested_allocations,
                 backing_requested_allocations,
@@ -840,6 +1383,15 @@ impl FragmentVmDomain {
                 .load(Ordering::Relaxed),
             live_backing_requested_allocations: counters
                 .live_backing_requested_allocations
+                .load(Ordering::Relaxed),
+            live_manifest_requested_bytes: counters
+                .live_manifest_requested_bytes
+                .load(Ordering::Relaxed),
+            live_manifest_requested_allocations: counters
+                .live_manifest_requested_allocations
+                .load(Ordering::Relaxed),
+            live_manifest_retained_binary_bytes: counters
+                .live_manifest_retained_binary_bytes
                 .load(Ordering::Relaxed),
         }
     }
@@ -951,7 +1503,13 @@ struct FragmentRegistration {
 }
 
 impl FragmentRegistration {
-    fn retire(&mut self, backing_requested_allocations: u64) {
+    fn retire(
+        &mut self,
+        backing_requested_allocations: u64,
+        manifest_requested_bytes: u64,
+        manifest_requested_allocations: u64,
+        manifest_retained_binary_bytes: u64,
+    ) {
         let counters = &self.domain.0.counters;
         subtract(
             &counters.live_backing_requested_bytes,
@@ -962,6 +1520,21 @@ impl FragmentRegistration {
             &counters.live_backing_requested_allocations,
             backing_requested_allocations,
             "Fragment backing allocation accounting",
+        );
+        subtract(
+            &counters.live_manifest_requested_bytes,
+            manifest_requested_bytes,
+            "Fragment manifest byte accounting",
+        );
+        subtract(
+            &counters.live_manifest_requested_allocations,
+            manifest_requested_allocations,
+            "Fragment manifest allocation accounting",
+        );
+        subtract(
+            &counters.live_manifest_retained_binary_bytes,
+            manifest_retained_binary_bytes,
+            "Fragment manifest binary charge accounting",
         );
         subtract(&counters.live_registrations, 1, "Fragment registration");
         increment(&counters.retirements, "Fragment retirement");
@@ -1022,18 +1595,80 @@ impl SealedFragmentBacking {
         self.root_group.root_id(index)
     }
 
-    pub(super) const fn retained_requested_bytes(&self) -> u64 {
-        self.registration.backing_requested_bytes
+    pub(super) fn retained_requested_bytes(&self) -> u64 {
+        let manifest_requested_bytes = self
+            .manifest
+            .as_ref()
+            .and_then(LocalFragmentManifest::retained_storage_report)
+            .map(|report| report.0)
+            .expect("registered Fragment manifest accounting remains representable");
+        self.registration
+            .backing_requested_bytes
+            .checked_add(manifest_requested_bytes)
+            .expect("registered Fragment total byte accounting was preflighted")
     }
 
     pub(super) fn retained_requested_allocations(&self) -> u64 {
+        let manifest_requested_allocations = self
+            .manifest
+            .as_ref()
+            .and_then(LocalFragmentManifest::retained_storage_report)
+            .map(|report| report.1)
+            .expect("registered Fragment manifest accounting remains representable");
         self.fragment_storage
             .retained_requested_allocations()
-            .saturating_add(self.root_group.retained_requested_allocations())
+            .checked_add(self.root_group.retained_requested_allocations())
+            .and_then(|total| total.checked_add(manifest_requested_allocations))
+            .expect("registered Fragment total allocation accounting was preflighted")
     }
 
     pub(super) const fn fragment_storage(&self) -> &FragmentBackingV1 {
         &self.fragment_storage
+    }
+
+    pub(super) fn joined_binary_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinaryProjection<'_>, FragmentBuildRejection> {
+        let projection = self
+            .fragment_storage
+            .binary_projection(resolved)
+            .map_err(|_| FragmentBuildRejection::BinaryManifestLocus)?;
+        let FragmentBinaryProjection::Leased {
+            kind,
+            bit_len,
+            bit_start,
+            lease_id,
+            ..
+        } = projection
+        else {
+            let FragmentBinaryProjection::Inline {
+                kind,
+                bit_len,
+                data,
+            } = projection
+            else {
+                unreachable!("binary projection is closed")
+            };
+            return Ok(JoinedFragmentBinaryProjection::Inline {
+                kind,
+                bit_len,
+                data,
+            });
+        };
+        let id = ManifestLeaseId::from_raw_for_fragment_join(lease_id);
+        let carrier = self
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.inner.lease(id))
+            .map(|lease| lease.carrier())
+            .ok_or(FragmentBuildRejection::BinaryManifestLeaseId)?;
+        Ok(JoinedFragmentBinaryProjection::Leased {
+            kind,
+            bit_len,
+            bit_start,
+            owner: carrier.owner.get(),
+        })
     }
 
     fn roots_fit_compact_attachment_view(&self) -> bool {
@@ -1057,21 +1692,40 @@ impl SealedFragmentBacking {
         let Some(manifest) = self.manifest.as_mut() else {
             return Err(ManifestAttachmentTransitionRejection::AlreadyAttached);
         };
-        manifest.transition_standalone_to_attached()
+        manifest.transition_for_fragment_attachment()
     }
 
     #[cfg(test)]
     pub(super) fn manifest_is_attached(&self) -> bool {
-        self.manifest
-            .as_ref()
-            .is_some_and(|manifest| manifest.location() == &ManifestAuthorityLocation::Attached)
+        self.manifest.as_ref().is_some_and(|manifest| {
+            manifest.inner.location() == &ManifestAuthorityLocation::Attached
+        })
     }
 }
 
 impl Drop for SealedFragmentBacking {
     fn drop(&mut self) {
-        let backing_requested_allocations = self.retained_requested_allocations();
-        self.registration.retire(backing_requested_allocations);
+        let backing_requested_allocations = self
+            .fragment_storage
+            .retained_requested_allocations()
+            .checked_add(self.root_group.retained_requested_allocations())
+            .expect("registered Fragment backing allocation accounting remains exact");
+        let manifest = self
+            .manifest
+            .as_ref()
+            .expect("live Fragment backing owns its manifest");
+        let (manifest_requested_bytes, manifest_requested_allocations) = manifest
+            .retained_storage_report()
+            .expect("registered Fragment manifest accounting remains representable");
+        let manifest_retained_binary_bytes = manifest
+            .retained_binary_charge()
+            .expect("registered Fragment retained binary charge remains representable");
+        self.registration.retire(
+            backing_requested_allocations,
+            manifest_requested_bytes,
+            manifest_requested_allocations,
+            manifest_retained_binary_bytes,
+        );
         self.manifest
             .take()
             .expect("live Fragment backing owns its manifest")
@@ -1279,6 +1933,13 @@ impl SealedUniqueFragment {
         destination: FragmentAttachmentDestinationClaim,
     ) -> Result<InTransitUniqueFragment, UniqueFragmentTransferRejection> {
         let Self { backing } = self;
+        if backing
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| !manifest.is_empty())
+        {
+            return Err(UniqueFragmentTransferRejection::NonEmptyManifestUnsupported);
+        }
         if !destination.belongs_to_vm(backing.vm()) {
             increment(
                 &backing.domain().0.counters.transfer_vm_rejections,
@@ -1756,6 +2417,13 @@ impl FragmentHeapCopySource {
             .ok_or(RootResolutionRejection::UnknownRoot)?;
         self.backing().resolve_root(&root)
     }
+
+    pub(super) fn joined_binary_projection(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinaryProjection<'_>, FragmentBuildRejection> {
+        self.backing().joined_binary_projection(root)
+    }
 }
 
 impl Drop for FragmentHeapCopySource {
@@ -1820,13 +2488,6 @@ impl FragmentHeapCopyTransit {
         }
         if !backing.vm().accepts_fragment_publication() {
             return Err(FragmentHeapCopyAdmissionRejection::SourceVmTerminal);
-        }
-        if backing
-            .manifest
-            .as_ref()
-            .is_none_or(|manifest| !manifest.is_empty())
-        {
-            return Err(FragmentHeapCopyAdmissionRejection::NonEmptyManifest);
         }
         increment(
             &backing.domain().0.counters.admitted_candidates,
@@ -1936,8 +2597,7 @@ fn record_heap_copy_admission_rejection(
             | FragmentHeapCopyBindingRejection::ScopeEpochExhausted,
         ) => None,
         FragmentHeapCopyAdmissionRejection::SourceVmMismatch
-        | FragmentHeapCopyAdmissionRejection::SourceVmTerminal
-        | FragmentHeapCopyAdmissionRejection::NonEmptyManifest => None,
+        | FragmentHeapCopyAdmissionRejection::SourceVmTerminal => None,
         FragmentHeapCopyAdmissionRejection::AccountingPanicked => Some((
             &counters.heap_copy_accounting_panics,
             "Fragment heap-copy admission panic",
@@ -2283,6 +2943,851 @@ mod tests {
         (proof, report, weak)
     }
 
+    fn leased_binary_structural_proof(lease_id: u32) -> ValidatedFragmentStorageProof {
+        leased_binary_window_structural_proof(lease_id, 520, 0)
+    }
+
+    fn leased_binary_window_structural_proof(
+        lease_id: u32,
+        bit_len: u64,
+        bit_start: u64,
+    ) -> ValidatedFragmentStorageProof {
+        leased_window_structural_proof(
+            ObjectKind::Binary,
+            FragmentObjectShape::Binary,
+            lease_id,
+            bit_len,
+            bit_start,
+        )
+    }
+
+    fn leased_window_structural_proof(
+        kind: ObjectKind,
+        shape: FragmentObjectShape,
+        lease_id: u32,
+        bit_len: u64,
+        bit_start: u64,
+    ) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let offset = WordOffset::new(0).unwrap();
+        let words = vec![
+            proof.fragment_header(kind, 4).unwrap(),
+            proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
+            proof.fragment_bigint_limb(bit_len),
+            proof.fragment_bigint_limb(bit_start),
+            proof.fragment_bigint_limb(u64::from(lease_id)),
+        ];
+        let starts = vec![proof.fragment_object_start(offset, shape)];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(5).unwrap(),
+            words,
+            starts,
+        );
+        let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
+        proof
+            .fragment_storage_seal_candidate(vec![segment], vec![root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn aliased_leased_binary_structural_proof() -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let offset = WordOffset::new(0).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+            proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
+            proof.fragment_bigint_limb(520),
+            proof.fragment_bigint_limb(0),
+            proof.fragment_bigint_limb(1),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(5).unwrap(),
+            words,
+            vec![proof.fragment_object_start(offset, FragmentObjectShape::Binary)],
+        );
+        let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
+        proof
+            .fragment_storage_seal_candidate(vec![segment], vec![root, root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn leased_binary_pair_structural_proof(
+        first_id: u32,
+        second_id: u32,
+        split_segments: bool,
+    ) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let object_words = |id| {
+            vec![
+                proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+                proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
+                proof.fragment_bigint_limb(520),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_bigint_limb(u64::from(id)),
+            ]
+        };
+        let (segments, roots) = if split_segments {
+            (
+                vec![
+                    proof.structural_fragment_segment(
+                        SegmentId::new(1).unwrap(),
+                        WordCount::new(5).unwrap(),
+                        object_words(first_id),
+                        vec![proof.fragment_object_start(
+                            WordOffset::new(0).unwrap(),
+                            FragmentObjectShape::Binary,
+                        )],
+                    ),
+                    proof.structural_fragment_segment(
+                        SegmentId::new(2).unwrap(),
+                        WordCount::new(5).unwrap(),
+                        object_words(second_id),
+                        vec![proof.fragment_object_start(
+                            WordOffset::new(0).unwrap(),
+                            FragmentObjectShape::Binary,
+                        )],
+                    ),
+                ],
+                vec![
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        SegmentId::new(1).unwrap(),
+                        WordOffset::new(0).unwrap(),
+                    ),
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        SegmentId::new(2).unwrap(),
+                        WordOffset::new(0).unwrap(),
+                    ),
+                ],
+            )
+        } else {
+            let mut words = object_words(first_id);
+            words.extend(object_words(second_id));
+            (
+                vec![proof.structural_fragment_segment(
+                    SegmentId::new(1).unwrap(),
+                    WordCount::new(10).unwrap(),
+                    words,
+                    vec![
+                        proof.fragment_object_start(
+                            WordOffset::new(0).unwrap(),
+                            FragmentObjectShape::Binary,
+                        ),
+                        proof.fragment_object_start(
+                            WordOffset::new(5).unwrap(),
+                            FragmentObjectShape::Binary,
+                        ),
+                    ],
+                )],
+                vec![
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        SegmentId::new(1).unwrap(),
+                        WordOffset::new(0).unwrap(),
+                    ),
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        SegmentId::new(1).unwrap(),
+                        WordOffset::new(5).unwrap(),
+                    ),
+                ],
+            )
+        };
+        proof
+            .fragment_storage_seal_candidate(segments, roots)
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    #[test]
+    fn binary_manifest_join_is_bijective_accounted_and_closed_to_5c() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, fragment_domain) =
+            protocol(vm.clone());
+        let source = fragment_domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = fragment_domain.begin_binary_manifest().unwrap();
+        let id = builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(id.get().get(), 1);
+        drop(source);
+        let manifest = builder.seal();
+        let report = manifest.retained_storage_report().unwrap();
+        assert!(report.0 > 0);
+        assert_eq!(report.1, 1);
+        let proof = leased_binary_structural_proof(1);
+        let backing_requested_bytes = proof.retained_requested_bytes().unwrap();
+        let backing_requested_allocations = proof.retained_requested_allocations().unwrap();
+        let building = fragment_domain.begin_local(proof, manifest).unwrap();
+        assert_eq!(
+            building.backing.retained_requested_bytes(),
+            backing_requested_bytes.checked_add(report.0).unwrap()
+        );
+        assert_eq!(
+            building.backing.retained_requested_allocations(),
+            backing_requested_allocations.checked_add(report.1).unwrap()
+        );
+        let snapshot = fragment_domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_manifest_requested_bytes, report.0);
+        assert_eq!(snapshot.live_manifest_requested_allocations, report.1);
+        assert_eq!(snapshot.live_manifest_retained_binary_bytes, 65);
+        let publication_domain = TestPublicationDomain::new(vm);
+        let target = publication_domain.target();
+        assert_eq!(
+            building
+                .seal()
+                .unwrap()
+                .into_transit(target.claim())
+                .unwrap_err(),
+            UniqueFragmentTransferRejection::NonEmptyManifestUnsupported
+        );
+        let snapshot = fragment_domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_manifest_requested_bytes, 0);
+        assert_eq!(snapshot.live_manifest_requested_allocations, 0);
+        assert_eq!(snapshot.live_manifest_retained_binary_bytes, 0);
+    }
+
+    #[test]
+    fn binary_manifest_join_rejects_missing_duplicate_unused_and_foreign_entries() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+
+        let manifest = domain.empty_local_manifest().unwrap();
+        assert_eq!(
+            domain
+                .begin_local(leased_binary_structural_proof(1), manifest)
+                .unwrap_err(),
+            FragmentBuildRejection::BinaryManifestLeaseId
+        );
+
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(9).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        assert_eq!(
+            domain
+                .begin_local(leased_binary_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::BinaryManifestUnusedLease
+        );
+
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        assert_eq!(
+            domain
+                .begin_local(
+                    leased_binary_pair_structural_proof(1, 1, false),
+                    builder.seal()
+                )
+                .unwrap_err(),
+            FragmentBuildRejection::BinaryManifestDuplicateLease
+        );
+
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(9).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        assert_eq!(
+            domain
+                .begin_local(
+                    leased_binary_pair_structural_proof(1, 2, false),
+                    builder.seal()
+                )
+                .unwrap_err(),
+            FragmentBuildRejection::BinaryManifestLocus
+        );
+
+        let other_vm = VmIdentityDomain::new();
+        let (_other_manifest_owner, _, _other_fragment_owner, other_domain) = protocol(other_vm);
+        let foreign = other_domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        assert_eq!(
+            builder
+                .acquire(
+                    &foreign,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(4).unwrap()
+                )
+                .unwrap_err(),
+            FragmentBinaryManifestAcquireRejection::ForeignDomain
+        );
+
+        let same_vm = VmIdentityDomain::new();
+        let (_owner_a, manifest_a) = ExternalManifestVmOwner::new(same_vm.clone()).unwrap();
+        let (_owner_b, manifest_b) = ExternalManifestVmOwner::new(same_vm.clone()).unwrap();
+        let (_fragment_owner_a, domain_a) =
+            FragmentVmOwner::new(same_vm.clone(), manifest_a).unwrap();
+        let (_fragment_owner_b, domain_b) = FragmentVmOwner::new(same_vm, manifest_b).unwrap();
+        let same_vm_foreign = domain_b
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain_a.begin_binary_manifest().unwrap();
+        assert_eq!(
+            builder
+                .acquire(
+                    &same_vm_foreign,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(4).unwrap()
+                )
+                .unwrap_err(),
+            FragmentBinaryManifestAcquireRejection::ForeignDomain
+        );
+    }
+
+    #[test]
+    fn binary_source_generation_groups_are_exact_and_invalid_owner_is_returned() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let other = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![1; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(2).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire(
+                &other,
+                SegmentId::new(3).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        let manifest = builder.seal();
+        let generations: Vec<_> = manifest
+            .inner
+            .leases()
+            .map(|lease| lease.metadata().owner_generation())
+            .collect();
+        assert_eq!(generations[0], generations[1]);
+        assert_ne!(generations[0], generations[2]);
+
+        let root = Arc::<[u8]>::from(vec![2; 64]);
+        let root_id = Arc::as_ptr(&root) as *const () as usize;
+        let failure = domain
+            .begin_binary_source(BinaryStorage::ordinary(root))
+            .err()
+            .expect("small ordinary owner must reject");
+        assert_eq!(
+            failure.rejection,
+            FragmentBinarySourceRejection::Owner(
+                BinaryOwnerLeaseRejection::UnforcedInlineSizedOwner
+            )
+        );
+        assert_eq!(failure.storage.refc_info().id, root_id);
+
+        let failure = domain
+            .begin_binary_source(
+                BinaryStorage::ordinary(Arc::from(vec![3; 65])).repacked(vec![3; 64]),
+            )
+            .err()
+            .expect("small repacked owner must reject");
+        assert_eq!(
+            failure.rejection,
+            FragmentBinarySourceRejection::Owner(
+                BinaryOwnerLeaseRejection::UnforcedInlineSizedOwner
+            )
+        );
+
+        let after_invalid = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![4; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        assert_eq!(
+            after_invalid.owner_generation.get().get(),
+            other.owner_generation.get().get() + 1,
+            "invalid owner preflight does not consume the VM generation cursor"
+        );
+    }
+
+    #[test]
+    fn binary_source_domain_terminal_and_exhausted_failures_return_exact_storage() {
+        fn assert_returned(
+            failure: FragmentBinarySourceFailure,
+            expected: FragmentBinarySourceRejection,
+            expected_id: usize,
+        ) {
+            assert_eq!(failure.rejection, expected);
+            assert_eq!(failure.storage.refc_info().id, expected_id);
+            assert_eq!(failure.storage.as_slice(), &[0x6d; 65]);
+        }
+
+        let vm = VmIdentityDomain::new();
+        let (manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (fragment_owner, domain) = FragmentVmOwner::new(vm, manifest_domain.clone()).unwrap();
+        fragment_owner.close();
+        let root = Arc::<[u8]>::from(vec![0x6d; 65]);
+        let id = Arc::as_ptr(&root) as *const () as usize;
+        assert_returned(
+            domain
+                .begin_binary_source(BinaryStorage::ordinary(root))
+                .err()
+                .unwrap(),
+            FragmentBinarySourceRejection::DomainClosed,
+            id,
+        );
+        assert_eq!(domain.lifecycle_snapshot(), Default::default());
+        assert_eq!(manifest_domain.conservation(), Default::default());
+        drop(manifest_owner);
+
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm.clone());
+        let (manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_fragment_owner, domain) =
+            FragmentVmOwner::new(vm.clone(), manifest_domain.clone()).unwrap();
+        drop(runtime);
+        let root = Arc::<[u8]>::from(vec![0x6d; 65]);
+        let id = Arc::as_ptr(&root) as *const () as usize;
+        assert_returned(
+            domain
+                .begin_binary_source(BinaryStorage::ordinary(root))
+                .err()
+                .unwrap(),
+            FragmentBinarySourceRejection::VmTerminal,
+            id,
+        );
+        assert_eq!(domain.lifecycle_snapshot(), Default::default());
+        assert_eq!(manifest_domain.conservation(), Default::default());
+        drop(manifest_owner);
+
+        let vm = VmIdentityDomain::new();
+        let (manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        vm.exhaust_fragment_generation_for_test();
+        let root = Arc::<[u8]>::from(vec![0x6d; 65]);
+        let id = Arc::as_ptr(&root) as *const () as usize;
+        assert_returned(
+            domain
+                .begin_binary_source(BinaryStorage::ordinary(root))
+                .err()
+                .unwrap(),
+            FragmentBinarySourceRejection::GenerationExhausted,
+            id,
+        );
+        assert_eq!(domain.lifecycle_snapshot(), Default::default());
+        assert_eq!(manifest_domain.conservation(), Default::default());
+        drop(manifest_owner);
+    }
+
+    #[test]
+    fn binary_forced_small_windows_and_cross_segment_loci_are_exact() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+
+        for (storage, bit_len, expected_charge) in [
+            (BinaryStorage::writable(256), 0, 256),
+            (
+                BinaryStorage::writable(64)
+                    .continue_writable(0, &[0x5a; 64], 512, 512)
+                    .unwrap(),
+                512,
+                64,
+            ),
+        ] {
+            let source = domain
+                .begin_binary_source(storage)
+                .unwrap_or_else(|_| panic!("forced whole small owner must capture"));
+            let mut builder = domain.begin_binary_manifest().unwrap();
+            builder
+                .acquire(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(4).unwrap(),
+                )
+                .unwrap();
+            drop(source);
+            let building = domain
+                .begin_local(
+                    leased_binary_window_structural_proof(1, bit_len, 0),
+                    builder.seal(),
+                )
+                .unwrap();
+            assert_eq!(
+                domain
+                    .lifecycle_snapshot()
+                    .live_manifest_retained_binary_bytes,
+                expected_charge
+            );
+            building.retire();
+        }
+
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(2).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        let building = domain
+            .begin_local(
+                leased_binary_pair_structural_proof(1, 2, true),
+                builder.seal(),
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .lifecycle_snapshot()
+                .live_manifest_retained_binary_bytes,
+            130
+        );
+        building.retire();
+
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        let manifest = builder.seal();
+        let report = manifest.retained_storage_report().unwrap();
+        assert_eq!(report, (320, 1));
+        let building = domain
+            .begin_local(aliased_leased_binary_structural_proof(), manifest)
+            .unwrap();
+        assert_eq!(
+            domain
+                .lifecycle_snapshot()
+                .live_manifest_retained_binary_bytes,
+            65
+        );
+        building.retire();
+    }
+
+    #[test]
+    fn native_small_and_bitbinary_manifest_windows_follow_exact_owner_extent() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+
+        let source = domain
+            .begin_binary_source(native_binary_storage(vec![0xa5; 3]))
+            .unwrap_or_else(|_| panic!("whole small native owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        domain
+            .begin_local(
+                leased_binary_window_structural_proof(1, 24, 0),
+                builder.seal(),
+            )
+            .unwrap()
+            .retire();
+
+        for (bit_len, bit_start) in [(16, 0), (16, 8)] {
+            let source = domain
+                .begin_binary_source(native_binary_storage(vec![0xa5; 3]))
+                .unwrap_or_else(|_| panic!("native owner capture is valid"));
+            let mut builder = domain.begin_binary_manifest().unwrap();
+            builder
+                .acquire(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(4).unwrap(),
+                )
+                .unwrap();
+            drop(source);
+            assert_eq!(
+                domain
+                    .begin_local(
+                        leased_binary_window_structural_proof(1, bit_len, bit_start),
+                        builder.seal(),
+                    )
+                    .unwrap_err(),
+                FragmentBuildRejection::BinaryManifestWindow
+            );
+        }
+
+        for (bit_len, bit_start, accepted) in [(513, 1, true), (513, 9, false)] {
+            let source = domain
+                .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0x7c; 65])))
+                .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+            let mut builder = domain.begin_binary_manifest().unwrap();
+            builder
+                .acquire(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(4).unwrap(),
+                )
+                .unwrap();
+            drop(source);
+            let result = domain.begin_local(
+                leased_window_structural_proof(
+                    ObjectKind::BitBinary,
+                    FragmentObjectShape::BitBinary,
+                    1,
+                    bit_len,
+                    bit_start,
+                ),
+                builder.seal(),
+            );
+            if accepted {
+                result.unwrap().retire();
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    FragmentBuildRejection::BinaryManifestWindow
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn binary_manifest_join_storage_failure_retires_every_unregistered_owner() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        arm_binary_manifest_join_storage_fault();
+        assert_eq!(
+            domain
+                .begin_local(leased_binary_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::BinaryManifestStorage
+        );
+        assert_eq!(domain.lifecycle_snapshot(), Default::default());
+        let conservation = manifest_domain.conservation();
+        assert_eq!(conservation.acquired.binary, 1);
+        assert_eq!(conservation.released.binary, 1);
+
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        drop(builder);
+        let conservation = manifest_domain.conservation();
+        assert_eq!(conservation.acquired.binary, 2);
+        assert_eq!(conservation.released.binary, 2);
+    }
+
+    #[test]
+    fn shared_binary_manifest_releases_only_with_the_final_backing_owner() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        let shared = domain
+            .begin_local(aliased_leased_binary_structural_proof(), builder.seal())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        let roots = shared.publish_roots().unwrap();
+        let root = roots.get(0).unwrap().clone();
+        assert_eq!(manifest_domain.conservation().released.binary, 0);
+        drop(roots);
+        drop(shared);
+        assert_eq!(manifest_domain.conservation().released.binary, 0);
+        assert_eq!(domain.lifecycle_snapshot().live_registrations, 1);
+        drop(root);
+        assert_eq!(manifest_domain.conservation().released.binary, 1);
+        let snapshot = domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_registrations, 0);
+        assert_eq!(snapshot.live_manifest_requested_bytes, 0);
+        assert_eq!(snapshot.live_manifest_retained_binary_bytes, 0);
+        assert_eq!(snapshot.retirements, 1);
+    }
+
+    #[test]
+    fn terminal_binary_share_rejection_releases_the_carrier_once() {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        let sealed = domain
+            .begin_local(leased_binary_structural_proof(1), builder.seal())
+            .unwrap()
+            .seal()
+            .unwrap();
+        drop(runtime_owner);
+        assert_eq!(
+            sealed.into_shared().unwrap_err(),
+            FragmentShareRejection::VmTerminal
+        );
+        assert_eq!(manifest_domain.conservation().released.binary, 1);
+        let snapshot = domain.lifecycle_snapshot();
+        assert_eq!(snapshot.share_vm_terminal_rejections, 1);
+        assert_eq!(snapshot.live_registrations, 0);
+        assert_eq!(snapshot.retirements, 1);
+    }
+
+    #[test]
+    fn shared_binary_final_drop_contains_hostile_carrier_panic_and_finishes_retirement() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_binary_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(2).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        let shared = domain
+            .begin_local(
+                leased_binary_pair_structural_proof(1, 2, true),
+                builder.seal(),
+            )
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        let payload_drops = Arc::new(AtomicU64::new(0));
+        arm_contained_binary_owner_drop_fault(Arc::clone(&payload_drops));
+        drop(shared);
+        assert_eq!(payload_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(manifest_domain.conservation().released.binary, 2);
+        let snapshot = domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_registrations, 0);
+        assert_eq!(snapshot.live_manifest_retained_binary_bytes, 0);
+        assert_eq!(snapshot.retirements, 1);
+    }
+
     fn multi_root_structural_proof() -> (
         ValidatedFragmentStorageProof,
         StructuralFragmentSealReport,
@@ -2338,6 +3843,49 @@ mod tests {
         )
     }
 
+    struct TestBinaryNativeAllocation {
+        bytes: Box<[u8]>,
+        reference: crate::Ref,
+    }
+
+    impl crate::NativeResourceAllocationManifest for TestBinaryNativeAllocation {
+        fn reference(&self) -> &crate::Ref {
+            &self.reference
+        }
+
+        fn value_type_id(&self) -> std::any::TypeId {
+            std::any::TypeId::of::<Self>()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn native_binary_storage(bytes: Vec<u8>) -> BinaryStorage {
+        let allocation = crate::NativeResourceAllocationLease::from_manifest(Arc::new(
+            TestBinaryNativeAllocation {
+                bytes: bytes.into_boxed_slice(),
+                reference: crate::Ref::external(
+                    erly_symbols::Ref::new(
+                        erly_symbols::Atom::known("nonode@nohost"),
+                        0,
+                        &[91, 0, 0],
+                    )
+                    .unwrap(),
+                ),
+            },
+        ));
+        let lease = crate::NativeResourceBinaryLease::from_selector(allocation, |manifest| {
+            &manifest
+                .as_any()
+                .downcast_ref::<TestBinaryNativeAllocation>()
+                .unwrap()
+                .bytes
+        });
+        BinaryStorage::native_resource(lease)
+    }
+
     fn sealed(domain: &FragmentVmDomain) -> (SealedUniqueFragment, Weak<()>) {
         let (proof, _report, weak) = structural_proof();
         let manifest = domain.empty_local_manifest().unwrap();
@@ -2385,6 +3933,11 @@ mod tests {
             .unwrap()
             .seal()
             .unwrap();
+        assert_eq!(sealed.backing.retained_requested_bytes(), expected_bytes);
+        assert_eq!(
+            sealed.backing.retained_requested_allocations(),
+            expected_allocations
+        );
         assert_eq!(sealed.backing.root_group.roots.count().get(), 2);
         let boxed_id = sealed.backing.root_group.root_id(0).unwrap();
         let cons_id = sealed.backing.root_group.root_id(1).unwrap();
@@ -2879,8 +4432,8 @@ mod tests {
 
         // Holding the admission mutex across final release proves that the
         // final backing and manifest Drop chain invokes no callback under, or
-        // attempts to reacquire, that internal lock. The local manifest
-        // is statically empty, so no carrier callback exists on this path.
+        // attempts to reacquire, that internal lock. This exact local manifest
+        // is empty, so no carrier release exists on this path.
         let admission = fragment_domain
             .0
             .admission_open
@@ -3027,9 +4580,16 @@ mod tests {
         );
         assert_eq!(std::mem::size_of::<SharedFragmentRoot>(), 32);
         assert_eq!(std::mem::size_of::<SharedFragmentRootGroup>(), 24);
+        assert_eq!(std::mem::size_of::<LocalFragmentManifest>(), 48);
+        assert_eq!(std::mem::size_of::<ContainedBinaryOwner>(), 32);
+        assert_eq!(std::mem::size_of::<FragmentBinaryLeaseCarrier>(), 56);
+        assert_eq!(std::mem::size_of::<FragmentBinarySourceGroup>(), 48);
+        assert_eq!(std::mem::size_of::<FragmentBinaryManifestBuilder>(), 56);
+        assert_eq!(std::mem::size_of::<FragmentRegistration>(), 16);
+        assert_eq!(std::mem::size_of::<SealedFragmentBacking>(), 128);
         assert_eq!(
             std::mem::size_of::<FragmentDomainCounters>(),
-            (24 + 7) * std::mem::size_of::<AtomicU64>(),
+            (27 + 7) * std::mem::size_of::<AtomicU64>(),
             "ordinary builds erase the seven cfg(test) heap-copy subtype counters"
         );
     }
@@ -3041,10 +4601,12 @@ mod tests {
         let (_second_owner, second_manifest) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
         let (_fragment_owner, fragment_domain) =
             FragmentVmOwner::new(vm.clone(), first_manifest).unwrap();
-        let foreign_empty = second_manifest
-            .begin_manifest::<Infallible>()
-            .unwrap()
-            .seal();
+        let foreign_empty = LocalFragmentManifest {
+            inner: second_manifest
+                .begin_manifest::<FragmentBinaryLeaseCarrier>()
+                .unwrap()
+                .seal(),
+        };
         let (proof, _report, weak) = structural_proof();
         assert_eq!(
             fragment_domain

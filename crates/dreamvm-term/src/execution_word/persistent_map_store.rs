@@ -107,7 +107,7 @@ enum PersistentMapDeferredFamily {
     CallableLease,
     ResourceManifest,
     NestedMapSemanticKernel,
-    BinaryLease,
+    BinarySemanticKernel,
     MatchCursorLease,
     NativeRecordSemanticKernel,
 }
@@ -148,7 +148,9 @@ const fn persistent_map_family_admission(
             )
         }
         PersistentMapTermFamily::Binary | PersistentMapTermFamily::BitBinary => {
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::BinaryLease)
+            PersistentMapFamilyAdmission::Rejected(
+                PersistentMapDeferredFamily::BinarySemanticKernel,
+            )
         }
         PersistentMapTermFamily::MatchContext => {
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MatchCursorLease)
@@ -667,7 +669,9 @@ impl<'root> PersistentRootSemanticSource<'root> {
             FragmentObjectShape::Ref
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
-            | FragmentObjectShape::NativeRecord => {
+            | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::Binary
+            | FragmentObjectShape::BitBinary => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
         }
@@ -697,7 +701,9 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
             FragmentObjectShape::Ref
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
-            | FragmentObjectShape::NativeRecord => {
+            | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::Binary
+            | FragmentObjectShape::BitBinary => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
         }
@@ -949,7 +955,9 @@ where
                     FragmentObjectShape::Ref
                     | FragmentObjectShape::Port
                     | FragmentObjectShape::Pid
-                    | FragmentObjectShape::NativeRecord => {
+                    | FragmentObjectShape::NativeRecord
+                    | FragmentObjectShape::Binary
+                    | FragmentObjectShape::BitBinary => {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     }
                 }
@@ -2854,6 +2862,17 @@ mod tests {
                 PersistentMapDeferredFamily::NativeRecordSemanticKernel
             )
         );
+        for family in [
+            PersistentMapTermFamily::Binary,
+            PersistentMapTermFamily::BitBinary,
+        ] {
+            assert_eq!(
+                persistent_map_family_admission(family),
+                PersistentMapFamilyAdmission::Rejected(
+                    PersistentMapDeferredFamily::BinarySemanticKernel
+                )
+            );
+        }
     }
 
     #[test]

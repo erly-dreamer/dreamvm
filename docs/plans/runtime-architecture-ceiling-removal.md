@@ -333,8 +333,9 @@ RegionSet convergence uses these review boundaries:
   frozen-writable values may retain a lease through 512 bits. The consuming
   mint returns exact storage on typed rejection, and stopped relocation,
   collection, rollback, and retirement use the existing one-swap B5 path.
-  Fragment manifests, cross-owner match-context transfer, mutable alias-cohort pinning,
-  `ProcessHeap`, and production consumers remain open.
+  Production and cross-owner Fragment destination factories, cross-owner
+  match-context transfer, mutable alias-cohort pinning, `ProcessHeap`, and
+  production consumers remain open.
 - [x] Implement the closed admitted-universe `PersistentMapStore` prerequisite.
   One exact VM owns immutable 32-way path-copy nodes, independently retireable
   key and value cohorts, exact collision checks, atomic last-wins and
@@ -504,15 +505,18 @@ RegionSet convergence uses these review boundaries:
   canonical Fragment protocol. The Slice 5b resident mailbox value is exactly
   `Heap(ExecutionWord)`; 5c may later select and atomically introduce the
   heap-or-attached schema.
-  The inactive private prerequisite now copies the empty-manifest portable
-  immediate, tuple, cons, finite-float, canonical-bignum, and VM-local
-  `Ref`/`Port`/`Pid` plus self-describing NativeRecord cohort into a complete
-  replacement B5 allocation, preserves full-locus aliases, rewrites the
+  The inactive private prerequisite now copies the portable immediate, tuple,
+  cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
+  self-describing NativeRecord, and validated Binary/BitBinary cohort into a
+  complete replacement B5 allocation. Inline binaries stay direct; each
+  distinct joined leased locus gets one fresh B5 support slot. It preserves
+  full-locus aliases and rewrites the
   caller-supplied root cohorts, and retires its source on every terminal.
   NativeRecord needs no definition lease in this transaction, but
   `PersistentRoot` still rejects it until its representation-neutral semantic
   kernel closes. This prerequisite does not close arbitrary families, external
-  manifests, production holders, or the exhaustive `RootInventory` join
+  manifest families beyond the closed binary carrier, production holders, or
+  the exhaustive `RootInventory` join
   required to check this item.
 - [ ] Account for descriptor registries and children; persistent HAMT nodes,
   roots, Fragment backings, caches, snapshots, and `Arc` operations; queued

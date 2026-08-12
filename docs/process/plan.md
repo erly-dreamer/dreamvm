@@ -179,11 +179,13 @@ stopped relocation, typed family and immutable binary-owner leases, retained
 deallocation layout, and exactly-once terminal teardown. Canonical shared
 Fragment roots and
 the closed admitted-universe `PersistentMapStore` are also implemented. The
-inactive private heap-copy transaction consumes an empty-manifest Fragment for
-the portable-immediate, tuple, cons, finite-float, canonical-bignum, and
-VM-local `Ref`/`Port`/`Pid` plus self-describing NativeRecord cohort,
+inactive private heap-copy transaction consumes a validated Fragment for the
+portable-immediate, tuple, cons, finite-float, canonical-bignum, VM-local
+`Ref`/`Port`/`Pid`, self-describing NativeRecord, and Binary/BitBinary cohort,
 builds a complete replacement B5 allocation, and rewrites its explicitly
-supplied roots. It has no production consumer or exhaustive `RootInventory`
+supplied roots. Inline binary values remain direct, while each distinct joined
+leased locus receives one fresh B5 support slot. It has no production consumer
+or exhaustive `RootInventory`
 join. The store has exact VM-bound Fragment admission, one private typed
 semantic-source walker, immutable path-copy nodes, and an O(depth) owning
 cursor. Its production adapter admits only small integers, atoms, nil, tuples,

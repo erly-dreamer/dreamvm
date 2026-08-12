@@ -74,10 +74,10 @@ use super::super::term_domain::{
     TermDomainClockRejection,
 };
 use super::super::{
-    DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord,
-    ExecutionWordError, ExternalKind, ExternalReference, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
-    MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl, ObjectStorageWord,
-    RegionOwnerGeneration, TermScopeEpoch,
+    BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, DecodedExecutionWord, DecodedFragmentStorageWord,
+    DirectKind, DirectReference, ExecutionWord, ExecutionWordError, ExternalKind,
+    ExternalReference, MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS, ObjectKind,
+    ObjectStorageControl, ObjectStorageWord, RegionOwnerGeneration, TermScopeEpoch,
 };
 
 const B5_FORMAT_TAG: u64 = 0b001;
@@ -86,8 +86,6 @@ const DESCRIPTOR_KIND_SHIFT: u32 = 56;
 const DESCRIPTOR_WORD_OFFSET_MASK: u64 = (1_u64 << DESCRIPTOR_KIND_SHIFT) - 1;
 const STARTS_PER_BYTE: usize = 4;
 const BINARY_INLINE_BITS_LIMIT: u64 = 512;
-const BINARY_WINDOW_INLINE: u64 = 0x4249_4e41_5259_0001;
-const BINARY_WINDOW_LEASED: u64 = 0x4249_4e41_5259_0002;
 const BEAM_WORD_BYTES: usize = size_of::<u64>();
 
 fn has_exact_capacity<T>(values: &Vec<T>, expected: usize) -> bool {
@@ -268,6 +266,10 @@ struct ResidentBinaryLeaseDescriptor {
 }
 
 impl ResidentBinaryLeaseDescriptor {
+    fn from_validated_owner(generation: BinaryLeaseGeneration, owner: BinaryOwnerLease) -> Self {
+        Self { owner, generation }
+    }
+
     fn try_from_storage(
         generation: BinaryLeaseGeneration,
         storage: BinaryStorage,
@@ -4182,6 +4184,11 @@ impl RegionSetOwner {
                 }
                 _ => {}
             }
+            if let Some(slot) = object.binary_lease_slot
+                && reachability.descriptors.get(slot).copied() != Some(1)
+            {
+                return Err(FragmentHeapCopyRejection::InvalidReference);
+            }
         }
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
         Ok(PreparedFragmentHeapCopy {
@@ -6087,6 +6094,119 @@ fn initialize_fragment_descriptor(
     ))
 }
 
+fn initialize_fragment_binary(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    direct_index: usize,
+    binary: &fragment_copy::PreparedFragmentBinary,
+    lease_slot: Option<usize>,
+    plan: &mut FragmentCopyPlan,
+    copy_faults: &FragmentHeapCopyFaultSelector,
+) -> Result<(), FragmentHeapCopyRejection> {
+    fn write_word(
+        draft: &mut B5Draft,
+        source: &LiveB5Source<'_>,
+        direct_index: usize,
+        offset: usize,
+        word: ObjectStorageWord,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        write_relocated_direct_word(
+            draft,
+            DirectSpace::Young,
+            direct_index + offset,
+            word,
+            &RelocationFaultSelector::default(),
+        )
+        .map_err(map_fragment_relocation_rejection)?;
+        copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+            direct_index
+                .checked_sub(source.descriptor.young_len)
+                .and_then(|index| index.checked_add(offset))
+                .and_then(|index| index.checked_add(1))
+                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+        ))
+    }
+
+    match binary {
+        fragment_copy::PreparedFragmentBinary::Inline {
+            kind,
+            bit_len,
+            data,
+        } => {
+            if lease_slot.is_some() {
+                return Err(FragmentHeapCopyRejection::InvalidBinary);
+            }
+            let metadata = [
+                ObjectStorageWord::header(
+                    *kind,
+                    u64::try_from(2_usize + data.len())
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                )
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
+                ObjectStorageWord::from_raw(*bit_len),
+            ];
+            for (offset, word) in metadata.into_iter().enumerate() {
+                write_word(draft, source, direct_index, offset, word, copy_faults)?;
+            }
+            for (data_index, raw) in data.iter().copied().enumerate() {
+                write_word(
+                    draft,
+                    source,
+                    direct_index,
+                    3_usize
+                        .checked_add(data_index)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    ObjectStorageWord::from_raw(raw),
+                    copy_faults,
+                )?;
+            }
+        }
+        fragment_copy::PreparedFragmentBinary::Leased {
+            kind,
+            bit_len,
+            bit_start,
+        } => {
+            let zero_based_slot = lease_slot.ok_or(FragmentHeapCopyRejection::InvalidBinary)?;
+            let imported_ordinal = zero_based_slot
+                .checked_sub(source.descriptor.cold_len)
+                .and_then(|index| index.checked_add(1))
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            let record =
+                plan.take_binary_descriptor(zero_based_slot, source.descriptor.cold_len)?;
+            initialize_fragment_descriptor(
+                draft,
+                zero_based_slot,
+                imported_ordinal,
+                record,
+                copy_faults,
+            )?;
+            let one_based_slot = u32::try_from(
+                zero_based_slot
+                    .checked_add(1)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            )
+            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+            let reference = ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
+            let words = [
+                ObjectStorageWord::header(*kind, 5)
+                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
+                ObjectStorageWord::from_raw(*bit_len),
+                ObjectStorageWord::from_raw(*bit_start),
+                ObjectStorageWord::execution(reference),
+                ObjectStorageWord::from_raw(DescriptorSlotGeneration::INITIAL.get()),
+            ];
+            for (offset, word) in words.into_iter().enumerate() {
+                write_word(draft, source, direct_index, offset, word, copy_faults)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn map_fragment_relocation_rejection(
     rejection: B5RelocationRejection,
 ) -> FragmentHeapCopyRejection {
@@ -6143,6 +6263,21 @@ fn initialize_fragment_copy(
         let object = plan.objects()[object_index];
         match object.placement {
             FragmentCopyPlacement::Direct { index, kind } => {
+                if let Some(binary) = plan.take_binary_input(object_index)? {
+                    if kind != DirectKind::Boxed {
+                        return Err(FragmentHeapCopyRejection::InvalidBinary);
+                    }
+                    initialize_fragment_binary(
+                        draft,
+                        source,
+                        index,
+                        &binary,
+                        object.binary_lease_slot,
+                        plan,
+                        copy_faults,
+                    )?;
+                    continue;
+                }
                 let fields = fragment
                     .storage()
                     .object_fields(object.root)
@@ -7725,7 +7860,7 @@ mod tests {
     use super::*;
     #[cfg(not(miri))]
     use crate::Term;
-    use crate::external_manifest::ExternalManifestVmOwner;
+    use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{NodeIdentityReservation, VmIdentityDomain, VmIdentityRuntimeOwner};
 
     trait AmbiguousIfSend<Marker> {
@@ -7896,6 +8031,7 @@ mod tests {
 
     struct HamtFragmentDomain {
         _manifest_owner: ExternalManifestVmOwner,
+        manifest_domain: ExternalManifestDomain,
         _fragment_owner: FragmentVmOwner,
         fragment_domain: FragmentVmDomain,
     }
@@ -7905,9 +8041,10 @@ mod tests {
             let (manifest_owner, manifest_domain) =
                 ExternalManifestVmOwner::new(vm.clone()).unwrap();
             let (fragment_owner, fragment_domain) =
-                FragmentVmOwner::new(vm.clone(), manifest_domain).unwrap();
+                FragmentVmOwner::new(vm.clone(), manifest_domain.clone()).unwrap();
             Self {
                 _manifest_owner: manifest_owner,
+                manifest_domain,
                 _fragment_owner: fragment_owner,
                 fragment_domain,
             }
@@ -8002,6 +8139,240 @@ mod tests {
                 .seal()
                 .unwrap();
             (sealed, weak)
+        }
+
+        fn sealed_inline_binary(
+            &self,
+            kind: ObjectKind,
+            bit_len: u64,
+            data: &[u64],
+        ) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let shape = match kind {
+                ObjectKind::Binary => FragmentObjectShape::Binary,
+                ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
+                _ => panic!("an inline binary fixture needs a binary family"),
+            };
+            let mut words = vec![
+                proof
+                    .fragment_header(kind, u64::try_from(2 + data.len()).unwrap())
+                    .unwrap(),
+                proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
+                proof.fragment_bigint_limb(bit_len),
+            ];
+            words.extend(
+                data.iter()
+                    .copied()
+                    .map(|word| proof.fragment_bigint_limb(word)),
+            );
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_leased_binary(
+            &self,
+            storage: BinaryStorage,
+            kind: ObjectKind,
+            bit_len: u64,
+            bit_start: u64,
+            root_aliases: usize,
+        ) -> SealedUniqueFragment {
+            assert!(root_aliases > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let shape = match kind {
+                ObjectKind::Binary => FragmentObjectShape::Binary,
+                ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
+                _ => panic!("a leased binary fixture needs a binary family"),
+            };
+            let source = self
+                .fragment_domain
+                .begin_binary_source(storage)
+                .unwrap_or_else(|_| panic!("fixture owner must capture"));
+            let mut manifest = self.fragment_domain.begin_binary_manifest().unwrap();
+            let id = manifest
+                .acquire(&source, segment, WordOffset::new(4).unwrap())
+                .unwrap();
+            drop(source);
+            let words = vec![
+                proof.fragment_header(kind, 4).unwrap(),
+                proof.fragment_bigint_limb(BINARY_WINDOW_LEASED),
+                proof.fragment_bigint_limb(bit_len),
+                proof.fragment_bigint_limb(bit_start),
+                proof.fragment_bigint_limb(u64::from(id.get().get())),
+            ];
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(5).unwrap(),
+                words,
+                vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate =
+                proof.fragment_storage_seal_candidate(vec![structural], vec![root; root_aliases]);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_two_leased_binaries(&self, storage: BinaryStorage) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_binary_source(storage)
+                .unwrap_or_else(|_| panic!("fixture owner must capture"));
+            let mut manifest = self.fragment_domain.begin_binary_manifest().unwrap();
+            let first_id = manifest
+                .acquire(&source, segment, WordOffset::new(4).unwrap())
+                .unwrap();
+            let second_id = manifest
+                .acquire(&source, segment, WordOffset::new(9).unwrap())
+                .unwrap();
+            drop(source);
+            let mut words = Vec::new();
+            for id in [first_id, second_id] {
+                words.extend([
+                    proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+                    proof.fragment_bigint_limb(BINARY_WINDOW_LEASED),
+                    proof.fragment_bigint_limb(520),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(u64::from(id.get().get())),
+                ]);
+            }
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(10).unwrap(),
+                words,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Binary,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(5).unwrap(),
+                        FragmentObjectShape::Binary,
+                    ),
+                ],
+            );
+            let roots = [0, 5]
+                .map(|offset| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .into();
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_many_leased_binaries(
+            &self,
+            storage: BinaryStorage,
+            count: usize,
+        ) -> SealedUniqueFragment {
+            assert!(count > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_binary_source(storage)
+                .unwrap_or_else(|_| panic!("fixture owner must capture"));
+            let mut manifest = self.fragment_domain.begin_binary_manifest().unwrap();
+            let tuple_words = 1 + count;
+            let mut words = Vec::new();
+            words.push(
+                proof
+                    .fragment_header(ObjectKind::Tuple, count as u64)
+                    .unwrap(),
+            );
+            for index in 0..count {
+                let object_offset = tuple_words + index * 5;
+                words.push(proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(object_offset as u64).unwrap(),
+                ));
+            }
+            let mut starts = Vec::new();
+            starts.push(
+                proof
+                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+            );
+            for index in 0..count {
+                let object_offset = tuple_words + index * 5;
+                let id = manifest
+                    .acquire(
+                        &source,
+                        segment,
+                        WordOffset::new((object_offset + 4) as u64).unwrap(),
+                    )
+                    .unwrap();
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(object_offset as u64).unwrap(),
+                    FragmentObjectShape::Binary,
+                ));
+                words.extend([
+                    proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+                    proof.fragment_bigint_limb(BINARY_WINDOW_LEASED),
+                    proof.fragment_bigint_limb(520),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(u64::from(id.get().get())),
+                ]);
+            }
+            drop(source);
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                starts,
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
         }
 
         fn sealed_alias_numeric_graph(&self) -> SealedUniqueFragment {
@@ -8639,6 +9010,707 @@ mod tests {
                 .seal()
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn fragment_heap_copy_installs_inline_binary_families_without_a_cold_owner() {
+        for (kind, bit_len, data) in [
+            (ObjectKind::Binary, 0, vec![]),
+            (ObjectKind::Binary, 8, vec![0xa5_u64 << 56]),
+            (ObjectKind::Binary, 512, vec![0x0123_4567_89ab_cdef; 8]),
+            (ObjectKind::BitBinary, 1, vec![1_u64 << 63]),
+            (ObjectKind::BitBinary, 511, {
+                let mut data = vec![u64::MAX; 8];
+                data[7] &= u64::MAX << 1;
+                data
+            }),
+        ] {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let fragment = fragments.sealed_inline_binary(kind, bit_len, &data);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let success = owner
+                .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                .unwrap_or_else(|_| panic!("inline Fragment binary copy must succeed"));
+            assert_eq!(success.exported_roots.len(), 1);
+            let root = success.exported_roots[0];
+            assert!(matches!(
+                root.decode().unwrap(),
+                DecodedExecutionWord::Direct(DirectReference {
+                    kind: DirectKind::Boxed,
+                    ..
+                })
+            ));
+            let projection = owner_projection_state(&success.owner);
+            assert_eq!(
+                projection.requested_bytes,
+                match data.len() {
+                    0 => 112,
+                    1 => 120,
+                    8 => 176,
+                    _ => unreachable!("the inline boundary cohort is closed"),
+                }
+            );
+            assert_eq!(projection.descriptor.young_len, 3 + data.len());
+            assert_eq!(projection.descriptor.cold_len, 0);
+            assert_eq!(projection.direct_words[0].2, DirectStartShape::Boxed);
+            assert_eq!(
+                projection.direct_words[0].3,
+                ObjectStorageWord::header(kind, (2 + data.len()) as u64).unwrap()
+            );
+            assert_eq!(
+                projection.direct_words[1].3,
+                ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE)
+            );
+            assert_eq!(
+                projection.direct_words[2].3,
+                ObjectStorageWord::from_raw(bit_len)
+            );
+            for (index, raw) in data.iter().copied().enumerate() {
+                assert_eq!(
+                    projection.direct_words[index + 3].3,
+                    ObjectStorageWord::from_raw(raw)
+                );
+            }
+            assert_eq!(
+                success.owner.scan_binary_vheap(&[root]).unwrap(),
+                B5BinaryVHeapScan::default()
+            );
+            success.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_installs_one_fresh_lease_for_aliased_binary_locus() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let bytes: Arc<[u8]> = Arc::from(vec![0xa5; 65]);
+        let fragment = fragments.sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::clone(&bytes)),
+            ObjectKind::Binary,
+            520,
+            0,
+            2,
+        );
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("leased Fragment binary copy must succeed"));
+        assert_eq!(success.exported_roots.len(), 2);
+        assert_eq!(success.exported_roots[0], success.exported_roots[1]);
+        let projection = owner_projection_state(&success.owner);
+        assert_eq!(projection.requested_bytes, 184);
+        assert_eq!(projection.descriptor.young_len, 6);
+        assert_eq!(projection.descriptor.cold_len, 1);
+        assert_eq!(projection.direct_words[0].2, DirectStartShape::Boxed);
+        assert_eq!(
+            projection.direct_words[0].3,
+            ObjectStorageWord::header(ObjectKind::Binary, 5).unwrap()
+        );
+        assert_eq!(
+            projection.direct_words[1].3,
+            ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED)
+        );
+        assert_eq!(
+            projection.direct_words[2].3,
+            ObjectStorageWord::from_raw(520)
+        );
+        assert_eq!(projection.direct_words[3].3, ObjectStorageWord::from_raw(0));
+        assert_eq!(
+            projection.direct_words[4].3,
+            ObjectStorageWord::execution(external_word(1))
+        );
+        assert_eq!(
+            projection.direct_words[5].3,
+            ObjectStorageWord::from_raw(DescriptorSlotGeneration::INITIAL.get())
+        );
+        let DescriptorProjectionState::BinaryLease {
+            reference,
+            retained_bytes,
+            generation,
+            ..
+        } = projection.descriptors[0]
+        else {
+            panic!("imported support slot must own a binary lease")
+        };
+        assert_eq!(reference.one_based_slot, NonZeroU32::MIN);
+        assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+        assert_eq!(retained_bytes, 65);
+        assert_eq!(generation, BinaryLeaseGeneration::Young);
+        assert_eq!(
+            success
+                .owner
+                .scan_binary_vheap(&[success.exported_roots[0]])
+                .unwrap(),
+            B5BinaryVHeapScan {
+                young_words: 8,
+                young_leases: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            1
+        );
+        drop(bytes);
+        success.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_leased_bitbinary_and_distinct_loci_keep_exact_slots() {
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let fragment = fragments.sealed_leased_binary(
+                BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])),
+                ObjectKind::BitBinary,
+                513,
+                7,
+                1,
+            );
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let success = owner
+                .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                .unwrap_or_else(|_| panic!("unaligned leased BitBinary copy must succeed"));
+            let projection = owner_projection_state(&success.owner);
+            assert_eq!(projection.requested_bytes, 184);
+            assert_eq!(
+                projection.direct_words[0].3,
+                ObjectStorageWord::header(ObjectKind::BitBinary, 5).unwrap()
+            );
+            assert_eq!(
+                projection.direct_words[2].3,
+                ObjectStorageWord::from_raw(513)
+            );
+            assert_eq!(projection.direct_words[3].3, ObjectStorageWord::from_raw(7));
+            assert_eq!(projection.descriptor.cold_len, 1);
+            success.owner.close();
+        }
+
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let fragment = fragments
+                .sealed_two_leased_binaries(BinaryStorage::ordinary(Arc::from(vec![0x6b; 65])));
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let success = owner
+                .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                .unwrap_or_else(|_| panic!("distinct leased loci must copy"));
+            let projection = owner_projection_state(&success.owner);
+            assert_eq!(projection.requested_bytes, 280);
+            assert_eq!(projection.descriptor.young_len, 12);
+            assert_eq!(projection.descriptor.cold_len, 2);
+            assert_ne!(success.exported_roots[0], success.exported_roots[1]);
+            assert_eq!(
+                projection.direct_words[4].3,
+                ObjectStorageWord::execution(external_word(1))
+            );
+            assert_eq!(
+                projection.direct_words[10].3,
+                ObjectStorageWord::execution(external_word(2))
+            );
+            assert_eq!(
+                success
+                    .owner
+                    .scan_binary_vheap(&success.exported_roots)
+                    .unwrap(),
+                B5BinaryVHeapScan {
+                    young_words: 16,
+                    young_leases: 2,
+                    ..Default::default()
+                }
+            );
+            let first_root = match projection.descriptors[0] {
+                DescriptorProjectionState::BinaryLease { root_identity, .. } => root_identity,
+                _ => panic!("first locus must own a binary lease"),
+            };
+            let second_root = match projection.descriptors[1] {
+                DescriptorProjectionState::BinaryLease { root_identity, .. } => root_identity,
+                _ => panic!("second locus must own a binary lease"),
+            };
+            assert_eq!(first_root, second_root);
+            success.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_binary_allocation_fault_is_pre_candidate_and_atomic() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+        let projection = owner_projection_state(&owner);
+        let roots = vec![
+            owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                .unwrap(),
+            external_word(1),
+        ]
+        .into_boxed_slice();
+        let roots_content = roots.clone();
+        let roots_ptr = roots.as_ptr();
+        let mut data = [u64::MAX; 8];
+        data[7] <<= 1;
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_inline_binary(ObjectKind::BitBinary, 511, &data),
+            )
+            .unwrap();
+        let physical_before = test_lifecycle();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let failure = match owner.install_fragment_copy_with_fault(
+            &domain.lease,
+            roots,
+            transit,
+            FragmentHeapCopyFaultPoint::BeforeBinaryInlineDataBox,
+        ) {
+            Ok(_) => panic!("the named inline-data exact-box seam must reject"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.rejection, FragmentHeapCopyRejection::Allocation);
+        assert_eq!(owner_projection_state(&failure.owner), projection);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert_eq!(failure.existing_roots, roots_content);
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        let physical_after = test_lifecycle();
+        assert_eq!(physical_after.allocations, physical_before.allocations);
+        assert_eq!(physical_after.deallocations, physical_before.deallocations);
+        assert_eq!(
+            physical_after.initialized_records_dropped,
+            physical_before.initialized_records_dropped
+        );
+        failure.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_binary_import_has_exact_inhabited_layout_delta() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+        let before = owner_projection_state(&owner);
+        assert_eq!(before.requested_bytes, 256);
+        let existing_roots = vec![
+            owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                .unwrap(),
+            external_word(1),
+        ]
+        .into_boxed_slice();
+        let fragment = fragments.sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::from(vec![0x72; 65])),
+            ObjectKind::Binary,
+            520,
+            0,
+            1,
+        );
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, existing_roots, transit)
+            .unwrap_or_else(|_| panic!("the inhabited binary import must install"));
+        let after = owner_projection_state(&success.owner);
+        assert_eq!(after.requested_bytes, 304);
+        assert_eq!(after.requested_bytes - before.requested_bytes, 48);
+        assert_eq!(after.descriptor.young_len, 9);
+        assert_eq!(after.descriptor.young_capacity, 9);
+        assert_eq!(after.descriptor.cold_len, 2);
+        assert_eq!(after.descriptor.cold_capacity, 4);
+        assert_eq!(success.existing_roots.len(), 2);
+        assert_eq!(success.exported_roots.len(), 1);
+        assert_ne!(success.existing_roots[0], success.exported_roots[0]);
+        success.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_binary_faults_preserve_inhabited_owner_and_source_root() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let faults = [
+            FragmentHeapCopyFaultPoint::BeforePlanning,
+            FragmentHeapCopyFaultPoint::AfterPlanning,
+        ]
+        .into_iter()
+        .chain((1..=6).map(FragmentHeapCopyFaultPoint::AfterImportedWord))
+        .chain([
+            FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+            FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
+        ])
+        .chain((1..=3).map(FragmentHeapCopyFaultPoint::AfterImportedStartByte))
+        .chain([
+            FragmentHeapCopyFaultPoint::AfterExportedRoot(1),
+            FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+            FragmentHeapCopyFaultPoint::BeforeSwap,
+        ]);
+        for fault in faults {
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                    old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 4,
+                },
+            )
+            .unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                    .unwrap(),
+                external_word(1),
+            ]
+            .into_boxed_slice();
+            let roots_content = roots.clone();
+            let roots_ptr = roots.as_ptr();
+            let bytes: Arc<[u8]> = Arc::from(vec![0x6d; 65]);
+            let manifest_before = fragments.manifest_domain.conservation();
+            let fragment = fragments.sealed_leased_binary(
+                BinaryStorage::ordinary(Arc::clone(&bytes)),
+                ObjectKind::Binary,
+                520,
+                0,
+                1,
+            );
+            assert_eq!(Arc::strong_count(&bytes), 2);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let physical_before = test_lifecycle();
+            let failure = match owner.install_fragment_copy_with_fault(
+                &domain.lease,
+                roots,
+                transit,
+                fault,
+            ) {
+                Ok(_) => panic!("an imported binary fault must reject before publication"),
+                Err(failure) => failure,
+            };
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(failure.existing_roots, roots_content);
+            assert_eq!(Arc::strong_count(&bytes), 1);
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                retirements + 1
+            );
+            let manifest_after = fragments.manifest_domain.conservation();
+            assert_eq!(
+                manifest_after.acquired.binary,
+                manifest_before.acquired.binary + 1
+            );
+            assert_eq!(
+                manifest_after.released.binary,
+                manifest_before.released.binary + 1
+            );
+            assert!(manifest_after.conserves());
+            let physical_after = test_lifecycle();
+            assert_eq!(
+                physical_after.fragment_copy_commits,
+                physical_before.fragment_copy_commits
+            );
+            let expected_candidate_allocations = match fault {
+                FragmentHeapCopyFaultPoint::BeforePlanning
+                | FragmentHeapCopyFaultPoint::AfterPlanning => 0,
+                _ => 1,
+            };
+            assert_eq!(
+                physical_after.allocations - physical_before.allocations,
+                expected_candidate_allocations
+            );
+            assert_eq!(
+                physical_after.deallocations - physical_before.deallocations,
+                expected_candidate_allocations
+            );
+            let expected_record_drops = expected_candidate_allocations * 2;
+            assert_eq!(
+                physical_after.initialized_records_dropped
+                    - physical_before.initialized_records_dropped,
+                expected_record_drops
+            );
+            failure.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_native_source_retires_before_final_b5_owner() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let native = native_binary_lease(vec![0x71; 65], Arc::clone(&drops));
+        let storage = BinaryStorage::native_resource(native.clone());
+        let root_identity = storage.refc_info().id;
+        let manifest_before = fragments.manifest_domain.conservation();
+        let fragment = fragments.sealed_leased_binary(storage, ObjectKind::Binary, 520, 0, 1);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("a native Fragment binary must install"));
+        let manifest_after = fragments.manifest_domain.conservation();
+        assert_eq!(
+            manifest_after.acquired.binary,
+            manifest_before.acquired.binary + 1
+        );
+        assert_eq!(
+            manifest_after.released.binary,
+            manifest_before.released.binary + 1
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let projection = owner_projection_state(&success.owner);
+        let DescriptorProjectionState::BinaryLease {
+            root_identity: observed_root,
+            retained_bytes,
+            generation,
+            ..
+        } = projection.descriptors[0]
+        else {
+            panic!("the imported native owner must live in the support slot")
+        };
+        assert_eq!(observed_root, root_identity);
+        assert_eq!(retained_bytes, 65);
+        assert_eq!(generation, BinaryLeaseGeneration::Young);
+        drop(native);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        success.owner.close();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fragment_heap_copy_final_b5_close_contains_hostile_native_owner() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let payload_drops = Arc::new(AtomicUsize::new(0));
+        let manifest_before = fragments.manifest_domain.conservation();
+        let fragment = fragments.sealed_leased_binary(
+            BinaryStorage::native_resource(panicking_native_binary_lease(
+                Arc::clone(&drops),
+                Arc::clone(&payload_drops),
+            )),
+            ObjectKind::Binary,
+            8_192,
+            0,
+            1,
+        );
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("the hostile native owner must install"));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+        let manifest_after = fragments.manifest_domain.conservation();
+        assert_eq!(
+            manifest_after.acquired.binary,
+            manifest_before.acquired.binary + 1
+        );
+        assert_eq!(
+            manifest_after.released.binary,
+            manifest_before.released.binary + 1
+        );
+        let before = test_lifecycle();
+        success.owner.close();
+        let after = test_lifecycle();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(after.allocations, before.allocations);
+        assert_eq!(after.deallocations, before.deallocations + 1);
+        assert_eq!(
+            after.close_terminalizations,
+            before.close_terminalizations + 1
+        );
+        assert_eq!(
+            after.initialized_records_dropped, before.initialized_records_dropped,
+            "the hostile record is attempted but cannot report completed Drop"
+        );
+    }
+
+    #[test]
+    fn fragment_heap_copy_writable_and_repacked_charges_survive_grow_and_collect() {
+        let domain = Domain::new();
+        for (storage, bit_len, expected_charge) in [
+            (BinaryStorage::writable(256), 0_u64, 256_usize),
+            (writable_binary_storage(256, 512), 512, 64),
+            (
+                writable_binary_storage(256, 512).repacked(vec![0x4c; 65]),
+                520,
+                64,
+            ),
+        ] {
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let root_identity = storage.refc_info().id;
+            let fragment =
+                fragments.sealed_leased_binary(storage, ObjectKind::Binary, bit_len, 0, 1);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let success = owner
+                .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                .unwrap_or_else(|_| panic!("the frozen owner form must install"));
+            let grown = success
+                .owner
+                .grow_stopped(
+                    success.exported_roots,
+                    B5Growth {
+                        young_capacity: 12,
+                        old_capacity: 0,
+                        cold_capacity: 3,
+                    },
+                )
+                .ok()
+                .expect("the imported lease must survive stopped growth");
+            let collected = grown
+                .owner
+                .collect_stopped(grown.roots)
+                .ok()
+                .expect("the imported lease must survive stopped collection");
+            let projection = owner_projection_state(&collected.owner);
+            assert_eq!(projection.descriptor.young_len, 6);
+            assert_eq!(projection.descriptor.cold_len, 1);
+            let DescriptorProjectionState::BinaryLease {
+                root_identity: observed_root,
+                retained_bytes,
+                generation,
+                ..
+            } = projection.descriptors[0]
+            else {
+                panic!("the imported owner must remain a binary lease")
+            };
+            assert_eq!(observed_root, root_identity);
+            assert_eq!(retained_bytes, expected_charge);
+            assert_eq!(generation, BinaryLeaseGeneration::Young);
+            assert_eq!(
+                collected.owner.scan_binary_vheap(&collected.roots).unwrap(),
+                B5BinaryVHeapScan {
+                    young_words: expected_charge / BEAM_WORD_BYTES,
+                    young_leases: 1,
+                    ..Default::default()
+                }
+            );
+            collected.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_one_root_plans_many_distinct_binary_loci_iteratively() {
+        const COUNT: usize = 257;
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let bytes: Arc<[u8]> = Arc::from(vec![0x39; 65]);
+        let storage = BinaryStorage::ordinary(Arc::clone(&bytes));
+        let expected_root = storage.refc_info().id;
+        let manifest_before = fragments.manifest_domain.conservation();
+        let fragment = fragments.sealed_many_leased_binaries(storage, COUNT);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("one root with many binary descendants must install"));
+        assert_eq!(success.exported_roots.len(), 1);
+        let projection = owner_projection_state(&success.owner);
+        assert_eq!(projection.descriptor.cold_len, COUNT);
+        assert_eq!(projection.descriptor.young_len, 1 + COUNT + COUNT * 6);
+        assert_eq!(
+            projection
+                .descriptors
+                .iter()
+                .filter(|descriptor| matches!(
+                    descriptor,
+                    DescriptorProjectionState::BinaryLease { .. }
+                ))
+                .count(),
+            COUNT
+        );
+        for (index, descriptor) in projection.descriptors.iter().enumerate() {
+            let DescriptorProjectionState::BinaryLease {
+                reference,
+                root_identity,
+                retained_bytes,
+                generation,
+                ..
+            } = descriptor
+            else {
+                panic!("each discovered locus must own one support descriptor")
+            };
+            assert_eq!(reference.one_based_slot.get() as usize, index + 1);
+            assert_eq!(*root_identity, expected_root);
+            assert_eq!(*retained_bytes, 65);
+            assert_eq!(*generation, BinaryLeaseGeneration::Young);
+        }
+        assert_eq!(
+            success
+                .owner
+                .scan_binary_vheap(&success.exported_roots)
+                .unwrap(),
+            B5BinaryVHeapScan {
+                young_words: COUNT * (65 / BEAM_WORD_BYTES),
+                young_leases: COUNT,
+                ..Default::default()
+            }
+        );
+        let manifest_after = fragments.manifest_domain.conservation();
+        assert_eq!(
+            manifest_after.acquired.binary,
+            manifest_before.acquired.binary + COUNT as u64
+        );
+        assert_eq!(
+            manifest_after.released.binary,
+            manifest_before.released.binary + COUNT as u64
+        );
+        assert_eq!(Arc::strong_count(&bytes), COUNT + 1);
+        drop(bytes);
+        success.owner.close();
     }
 
     #[test]
@@ -11963,6 +13035,19 @@ mod tests {
         fragment_heap_copy_rejection_preserves_destination_and_retires_source();
         fragment_heap_copy_faults_preserve_destination_and_retire_source();
         fragment_heap_copy_success_and_cancellation_retire_exactly_once();
+    }
+
+    #[cfg(miri)]
+    #[test]
+    fn b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement() {
+        fragment_heap_copy_installs_inline_binary_families_without_a_cold_owner();
+        fragment_heap_copy_installs_one_fresh_lease_for_aliased_binary_locus();
+        fragment_heap_copy_leased_bitbinary_and_distinct_loci_keep_exact_slots();
+        fragment_heap_copy_binary_allocation_fault_is_pre_candidate_and_atomic();
+        fragment_heap_copy_binary_import_has_exact_inhabited_layout_delta();
+        fragment_heap_copy_binary_faults_preserve_inhabited_owner_and_source_root();
+        fragment_heap_copy_native_source_retires_before_final_b5_owner();
+        fragment_heap_copy_writable_and_repacked_charges_survive_grow_and_collect();
     }
 
     #[test]

@@ -184,18 +184,20 @@ temporary `Vec<Term>`.
 
 Slice 4 and Slice 5a are necessary but insufficient:
 
-- `LocalFragmentBuilding`, `SealedUniqueFragment`,
-  `InTransitUniqueFragment`, and `SharedImmutableFragment` prove the local
-  tuple, cons, finite-float, canonical-bignum, and VM-local `Ref`/`Port`/`Pid`
-  plus self-describing NativeRecord lifecycle precursor. The
+- `LocalFragmentBuilding`, `SealedUniqueFragment`, and
+  `SharedImmutableFragment` prove the local
+  tuple, cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
+  self-describing NativeRecord, and validated Binary/BitBinary lifecycle
+  precursor. The
   shared branch is one-way safe `Arc` ownership,
   publishes complete root-capability batches pairing the exact owner with each
   `RootId`, rolls back partial preparation, and gives final-owner drop the sole
-  retirement authority. The historical unique transfer path still ends at an
-  attachment candidate. A separate inactive private heap-copy transit can copy
-  the empty-manifest portable-immediate, tuple, cons, finite-float,
-  canonical-bignum, VM-local `Ref`/`Port`/`Pid`, and self-describing
-  NativeRecord cohort into B5 while
+  retirement authority. A nonempty binary manifest can also enter the private
+  heap-copy transit. The historical empty-manifest unique transfer path still
+  ends at an attachment candidate. That private heap-copy transit can copy
+  the portable-immediate, tuple, cons, finite-float, canonical-bignum,
+  VM-local `Ref`/`Port`/`Pid`, self-describing NativeRecord, and joined
+  Binary/BitBinary cohort into B5 while
   preserving a caller-supplied root cohort. Neither path supplies a production
   graph builder, public owner,
   durable holder, exhaustive runtime root join, or receiver consumer.
@@ -209,10 +211,12 @@ Slice 4 and Slice 5a are necessary but insufficient:
   keys, values, or entries.
 - `RegionSetOwner` can shallow-validate roots, privately attach one unique tuple
   or cons proof, and run the inactive closed-family Fragment copy transaction.
-  Its separate inactive binary precursor captures immutable owners for
+  Its binary precursor captures immutable owners for
   Ordinary, NativeResource, frozen Writable, and Repacked storage, with exact
-  accessible-window and retained-charge laws. This is B5 storage evidence only;
-  it adds no Fragment manifest carrier or transfer authority.
+  accessible-window and retained-charge laws. The private Fragment manifest
+  now joins those owners to exact structural loci and the inactive heap-copy
+  path reacquires them into fresh B5 support slots. This grants no public or
+  production transfer authority.
   It still cannot allocate production process objects or install arbitrary
   valid graphs, and no production holder supplies its exhaustive root set.
 - Portable immediates, tuple, cons, finite float, canonical bignum, and VM-local
@@ -223,7 +227,9 @@ Slice 4 and Slice 5a are necessary but insufficient:
   NativeRecord retains ordered canonical field-name atoms, export, and its
   values-only child range in the existing resident descriptor. It remains
   rejected by PersistentRoot until the representation-neutral record semantic
-  kernel closes. Every other family still needs its exact owner-level descriptor before
+  kernel closes. Binary and BitBinary remain rejected by PersistentRoot until
+  their representation-neutral semantic kernel closes. Every other family
+  still needs its exact owner-level descriptor before
   arbitrary execution slots can switch to `ExecutionWord`.
 
 Every transport-specific signal, staged handoff, resume recipe, literal build,

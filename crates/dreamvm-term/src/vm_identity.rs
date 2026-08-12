@@ -8,6 +8,9 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use arc_swap::ArcSwap;
 use erly_symbols::{Atom, NodeName};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(test)]
+use crate::external_manifest::ExternalOwnerGeneration;
 use crate::{MagicPayload, MagicReferenceRecovery, Pid, Port, Ref};
 
 /// One atomically observed wire identity for a DREAM VM.
@@ -1023,6 +1026,26 @@ impl VmIdentityDomain {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cursor.mint()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(test)]
+    pub(crate) fn mint_fragment_external_owner_generation(
+        &self,
+    ) -> Result<ExternalOwnerGeneration, FragmentGenerationMintError> {
+        self.mint_fragment_generation()
+            .map(ExternalOwnerGeneration::new)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(test)]
+    pub(crate) fn exhaust_fragment_generation_for_test(&self) {
+        *self
+            .0
+            .fragment_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            FragmentGenerationCursor::Exhausted;
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

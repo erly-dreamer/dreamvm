@@ -27,6 +27,11 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
         fs::read_to_string(manifest.join("src/binary_storage.rs")).expect("binary storage source");
     let storage = fs::read_to_string(manifest.join("src/execution_word/region_set/storage.rs"))
         .expect("B5 storage source");
+    let planner =
+        fs::read_to_string(manifest.join("src/execution_word/region_set/storage/fragment_copy.rs"))
+            .expect("Fragment copy planner source");
+    let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
+        .expect("Fragment lifecycle source");
     let library = fs::read_to_string(manifest.join("src/lib.rs")).expect("term crate surface");
 
     for symbol in [
@@ -57,12 +62,62 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
             .matches("BinaryOwnerLease::try_from_storage(")
             .count(),
         1,
-        "only the resident B5 descriptor mints the owner"
+        "the resident B5 descriptor keeps its sole storage mint"
+    );
+    assert_eq!(
+        lifecycle
+            .matches("BinaryOwnerLease::try_from_storage(")
+            .count(),
+        1,
+        "the proof-only Fragment source has one consuming capture"
+    );
+    assert_eq!(
+        lifecycle
+            .matches("owner: source.owner.clone_exact(),")
+            .count(),
+        1,
+        "one source group clone enters each manifest entry"
+    );
+    assert_eq!(
+        binary_storage
+            .matches("pub(crate) fn into_fragment_source_storage(")
+            .count(),
+        1,
+        "proof capture can recover storage only on generation failure"
     );
     assert_eq!(
         storage.matches(".owner.clone_exact()").count(),
         1,
         "only stopped B5 relocation clones a captured owner"
+    );
+    assert_eq!(
+        planner.matches("owner.clone_exact()").count(),
+        1,
+        "one validated Fragment binary locus reacquires a B5 owner"
+    );
+    assert_eq!(
+        lifecycle.matches(".clone_exact()").count(),
+        2,
+        "the contained-owner wrapper and manifest acquire are the lifecycle clone callers"
+    );
+    assert_eq!(
+        planner.matches(".clone_exact()").count(),
+        1,
+        "the Fragment planner has one validated owner clone caller"
+    );
+    assert_eq!(
+        storage.matches(".clone_exact()").count(),
+        1,
+        "stopped B5 relocation has one owner clone caller"
+    );
+    let binary_storage_production = binary_storage
+        .split("#[cfg(all(test, feature = \"term-heap-kernel-migration\"))]")
+        .next()
+        .expect("binary-storage production prefix");
+    assert_eq!(
+        binary_storage_production.matches(".clone_exact()").count(),
+        0,
+        "binary storage defines but does not consume its owner clone in production"
     );
     assert_eq!(
         binary_storage
@@ -102,6 +157,9 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
     for source_path in sources {
         if source_path == manifest.join("src/binary_storage.rs")
             || source_path == manifest.join("src/execution_word/region_set/storage.rs")
+            || source_path == manifest.join("src/execution_word/fragment_lifecycle.rs")
+            || source_path
+                == manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
         {
             continue;
         }

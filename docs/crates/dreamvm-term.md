@@ -319,11 +319,12 @@ authority. The focused contract and evidence matrix live in the
 
 The local Fragment lifecycle now consumes only that proof without publicly
 projecting or reconstructing its storage or retaining the structural report.
-It joins one
-exact VM identity, one VM-wide nonwrapping Fragment owner generation, and one
-real `ExternalManifest<Infallible>`. That statically empty manifest is exact
-because the admitted scanners have no owner-descriptor positions. A manifest
-from another protocol domain is retired and rejected before registration.
+It joins one exact VM identity, one VM-wide nonwrapping Fragment owner
+generation, and one opaque local manifest. Private proof-only builders may
+populate that manifest with frozen binary-owner carriers; every other admitted
+family keeps it exactly empty. The join proves a complete binary-locus
+bijection before registration. A manifest from another protocol domain is
+retired and rejected before registration.
 `Building`, `SealedUnique`, and `InTransit` are move-only states. A consuming
 `SealedUnique` owner may also cross one irreversible publication boundary into
 a `SharedImmutableFragment` with ordinary safe `Arc` ownership. That owner has
@@ -331,8 +332,14 @@ no transfer, attachment, mutation, or raw projection operation. Its final drop
 releases the manifest and retires one exact RAII lifecycle registration. No
 Fragment generation registry or lookup table is introduced. Live backing
 accounting covers requested bytes and allocation counts for sealed segment
-records, retained word capacity, packed start indexes, and packed roots. It is
-derived from the real immutable owners at the cold join and final retirement.
+records, retained word capacity, packed start indexes, packed roots, and the
+manifest entry vector's actual capacity. It is derived from the real immutable
+owners at the cold join and final retirement. The separate
+`live_manifest_retained_binary_bytes` row sums the semantic retained-owner byte
+charge once per manifest entry. It is not allocator storage and is not added to
+physical requested totals. Aliased roots at one locus share one entry and one
+charge; distinct loci retain and charge separate entries even when their
+underlying allocation is shared.
 The lifecycle snapshot observes the same physical Fragment row later reported
 by RegionSet and is never additive to that owner total.
 
@@ -357,25 +364,32 @@ shared owner authoritative. The returned vector is the checked allocation, so
 commit needs no second allocation. On the supported 64-bit target, a shared
 owner is 8 bytes, one shared root capability is 32 bytes, and its move-only
 batch is 24 bytes. Focused final-drop evidence releases the last root while the
-Fragment admission mutex is held. Retirement does not reacquire that lock, and
-the statically empty `Infallible` manifest has no carrier callback to invoke.
-This closes tuple-and-cons shared ownership only. Production graph building,
+Fragment admission mutex is held. Retirement does not reacquire that lock. The
+empty-manifest test path has no carrier to release; binary carriers use a
+contained non-unwinding owner shell. This closes private Fragment shared
+ownership only. Production graph building,
 transfer consumers, durable holders, and the remaining term families stay open
 for the direct 5b cutover.
 
 The feature-gated term kernel also contains one inactive private 5b heap-copy
 transaction for the closed portable-immediate, tuple, cons, finite-float,
-canonical-bignum, VM-local `Ref`/`Port`/`Pid`, and self-describing
-`NativeRecord` cohort. It consumes a
-separate move-only heap-copy transit,
-copies an empty-manifest Fragment into a complete replacement B5 allocation,
+canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing `NativeRecord`,
+and validated Binary/BitBinary cohort. It consumes a separate move-only
+heap-copy transit and copies the Fragment into a complete replacement B5
+allocation. Inline binaries become direct windows with no cold owner. A
+joined leased locus becomes a direct window plus one fresh qualified B5
+support slot whose immutable owner is reacquired with `clone_exact`. Aliased
+roots at one locus share that placement, while distinct loci over one retained
+root receive distinct slots and charges. The transaction
 rewrites the explicitly supplied existing and exported root cohorts, and
 publishes through the existing owner-handle replacement. Repeated roots and
 shared descendants preserve their locus identity. Rejection, cancellation,
 receiver loss, allocation failure, and unwind retire the Fragment once while
 leaving the destination owner and supplied roots exact. This path uses no 5c
 attachment candidate, coordinate, claim, guard, receipt, or slot authority.
-It has no production consumer. The supplied root box is not an exhaustive
+Historical 5c transfer and attachment still reject a nonempty manifest before
+minting their authority. This heap-copy path has no production consumer. The
+supplied root box is not an exhaustive
 runtime root inventory; joining the transaction to `RootInventory` remains an
 atomic 5b cutover obligation. Heap-copy rejection subtype counters are
 test-only proof telemetry until such a consumer exists, while the existing
@@ -387,8 +401,8 @@ shells, three-word marker fallbacks, and valid five-word pid-reference aliases.
 Materialization binds the shell to the Fragment's exact source VM only after
 same-VM destination admission, so node and creation continue to follow that
 live VM identity.
-External identities and `ObjectKind::MagicRef` remain outside this
-empty-manifest cohort.
+External identities and `ObjectKind::MagicRef` remain outside this closed copy
+cohort.
 
 The NativeRecord Fragment shape stores the exact payload
 `[module, name, exported, field_names..., values...]`, with checked extent
@@ -554,9 +568,10 @@ failure.
 Fresh arbitrary-input graph admission remains open: the current private build
 surface does not establish unrestricted graph closure, so collection success
 proves only the already admitted physical universe. The remaining deferred
-families, cross-owner destination-lease minting, Fragment and message transfer,
-production binary-vheap accounting, and final density, allocator, and workload
-evidence also remain open. The maintained 64-byte policy baseline remains a
+families, cross-owner destination-lease minting, production Fragment and
+message transfer, production binary-vheap accounting, and final density,
+allocator, and workload evidence also remain open. The maintained 64-byte
+policy baseline remains a
 layout obligation; the reusable policy kernel and private B5 trace do not yet
 close the five-word policy on the production holder.
 
@@ -1091,9 +1106,10 @@ protocol has no forced finalization hook, boxed callback, dynamic-dispatch
 release path, or inferred `L: Clone` operation. Cross-VM use is rejected unless
 a concrete adapter explicitly reacquires every destination carrier.
 
-That generic form remains the safe protocol nucleus. The current closed
-Fragment cohort instantiates `ExternalManifest<Infallible>` because it admits
-no external-owner positions. B5 holds its currently admitted qualified
+That generic form remains the safe protocol nucleus. The current private
+Fragment cohort hides an exact carrier manifest behind
+`LocalFragmentManifest`. Only proof-only binary builders may populate it, and
+no runtime or public consumer exists. B5 holds its currently admitted qualified
 descriptor payloads and binary leases rather than a production `ExternalLease`
 sum. Magic, resource, literal, deferred-family, and complete map
 external-carrier closure remains open. The production manifest carrier for all
@@ -1101,10 +1117,11 @@ migrated Fragment families remains a 5b cutover obligation. No current
 production manifest calls a carrier trait object,
 vtable, boxed callback, or type-erased release operation.
 
-Fragment-manifest carrier destructors must not unwind. The current closed
-empty manifest satisfies that invariant by construction. Surrounding Fragment
-construction and transfer may unwind safely because every partial batch remains
-a typed owner. B5 descriptor payloads have a different terminal law: central
+Fragment-manifest carrier destructors must not unwind. Binary carrier release
+is contained per frozen owner, while empty manifests have no carrier to drop.
+Surrounding Fragment construction and transfer may unwind safely because every
+partial batch remains a typed owner. B5 descriptor payloads have a different
+terminal law: central
 retirement contains each destructor independently, forgets a panicking payload,
 continues through later descriptors and the header, and deallocates once.
 
@@ -1544,6 +1561,7 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact \
   execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners \
   execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement \
+  execution_word::region_set::storage::tests::b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement \
   execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout \
   execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \

@@ -72,6 +72,8 @@ pub use term_domain::{
 const TAG_BITS: u32 = 3;
 const TAG_MASK: u64 = 0b111;
 const WORD_BYTES: u64 = 8;
+pub(super) const BINARY_WINDOW_INLINE: u64 = 0x4249_4e41_5259_0001;
+pub(super) const BINARY_WINDOW_LEASED: u64 = 0x4249_4e41_5259_0002;
 
 const SPECIAL_NIL: u64 = 0;
 const SPECIAL_NON_VALUE: u64 = 1;

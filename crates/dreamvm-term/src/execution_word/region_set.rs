@@ -696,7 +696,9 @@ const fn external_kind(shape: FragmentObjectShape) -> ExternalKind {
         | FragmentObjectShape::Ref
         | FragmentObjectShape::Port
         | FragmentObjectShape::Pid
-        | FragmentObjectShape::NativeRecord => ExternalKind::Boxed,
+        | FragmentObjectShape::NativeRecord
+        | FragmentObjectShape::Binary
+        | FragmentObjectShape::BitBinary => ExternalKind::Boxed,
         FragmentObjectShape::Cons => ExternalKind::Cons,
     }
 }

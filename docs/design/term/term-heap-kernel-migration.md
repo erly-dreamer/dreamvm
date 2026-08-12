@@ -480,12 +480,14 @@ storage. Publishing roots constructs one complete batch that pairs the exact
 owner with every opaque `RootId`; checked reserve, exact retained-root
 validation, accounting exhaustion, and deterministic partial-construction
 failure all return without changing the borrowed shared owner. Only the final
-shared capability retires the backing, root group, statically empty manifest,
-and registration. This is not the full 5b Fragment lifecycle. A separate
-inactive private `HeapCopyTransit` now consumes the empty-manifest portable
-immediate, tuple, cons, finite-float, canonical-bignum, and VM-local
-`Ref`/`Port`/`Pid` plus self-describing NativeRecord cohort into a complete
-replacement B5 allocation and
+shared capability retires the backing, root group, validated manifest, and
+registration. Private binary proof builders can populate that manifest with
+one frozen owner per leased object locus; ordinary graphs keep it empty. This
+is not the full 5b Fragment lifecycle. A separate inactive private
+`HeapCopyTransit` now consumes the portable immediate, tuple, cons,
+finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing
+NativeRecord, and joined Binary/BitBinary cohort into a complete replacement
+B5 allocation and
 rewrites its explicitly supplied roots. Local identity shells preserve their
 numeric shape and bind to the exact Fragment VM during same-VM admission;
 external identities and `MagicRef` remain deferred.
@@ -694,7 +696,12 @@ resource path requests one 56-byte lease allocation. Its retained wrapper
 requests 72 bytes ordinarily and 80 bytes under the migration feature on the
 pinned toolchain. These allocation requests are distinct from the 56-byte and
 64-byte payload layouts. None changes `ProcessHeap` or production binary-vheap
-authority.
+authority. The private Fragment heap-copy path consumes the validated join:
+inline values become direct B5 windows, and each distinct leased locus becomes
+a direct window plus one fresh INITIAL qualified support slot containing a
+Young lease. Aliases to one locus share its slot, while distinct loci over one
+root remain distinct. The source manifest stays authoritative through
+preparation and retires only after rollback or publication.
 
 One private consuming stopped transaction now uses the same exhaustive
 nonrecursive trace for binary-vheap observation and collection. Its transient
@@ -1530,12 +1537,14 @@ carrier.
 
 The
 [unique Fragment lifecycle packet](../../perf/experiments/term-fragment-unique-lifecycle.md)
-now consumes that proof for the descriptor-free local scanner families.
-It joins exact VM identity, a VM-wide nonwrapping owner generation, and a real
-statically empty external manifest, then implements consuming `Building`,
-`SealedUnique`, and `InTransit` ownership. Destination admission validates the
-source, Fragment, manifest, and intended destination fields and produces
-`UniqueAttachmentCandidate`. That candidate is explicitly pre-install: it
+now consumes that proof for the closed local scanner families. It joins exact
+VM identity, a VM-wide nonwrapping owner generation, and a real validated
+external manifest, then implements consuming `Building` and `SealedUnique`
+ownership. A nonempty binary manifest may enter shared ownership or the
+private heap-copy transit. The historical empty-manifest branch enters
+`InTransit`; destination admission validates the source, Fragment, manifest,
+and intended destination fields and produces `UniqueAttachmentCandidate`.
+That candidate is explicitly pre-install: it
 reserves no `RegionSetOwner` slot, grants no projection, and is not
 `AttachedUnique`. Slice 4's guarded occupied state and private handle are
 historical 5c candidate evidence. They do not define 5b
@@ -2203,10 +2212,10 @@ work.
   clocks, and leaves source owner projections and original roots unchanged on
   every pre-swap failure. The same owner now implements consuming stopped
   full-reachability collection over the admitted universe and alone backs the
-  scheduler's shallow root-admission proof. Its inactive empty-manifest
-  Fragment copy transaction installs the portable-immediate, tuple, cons,
-  finite-float, canonical-bignum, VM-local Ref/Port/Pid, and self-describing
-  NativeRecord cohort into a complete replacement B5 and
+  scheduler's shallow root-admission proof. Its inactive Fragment copy
+  transaction installs the portable-immediate, tuple, cons, finite-float,
+  canonical-bignum, VM-local Ref/Port/Pid, self-describing NativeRecord, and
+  validated Binary/BitBinary cohort into a complete replacement B5 and
   rewrites an explicitly supplied root cohort. It has no production consumer
   or exhaustive `RootInventory` join. Unrestricted valid-graph and deferred
   family coverage, all five binary-vheap policy laws, final density,
@@ -2225,13 +2234,14 @@ work.
   accounting, and zero payload copying. Its canonical backing prerequisite
   retains the two-bit O(1) start-kind index and full checked local locus while
   returning the 592-byte report separately from runtime backing.
-- The first production-owner join now consumes that proof for descriptor-free
-  tuple, cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, and
-  self-describing NativeRecord storage through `Building`,
-  `SealedUnique`, `InTransit`,
-  `SharedImmutableFragment`, and a destination-admitted
-  `UniqueAttachmentCandidate`. It supplies VM-wide owner generation uniqueness,
-  an exact empty manifest, canonical backing and root identity, consuming
+- The first production-owner join now consumes that proof for tuple, cons,
+  finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing
+  NativeRecord, and private Binary/BitBinary storage through `Building` and
+  `SealedUnique`. A nonempty binary manifest may enter `SharedImmutableFragment`
+  or the private heap-copy transit. Only the historical empty-manifest branch
+  enters `InTransit` and a destination-admitted `UniqueAttachmentCandidate`.
+  The lifecycle supplies VM-wide owner generation uniqueness,
+  an exact validated manifest, canonical backing and root identity, consuming
   terminals, registry-free lifecycle and retained-byte accounting,
   transactional shared-root publication, and final-owner shared retirement.
   Slice 4 now consumes the unique candidate, revalidates owner generation and
