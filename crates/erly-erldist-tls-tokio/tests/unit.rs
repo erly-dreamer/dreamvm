@@ -2094,3 +2094,101 @@ fn up_pending_arm_surfaces_internal_invariant_not_invalid_config() {
         "the up_pending arm must not classify as InvalidConfig"
     );
 }
+
+/// A multi-megabyte fragmented message must surface within a handful of polls
+/// over TLS too, not one read per park.
+///
+/// Same defect and same fix as the plaintext sibling's
+/// `a_bulk_fragmented_message_surfaces_without_a_read_per_park`, over the same
+/// codec: a read that lands mid-frame, or that completes a fragment the
+/// `DFLAG_FRAGMENTS` reassembler buffers rather than decodes, produces no
+/// decoder events, and reporting that as an empty poll is indistinguishable
+/// from a quiet peer. The driver parks, and inbound throughput collapses to one
+/// read per park.
+///
+/// The drive loop below is the shape every multi-peer serve loop runs. Before
+/// the read loop landed this needed ~2600 polls and, at the 50 ms park, over
+/// two minutes.
+#[tokio::test]
+async fn a_bulk_fragmented_message_surfaces_without_a_read_per_park() {
+    // Comfortably many `FRAGMENT_SIZE` (64 KiB) fragments, and under the 16 MiB
+    // outbound watermark `connect_and_accept` configures.
+    const PAYLOAD: usize = 10 * 1024 * 1024;
+    const PARK: Duration = Duration::from_millis(50);
+
+    let certs = generate_test_certs();
+    // `poll`'s read window is the tick interval, so a high tick intensity is
+    // what gives this test the short bounded window a multi-peer driver polls
+    // with (60 s / 1000 = 60 ms). At the default intensity one poll waits up to
+    // 15 s, and a machine slow enough to need a second window makes the run
+    // time say more about the load than about the read path.
+    let (mut client_conn, mut server_conn) = connect_and_accept_with_tick_intensity(
+        insecure_tls_config(),
+        || insecure_server_config(&certs),
+        1000,
+    )
+    .await;
+
+    let from_pid = Pid::new(
+        Atom::from_latin1(b"server@127.0.0.1").expect("valid atom"),
+        1,
+        0,
+        server_conn.local_creation(),
+    );
+    // `send` flushes with `write_all`, which parks until the receiver drains,
+    // so the send has to run concurrently with the drive loop below.
+    let sender = tokio::spawn(async move {
+        server_conn
+            .send(DistMessage::RegSend {
+                from: from_pid,
+                to_name: Atom::from_latin1(b"bulk_sink").expect("valid atom"),
+                message: Term::Binary(vec![0xAB; PAYLOAD]),
+                trace_token: None,
+            })
+            .await
+            .expect("send the bulk message");
+        // Hold the connection open: dropping it would close the socket and the
+        // receiver would see EOF instead of the message.
+        std::future::pending::<()>().await;
+    });
+
+    let start = std::time::Instant::now();
+    let mut polls = 0_u32;
+    let events = loop {
+        polls += 1;
+        let events = client_conn.poll().await.expect("poll");
+        if !events.is_empty() {
+            break events;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "the bulk message never surfaced ({polls} polls): the read path is \
+             reporting an idle peer while a message is in flight"
+        );
+        tokio::time::sleep(PARK).await;
+    };
+    let elapsed = start.elapsed();
+    sender.abort();
+
+    // One read per poll would need `PAYLOAD / 4096` polls (~2600 here). The
+    // bound is loose enough for a debug-build TLS transfer on a fully loaded
+    // machine and still fails a revert by more than an order of magnitude --
+    // measured on a revert: 585 polls and counting when the guard tripped.
+    assert!(
+        polls <= 64,
+        "a {PAYLOAD}-byte message took {polls} polls ({elapsed:?}); the read \
+         path is draining one buffer per poll instead of until the codec \
+         decodes something"
+    );
+
+    match events.as_slice() {
+        [erly_erldist::DistEvent::Message(msg)] => match msg.as_ref() {
+            DistMessage::RegSend {
+                message: Term::Binary(bytes),
+                ..
+            } => assert_eq!(bytes.len(), PAYLOAD, "payload length"),
+            other => panic!("expected a RegSend carrying a binary, got {other:?}"),
+        },
+        other => panic!("expected one message event, got {other:?}"),
+    }
+}

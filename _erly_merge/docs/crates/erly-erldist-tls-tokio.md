@@ -449,6 +449,31 @@ from a dedicated task.
   sibling-equivalence DoD), tracked as a dedicated task rather than a
   one-sided tokio addition.
 
+## Read policy
+
+`poll` reads until the codec decodes something or the tick interval
+expires -- not once per call, and for the same reason the plaintext
+sibling does. A read that lands mid-frame produces no events, and so
+does every read that completes a `DFLAG_FRAGMENTS` fragment, since
+reassembly buffers it silently until the last one arrives. Returning
+an empty vector there is indistinguishable from a quiet peer, so a
+driver that parks between poll rounds sleeps out its idle interval
+with the next chunk already decrypted and waiting; a 10 MiB message
+then needs one read per park instead of one drain.
+
+`feed_read_buf` exists here for the same reason it does in the
+plaintext sibling: `BytesMut::split_to` advances the buffer window
+rather than rewinding it, so a `clear` / read / `split_to` cycle
+sheds spare capacity on every read. Harmless at one read per poll;
+with the loop, the scratch would walk to nothing inside a single
+bulk message and the reads would degenerate to a byte or two.
+
+An idle connection pays nothing: the loop re-enters only after a
+read that returned bytes, so a quiet peer still spends the whole
+window inside one `timeout` and returns once. See
+`docs/crates/erly-erldist-tokio.md` for the derivation and the
+measurements.
+
 ## Tick policy
 
 The live connection exposes the same `net_ticktime`, `tick_interval`, and

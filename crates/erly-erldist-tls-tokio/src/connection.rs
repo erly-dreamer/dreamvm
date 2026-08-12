@@ -268,6 +268,28 @@ impl TlsDistState {
         conn.feed_bytes(data)
     }
 
+    /// Feed the first `n` bytes of [`Self::read_buf`] into the codec.
+    ///
+    /// Exists so the read path never has to split a prefix off the buffer.
+    /// `BytesMut::split_to` advances the buffer's window rather than rewinding
+    /// it, and `clear` only resets the length -- so a `clear` / read /
+    /// `split_to(n)` cycle loses `n` bytes of spare capacity per read. The
+    /// scratch walks down to nothing and the reads degenerate to a byte or two
+    /// before `BytesMut` reclaims the allocation. Harmless at one read per
+    /// poll; ruinous now that [`Self::poll`] drains a bulk transfer in a single
+    /// call, where the walk completes within one message.
+    ///
+    /// Taking the buffer out for the call is what lets the codec borrow
+    /// `&mut self` while the bytes are borrowed; `BytesMut` is three words, so
+    /// the move is free and no allocation is involved. Mirrors
+    /// `AsyncDistState::feed_read_buf` in the plaintext sibling.
+    pub(crate) fn feed_read_buf(&mut self, n: usize) -> Vec<DistEvent> {
+        let buf = std::mem::take(&mut self.read_buf);
+        let events = self.feed_bytes(&buf[..n]);
+        self.read_buf = buf;
+        events
+    }
+
     pub(crate) fn signal_closed(
         &mut self,
         reason: NodeDownReason,
@@ -959,60 +981,93 @@ where
             return Ok(events);
         }
 
+        // Read until the codec decodes something or the tick interval runs out.
+        //
+        // One read per call is not enough. A read that lands mid-frame, or that
+        // completes a fragment the `DFLAG_FRAGMENTS` reassembler buffers rather
+        // than decodes, produces no decoder events at all -- and returning
+        // `Ok(vec![])` there is indistinguishable from "the peer sent nothing".
+        // A driver that parks between polls then sleeps out its idle interval
+        // with the next chunk already decrypted and waiting, and inbound
+        // throughput collapses to one read per park. See the plaintext
+        // sibling's `poll_inner` for the full derivation and the measurement;
+        // this is the same defect over the same codec, and both are now what
+        // the blocking driver has always done.
+        //
+        // Idle cost is unchanged: with nothing to read the first `timeout`
+        // consumes the whole window and returns `Elapsed`, one wakeup per call.
+        // So is the return cadence for anything that decodes -- a tick, a
+        // complete frame, a `Closed` all return on the first pass, so the tick
+        // send and the dead-peer deadline (serviced once per call, above) keep
+        // their timing.
         let read_timeout = self.state.tick_interval;
-        self.state.read_buf.clear();
+        let deadline = time::Instant::now() + read_timeout;
+        let mut window = read_timeout;
+        loop {
+            self.state.read_buf.clear();
 
-        let n = match time::timeout(read_timeout, stream.read_buf(&mut self.state.read_buf)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(TlsDistTokioError::Read(e)),
-            Err(_elapsed) => {
-                return Ok(vec![]);
+            let n = match time::timeout(window, stream.read_buf(&mut self.state.read_buf)).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(TlsDistTokioError::Read(e)),
+                Err(_elapsed) => {
+                    return Ok(vec![]);
+                }
+            };
+
+            if n == 0 {
+                let events = self
+                    .state
+                    .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+                return Ok(events);
             }
-        };
 
-        if n == 0 {
-            let events = self
-                .state
-                .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
-            return Ok(events);
-        }
+            let raw_events = self.state.feed_read_buf(n);
 
-        let bytes = self.state.read_buf.split_to(n);
-        let raw_events = self.state.feed_bytes(&bytes);
-
-        let mut out = Vec::with_capacity(raw_events.len());
-        for event in raw_events {
-            match event {
-                // F-0006: BadFrame must surface DistEvent::Closed (via
-                // signal_closed) in the Ok return, mirroring the EOF and
-                // NetTickTimeout paths. OTP's dist_util.erl:con_loop surfaces
-                // all disconnection reasons as nodedown signals regardless of
-                // cause (connection_closed reason per NodeDownReason docs).
-                // Callers matching Ok(events) for DistEvent::Closed missed
-                // BadFrame-originated closures before this fix.
-                DistEvent::BadFrame { .. } => {
-                    let events = self
-                        .state
-                        .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
-                    return Ok(events);
+            if raw_events.is_empty() {
+                // Bytes consumed, nothing decoded: the read landed mid-frame or
+                // the codec buffered a fragment for reassembly. Keep reading
+                // instead of reporting a quiet peer.
+                window = deadline.saturating_duration_since(time::Instant::now());
+                if window.is_zero() {
+                    return Ok(vec![]);
                 }
-                DistEvent::Tick => {
-                    self.state.ticks_received += 1;
-                    self.state.push_lifecycle(DistConnectionEvent::TickReceived);
-                    // Ticks are not surfaced to the caller.
-                }
-                other => {
-                    if matches!(other, DistEvent::Closed { .. }) {
-                        self.state.closed_signaled = true;
-                    } else {
-                        self.state.messages_received += 1;
+                continue;
+            }
+
+            let mut out = Vec::with_capacity(raw_events.len());
+            for event in raw_events {
+                match event {
+                    // F-0006: BadFrame must surface DistEvent::Closed (via
+                    // signal_closed) in the Ok return, mirroring the EOF and
+                    // NetTickTimeout paths. OTP's dist_util.erl:con_loop surfaces
+                    // all disconnection reasons as nodedown signals regardless of
+                    // cause (connection_closed reason per NodeDownReason docs).
+                    // Callers matching Ok(events) for DistEvent::Closed missed
+                    // BadFrame-originated closures before this fix.
+                    DistEvent::BadFrame { .. } => {
+                        let events = self
+                            .state
+                            .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+                        return Ok(events);
                     }
-                    out.push(other);
+                    DistEvent::Tick => {
+                        self.state.ticks_received += 1;
+                        self.state.push_lifecycle(DistConnectionEvent::TickReceived);
+                        // Ticks are not surfaced to the caller.
+                    }
+                    other => {
+                        if matches!(other, DistEvent::Closed { .. }) {
+                            self.state.closed_signaled = true;
+                        } else {
+                            self.state.messages_received += 1;
+                        }
+                        out.push(other);
+                    }
                 }
             }
-        }
 
-        Ok(out)
+            return Ok(out);
+        }
     }
 
     fn negotiated_flags(&self) -> DFlags {
