@@ -798,6 +798,57 @@ pub struct RegionSetOwner {
     handle: Option<B5Handle>,
 }
 
+// SAFETY: `RegionSetOwner` is the sole published owner of the allocation named
+// by its optional handle. Moving the owner transfers that unique destruction
+// authority without moving the allocation or changing the provenance retained
+// by `NonNull<B5Header>`. Every initialized value that can live in the
+// allocation is required to be `Send` by `assert_published_storage_is_send`
+// below. Partial drafts and raw handles do not implement `Send`, and every
+// projection or mutation operation borrows the owner, so no access authority
+// can coexist with its move. The owner remains `!Sync`; destination-thread
+// access still requires exclusive owner authority, and final retirement drops
+// every initialized record before deallocating the allocation exactly once.
+unsafe impl Send for RegionSetOwner {}
+
+const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
+    const fn assert_send<T: Send>() {}
+
+    assert_send::<B5Header>();
+    assert_send::<CanonicalDescriptor>();
+    assert_send::<LayoutFormatWord>();
+    assert_send::<ObjectStorageWord>();
+    assert_send::<ExecutionWord>();
+    assert_send::<ColdDescriptorSlot>();
+    assert_send::<PackedDescriptorRecordLocator>();
+
+    match kind {
+        DescriptorRecordKind::ResidentBigInt => assert_send::<ResidentBigIntDescriptor>(),
+        DescriptorRecordKind::ResidentFloat => assert_send::<ResidentFloatDescriptor>(),
+        DescriptorRecordKind::ResidentRef => assert_send::<ResidentRefDescriptor>(),
+        DescriptorRecordKind::ResidentPort => assert_send::<ResidentPortDescriptor>(),
+        DescriptorRecordKind::ResidentPid => assert_send::<ResidentPidDescriptor>(),
+        DescriptorRecordKind::ResidentFlatMap => assert_send::<ResidentFlatMapDescriptor>(),
+        DescriptorRecordKind::HamtMap => assert_send::<HamtDescriptor>(),
+        DescriptorRecordKind::ResidentBinaryLease => {
+            assert_send::<ResidentBinaryLeaseDescriptor>();
+        }
+        DescriptorRecordKind::ResidentMatchContext => {
+            assert_send::<ResidentMatchContextDescriptor>();
+        }
+        DescriptorRecordKind::ResidentNativeRecord => {
+            assert_send::<ResidentNativeRecordDescriptor>();
+        }
+    }
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < DescriptorRecordKind::ALL.len() {
+        assert_published_storage_is_send(DescriptorRecordKind::ALL[index]);
+        index += 1;
+    }
+};
+
 struct B5RelocationSuccess {
     owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
@@ -6486,6 +6537,7 @@ unsafe fn retire_handle(handle: B5Handle) {
 
 #[cfg(test)]
 mod tests {
+    use core::marker::PhantomData;
     use core::mem::{align_of, align_of_val, size_of, size_of_val};
     use core::num::NonZeroU64;
     use std::sync::Weak;
@@ -6497,11 +6549,25 @@ mod tests {
     use super::super::super::persistent_map::{PersistentRoot, PortableImmediate};
     use super::super::super::{
         FragmentObjectShape, FragmentRootShape, FragmentVmDomain, FragmentVmOwner, ObjectKind,
-        SegmentId, WordCount, WordOffset, execution_word_proof,
+        SegmentId, TermPublicationPhase, WordCount, WordOffset, execution_word_proof,
     };
     use super::*;
     use crate::external_manifest::ExternalManifestVmOwner;
     use crate::{VmIdentityDomain, VmIdentityRuntimeOwner};
+
+    trait AmbiguousIfSend<Marker> {
+        fn proof() {}
+    }
+
+    impl<T: ?Sized> AmbiguousIfSend<()> for PhantomData<T> {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for PhantomData<T> {}
+
+    trait AmbiguousIfSync<Marker> {
+        fn proof() {}
+    }
+
+    impl<T: ?Sized> AmbiguousIfSync<()> for PhantomData<T> {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for PhantomData<T> {}
 
     struct TestNativeAllocation {
         bytes: Box<[u8]>,
@@ -8112,6 +8178,221 @@ mod tests {
             .terminalize_exhausted();
         assert_eq!(test_lifecycle().exhaustion_terminalizations, 1);
         assert_eq!(test_lifecycle().deallocations, 1);
+    }
+
+    #[test]
+    fn b5_owner_moves_across_threads_with_all_admitted_storage() {
+        fn assert_send<T: Send>() {}
+
+        assert_send::<RegionSetOwner>();
+        let _ = <PhantomData<RegionSetOwner> as AmbiguousIfSync<_>>::proof;
+        let _ = <PhantomData<B5Handle> as AmbiguousIfSend<_>>::proof;
+        let _ = <PhantomData<B5Draft> as AmbiguousIfSend<_>>::proof;
+        let domain = Domain::new();
+        let (owner, roots) = all_admitted_relocation_fixture(&domain);
+        let mut roots = roots.into_vec();
+        roots.push(external_word(7));
+        let roots = roots.into_boxed_slice();
+        let source = owner_projection_state(&owner);
+        let worker_lease = domain.owner.acquire_scheduler_lease().unwrap();
+
+        let (owner, roots, worker_lease, worker_snapshot) = std::thread::spawn(move || {
+            reset_test_lifecycle();
+            let identity = owner.root_scan_identity(&worker_lease).unwrap();
+            for word in roots.iter().copied() {
+                owner.shallow_validate_root_word(&identity, word).unwrap();
+            }
+            let B5RelocationSuccess {
+                owner,
+                roots,
+                report,
+            } = owner
+                .grow_stopped(roots, ALL_ADMITTED_GROWTH)
+                .ok()
+                .expect("a moved stopped owner retains its exact graph authority");
+            assert_eq!(report.previous, source.descriptor);
+            let relocated = owner_projection_state(&owner);
+            assert_ne!(relocated.base_address, source.base_address);
+            assert_eq!(relocated.identity, source.identity);
+            let identity = owner.root_scan_identity(&worker_lease).unwrap();
+            for word in roots.iter().copied() {
+                owner.shallow_validate_root_word(&identity, word).unwrap();
+            }
+
+            let B5CollectionSuccess {
+                owner,
+                roots,
+                report,
+            } = owner
+                .collect_stopped(roots)
+                .ok()
+                .expect("the moved owner collects its complete admitted graph");
+            assert_eq!(
+                report.reachable_descriptors,
+                DescriptorRecordKind::ALL.len() - 1
+            );
+            let collected = owner_projection_state(&owner);
+            assert_ne!(collected.base_address, relocated.base_address);
+            assert_eq!(collected.identity, source.identity);
+            let identity = owner.root_scan_identity(&worker_lease).unwrap();
+            for word in roots.iter().copied() {
+                owner.shallow_validate_root_word(&identity, word).unwrap();
+            }
+            (owner, roots, worker_lease, test_lifecycle())
+        })
+        .join()
+        .expect("the stopped owner moves without a thread-affine access scope");
+
+        assert_eq!(worker_snapshot.allocations, 2);
+        assert_eq!(worker_snapshot.deallocations, 2);
+        assert_eq!(worker_snapshot.relocation_commits, 2);
+        let destination = owner_projection_state(&owner);
+        assert_eq!(destination.identity, source.identity);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        for word in roots.iter().copied() {
+            owner.shallow_validate_root_word(&identity, word).unwrap();
+        }
+        drop(worker_lease);
+        owner.close();
+    }
+
+    #[test]
+    fn b5_owner_cross_thread_close_retires_hamt_once() {
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+        let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        assert_eq!(Arc::strong_count(&store), 2);
+
+        let (store, snapshot) = std::thread::spawn(move || {
+            reset_test_lifecycle();
+            owner.close();
+            assert_eq!(Arc::strong_count(&store), 1);
+            (store, test_lifecycle())
+        })
+        .join()
+        .expect("cross-thread explicit close is terminal");
+
+        assert_eq!(Arc::strong_count(&store), 1);
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 1);
+        assert_eq!(snapshot.close_terminalizations, 1);
+    }
+
+    #[test]
+    fn b5_owner_cross_thread_close_retires_binary_leases_once() {
+        let domain = Domain::new();
+        let BinaryGraphFixture {
+            owner,
+            roots: _,
+            payload,
+            ..
+        } = binary_graph_fixture(&domain);
+        assert_eq!(Arc::strong_count(&payload), 3);
+
+        let snapshot = std::thread::spawn(move || {
+            reset_test_lifecycle();
+            owner.close();
+            test_lifecycle()
+        })
+        .join()
+        .expect("cross-thread binary-owner close is terminal");
+
+        assert_eq!(Arc::strong_count(&payload), 1);
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 4);
+        assert_eq!(snapshot.close_terminalizations, 1);
+    }
+
+    #[test]
+    fn b5_owner_empty_drops_on_destination_thread_once() {
+        let domain = Domain::new();
+        let owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+
+        let snapshot = std::thread::spawn(move || {
+            reset_test_lifecycle();
+            drop(owner);
+            test_lifecycle()
+        })
+        .join()
+        .expect("cross-thread empty-owner drop is terminal");
+
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 0);
+        assert_eq!(snapshot.drop_terminalizations, 1);
+    }
+
+    #[test]
+    fn b5_owner_retires_before_cross_thread_final_term_lease() {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm);
+        let (term_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+        let owner = RegionSetOwner::build(&lease, inhabited_input()).unwrap();
+        term_owner.begin_close();
+        assert_eq!(
+            term_owner.lifecycle_snapshot().phase,
+            TermPublicationPhase::Closing
+        );
+
+        let (storage, closing) = std::thread::spawn(move || {
+            reset_test_lifecycle();
+            owner.close();
+            let storage = test_lifecycle();
+            assert_eq!(storage.deallocations, 1);
+            assert_eq!(storage.initialized_records_dropped, 2);
+            assert_eq!(storage.close_terminalizations, 1);
+
+            let closing = lease.lifecycle_snapshot();
+            assert_eq!(closing.phase, TermPublicationPhase::Closing);
+            assert_eq!(closing.active_leases, 1);
+            assert_eq!(closing.terminalizations, 0);
+            drop(lease);
+            (storage, closing)
+        })
+        .join()
+        .expect("the destination retires storage before its final term lease");
+
+        assert_eq!(storage.deallocations, 1);
+        assert_eq!(closing.active_leases, 1);
+        let terminal = term_owner.lifecycle_snapshot();
+        assert_eq!(terminal.phase, TermPublicationPhase::Terminal);
+        assert_eq!(terminal.active_leases, 0);
+        assert_eq!(terminal.leases_acquired, terminal.leases_released);
+        assert_eq!(terminal.close_transitions, 1);
+        assert_eq!(terminal.terminalizations, 1);
+    }
+
+    #[test]
+    fn b5_owner_cross_thread_unwind_retires_native_resource_once() {
+        let domain = Domain::new();
+        let NativeBinaryGraphFixture {
+            owner,
+            roots,
+            lease,
+            allocation_drops,
+        } = native_binary_graph_fixture(&domain);
+        assert_eq!(lease.strong_count(), 2);
+        drop(lease);
+        assert_eq!(allocation_drops.load(Ordering::SeqCst), 0);
+        let worker_allocation_drops = Arc::clone(&allocation_drops);
+
+        let snapshot = std::thread::spawn(move || {
+            reset_test_lifecycle();
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _owner = owner;
+                let _roots = roots;
+                panic!("injected destination-thread unwind");
+            }));
+            assert!(unwind.is_err());
+            assert_eq!(worker_allocation_drops.load(Ordering::SeqCst), 1);
+            test_lifecycle()
+        })
+        .join()
+        .expect("the destination thread contains the injected unwind");
+
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 2);
+        assert_eq!(snapshot.drop_terminalizations, 1);
+        assert_eq!(allocation_drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

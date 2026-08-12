@@ -704,15 +704,19 @@ can release that lease. A later selected 5c publication guard must borrow and
 drain under the same lease. The final lease terminalizes the term domain
 exactly once; the identity owner terminalizes only afterward.
 
-The RegionSet storage owner is `Send + !Sync`; its blocks and inert words may
-move by value, but running access cannot. `TermScope`, `TermRef`, resident
-builders, a future 5c publication guard, and the exact RegionSet execution or
-collection authority remain
-`!Send + !Sync`. C3 may transfer a resident only after a consuming quiescence
-transition publishes every root and continuation, ends all such access, and
-removes or pins thread-affine attachments. The resulting safe-by-type `Send`
-resident core and destination installation belong to C3; this crate does not
-claim that integration or use an aggregate unsafe auto-trait implementation.
+The private B5 precursor now certifies the RegionSet storage owner as
+`Send + !Sync`. Its sole canonical-foundation `unsafe impl Send` moves the
+unique optional allocation handle without moving the allocation. Exhaustive
+compiler assertions require every admitted in-allocation record and direct
+storage word to be `Send`. The raw handle, partial draft, `TermScope`,
+`TermRef`, resident builders, a future 5c publication guard, and the exact
+RegionSet execution or collection authority remain `!Send + !Sync`; running
+access cannot cross the move. C3 may transfer a resident only after a consuming
+quiescence transition publishes every root and continuation, ends all such
+access, and removes or pins thread-affine attachments. The resulting
+safe-by-type `Send` resident core and destination installation belong to C3;
+this crate does not claim that integration or use an aggregate resident unsafe
+auto-trait implementation.
 
 C1 crosses five ordered review slices: contracts and layout proof; canonical
 Fragment backing plus root identity; VM term-domain and publication

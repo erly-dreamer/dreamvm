@@ -105,12 +105,15 @@ cannot share one backing or manifest-retirement unit. Multi-root storage is
 limited to one semantic lifetime unit unless a later partitioned authority
 permits independent retirement.
 
-The RegionSet storage owner is `Send + !Sync`. Projection and mutation require
-`!Send + !Sync` `TermScope`, `TermRef`, RegionSet execution or collection
-authority, and later `RunLease` values. C3 may move a resident only after a
-consuming quiescence transition publishes all roots and continuations and
-removes or pins thread-affine attachments. This inventory records that
-dependency and does not claim C3 integration.
+The private B5 precursor certifies the RegionSet storage owner as
+`Send + !Sync`. The certification is confined to the canonical storage module
+and exhaustively checks every admitted in-allocation record and direct storage
+word. The raw handle and partial draft do not move independently. Projection
+and mutation require `!Send + !Sync` `TermScope`, `TermRef`, RegionSet
+execution or collection authority, and later `RunLease` values. C3 may move a
+resident only after a consuming quiescence transition publishes all roots and
+continuations and removes or pins thread-affine attachments. This inventory
+records that dependency and does not claim C3 integration.
 
 `RegionSetOwner` replaces the current `ProcessHeap` young and old vectors and
 old `HeapRegions` authority in C1 slice 5b. It is never an additive sidecar, a

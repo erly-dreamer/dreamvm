@@ -372,6 +372,17 @@ RegionSet convergence uses these review boundaries:
   remain typed and occur before the callback. The older Slice-4 attachment
   carrier remains private historical 5c evidence and cannot enter B5
   admission, collection, `ProcessHeap`, or public construction.
+- [x] Certify that private B5 `RegionSetOwner` as `Send + !Sync` inside the
+  sole ADR 0049-audited storage module. The owner moves one unique optional
+  handle without relocating its allocation. Exhaustive compiler assertions
+  cover the header, descriptor and control storage, direct words, cold slots,
+  and every admitted concrete descriptor record. Raw handles, partial drafts,
+  projections, mutation scopes, and root admissions remain thread-bound.
+  Cross-thread relocation, collection, explicit close, unwind, final
+  term-domain lease ordering, and retained binary, native-resource, and HAMT
+  ownership tests prove exact retirement. This adds no `ProcessHeap` placement,
+  production holder, resident flight, C3 consumer, representation selector,
+  allocation, or aggregate unsafe implementation.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
   collector integration, the callable-generation and code lease for funs,
   concrete magic and resource manifest carriers, and the full map semantic

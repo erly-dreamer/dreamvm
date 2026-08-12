@@ -322,17 +322,25 @@ Flags: `GATED`, `PLANNED`.
   provenance, stopped relocation, root and interior rewriting, rollback, and
   exact retirement inside one private module. Qualified descriptor slots own
   typed family and binary leases under three nonwrapping clocks. No raw pointer,
-  address integer, layout handle, or owner escapes the module.
+  address integer, layout handle, draft, projection, or access authority escapes
+  the module. The doc-hidden owner alone may move by value.
 - Current gate and default: `term-heap-kernel-migration` compiles the inactive
   precursor. It rejects the legacy `unsafe-arena` and owning native ABI and has
   no `ProcessHeap`, collector, mailbox, facade, or public SDK constructor.
-- Present owner and evidence: `dreamvm-term` owns the B5 module. Focused debug
-  and release properties, fault matrices, exact layout checks, strict-provenance
-  Miri, canonical Fragment sharing, and persistent-root cohort tests exercise
-  the selected representation directly.
+- Present owner and evidence: `dreamvm-term` owns the B5 module. Its sole
+  canonical-foundation `unsafe impl Send` certifies only `RegionSetOwner`.
+  Exhaustive compiler assertions close every admitted in-allocation record and
+  direct storage word under `Send`; raw handles, drafts, projections, and access
+  scopes remain thread-bound. Focused debug and release properties, fault
+  matrices, exact layout checks, strict-provenance Miri, cross-thread move,
+  relocation, collection, close, unwind, final term-domain lease ordering,
+  canonical Fragment sharing, and persistent-root cohort tests exercise the
+  selected representation directly.
 - Selected owner or capability: ADR 0049 makes this B5 organization the sole
-  64-bit production `RegionSetOwner`. It admits no representation feature,
-  selector, safe physical peer, or shadow owner.
+  64-bit production `RegionSetOwner`. The move-only owner is `Send + !Sync`;
+  moving it preserves the allocation address and transfers its sole retirement
+  authority. It admits no representation feature, selector, safe physical peer,
+  shadow owner, or independently movable raw handle.
 - Fresh evidence required: production still needs unrestricted valid-graph and
   deferred-family closure, collection, cross-owner transfer, complete
   binary-vheap policy, current-main density, allocator usable size,
