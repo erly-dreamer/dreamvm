@@ -476,8 +476,11 @@ failure all return without changing the borrowed shared owner. Only the final
 shared capability retires the backing, root group, statically empty manifest,
 and registration. This is not the full 5b Fragment lifecycle. A separate
 inactive private `HeapCopyTransit` now consumes the empty-manifest portable
-immediate, tuple, cons, finite-float, and canonical-bignum cohort into a
-complete replacement B5 allocation and rewrites its explicitly supplied roots.
+immediate, tuple, cons, finite-float, canonical-bignum, and VM-local
+`Ref`/`Port`/`Pid` cohort into a complete replacement B5 allocation and
+rewrites its explicitly supplied roots. Local identity shells preserve their
+numeric shape and bind to the exact Fragment VM during same-VM admission;
+external identities and `MagicRef` remain deferred.
 Remaining graph families, production transfer consumers, the exhaustive
 `RootInventory` join, and durable holders stay open. The same cohort also
 admits selected finite-float and canonical-bignum roots through the private
@@ -2190,7 +2193,8 @@ work.
   retains the two-bit O(1) start-kind index and full checked local locus while
   returning the 592-byte report separately from runtime backing.
 - The first production-owner join now consumes that proof for descriptor-free
-  tuple, cons, finite-float, and canonical-bignum storage through `Building`,
+  tuple, cons, finite-float, canonical-bignum, and VM-local `Ref`/`Port`/`Pid`
+  storage through `Building`,
   `SealedUnique`, `InTransit`,
   `SharedImmutableFragment`, and a destination-admitted
   `UniqueAttachmentCandidate`. It supplies VM-wide owner generation uniqueness,
@@ -2200,7 +2204,10 @@ work.
   Slice 4 now consumes the unique candidate, revalidates owner generation and
   scope epoch, publishes one complete sole-owner Fragment slot, and then mints
   private `AttachedUnique`. Full `SegmentId` plus `WordOffset` identity governs
-  shared ownership; the smaller packed coordinate is only a fallible 5c view.
+  that family-neutral backing carrier, but its projection remains tuple/cons
+  only. It grants no identity projection or materialization authority and does
+  not govern shared ownership; the smaller packed coordinate is only a
+  fallible 5c view.
   Selected finite-float and canonical-bignum roots and descendants now project
   through the private allocation-free `PersistentRoot` semantic adapter while
   retaining that same Fragment cohort.

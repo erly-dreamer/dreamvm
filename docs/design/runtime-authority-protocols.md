@@ -265,7 +265,8 @@ entry already recorded. Sealing validates graph bounds, directed reachability,
 the root offset, and the external manifest before publication.
 
 The implemented heap-copy precursor is limited to empty manifests and the
-portable immediate, tuple, cons, finite-float, and canonical-bignum families.
+portable immediate, tuple, cons, finite-float, canonical-bignum, and VM-local
+`Ref`/`Port`/`Pid` families.
 Its lexical destination stamp binds one live VM, owner generation, and scope
 epoch. Failure, cancellation, receiver loss, and unwind retire the transit
 instead of returning it, while the destination and caller-supplied roots stay
@@ -275,6 +276,10 @@ publication linearizes later at the sole owner-handle swap. Only contained
 terminal retirements follow that swap.
 The supplied roots are a bounded test cohort, not proof that the runtime's
 whole `RootInventory` was presented. No runtime consumer mints this path.
+The local identity payload is a validated numeric shell, not a node and
+creation snapshot. Same-VM admission materializes it against the exact
+Fragment VM. External identities, `MagicRef`, and identity lease manifests
+remain open.
 
 Only `SealedUnique` can transfer without shared ownership. Sharing makes the
 fragment immutable. Slice 5b copies every resident destination into its heap,

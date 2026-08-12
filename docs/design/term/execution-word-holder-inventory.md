@@ -92,8 +92,9 @@ legacy heap authorities with this owner; no optional or parallel sidecar is
 allowed.
 
 The inactive term-only owner now has one private empty-manifest Fragment copy
-transaction for portable immediates, tuple, cons, finite float, and canonical
-bignum graphs. It copies into a complete replacement B5 allocation and rewrites
+transaction for portable immediates, tuple, cons, finite float, canonical
+bignum, and VM-local `Ref`/`Port`/`Pid` graphs. It copies into a complete
+replacement B5 allocation and rewrites
 only the explicitly supplied destination and exported roots. That proves
 full-locus alias preservation, consuming transfer retirement, inhabited-space
 replacement, and failure identity for this closed family cohort. It does not

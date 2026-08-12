@@ -322,7 +322,8 @@ Flags: `GATED`, `PLANNED`.
   provenance, stopped relocation, root and interior rewriting, rollback, and
   exact retirement inside one private module. Its safe nonrecursive Fragment
   planner and private transaction copy the closed empty-manifest immediate,
-  tuple, cons, float, and bignum cohort into a complete replacement allocation.
+  tuple, cons, float, bignum, and VM-local Ref/Port/Pid cohort into a complete
+  replacement allocation.
   The existing audited retirement boundary now uses an allocation-free plan to
   contain each descriptor and header destructor and complete deallocation after
   a panic. This does not expand the audited module or its authority, and the

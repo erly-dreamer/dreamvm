@@ -5,7 +5,8 @@
 //! one representation contract and contains the private term-only RegionSet
 //! owner, guarded append, projection core, Slice 5a shallow root-admission
 //! identity, and an inactive safe empty-manifest Fragment-to-B5 copy precursor
-//! for the currently closed families. It does not change current
+//! for the currently closed value and VM-local identity families. It does not
+//! change current
 //! [`crate::Term`] constructors, production ownership, root inventory, or
 //! collector paths. All minting and raw classification stays behind
 //! [`ExecutionWordProof`]. Decoding a direct word yields an address candidate

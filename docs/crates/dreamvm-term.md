@@ -343,8 +343,9 @@ transfer consumers, durable holders, and the remaining term families stay open
 for the direct 5b cutover.
 
 The feature-gated term kernel also contains one inactive private 5b heap-copy
-transaction for the closed portable-immediate, tuple, cons, finite-float, and
-canonical-bignum cohort. It consumes a separate move-only heap-copy transit,
+transaction for the closed portable-immediate, tuple, cons, finite-float,
+canonical-bignum, and VM-local `Ref`/`Port`/`Pid` cohort. It consumes a
+separate move-only heap-copy transit,
 copies an empty-manifest Fragment into a complete replacement B5 allocation,
 rewrites the explicitly supplied existing and exported root cohorts, and
 publishes through the existing owner-handle replacement. Repeated roots and
@@ -357,6 +358,15 @@ runtime root inventory; joining the transaction to `RootInventory` remains an
 atomic 5b cutover obligation. Heap-copy rejection subtype counters are
 test-only proof telemetry until such a consumer exists, while the existing
 generic transfer and admission totals remain lifecycle-wide.
+
+Local identity Fragment payloads store only their checked numeric shell. Ref
+payloads retain their exact one-to-five-word length, including ordinary
+shells, three-word marker fallbacks, and valid five-word pid-reference aliases.
+Materialization binds the shell to the Fragment's exact source VM only after
+same-VM destination admission, so node and creation continue to follow that
+live VM identity.
+External identities and `ObjectKind::MagicRef` remain outside this
+empty-manifest cohort.
 
 The following destination transaction is private Slice 4 evidence for a
 possible 5c design only. It selects no 5b slot, clock, guard, receipt, or
@@ -1491,7 +1501,7 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority \
   execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact \
   execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners \
-  execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_rollback_and_retirement \
+  execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_identity_rollback_and_retirement \
   execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout \
   execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \

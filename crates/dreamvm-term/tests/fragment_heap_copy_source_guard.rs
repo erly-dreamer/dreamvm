@@ -30,6 +30,13 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             .expect("Fragment copy planner source");
     let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
         .expect("Fragment lifecycle source");
+    let structural = fs::read_to_string(manifest.join("src/execution_word/structural_fragment.rs"))
+        .expect("structural Fragment source");
+    let identities =
+        fs::read_to_string(manifest.join("src/vm_identity.rs")).expect("VM identity source");
+    let execution_word = fs::read_to_string(manifest.join("src/execution_word.rs"))
+        .expect("execution-word feature surface");
+    let library = fs::read_to_string(manifest.join("src/lib.rs")).expect("term crate surface");
 
     for forbidden in [
         "unsafe",
@@ -118,6 +125,117 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         "the inert transit remains movable to a same-VM receiver"
     );
 
+    for variant in ["Ref", "Port", "Pid"] {
+        assert!(
+            structural.contains(&format!("FragmentObjectShape::{variant}")),
+            "the canonical Fragment shape must enumerate VM-local {variant}"
+        );
+        assert!(
+            planner.contains(&format!("FragmentObjectShape::{variant}")),
+            "the sole full-locus planner must consume VM-local {variant}"
+        );
+    }
+    assert_eq!(
+        structural
+            .matches("fn validate_local_identity_payload(")
+            .count(),
+        1,
+        "one canonical structural identity scanner remains"
+    );
+    assert_eq!(
+        structural
+            .matches("pub(super) fn identity_projection(")
+            .count(),
+        1,
+        "one canonical scalar identity projection remains"
+    );
+    assert!(
+        planner.contains(".materialize(source.vm())"),
+        "identity reconstruction must use the exact Fragment source VM"
+    );
+    assert_eq!(
+        planner.matches(".identity_projection(").count(),
+        2,
+        "the sole planner validates and materializes each identity leaf"
+    );
+    assert_eq!(
+        planner.matches(".materialize(source.vm())").count(),
+        1,
+        "one exact-VM materialization site remains"
+    );
+    assert_eq!(
+        structural.matches(".identity_projection(").count(),
+        1,
+        "the only non-planner projection call is its in-module test"
+    );
+    let identity_production = identities
+        .split("#[cfg(test)]\nmod tests")
+        .next()
+        .expect("VM identity production prefix");
+    assert_eq!(
+        identity_production.matches(".materialize(").count(),
+        0,
+        "the scalar payload has no production consumer outside the planner"
+    );
+    assert!(
+        identities.contains("pub(crate) enum ValidatedLocalIdentityPayload"),
+        "the shared scalar validator stays crate-private"
+    );
+    assert!(
+        identities.contains("pub(crate) enum LocalIdentityMaterialization"),
+        "the shared materialization result stays crate-private"
+    );
+    for forbidden in [
+        "pub enum ValidatedLocalIdentityPayload",
+        "pub enum LocalIdentityMaterialization",
+        "FragmentIdentityShape",
+        "LocalFragmentIdentityShape",
+    ] {
+        assert!(
+            !identities.contains(forbidden) && !structural.contains(forbidden),
+            "no parallel or public Fragment identity authority may appear: {forbidden}"
+        );
+    }
+    for forbidden in [
+        "ValidatedLocalIdentityPayload",
+        "LocalIdentityMaterialization",
+    ] {
+        assert!(
+            !execution_word.contains(&format!("pub use vm_identity::{forbidden}"))
+                && !execution_word.contains(&format!("pub use crate::vm_identity::{forbidden}"))
+                && !library.contains(&format!("pub use vm_identity::{forbidden}"))
+                && !library.contains(&format!("pub use crate::vm_identity::{forbidden}")),
+            "private identity payload {forbidden} must not be re-exported"
+        );
+    }
+    let fragment_storage =
+        fs::read_to_string(manifest.join("src/execution_word/fragment_storage.rs"))
+            .expect("Fragment word proof source");
+    for forbidden in [
+        "fragment_ref(",
+        "fragment_reference_payload(",
+        "fragment_port(",
+        "fragment_pid(",
+        "fragment_local_identity(",
+    ] {
+        assert!(
+            !fragment_storage.contains(forbidden)
+                && !structural.contains(forbidden)
+                && !execution_word.contains(forbidden),
+            "no specialized public scalar constructor may appear: {forbidden}"
+        );
+    }
+    assert!(
+        lifecycle.contains("pub type LocalFragmentManifest = ExternalManifest<Infallible>;"),
+        "P2a must retain the empty, uninhabited Fragment manifest"
+    );
+    for forbidden in ["ExternalPid", "ExternalPort", "ExternalRef", "MagicRef"] {
+        assert!(
+            !planner.contains(forbidden),
+            "the private planner must not admit external or magic identity family {forbidden}"
+        );
+    }
+
     let mut sources = Vec::new();
     for entry in fs::read_dir(workspace.join("crates")).expect("workspace crates") {
         let crate_root = entry.expect("crate entry").path();
@@ -128,17 +246,48 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     }
     for source_path in sources {
         let source = fs::read_to_string(&source_path).expect("Rust source");
-        if source_path == manifest.join("src/execution_word/region_set/storage.rs") {
+        if source_path != manifest.join("src/execution_word/region_set/storage.rs") {
+            for symbol in [
+                ".prepare_fragment_heap_copy_transit(",
+                ".install_fragment_copy(",
+                ".install_fragment_copy_with_fault(",
+            ] {
+                assert!(
+                    !source.contains(symbol),
+                    "inactive Fragment install consumer escaped into {}",
+                    source_path.display()
+                );
+            }
+        }
+        if source_path != manifest.join("src/execution_word/structural_fragment.rs")
+            && source_path
+                != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+        {
+            assert!(
+                !source.contains(".identity_projection("),
+                "identity projection consumer escaped into {}",
+                source_path.display()
+            );
+        }
+        if !source_path.starts_with(manifest.join("src")) {
             continue;
         }
-        for symbol in [
-            ".prepare_fragment_heap_copy_transit(",
-            ".install_fragment_copy(",
-            ".install_fragment_copy_with_fault(",
-        ] {
+        if source_path == manifest.join("src/vm_identity.rs") {
+            let production = source
+                .split("#[cfg(test)]\nmod tests")
+                .next()
+                .expect("VM identity production prefix");
+            assert_eq!(
+                production.matches(".materialize(").count(),
+                0,
+                "the VM identity module has no production materialization consumer"
+            );
+        } else if source_path
+            != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+        {
             assert!(
-                !source.contains(symbol),
-                "inactive Fragment install consumer escaped into {}",
+                !source.contains(".materialize("),
+                "identity materialization escaped into {}",
                 source_path.display()
             );
         }

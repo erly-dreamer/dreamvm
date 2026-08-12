@@ -690,9 +690,12 @@ impl ExecutionWordProof {
 
 const fn external_kind(shape: FragmentObjectShape) -> ExternalKind {
     match shape {
-        FragmentObjectShape::Tuple | FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
-            ExternalKind::Boxed
-        }
+        FragmentObjectShape::Tuple
+        | FragmentObjectShape::Float
+        | FragmentObjectShape::BigInt
+        | FragmentObjectShape::Ref
+        | FragmentObjectShape::Port
+        | FragmentObjectShape::Pid => ExternalKind::Boxed,
         FragmentObjectShape::Cons => ExternalKind::Cons,
     }
 }
@@ -1797,6 +1800,45 @@ mod tests {
             ];
             self.candidate(owner, segments, roots)
         }
+
+        fn local_identity_candidate(
+            &self,
+            owner: &HistoricalAttachmentProofOwner,
+        ) -> (UniqueAttachmentCandidate, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let words = vec![
+                proof.fragment_header(ObjectKind::Ref, 1).unwrap(),
+                proof.fragment_bigint_limb(7),
+                proof.fragment_header(ObjectKind::Port, 1).unwrap(),
+                proof.fragment_bigint_limb(11),
+                proof.fragment_header(ObjectKind::Pid, 2).unwrap(),
+                proof.fragment_bigint_limb(13),
+                proof.fragment_bigint_limb(17),
+            ];
+            let starts = vec![
+                proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Ref),
+                proof.fragment_object_start(WordOffset::new(2).unwrap(), FragmentObjectShape::Port),
+                proof.fragment_object_start(WordOffset::new(4).unwrap(), FragmentObjectShape::Pid),
+            ];
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                starts,
+            );
+            let roots = [0_u64, 2, 4]
+                .into_iter()
+                .map(|offset| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .collect();
+            self.candidate(owner, vec![structural], roots)
+        }
     }
 
     #[derive(Default)]
@@ -2415,6 +2457,34 @@ mod tests {
             before_fragment
         );
         assert_eq!(context.manifest_domain.conservation(), before_manifest);
+    }
+
+    #[test]
+    fn historical_attachment_keeps_identity_backing_opaque() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(3);
+        let (candidate, probe) = context.local_identity_candidate(&owner);
+        let attached = owner.attach_unique(&context.lease, candidate).unwrap();
+
+        for index in 0..3 {
+            let root = owner.root_id(&attached, index).unwrap();
+            let word = owner.project_root_word(&attached, &root).unwrap();
+            assert!(matches!(
+                word.decode().unwrap(),
+                DecodedExecutionWord::External(reference)
+                    if reference.kind() == ExternalKind::Boxed
+            ));
+            assert!(matches!(
+                owner.project_attached(&attached, word),
+                Err(AttachedProjectionRejection::Compact(
+                    FragmentProjectionRejection::NotTermContainer
+                ))
+            ));
+        }
+
+        drop(attached);
+        drop(owner);
+        assert!(probe.upgrade().is_none());
     }
 
     #[test]

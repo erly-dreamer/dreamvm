@@ -16,6 +16,8 @@ use std::rc::Rc;
 #[cfg(test)]
 use std::sync::Arc;
 
+use crate::vm_identity::ValidatedLocalIdentityPayload;
+
 use super::{
     DecodedFragmentStorageWord, ExecutionWordProof, FragmentReferenceKind, FragmentStorageWord,
     MAX_FRAGMENT_SEGMENT_ID, ObjectKind, SMALL_MAX, SMALL_MIN, SegmentId, WordCount, WordOffset,
@@ -112,6 +114,12 @@ pub enum FragmentObjectShape {
     Float,
     /// Canonical signed magnitude outside the i61 immediate range.
     BigInt,
+    /// Exact VM-local reference scalar shell.
+    Ref,
+    /// Exact VM-local port scalar shell.
+    Port,
+    /// Exact VM-local process identity scalar shell.
+    Pid,
     /// Two headerless term-bearing words.
     Cons,
 }
@@ -119,7 +127,9 @@ pub enum FragmentObjectShape {
 impl FragmentObjectShape {
     const fn root_shape(self) -> FragmentRootShape {
         match self {
-            Self::Tuple | Self::Float | Self::BigInt => FragmentRootShape::Boxed,
+            Self::Tuple | Self::Float | Self::BigInt | Self::Ref | Self::Port | Self::Pid => {
+                FragmentRootShape::Boxed
+            }
             Self::Cons => FragmentRootShape::Cons,
         }
     }
@@ -485,7 +495,10 @@ impl PackedFragmentStartKind {
         match shape {
             FragmentObjectShape::Tuple
             | FragmentObjectShape::Float
-            | FragmentObjectShape::BigInt => Self::Boxed,
+            | FragmentObjectShape::BigInt
+            | FragmentObjectShape::Ref
+            | FragmentObjectShape::Port
+            | FragmentObjectShape::Pid => Self::Boxed,
             FragmentObjectShape::Cons => Self::Cons,
         }
     }
@@ -641,9 +654,66 @@ fn exact_boxed_shape_and_span(
             .is_finite()
             .then_some(FragmentObjectShape::Float)?,
         ObjectKind::BigInt if canonical_bigint_payload(payload) => FragmentObjectShape::BigInt,
+        ObjectKind::Ref if validate_local_identity_payload(ObjectKind::Ref, payload).is_some() => {
+            FragmentObjectShape::Ref
+        }
+        ObjectKind::Port
+            if validate_local_identity_payload(ObjectKind::Port, payload).is_some() =>
+        {
+            FragmentObjectShape::Port
+        }
+        ObjectKind::Pid if validate_local_identity_payload(ObjectKind::Pid, payload).is_some() => {
+            FragmentObjectShape::Pid
+        }
         _ => return None,
     };
     Some((shape, payload_words.checked_add(1)?))
+}
+
+fn validate_local_identity_payload(
+    kind: ObjectKind,
+    payload: &[FragmentStorageWord],
+) -> Option<ValidatedLocalIdentityPayload> {
+    match kind {
+        ObjectKind::Ref => {
+            if payload.len() > erly_symbols::REF_MAX_IDS {
+                return None;
+            }
+            let mut scalar_words = [0; erly_symbols::REF_MAX_IDS];
+            for (index, word) in payload.iter().enumerate() {
+                scalar_words[index] = word.scalar_payload_bits();
+            }
+            ValidatedLocalIdentityPayload::reference(&scalar_words[..payload.len()]).ok()
+        }
+        ObjectKind::Port => {
+            let [id] = payload else {
+                return None;
+            };
+            ValidatedLocalIdentityPayload::port(&[id.scalar_payload_bits()]).ok()
+        }
+        ObjectKind::Pid => {
+            let [id, serial] = payload else {
+                return None;
+            };
+            ValidatedLocalIdentityPayload::pid(&[
+                id.scalar_payload_bits(),
+                serial.scalar_payload_bits(),
+            ])
+            .ok()
+        }
+        ObjectKind::Tuple
+        | ObjectKind::Float
+        | ObjectKind::BigInt
+        | ObjectKind::MagicRef
+        | ObjectKind::Fun
+        | ObjectKind::Resource
+        | ObjectKind::FlatMap
+        | ObjectKind::HamtMap
+        | ObjectKind::Binary
+        | ObjectKind::BitBinary
+        | ObjectKind::MatchContext
+        | ObjectKind::NativeRecord => None,
+    }
 }
 
 fn canonical_bigint_payload(payload: &[FragmentStorageWord]) -> bool {
@@ -995,9 +1065,11 @@ impl FragmentBackingV1 {
                             .ok_or(FragmentProjectionRejection::MalformedObject)?,
                 )
                 .ok_or(FragmentProjectionRejection::MalformedObject),
-            FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
-                Err(FragmentProjectionRejection::NotTermContainer)
-            }
+            FragmentObjectShape::Float
+            | FragmentObjectShape::BigInt
+            | FragmentObjectShape::Ref
+            | FragmentObjectShape::Port
+            | FragmentObjectShape::Pid => Err(FragmentProjectionRejection::NotTermContainer),
         }
     }
 
@@ -1068,13 +1140,79 @@ impl FragmentBackingV1 {
                     },
                 })
             }
-            FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
-                Err(FragmentProjectionRejection::NotBoxedNumeric)
-            }
+            FragmentObjectShape::Tuple
+            | FragmentObjectShape::Cons
+            | FragmentObjectShape::Ref
+            | FragmentObjectShape::Port
+            | FragmentObjectShape::Pid => Err(FragmentProjectionRejection::NotBoxedNumeric),
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
                 Err(FragmentProjectionRejection::MalformedObject)
             }
         }
+    }
+
+    pub(super) fn identity_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<ValidatedLocalIdentityPayload, FragmentProjectionRejection> {
+        let resolved = self
+            .resolve_location(resolved.location)
+            .filter(|current| current.shape == resolved.shape)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let segment_index = usize::try_from(
+            resolved
+                .segment()
+                .checked_sub(1)
+                .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?,
+        )
+        .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let offset = usize::try_from(resolved.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let segment = self
+            .segments
+            .get(segment_index)
+            .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let header =
+            match segment
+                .words
+                .get(offset)
+                .copied()
+                .and_then(|word| match word.decode().ok()? {
+                    DecodedFragmentStorageWord::Header(header) => Some(header),
+                    _ => None,
+                }) {
+                Some(header) => header,
+                None => return Err(FragmentProjectionRejection::MalformedObject),
+            };
+        let first = offset
+            .checked_add(1)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let end = first
+            .checked_add(
+                usize::try_from(header.payload_words())
+                    .map_err(|_| FragmentProjectionRejection::MalformedObject)?,
+            )
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let payload = segment
+            .words
+            .get(first..end)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let expected = match resolved.shape {
+            FragmentObjectShape::Ref => ObjectKind::Ref,
+            FragmentObjectShape::Port => ObjectKind::Port,
+            FragmentObjectShape::Pid => ObjectKind::Pid,
+            FragmentObjectShape::Tuple
+            | FragmentObjectShape::Float
+            | FragmentObjectShape::BigInt
+            | FragmentObjectShape::Cons => {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+        };
+        if header.kind() != expected {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        }
+        validate_local_identity_payload(expected, payload)
+            .ok_or(FragmentProjectionRejection::MalformedObject)
     }
 }
 
@@ -2100,7 +2238,11 @@ fn scan_object_layout(
                 .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
             (start + 1, field_count, span)
         }
-        FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+        FragmentObjectShape::Float
+        | FragmentObjectShape::BigInt
+        | FragmentObjectShape::Ref
+        | FragmentObjectShape::Port
+        | FragmentObjectShape::Pid => {
             let header_word = segment
                 .words
                 .get(start)
@@ -2114,6 +2256,9 @@ fn scan_object_layout(
             let admitted_shape = match header.kind() {
                 ObjectKind::Float => FragmentObjectShape::Float,
                 ObjectKind::BigInt => FragmentObjectShape::BigInt,
+                ObjectKind::Ref => FragmentObjectShape::Ref,
+                ObjectKind::Port => FragmentObjectShape::Port,
+                ObjectKind::Pid => FragmentObjectShape::Pid,
                 ObjectKind::Tuple => FragmentObjectShape::Tuple,
                 _ => {
                     add(&mut report.unsupported_objects, 1)?;
@@ -2721,6 +2866,149 @@ mod tests {
             ),
             StructuralFragmentSealRejection::MalformedWord,
         );
+    }
+
+    fn local_identity_candidate(
+        proof: &ExecutionWordProof,
+        kind: ObjectKind,
+        shape: FragmentObjectShape,
+        payload: &[u64],
+    ) -> FragmentStorageSealCandidate {
+        let mut words = vec![proof.fragment_header(kind, payload.len() as u64).unwrap()];
+        words.extend(
+            payload
+                .iter()
+                .copied()
+                .map(|word| proof.fragment_bigint_limb(word)),
+        );
+        candidate(
+            proof,
+            vec![segment(proof, 1, words, vec![object(proof, 0, shape)], 0)],
+            vec![root(proof, 1, 0, FragmentRootShape::Boxed)],
+        )
+    }
+
+    #[test]
+    fn local_identity_scanners_reject_every_malformed_scalar_layout() {
+        let proof = super::super::execution_word_proof();
+        for payload in [vec![], vec![0; erly_symbols::REF_MAX_IDS + 1]] {
+            assert_rejection(
+                local_identity_candidate(
+                    &proof,
+                    ObjectKind::Ref,
+                    FragmentObjectShape::Ref,
+                    &payload,
+                ),
+                StructuralFragmentSealRejection::MalformedWord,
+            );
+        }
+        for payload in [
+            vec![1_u64 << 32],
+            vec![1 << 18],
+            vec![1, 1 << 16],
+            vec![1, 1 << 17, 3, 4, 5],
+            vec![1, 1 << 16, 3, 0, 0],
+        ] {
+            assert_rejection(
+                local_identity_candidate(
+                    &proof,
+                    ObjectKind::Ref,
+                    FragmentObjectShape::Ref,
+                    &payload,
+                ),
+                StructuralFragmentSealRejection::MalformedWord,
+            );
+        }
+        for (kind, shape, payload) in [
+            (ObjectKind::Port, FragmentObjectShape::Port, vec![]),
+            (ObjectKind::Port, FragmentObjectShape::Port, vec![1 << 60]),
+            (ObjectKind::Pid, FragmentObjectShape::Pid, vec![0]),
+            (ObjectKind::Pid, FragmentObjectShape::Pid, vec![1 << 28, 0]),
+            (
+                ObjectKind::Pid,
+                FragmentObjectShape::Pid,
+                vec![0, 1_u64 << 32],
+            ),
+        ] {
+            assert_rejection(
+                local_identity_candidate(&proof, kind, shape, &payload),
+                StructuralFragmentSealRejection::MalformedWord,
+            );
+        }
+        assert_rejection(
+            local_identity_candidate(&proof, ObjectKind::Port, FragmentObjectShape::Pid, &[7]),
+            StructuralFragmentSealRejection::MalformedWord,
+        );
+        assert_rejection(
+            local_identity_candidate(
+                &proof,
+                ObjectKind::MagicRef,
+                FragmentObjectShape::Ref,
+                &[1, 1 << 17, 3],
+            ),
+            StructuralFragmentSealRejection::UnsupportedObjectKind,
+        );
+    }
+
+    #[test]
+    fn local_identity_scanners_preserve_exact_shells() {
+        let proof = super::super::execution_word_proof();
+        let cases = [
+            (
+                ObjectKind::Ref,
+                FragmentObjectShape::Ref,
+                vec![7, 1 << 16, 3],
+            ),
+            (
+                ObjectKind::Ref,
+                FragmentObjectShape::Ref,
+                vec![7, 1 << 17, 3],
+            ),
+            (
+                ObjectKind::Ref,
+                FragmentObjectShape::Ref,
+                vec![7, (1 << 16) | (1 << 17), 3],
+            ),
+            (
+                ObjectKind::Ref,
+                FragmentObjectShape::Ref,
+                vec![1, (1 << 16) | (1 << 17), 3, 0x43, 0],
+            ),
+            (
+                ObjectKind::Port,
+                FragmentObjectShape::Port,
+                vec![(1 << 60) - 1],
+            ),
+            (
+                ObjectKind::Pid,
+                FragmentObjectShape::Pid,
+                vec![(1 << 28) - 1, u64::from(u32::MAX)],
+            ),
+        ];
+        for (kind, shape, payload) in cases {
+            let success = local_identity_candidate(&proof, kind, shape, &payload)
+                .seal()
+                .unwrap();
+            let (backing, roots) = success
+                .into_parts()
+                .0
+                .into_fragment_backing()
+                .unwrap()
+                .into_parts();
+            let root = backing
+                .resolve_location(roots.location(NonZeroU32::new(1).unwrap()).unwrap())
+                .unwrap();
+            assert_eq!(root.shape(), shape);
+            assert!(backing.identity_projection(root).is_ok());
+            assert!(matches!(
+                backing.object_fields(root),
+                Err(FragmentProjectionRejection::NotTermContainer)
+            ));
+            assert!(matches!(
+                backing.numeric_projection(root),
+                Err(FragmentProjectionRejection::NotBoxedNumeric)
+            ));
+        }
     }
 
     #[test]

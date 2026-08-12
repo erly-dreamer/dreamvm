@@ -186,15 +186,17 @@ Slice 4 and Slice 5a are necessary but insufficient:
 
 - `LocalFragmentBuilding`, `SealedUniqueFragment`,
   `InTransitUniqueFragment`, and `SharedImmutableFragment` prove the local
-  tuple, cons, finite-float, and canonical-bignum lifecycle precursor. The
+  tuple, cons, finite-float, canonical-bignum, and VM-local `Ref`/`Port`/`Pid`
+  lifecycle precursor. The
   shared branch is one-way safe `Arc` ownership,
   publishes complete root-capability batches pairing the exact owner with each
   `RootId`, rolls back partial preparation, and gives final-owner drop the sole
   retirement authority. The historical unique transfer path still ends at an
   attachment candidate. A separate inactive private heap-copy transit can copy
-  the empty-manifest portable-immediate, tuple, cons, finite-float, and
-  canonical-bignum cohort into B5 while preserving a caller-supplied root
-  cohort. Neither path supplies a production graph builder, public owner,
+  the empty-manifest portable-immediate, tuple, cons, finite-float,
+  canonical-bignum, and VM-local `Ref`/`Port`/`Pid` cohort into B5 while
+  preserving a caller-supplied root cohort. Neither path supplies a production
+  graph builder, public owner,
   durable holder, exhaustive runtime root join, or receiver consumer.
 - The closed `PersistentRoot` precursor consumes one complete shared root
   group into one selected semantic root and one canonical shared owner. It
@@ -208,8 +210,10 @@ Slice 4 and Slice 5a are necessary but insufficient:
   or cons proof, and run the inactive closed-family Fragment copy transaction.
   It still cannot allocate production process objects or install arbitrary
   valid graphs, and no production holder supplies its exhaustive root set.
-- Portable immediates, tuple, cons, finite float, and canonical bignum have the
-  closed Fragment storage and scanner forms used by the inactive copy cohort.
+- Portable immediates, tuple, cons, finite float, canonical bignum, and VM-local
+  `Ref`/`Port`/`Pid` have the closed Fragment storage and scanner forms used by
+  the inactive copy cohort. Local identity payloads retain numeric shells only
+  and materialize against the exact same VM. External identities remain open.
   Every other family still needs its exact owner-level descriptor before
   arbitrary execution slots can switch to `ExecutionWord`.
 

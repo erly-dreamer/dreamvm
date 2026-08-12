@@ -11,8 +11,9 @@
 //! record, ordinary binary leases, windows, and match contexts. It also closes
 //! pre-swap rollback, stopped full-reachability collection, and terminal
 //! teardown for that admitted graph. An inactive private transaction also
-//! copies the empty-manifest portable immediate, tuple, cons, finite-float, and
-//! canonical-bignum Fragment cohort into B5 and rewrites its supplied roots.
+//! copies the empty-manifest portable immediate, tuple, cons, finite-float,
+//! canonical-bignum, and VM-local Ref/Port/Pid Fragment cohort into B5 and
+//! rewrites its supplied roots.
 //! Broad HAMT semantic admission remains deferred until its full family
 //! adapters close. This module deliberately does not claim attachment,
 //! unrestricted fresh graph admission, or complete term-family coverage.
@@ -6022,14 +6023,17 @@ fn initialize_relocated_descriptor_slot(
 fn initialize_fragment_descriptor(
     draft: &mut B5Draft,
     index: usize,
+    imported_ordinal: usize,
     record: ResidentDescriptorInput,
     copy_faults: &FragmentHeapCopyFaultSelector,
 ) -> Result<(), FragmentHeapCopyRejection> {
     let record_plan = write_resident_descriptor_record(draft, index, record)
         .map_err(map_fragment_build_rejection)?;
-    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(index + 1))?;
+    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(
+        imported_ordinal,
+    ))?;
     copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(
-        index + 1,
+        imported_ordinal,
     ))?;
     initialize_relocated_descriptor_slot(
         draft,
@@ -6039,7 +6043,9 @@ fn initialize_fragment_descriptor(
         &RelocationFaultSelector::default(),
     )
     .map_err(map_fragment_relocation_rejection)?;
-    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(index + 1))
+    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(
+        imported_ordinal,
+    ))
 }
 
 fn map_fragment_relocation_rejection(
@@ -6118,8 +6124,12 @@ fn initialize_fragment_copy(
                             &RelocationFaultSelector::default(),
                         )
                         .map_err(map_fragment_relocation_rejection)?;
-                        copy_faults
-                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(index + 1))?;
+                        copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                            index
+                                .checked_sub(source.descriptor.young_len)
+                                .and_then(|index| index.checked_add(1))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        ))?;
                         for (offset, field) in fields.iter().enumerate() {
                             let word = fragment_term_word(
                                 fragment,
@@ -6137,7 +6147,11 @@ fn initialize_fragment_copy(
                             )
                             .map_err(map_fragment_relocation_rejection)?;
                             copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
-                                index + offset + 2,
+                                index
+                                    .checked_sub(source.descriptor.young_len)
+                                    .and_then(|index| index.checked_add(offset))
+                                    .and_then(|index| index.checked_add(2))
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
                             ))?;
                         }
                     }
@@ -6159,7 +6173,11 @@ fn initialize_fragment_copy(
                             )
                             .map_err(map_fragment_relocation_rejection)?;
                             copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
-                                index + offset + 1,
+                                index
+                                    .checked_sub(source.descriptor.young_len)
+                                    .and_then(|index| index.checked_add(offset))
+                                    .and_then(|index| index.checked_add(1))
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
                             ))?;
                         }
                     }
@@ -6167,7 +6185,17 @@ fn initialize_fragment_copy(
             }
             FragmentCopyPlacement::Cold { zero_based_slot } => {
                 let record = plan.take_descriptor_input(zero_based_slot, first_descriptor_slot)?;
-                initialize_fragment_descriptor(draft, zero_based_slot, record, copy_faults)?;
+                let imported_ordinal = zero_based_slot
+                    .checked_sub(first_descriptor_slot)
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                initialize_fragment_descriptor(
+                    draft,
+                    zero_based_slot,
+                    imported_ordinal,
+                    record,
+                    copy_faults,
+                )?;
             }
         }
     }
@@ -6196,6 +6224,11 @@ fn initialize_fragment_starts(
         .plan
         .young_starts_offset
         .ok_or(FragmentHeapCopyRejection::Destination)?;
+    let first_imported_byte = source.descriptor.young_len / STARTS_PER_BYTE;
+    let imported_end_byte = young_len
+        .checked_add(STARTS_PER_BYTE - 1)
+        .ok_or(FragmentHeapCopyRejection::Capacity)?
+        / STARTS_PER_BYTE;
     for byte_index in 0..draft.plan.young_start_bytes {
         let mut packed = 0_u8;
         for within_byte in 0..STARTS_PER_BYTE {
@@ -6221,9 +6254,17 @@ fn initialize_fragment_starts(
         }
         write_relocated_start_byte(draft, DirectSpace::Young, offset, byte_index, packed)
             .map_err(map_fragment_relocation_rejection)?;
-        copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedStartByte(
-            byte_index + 1,
-        ))?;
+        if young_len > source.descriptor.young_len
+            && byte_index >= first_imported_byte
+            && byte_index < imported_end_byte
+        {
+            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedStartByte(
+                byte_index
+                    .checked_sub(first_imported_byte)
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            ))?;
+        }
     }
     Ok(())
 }
@@ -7578,7 +7619,7 @@ mod tests {
     use std::sync::Weak;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use erly_symbols::Atom;
+    use erly_symbols::{Atom, NodeName};
     use proptest::prelude::*;
 
     use super::super::super::persistent_map::{PersistentRoot, PortableImmediate};
@@ -7587,8 +7628,10 @@ mod tests {
         SegmentId, TermPublicationPhase, WordCount, WordOffset, execution_word_proof,
     };
     use super::*;
+    #[cfg(not(miri))]
+    use crate::Term;
     use crate::external_manifest::ExternalManifestVmOwner;
-    use crate::{VmIdentityDomain, VmIdentityRuntimeOwner};
+    use crate::{NodeIdentityReservation, VmIdentityDomain, VmIdentityRuntimeOwner};
 
     trait AmbiguousIfSend<Marker> {
         fn proof() {}
@@ -7920,6 +7963,278 @@ mod tests {
                 proof.fragment_root_location(shape, segment, WordOffset::new(offset).unwrap())
             })
             .collect();
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_local_identity_graph(&self) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let first = SegmentId::new(1).unwrap();
+            let second = SegmentId::new(2).unwrap();
+            let first_words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 5).unwrap(),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    first,
+                    WordOffset::new(6).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    first,
+                    WordOffset::new(6).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    second,
+                    WordOffset::new(0).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    second,
+                    WordOffset::new(2).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Cons,
+                    first,
+                    WordOffset::new(12).unwrap(),
+                ),
+                proof.fragment_header(ObjectKind::Ref, 5).unwrap(),
+                proof.fragment_bigint_limb((1 << 18) - 1),
+                proof.fragment_bigint_limb((1 << 16) | (1 << 17)),
+                proof.fragment_bigint_limb(u64::from(u32::MAX)),
+                proof.fragment_bigint_limb(0x43),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    first,
+                    WordOffset::new(6).unwrap(),
+                ),
+                proof.fragment_nil(),
+            ];
+            let first_structural = proof.structural_fragment_segment(
+                first,
+                WordCount::new(first_words.len() as u64).unwrap(),
+                first_words,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(6).unwrap(),
+                        FragmentObjectShape::Ref,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(12).unwrap(),
+                        FragmentObjectShape::Cons,
+                    ),
+                ],
+            );
+            let second_words = vec![
+                proof.fragment_header(ObjectKind::Port, 1).unwrap(),
+                proof.fragment_bigint_limb((1 << 60) - 1),
+                proof.fragment_header(ObjectKind::Pid, 2).unwrap(),
+                proof.fragment_bigint_limb((1 << 28) - 1),
+                proof.fragment_bigint_limb(u64::from(u32::MAX)),
+            ];
+            let second_structural = proof.structural_fragment_segment(
+                second,
+                WordCount::new(second_words.len() as u64).unwrap(),
+                second_words,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Port,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::Pid,
+                    ),
+                ],
+            );
+            let roots = [
+                (FragmentRootShape::Boxed, first, 0),
+                (FragmentRootShape::Boxed, first, 0),
+                (FragmentRootShape::Boxed, first, 6),
+                (FragmentRootShape::Boxed, second, 0),
+                (FragmentRootShape::Boxed, second, 2),
+                (FragmentRootShape::Cons, first, 12),
+            ]
+            .into_iter()
+            .map(|(shape, segment, offset)| {
+                proof.fragment_root_location(shape, segment, WordOffset::new(offset).unwrap())
+            })
+            .collect();
+            let candidate = proof
+                .fragment_storage_seal_candidate(vec![first_structural, second_structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_reference_shape_graph(&self) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 7).unwrap(),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(8).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(10).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(16).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(22).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(28).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(32).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(36).unwrap(),
+                ),
+                proof.fragment_header(ObjectKind::Ref, 1).unwrap(),
+                proof.fragment_bigint_limb(11),
+                proof.fragment_header(ObjectKind::Ref, 5).unwrap(),
+                proof.fragment_bigint_limb(11),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_header(ObjectKind::Ref, 5).unwrap(),
+                proof.fragment_bigint_limb(1),
+                proof.fragment_bigint_limb(1 << 16),
+                proof.fragment_bigint_limb(3),
+                proof.fragment_bigint_limb(0x43),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_header(ObjectKind::Ref, 5).unwrap(),
+                proof.fragment_bigint_limb(1),
+                proof.fragment_bigint_limb((1 << 16) | (1 << 17)),
+                proof.fragment_bigint_limb(3),
+                proof.fragment_bigint_limb(0x43),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_header(ObjectKind::Ref, 3).unwrap(),
+                proof.fragment_bigint_limb(7),
+                proof.fragment_bigint_limb(1 << 16),
+                proof.fragment_bigint_limb(3),
+                proof.fragment_header(ObjectKind::Ref, 3).unwrap(),
+                proof.fragment_bigint_limb(7),
+                proof.fragment_bigint_limb(1 << 17),
+                proof.fragment_bigint_limb(3),
+                proof.fragment_header(ObjectKind::Ref, 3).unwrap(),
+                proof.fragment_bigint_limb(7),
+                proof.fragment_bigint_limb((1 << 16) | (1 << 17)),
+                proof.fragment_bigint_limb(3),
+            ];
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                [
+                    (0, FragmentObjectShape::Tuple),
+                    (8, FragmentObjectShape::Ref),
+                    (10, FragmentObjectShape::Ref),
+                    (16, FragmentObjectShape::Ref),
+                    (22, FragmentObjectShape::Ref),
+                    (28, FragmentObjectShape::Ref),
+                    (32, FragmentObjectShape::Ref),
+                    (36, FragmentObjectShape::Ref),
+                ]
+                .map(|(offset, shape)| {
+                    proof.fragment_object_start(WordOffset::new(offset).unwrap(), shape)
+                })
+                .into(),
+            );
+            let roots = [0, 8, 10, 16, 22, 28, 32, 36]
+                .map(|offset| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .into();
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_identity_roots(&self) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let words = vec![
+                proof.fragment_header(ObjectKind::Ref, 1).unwrap(),
+                proof.fragment_bigint_limb(17),
+                proof.fragment_header(ObjectKind::Port, 1).unwrap(),
+                proof.fragment_bigint_limb(29),
+                proof.fragment_header(ObjectKind::Pid, 2).unwrap(),
+                proof.fragment_bigint_limb(31),
+                proof.fragment_bigint_limb(37),
+            ];
+            let starts = [
+                (0, FragmentObjectShape::Ref),
+                (2, FragmentObjectShape::Port),
+                (4, FragmentObjectShape::Pid),
+            ]
+            .map(|(offset, shape)| {
+                proof.fragment_object_start(WordOffset::new(offset).unwrap(), shape)
+            })
+            .into();
+            let roots = [0, 2, 4]
+                .map(|offset| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .into();
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                starts,
+            );
             let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
             let (storage, _) = candidate.seal().unwrap().into_parts();
             self.fragment_domain
@@ -8305,7 +8620,7 @@ mod tests {
 
         let foreign_fragments = HamtFragmentDomain::new(&foreign.vm);
         let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let (fragment, probe) = foreign_fragments.sealed_tuple(&[5]);
+        let fragment = foreign_fragments.sealed_identity_roots();
         let retirements = foreign_fragments
             .fragment_domain
             .lifecycle_snapshot()
@@ -8325,7 +8640,6 @@ mod tests {
             )
         );
         assert_eq!(rejection.retirement_incident, None);
-        assert!(probe.upgrade().is_none());
         assert_eq!(
             foreign_fragments
                 .fragment_domain
@@ -8903,6 +9217,131 @@ mod tests {
     }
 
     #[test]
+    fn fragment_heap_copy_identity_faults_are_import_relative_on_inhabited_owner() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let faults = (1..=8)
+            .map(FragmentHeapCopyFaultPoint::AfterImportedWord)
+            .chain((1..=3).flat_map(|ordinal| {
+                [
+                    FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal),
+                    FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal),
+                ]
+            }))
+            .chain((1..=3).map(FragmentHeapCopyFaultPoint::AfterImportedStartByte));
+        for fault in faults {
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                    old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 5,
+                },
+            )
+            .unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                    .unwrap(),
+                ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap(),
+            ]
+            .into_boxed_slice();
+            let roots_ptr = roots.as_ptr();
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(
+                    &domain.lease,
+                    fragments.sealed_local_identity_graph(),
+                )
+                .unwrap();
+            let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let physical_before = test_lifecycle();
+            let failure = match owner.install_fragment_copy_with_fault(
+                &domain.lease,
+                roots,
+                transit,
+                fault,
+            ) {
+                Ok(_) => panic!("relative inhabited fault {fault:?} must reject"),
+                Err(failure) => failure,
+            };
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                retirements + 1
+            );
+            let physical_after = test_lifecycle();
+            assert_eq!(
+                physical_after.fragment_copy_commits,
+                physical_before.fragment_copy_commits
+            );
+            assert_eq!(
+                physical_after.allocations - physical_before.allocations,
+                physical_after.deallocations - physical_before.deallocations
+            );
+            let expected_record_drops = match fault {
+                FragmentHeapCopyFaultPoint::AfterImportedWord(1..=6) => 1,
+                FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal)
+                | FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal) => 1 + ordinal,
+                FragmentHeapCopyFaultPoint::AfterImportedWord(7..=8)
+                | FragmentHeapCopyFaultPoint::AfterImportedStartByte(_) => 4,
+                _ => unreachable!("the inhabited identity fault cohort is closed"),
+            };
+            assert_eq!(
+                physical_after.initialized_records_dropped
+                    - physical_before.initialized_records_dropped,
+                expected_record_drops
+            );
+            failure.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_cold_only_import_has_no_start_byte_fault_seam() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(3, 5, DirectStartShape::Boxed),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 3,
+            },
+        )
+        .unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragments.sealed_identity_roots())
+            .unwrap();
+        let success = match owner.install_fragment_copy_with_fault(
+            &domain.lease,
+            Box::new([]),
+            transit,
+            FragmentHeapCopyFaultPoint::AfterImportedStartByte(1),
+        ) {
+            Ok(success) => success,
+            Err(_) => panic!("a cold-only import has no imported start-byte seam"),
+        };
+        assert_eq!(success.exported_roots.len(), 3);
+        assert_eq!(
+            LiveB5Source::open(&success.owner)
+                .unwrap()
+                .descriptor
+                .young_len,
+            3
+        );
+        success.owner.close();
+    }
+
+    #[test]
     fn fragment_heap_copy_faults_cover_existing_b5_replacement() {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
@@ -9055,6 +9494,300 @@ mod tests {
             _ => panic!("bignum must be cold"),
         }
         drop(success.owner);
+    }
+
+    #[test]
+    fn fragment_heap_copy_preserves_vm_local_identity_semantics_and_aliases() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn digest(value: &impl Hash) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let before = fragments.fragment_domain.lifecycle_snapshot();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_local_identity_graph(),
+            )
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("the closed VM-local identity graph must install"),
+        };
+        assert_eq!(success.exported_roots.len(), 6);
+        assert_eq!(success.exported_roots[0], success.exported_roots[1]);
+        assert_ne!(success.exported_roots[0], success.exported_roots[3]);
+
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        assert_eq!(source.descriptor.cold_len, 3);
+        let DecodedExecutionWord::Direct(tuple) = success.exported_roots[0].decode().unwrap()
+        else {
+            panic!("the first-segment tuple must remain direct");
+        };
+        let (space, tuple_index, _) = source
+            .direct_coordinate(tuple, RelocationWordLocation::Root(0))
+            .unwrap();
+        let tuple_fields = (1..=5)
+            .map(|offset| {
+                source
+                    .word(space, tuple_index + offset)
+                    .unwrap()
+                    .decode_execution()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tuple_fields[0], tuple_fields[1]);
+        assert_eq!(tuple_fields[0], success.exported_roots[2]);
+        assert_eq!(tuple_fields[2], success.exported_roots[3]);
+        assert_eq!(tuple_fields[3], success.exported_roots[4]);
+        assert_eq!(tuple_fields[4], success.exported_roots[5]);
+
+        for (index, expected_kind) in [
+            DescriptorRecordKind::ResidentRef,
+            DescriptorRecordKind::ResidentPort,
+            DescriptorRecordKind::ResidentPid,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let slot = NonZeroU32::new(u32::try_from(index + 1).unwrap()).unwrap();
+            let reference = success.owner.descriptor_reference(slot).unwrap();
+            assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+            assert_eq!(reference.kind, expected_kind);
+            let DecodedExecutionWord::External(exported) =
+                success.exported_roots[index + 2].decode().unwrap()
+            else {
+                panic!("each VM-local identity must be a cold descriptor");
+            };
+            assert_eq!(exported.owner_slot(), slot.get());
+            assert_eq!(exported.word_offset(), 0);
+        }
+
+        let reference = match success
+            .owner
+            .project_descriptor(
+                success
+                    .owner
+                    .descriptor_reference(NonZeroU32::new(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        {
+            ResidentDescriptorView::Ref(value) => value.identity.clone(),
+            _ => panic!("slot one must retain the reference"),
+        };
+        let port = match success
+            .owner
+            .project_descriptor(
+                success
+                    .owner
+                    .descriptor_reference(NonZeroU32::new(2).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        {
+            ResidentDescriptorView::Port(value) => value.identity.clone(),
+            _ => panic!("slot two must retain the port"),
+        };
+        let pid = match success
+            .owner
+            .project_descriptor(
+                success
+                    .owner
+                    .descriptor_reference(NonZeroU32::new(3).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        {
+            ResidentDescriptorView::Pid(value) => value.identity.clone(),
+            _ => panic!("slot three must retain the pid"),
+        };
+        let expected_reference = Ref::from_internal(
+            domain.vm.clone(),
+            &[(1 << 18) - 1, (1 << 16) | (1 << 17), u32::MAX, 0x43, 0],
+        );
+        let expected_port = domain.vm.mint_port((1 << 60) - 1).unwrap();
+        let expected_pid = domain.vm.mint_pid((1 << 28) - 1, u32::MAX).unwrap();
+        assert_eq!(reference, expected_reference);
+        assert_eq!(
+            reference.cmp(&expected_reference),
+            core::cmp::Ordering::Equal
+        );
+        assert_eq!(digest(&reference), digest(&expected_reference));
+        assert_eq!(reference.to_string(), expected_reference.to_string());
+        #[cfg(not(miri))]
+        assert_eq!(
+            Term::reference(reference.clone()),
+            Term::reference(expected_reference)
+        );
+        assert_eq!(port, expected_port);
+        assert_eq!(port.cmp(&expected_port), core::cmp::Ordering::Equal);
+        assert_eq!(digest(&port), digest(&expected_port));
+        assert_eq!(port.to_string(), expected_port.to_string());
+        #[cfg(not(miri))]
+        assert_eq!(Term::port(port.clone()), Term::port(expected_port));
+        assert_eq!(pid, expected_pid);
+        assert_eq!(pid.cmp(&expected_pid), core::cmp::Ordering::Equal);
+        assert_eq!(digest(&pid), digest(&expected_pid));
+        assert_eq!(pid.to_string(), expected_pid.to_string());
+        #[cfg(not(miri))]
+        assert_eq!(Term::pid(pid.clone()), Term::pid(expected_pid));
+
+        let old_reference_display = reference.to_string();
+        let old_port_display = port.to_string();
+        let old_pid_display = pid.to_string();
+        let token = domain.vm.begin_distribution_incarnation().unwrap();
+        let node = NodeName::parse("fragment-copy@identity.test").unwrap();
+        let mut reservation = NodeIdentityReservation::select(node.clone(), 37);
+        let activated = reservation.wire_identity();
+        domain
+            .vm
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+        for (node_atom, creation) in [
+            (reference.node_atom(), reference.creation()),
+            (port.node_atom(), port.creation()),
+            (pid.node_atom(), pid.creation()),
+        ] {
+            assert_eq!(node_atom, activated.atom().clone());
+            assert_eq!(creation, activated.creation());
+        }
+        assert_ne!(reference.to_string(), old_reference_display);
+        assert_ne!(port.to_string(), old_port_display);
+        assert_ne!(pid.to_string(), old_pid_display);
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            before.retirements + 1
+        );
+        success.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_preserves_exact_reference_shells_through_relocation() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn digest(value: &Ref) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        fn projected_ref(owner: &RegionSetOwner, root: ExecutionWord) -> Ref {
+            let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                panic!("a copied reference must remain cold");
+            };
+            match owner
+                .project_descriptor(
+                    owner
+                        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            {
+                ResidentDescriptorView::Ref(value) => value.identity.clone(),
+                _ => panic!("the copied reference must retain its descriptor kind"),
+            }
+        }
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_reference_shape_graph(),
+            )
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("the closed reference-shape graph must install"),
+        };
+        let short = projected_ref(&success.owner, success.exported_roots[1]);
+        let wide = projected_ref(&success.owner, success.exported_roots[2]);
+        let pid = projected_ref(&success.owner, success.exported_roots[3]);
+        let pid_magic = projected_ref(&success.owner, success.exported_roots[4]);
+        let pid_fallback = projected_ref(&success.owner, success.exported_roots[5]);
+        let magic_fallback = projected_ref(&success.owner, success.exported_roots[6]);
+        let both_fallback = projected_ref(&success.owner, success.exported_roots[7]);
+        assert_eq!(short.local_parts(&domain.vm), Some(&[11][..]));
+        assert_eq!(wide.local_parts(&domain.vm), Some(&[11, 0, 0, 0, 0][..]));
+        assert_eq!(short, wide);
+        assert_eq!(digest(&short), digest(&wide));
+        assert_eq!(
+            pid.local_parts(&domain.vm),
+            Some(&[1, 1 << 16, 3, 0x43, 0][..])
+        );
+        assert_eq!(
+            pid_magic.local_parts(&domain.vm),
+            Some(&[1, (1 << 16) | (1 << 17), 3, 0x43, 0][..])
+        );
+        assert_eq!(
+            pid_fallback.local_parts(&domain.vm),
+            Some(&[7, 1 << 16, 3][..])
+        );
+        assert_eq!(
+            magic_fallback.local_parts(&domain.vm),
+            Some(&[7, 1 << 17, 3][..])
+        );
+        assert_eq!(
+            both_fallback.local_parts(&domain.vm),
+            Some(&[7, (1 << 16) | (1 << 17), 3][..])
+        );
+
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        let growth = B5Growth {
+            young_capacity: source.descriptor.young_capacity + 4,
+            old_capacity: source.descriptor.old_capacity + 2,
+            cold_capacity: source.descriptor.cold_capacity + 2,
+        };
+        let grown = match success.owner.grow_stopped(success.exported_roots, growth) {
+            Ok(grown) => grown,
+            Err(_) => panic!("the copied references must remain relocatable"),
+        };
+        let collected = match grown.owner.collect_stopped(grown.roots) {
+            Ok(collected) => collected,
+            Err(_) => panic!("the copied references must remain collectible"),
+        };
+        let short = projected_ref(&collected.owner, collected.roots[1]);
+        let wide = projected_ref(&collected.owner, collected.roots[2]);
+        let pid = projected_ref(&collected.owner, collected.roots[3]);
+        let pid_magic = projected_ref(&collected.owner, collected.roots[4]);
+        let pid_fallback = projected_ref(&collected.owner, collected.roots[5]);
+        let magic_fallback = projected_ref(&collected.owner, collected.roots[6]);
+        let both_fallback = projected_ref(&collected.owner, collected.roots[7]);
+        assert_eq!(short.local_parts(&domain.vm), Some(&[11][..]));
+        assert_eq!(wide.local_parts(&domain.vm), Some(&[11, 0, 0, 0, 0][..]));
+        assert_eq!(short, wide);
+        assert_eq!(digest(&short), digest(&wide));
+        assert_eq!(
+            pid.local_parts(&domain.vm),
+            Some(&[1, 1 << 16, 3, 0x43, 0][..])
+        );
+        assert_eq!(
+            pid_magic.local_parts(&domain.vm),
+            Some(&[1, (1 << 16) | (1 << 17), 3, 0x43, 0][..])
+        );
+        assert_eq!(
+            pid_fallback.local_parts(&domain.vm),
+            Some(&[7, 1 << 16, 3][..])
+        );
+        assert_eq!(
+            magic_fallback.local_parts(&domain.vm),
+            Some(&[7, 1 << 17, 3][..])
+        );
+        assert_eq!(
+            both_fallback.local_parts(&domain.vm),
+            Some(&[7, (1 << 16) | (1 << 17), 3][..])
+        );
+        collected.owner.close();
     }
 
     #[test]
@@ -10472,8 +11205,11 @@ mod tests {
 
     #[cfg(miri)]
     #[test]
-    fn b5_miri_fragment_copy_alias_numeric_rollback_and_retirement() {
+    fn b5_miri_fragment_copy_alias_numeric_identity_rollback_and_retirement() {
         fragment_heap_copy_preserves_aliases_and_numeric_payloads();
+        fragment_heap_copy_preserves_vm_local_identity_semantics_and_aliases();
+        fragment_heap_copy_preserves_exact_reference_shells_through_relocation();
+        fragment_heap_copy_identity_faults_are_import_relative_on_inhabited_owner();
         fragment_heap_copy_uses_full_segment_and_offset_loci();
         fragment_heap_copy_rejection_preserves_destination_and_retires_source();
         fragment_heap_copy_faults_preserve_destination_and_retire_source();

@@ -664,6 +664,9 @@ impl<'root> PersistentRootSemanticSource<'root> {
                     )),
                 }
             }
+            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
+                Err(PersistentMapRejection::InvalidFragmentProjection)
+            }
         }
     }
 }
@@ -686,6 +689,9 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
         match object.shape() {
             FragmentObjectShape::Tuple | FragmentObjectShape::Cons => Ok(object.shape()),
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                Err(PersistentMapRejection::InvalidFragmentProjection)
+            }
+            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
         }
@@ -932,6 +938,11 @@ where
                     FragmentObjectShape::Tuple => 5_u8.hash(&mut hasher),
                     FragmentObjectShape::Cons => 6_u8.hash(&mut hasher),
                     FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
+                    FragmentObjectShape::Ref
+                    | FragmentObjectShape::Port
+                    | FragmentObjectShape::Pid => {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     }
                 }

@@ -1,13 +1,13 @@
 //! Local immutable `fragment-v1` ownership joined to the structural proof.
 //!
-//! This packet admits tuple, cons, finite-float, and canonical boxed-bignum
-//! scanners. None has an external descriptor position, so the exact manifest
-//! is statically empty. Unique ownership can enter the historical attachment
-//! precursor, enter the private B5 heap-copy precursor, or irreversibly become
-//! immutable shared ownership. A shared root capability always carries both
-//! the exact shared owner and its opaque [`RootId`]. The last shared capability
-//! is the sole authority that retires the backing, root group, manifest, and
-//! lifecycle registration.
+//! This packet admits tuple, cons, finite-float, canonical boxed-bignum, and
+//! VM-local Ref/Port/Pid scanners. None has an external descriptor position,
+//! so the exact manifest is statically empty. Unique ownership can enter the
+//! historical attachment precursor, enter the private B5 heap-copy precursor,
+//! or irreversibly become immutable shared ownership. A shared root capability
+//! always carries both the exact shared owner and its opaque [`RootId`]. The
+//! last shared capability is the sole authority that retires the backing, root
+//! group, manifest, and lifecycle registration.
 //!
 //! The historical attachment transfer stops at [`UniqueAttachmentCandidate`].
 //! That value remains destination admission evidence, not an attached
@@ -1728,6 +1728,10 @@ impl FragmentHeapCopySource {
 
     pub(super) fn storage(&self) -> &FragmentBackingV1 {
         self.backing().fragment_storage()
+    }
+
+    pub(super) fn vm(&self) -> &VmIdentityDomain {
+        self.backing().vm()
     }
 
     pub(super) fn root_count(&self) -> usize {

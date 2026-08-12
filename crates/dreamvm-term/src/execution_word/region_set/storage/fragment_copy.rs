@@ -8,6 +8,7 @@ use crate::execution_word::structural_fragment::{
     FragmentProjectionRejection, ResolvedFragmentRoot,
 };
 use crate::execution_word::{DecodedFragmentStorageWord, FragmentStorageWordError};
+use crate::vm_identity::LocalIdentityMaterialization;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FragmentLocus {
@@ -149,10 +150,18 @@ impl FragmentCopyPlan {
                         }
                     }
                 }
-            } else {
+            } else if matches!(
+                frame.root.shape(),
+                FragmentObjectShape::Float | FragmentObjectShape::BigInt
+            ) {
                 source
                     .storage()
                     .numeric_projection(frame.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+            } else {
+                source
+                    .storage()
+                    .identity_projection(frame.root)
                     .map_err(FragmentHeapCopyRejection::Projection)?;
             }
         }
@@ -174,7 +183,11 @@ impl FragmentCopyPlan {
             .filter(|root| {
                 matches!(
                     root.shape(),
-                    FragmentObjectShape::Float | FragmentObjectShape::BigInt
+                    FragmentObjectShape::Float
+                        | FragmentObjectShape::BigInt
+                        | FragmentObjectShape::Ref
+                        | FragmentObjectShape::Port
+                        | FragmentObjectShape::Pid
                 )
             })
             .count();
@@ -216,43 +229,87 @@ impl FragmentCopyPlan {
                         },
                     }
                 }
-                FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                FragmentObjectShape::Float
+                | FragmentObjectShape::BigInt
+                | FragmentObjectShape::Ref
+                | FragmentObjectShape::Port
+                | FragmentObjectShape::Pid => {
                     let zero_based_slot = first_descriptor_slot
                         .checked_add(descriptor_inputs.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let input = match source
-                        .storage()
-                        .numeric_projection(root)
-                        .map_err(FragmentHeapCopyRejection::Projection)?
-                    {
-                        FragmentNumericProjection::FloatBits(bits) => {
-                            let value = f64::from_bits(bits);
-                            ResidentDescriptorInput::Float(
-                                ResidentFloatDescriptor::new(value)
-                                    .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
-                            )
-                        }
-                        FragmentNumericProjection::BigInt { sign, limbs } => {
-                            let mut copied = Vec::new();
-                            copied
-                                .try_reserve_exact(limbs.len())
-                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                            if !has_exact_capacity(&copied, limbs.len()) {
-                                return Err(FragmentHeapCopyRejection::Allocation);
-                            }
-                            copied.extend(limbs.iter());
-                            let sign = match sign {
-                                FragmentBigIntSign::Positive => ResidentBigIntSign::Positive,
-                                FragmentBigIntSign::Negative => ResidentBigIntSign::Negative,
-                            };
-                            ResidentDescriptorInput::BigInt(
-                                ResidentBigIntDescriptor::new(
-                                    sign,
-                                    finish_exact_box(copied, limbs.len())
-                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+                    let input = match root.shape() {
+                        FragmentObjectShape::Float | FragmentObjectShape::BigInt => match source
+                            .storage()
+                            .numeric_projection(root)
+                            .map_err(FragmentHeapCopyRejection::Projection)?
+                        {
+                            FragmentNumericProjection::FloatBits(bits) => {
+                                let value = f64::from_bits(bits);
+                                ResidentDescriptorInput::Float(
+                                    ResidentFloatDescriptor::new(value)
+                                        .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
                                 )
-                                .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
-                            )
+                            }
+                            FragmentNumericProjection::BigInt { sign, limbs } => {
+                                let mut copied = Vec::new();
+                                copied
+                                    .try_reserve_exact(limbs.len())
+                                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                                if !has_exact_capacity(&copied, limbs.len()) {
+                                    return Err(FragmentHeapCopyRejection::Allocation);
+                                }
+                                copied.extend(limbs.iter());
+                                let sign = match sign {
+                                    FragmentBigIntSign::Positive => ResidentBigIntSign::Positive,
+                                    FragmentBigIntSign::Negative => ResidentBigIntSign::Negative,
+                                };
+                                ResidentDescriptorInput::BigInt(
+                                    ResidentBigIntDescriptor::new(
+                                        sign,
+                                        finish_exact_box(copied, limbs.len())
+                                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+                                    )
+                                    .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
+                                )
+                            }
+                        },
+                        FragmentObjectShape::Ref
+                        | FragmentObjectShape::Port
+                        | FragmentObjectShape::Pid => {
+                            match source
+                                .storage()
+                                .identity_projection(root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?
+                                .materialize(source.vm())
+                            {
+                                LocalIdentityMaterialization::Ref(identity)
+                                    if root.shape() == FragmentObjectShape::Ref =>
+                                {
+                                    ResidentDescriptorInput::Ref(ResidentRefDescriptor { identity })
+                                }
+                                LocalIdentityMaterialization::Port(identity)
+                                    if root.shape() == FragmentObjectShape::Port =>
+                                {
+                                    ResidentDescriptorInput::Port(ResidentPortDescriptor {
+                                        identity,
+                                    })
+                                }
+                                LocalIdentityMaterialization::Pid(identity)
+                                    if root.shape() == FragmentObjectShape::Pid =>
+                                {
+                                    ResidentDescriptorInput::Pid(ResidentPidDescriptor { identity })
+                                }
+                                LocalIdentityMaterialization::Ref(_)
+                                | LocalIdentityMaterialization::Port(_)
+                                | LocalIdentityMaterialization::Pid(_) => {
+                                    return Err(FragmentHeapCopyRejection::Projection(
+                                        FragmentProjectionRejection::MalformedObject,
+                                    ));
+                                }
+                            }
+                        }
+                        FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+                            unreachable!("term-bearing Fragment objects use direct placement")
                         }
                     };
                     descriptor_inputs.push(Some(input));

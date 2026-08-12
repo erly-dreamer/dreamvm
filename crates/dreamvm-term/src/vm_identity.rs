@@ -672,6 +672,152 @@ fn valid_pid_ref_payload(words: &[u32; 5]) -> bool {
     encoded_pid & 0x0f == 0x03
 }
 
+/// A VM-local identity shell in a structural Fragment was malformed.
+///
+/// This vocabulary stays private to the inactive Fragment-to-B5 copy kernel.
+/// It validates scalar storage only and grants no identity-domain authority.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalIdentityPayloadRejection {
+    ReferenceWordCount,
+    ReferenceWordWidth { index: usize },
+    ReferenceNumberOutOfRange,
+    InvalidReferenceMarkerShape,
+    InvalidPidReference,
+    PortWordCount,
+    PortNumberOutOfRange,
+    PidWordCount,
+    PidIdWidth,
+    PidNumberOutOfRange,
+    PidSerialWidth,
+}
+
+/// One validated numeric shell for an exact VM-local identity.
+///
+/// The payload deliberately retains no node, creation, or VM handle. The
+/// Fragment backing carries the exact source VM, and the same-VM heap-copy
+/// admission supplies that domain only when the shell is materialized.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValidatedLocalIdentityPayload {
+    Reference {
+        words: [u32; erly_symbols::REF_MAX_IDS],
+        len: u8,
+    },
+    Port {
+        id: u64,
+    },
+    Pid {
+        id: u32,
+        serial: u32,
+    },
+}
+
+/// A validated scalar shell materialized against the Fragment's exact VM.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum LocalIdentityMaterialization {
+    Ref(Ref),
+    Port(Port),
+    Pid(Pid),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ValidatedLocalIdentityPayload {
+    const PID_MARKER: u32 = 1 << 16;
+    const MAGIC_MARKER: u32 = 1 << 17;
+    const REF_NUMBER_LIMIT: u32 = 1 << 18;
+
+    pub(crate) fn reference(scalar_words: &[u64]) -> Result<Self, LocalIdentityPayloadRejection> {
+        use LocalIdentityPayloadRejection as Rejection;
+
+        if scalar_words.is_empty() || scalar_words.len() > erly_symbols::REF_MAX_IDS {
+            return Err(Rejection::ReferenceWordCount);
+        }
+        let mut words = [0; erly_symbols::REF_MAX_IDS];
+        for (index, scalar) in scalar_words.iter().copied().enumerate() {
+            words[index] =
+                u32::try_from(scalar).map_err(|_| Rejection::ReferenceWordWidth { index })?;
+        }
+        if words[0] >= Self::REF_NUMBER_LIMIT {
+            return Err(Rejection::ReferenceNumberOutOfRange);
+        }
+
+        let marker_word = words.get(1).copied().unwrap_or(0);
+        let has_pid_marker = marker_word & Self::PID_MARKER != 0;
+        let has_magic_marker = marker_word & Self::MAGIC_MARKER != 0;
+        match scalar_words.len() {
+            // OTP's local text and magic fallback paths can construct exact
+            // three-word Ref shells carrying either marker. ObjectKind::Ref
+            // preserves those shells; ObjectKind::MagicRef remains separate.
+            3 => {}
+            5 if has_pid_marker => {
+                if !valid_pid_ref_payload(&words) {
+                    return Err(Rejection::InvalidPidReference);
+                }
+            }
+            5 if has_magic_marker => {
+                return Err(Rejection::InvalidReferenceMarkerShape);
+            }
+            1 | 2 | 4 if has_pid_marker || has_magic_marker => {
+                return Err(Rejection::InvalidReferenceMarkerShape);
+            }
+            1 | 2 | 4 | 5 => {}
+            _ => unreachable!("the reference word-count bound was checked"),
+        }
+
+        Ok(Self::Reference {
+            words,
+            len: u8::try_from(scalar_words.len())
+                .expect("REF_MAX_IDS fits in the scalar identity shell"),
+        })
+    }
+
+    pub(crate) fn port(scalar_words: &[u64]) -> Result<Self, LocalIdentityPayloadRejection> {
+        use LocalIdentityPayloadRejection as Rejection;
+
+        let [id] = scalar_words else {
+            return Err(Rejection::PortWordCount);
+        };
+        if *id >= 1 << 60 {
+            return Err(Rejection::PortNumberOutOfRange);
+        }
+        Ok(Self::Port { id: *id })
+    }
+
+    pub(crate) fn pid(scalar_words: &[u64]) -> Result<Self, LocalIdentityPayloadRejection> {
+        use LocalIdentityPayloadRejection as Rejection;
+
+        let [id, serial] = scalar_words else {
+            return Err(Rejection::PidWordCount);
+        };
+        let id = u32::try_from(*id).map_err(|_| Rejection::PidIdWidth)?;
+        let serial = u32::try_from(*serial).map_err(|_| Rejection::PidSerialWidth)?;
+        if id >= 1 << 28 {
+            return Err(Rejection::PidNumberOutOfRange);
+        }
+        Ok(Self::Pid { id, serial })
+    }
+
+    /// Bind this already-validated scalar shell to the exact source VM.
+    ///
+    /// The private heap-copy admission proves that this domain is also the
+    /// destination VM. Direct construction is intentional here: the public
+    /// minting paths impose narrower caller-specific marker rules.
+    pub(crate) fn materialize(self, domain: &VmIdentityDomain) -> LocalIdentityMaterialization {
+        match self {
+            Self::Reference { words, len } => LocalIdentityMaterialization::Ref(
+                Ref::from_internal(domain.clone(), &words[..usize::from(len)]),
+            ),
+            Self::Port { id } => {
+                LocalIdentityMaterialization::Port(Port::from_internal(domain.clone(), id))
+            }
+            Self::Pid { id, serial } => {
+                LocalIdentityMaterialization::Pid(Pid::from_internal(domain.clone(), id, serial))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum VmIdentityLifecycle {
     NonDistributed,
@@ -1716,6 +1862,160 @@ mod tests {
             .expect("text reference should classify");
         assert_eq!(classified.kind(), kind);
         assert_eq!(classified.words(), words);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn fragment_local_identity_payload_rejects_malformed_scalar_shells() {
+        use LocalIdentityPayloadRejection as Rejection;
+
+        assert_eq!(
+            ValidatedLocalIdentityPayload::reference(&[]),
+            Err(Rejection::ReferenceWordCount)
+        );
+        assert_eq!(
+            ValidatedLocalIdentityPayload::reference(&[0; erly_symbols::REF_MAX_IDS + 1]),
+            Err(Rejection::ReferenceWordCount)
+        );
+        assert_eq!(
+            ValidatedLocalIdentityPayload::reference(&[1_u64 << 32]),
+            Err(Rejection::ReferenceWordWidth { index: 0 })
+        );
+        assert_eq!(
+            ValidatedLocalIdentityPayload::reference(&[1 << 18]),
+            Err(Rejection::ReferenceNumberOutOfRange)
+        );
+        for words in [vec![1, 1 << 16], vec![1, 1 << 17, 3, 4]] {
+            assert_eq!(
+                ValidatedLocalIdentityPayload::reference(&words),
+                Err(Rejection::InvalidReferenceMarkerShape)
+            );
+        }
+        assert_eq!(
+            ValidatedLocalIdentityPayload::reference(&[1, 1 << 17, 3, 4, 5]),
+            Err(Rejection::InvalidReferenceMarkerShape)
+        );
+        assert_eq!(
+            ValidatedLocalIdentityPayload::reference(&[1, 1 << 16, 3, 0, 0]),
+            Err(Rejection::InvalidPidReference)
+        );
+
+        assert_eq!(
+            ValidatedLocalIdentityPayload::port(&[]),
+            Err(Rejection::PortWordCount)
+        );
+        assert_eq!(
+            ValidatedLocalIdentityPayload::port(&[1 << 60]),
+            Err(Rejection::PortNumberOutOfRange)
+        );
+        assert_eq!(
+            ValidatedLocalIdentityPayload::pid(&[0]),
+            Err(Rejection::PidWordCount)
+        );
+        assert_eq!(
+            ValidatedLocalIdentityPayload::pid(&[1 << 28, 0]),
+            Err(Rejection::PidNumberOutOfRange)
+        );
+        assert_eq!(
+            ValidatedLocalIdentityPayload::pid(&[1_u64 << 32, 0]),
+            Err(Rejection::PidIdWidth)
+        );
+        assert_eq!(
+            ValidatedLocalIdentityPayload::pid(&[0, 1_u64 << 32]),
+            Err(Rejection::PidSerialWidth)
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn fragment_local_identity_payload_materializes_against_current_vm_identity() {
+        use std::collections::hash_map::DefaultHasher;
+
+        fn digest(value: &Ref) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let domain = VmIdentityDomain::new();
+        let ordinary_short = ValidatedLocalIdentityPayload::reference(&[7, 9]).unwrap();
+        let ordinary_wide = ValidatedLocalIdentityPayload::reference(&[7, 9, 0, 0, 0]).unwrap();
+        let pid_fallback = ValidatedLocalIdentityPayload::reference(&[7, 1 << 16, 3]).unwrap();
+        let magic_fallback = ValidatedLocalIdentityPayload::reference(&[7, 1 << 17, 3]).unwrap();
+        let both_fallback =
+            ValidatedLocalIdentityPayload::reference(&[7, (1 << 16) | (1 << 17), 3]).unwrap();
+        let pid_ref =
+            ValidatedLocalIdentityPayload::reference(&[1, (1 << 16) | (1 << 17), 3, 0x43, 0])
+                .unwrap();
+        let port = ValidatedLocalIdentityPayload::port(&[(1 << 60) - 1]).unwrap();
+        let pid =
+            ValidatedLocalIdentityPayload::pid(&[(1 << 28) - 1, u64::from(u32::MAX)]).unwrap();
+
+        for len in 1..=erly_symbols::REF_MAX_IDS {
+            let mut words = [0_u64; erly_symbols::REF_MAX_IDS];
+            words[0] = 13;
+            let payload = ValidatedLocalIdentityPayload::reference(&words[..len]).unwrap();
+            let LocalIdentityMaterialization::Ref(reference) = payload.materialize(&domain) else {
+                panic!("ordinary reference materialized as the wrong family");
+            };
+            let expected = words[..len]
+                .iter()
+                .copied()
+                .map(|word| u32::try_from(word).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(reference.local_parts(&domain), Some(expected.as_slice()));
+        }
+
+        let LocalIdentityMaterialization::Ref(short) = ordinary_short.materialize(&domain) else {
+            panic!("ordinary ref materialized as the wrong family");
+        };
+        let LocalIdentityMaterialization::Ref(wide) = ordinary_wide.materialize(&domain) else {
+            panic!("ordinary ref materialized as the wrong family");
+        };
+        let LocalIdentityMaterialization::Ref(pid_fallback) = pid_fallback.materialize(&domain)
+        else {
+            panic!("pid-marker fallback materialized as the wrong family");
+        };
+        let LocalIdentityMaterialization::Ref(magic_fallback) = magic_fallback.materialize(&domain)
+        else {
+            panic!("magic-marker fallback materialized as the wrong family");
+        };
+        let LocalIdentityMaterialization::Ref(both_fallback) = both_fallback.materialize(&domain)
+        else {
+            panic!("combined-marker fallback materialized as the wrong family");
+        };
+        let LocalIdentityMaterialization::Ref(pid_ref) = pid_ref.materialize(&domain) else {
+            panic!("pid-ref materialized as the wrong family");
+        };
+        let LocalIdentityMaterialization::Port(port) = port.materialize(&domain) else {
+            panic!("port materialized as the wrong family");
+        };
+        let LocalIdentityMaterialization::Pid(pid) = pid.materialize(&domain) else {
+            panic!("pid materialized as the wrong family");
+        };
+
+        assert_eq!(short.local_parts(&domain), Some(&[7, 9][..]));
+        assert_eq!(wide.local_parts(&domain), Some(&[7, 9, 0, 0, 0][..]));
+        assert_eq!(short, wide);
+        assert_eq!(digest(&short), digest(&wide));
+        assert_eq!(
+            pid_fallback.local_parts(&domain),
+            Some(&[7, 1 << 16, 3][..])
+        );
+        assert_eq!(
+            magic_fallback.local_parts(&domain),
+            Some(&[7, 1 << 17, 3][..])
+        );
+        assert_eq!(
+            both_fallback.local_parts(&domain),
+            Some(&[7, (1 << 16) | (1 << 17), 3][..])
+        );
+        assert_eq!(
+            pid_ref.local_parts(&domain),
+            Some(&[1, (1 << 16) | (1 << 17), 3, 0x43, 0][..])
+        );
+        assert_eq!(port.local_parts(&domain), Some((1 << 60) - 1));
+        assert_eq!(pid.local_parts(&domain), Some(((1 << 28) - 1, u32::MAX)));
     }
 
     #[test]
