@@ -30,6 +30,7 @@ unsafe-jit = ["dreamvm-term/legacy-owning-term-abi"]
 # argument materialization, BIF accounting, the selected body, and X0 install.
 test-observability = [
     "dreamvm/test-observability",
+    "dreamvm-term/test-observability",
     "dep:dreamvm-native-code",
     "dreamvm-native-code/test-observability",
     "dreamvm-bif-erlang/test-observability",

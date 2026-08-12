@@ -94,27 +94,37 @@ not usable-size or RSS claims.
 `Term::writable_binary` and `Term::append_writable_bitstring` model OTP's
 writable refc binary, the representation behind `bs_init_writable` and the
 `append` / `private_append` construction segments. The storage holds one
-allocation together with the bits of it the accumulator currently uses, which
-is OTP's `orig_size` and `apparent_size` pair. An append writes its bits into
-the room after the accumulated value, and takes a larger allocation on OTP's
-`GROW_PROC_BIN_SIZE` schedule only when that room runs out, so appending a
-fixed chunk N times copies bytes proportional to the finished value across a
-number of allocations proportional to its logarithm.
+allocation and one in-word extent state. `Untouched` has logical end zero but
+keeps the initial allocation hint as its pin-apparent byte extent. `Used(N)`
+has logical end N and pin-apparent extent `ceil(N / 8)`. A checked zero append
+preserves `Untouched` exactly, while a private zero append changes it to
+`Used(0)`. Every nonzero append records the new used extent. This distinction
+matches OTP's separate checked and compiler-proven private append paths without
+widening the writable allocation.
+
+An append writes its bits into the room after the accumulated value and takes
+a larger allocation on OTP's `GROW_PROC_BIN_SIZE` schedule only when that room
+runs out. Appending a fixed chunk N times therefore copies bytes proportional
+to the finished value across a number of allocations proportional to its
+logarithm.
 
 Sole ownership of the allocation is the whole safety argument for writing into
 the room after a value, and it doubles as OTP's writable flag.
 `binary:referenced_byte_size/1` follows: an accumulator that owns its
-allocation alone reports the whole allocation, and one that does not reports
-its used bytes, which is what OTP reports on either side of the pin
-`erts_pin_writable_binary` performs when a copy escapes.
+allocation alone reports the whole allocation. A shared `Used` accumulator
+reports its pin-apparent bytes, subject to OTP's rule that shrinking by fewer
+than eight bytes retains the allocation. A shared `Untouched` accumulator
+still reports the initial hint. A private zero append first changes that state
+to `Used(0)`, so a shared observation then reports zero.
 
-The residual difference from C BEAM is an accumulator that stays reachable
-inside its own process. OTP's writable flag survives that, because only a
-cross-heap copy clears it, and OTP keeps growing the same allocation. DREAM
-cannot: an intra-process alias is another owner of the same `Arc`, and writing
-past the end of an allocation another live value is reading is not expressible
-in safe Rust, so such an append takes OTP's copying branch instead. Values stay
-correct and the reported allocation differs.
+The residual difference from C BEAM is persistent pin history and an
+accumulator that stays reachable inside its own process. OTP records a pin in
+the binary header even after the copying alias disappears. DREAM currently
+uses live `Arc` ownership as the pin observation, so dropping the last alias
+can make a surviving value look sole again. An intra-process alias also blocks
+writing past the value end in safe Rust, so an append takes OTP's copying
+branch. Values and retained root identity stay correct, but later reported
+retention can differ after an alias disappears.
 
 Reference counting is the wrong instrument for that last case, and B5 is
 already building the right one. Once an accumulator's identity is an

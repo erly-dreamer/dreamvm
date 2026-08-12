@@ -884,6 +884,47 @@ pub struct WritableAppend {
     pub copied_bits: u64,
 }
 
+/// Opcode-selected writable append behavior.
+///
+/// OTP's checked append preserves an exact zero-length source. Its compiler-
+/// proven private append instead pins a writable owner at the current used
+/// extent, even when that extent is zero.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritableAppendMode {
+    /// `erts_bs_append_checked` semantics.
+    Checked,
+    /// `erts_bs_private_append_checked` semantics.
+    Private,
+}
+
+/// Why an opcode-selected writable append could not proceed.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritableAppendRejection {
+    /// The consumed source is not a bitstring.
+    NotBitstring,
+    /// The accumulated source plus tail exceeds the binary system limit.
+    SystemLimit,
+}
+
+/// Failure that returns the exact consumed append source.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WritableAppendFailure {
+    /// Exact source term supplied to the append segment.
+    pub source: Term,
+    /// Typed reason the append did not proceed.
+    pub rejection: WritableAppendRejection,
+}
+
+#[inline]
+fn checked_writable_total(used_bits: u64, tail_bits: u64, limit: u64) -> Option<u64> {
+    used_bits
+        .checked_add(tail_bits)
+        .filter(|total| *total <= limit)
+}
+
 impl Term {
     /// Wrap a raw tagged word. The word MUST be a valid `Term` encoding
     /// (a `tagged::*_alloc` output or an immediate); the resulting `Term`
@@ -1716,19 +1757,59 @@ impl Term {
     /// copies O(total) bytes across O(log N) allocations rather than O(N)
     /// copies of a growing accumulator.
     ///
-    /// Returns `None` when this term is not a bitstring, leaving it to the
-    /// caller to raise the BEAM-level error. Otherwise returns the new
-    /// accumulator together with the accumulated bits that had to be copied,
-    /// which is what OTP charges reductions for.
+    /// Returns the new accumulator together with the accumulated bits that had
+    /// to be copied, which is what OTP charges reductions for. A non-bitstring
+    /// source or cumulative construction-limit failure returns a typed
+    /// [`WritableAppendFailure`] that still owns the exact consumed source.
     ///
     /// This is an internal seam for the binary-construction opcodes.
     #[doc(hidden)]
-    pub fn append_writable_bitstring(self, tail: &[u8], bit_len: u64) -> Option<WritableAppend> {
+    pub fn append_writable_bitstring(
+        self,
+        tail: &[u8],
+        bit_len: u64,
+        mode: WritableAppendMode,
+    ) -> Result<WritableAppend, WritableAppendFailure> {
+        self.append_writable_bitstring_with_limit(
+            tail,
+            bit_len,
+            mode,
+            crate::binary_storage::BINARY_SYSTEM_LIMIT_BITS,
+        )
+    }
+
+    fn append_writable_bitstring_with_limit(
+        self,
+        tail: &[u8],
+        bit_len: u64,
+        mode: WritableAppendMode,
+        limit: u64,
+    ) -> Result<WritableAppend, WritableAppendFailure> {
+        let Some(used_bits) = self.bit_size() else {
+            return Err(WritableAppendFailure {
+                source: self,
+                rejection: WritableAppendRejection::NotBitstring,
+            });
+        };
+        let Some(total_bits) = checked_writable_total(used_bits, bit_len, limit) else {
+            return Err(WritableAppendFailure {
+                source: self,
+                rejection: WritableAppendRejection::SystemLimit,
+            });
+        };
+        if bit_len == 0 && mode == WritableAppendMode::Checked {
+            return Ok(WritableAppend {
+                term: self,
+                copied_bits: 0,
+            });
+        }
         // Project the accumulator's window, then drop the term so an unshared
         // allocation really is unshared when the append asks for it.
         let (storage, bit_offset, used_bits) = match self.view() {
             ReprView::Binary(_) => {
-                let (storage, byte_offset, byte_len) = tagged::binary_data(&self)?.match_parts();
+                let (storage, byte_offset, byte_len) = tagged::binary_data(&self)
+                    .expect("bit-size preflight proved one binary source")
+                    .match_parts();
                 (storage, (byte_offset as u64) * 8, (byte_len as u64) * 8)
             }
             ReprView::BitBinary(bitstring) => (
@@ -1736,19 +1817,26 @@ impl Term {
                 bitstring.bit_offset(),
                 bitstring.bit_len(),
             ),
-            _ => return None,
+            _ => unreachable!("bit-size preflight accepts exactly the two bitstring families"),
         };
+        let source_was_writable = storage.is_writable();
         drop(self);
 
-        let total_bits = used_bits + bit_len;
         let (storage, copied_bits) = if bit_offset == 0 {
-            match storage.continue_writable(used_bits, tail, bit_len) {
+            match storage.continue_writable(used_bits, tail, bit_len, total_bits) {
                 Ok(grown) => (grown, 0),
-                Err(source) => (source.seed_writable(0, used_bits, tail, bit_len), used_bits),
+                Err(source) if mode == WritableAppendMode::Private && source_was_writable => (
+                    source.seed_private_writable(0, used_bits, tail, bit_len, total_bits),
+                    used_bits,
+                ),
+                Err(source) => (
+                    source.seed_writable(0, used_bits, tail, bit_len, total_bits),
+                    used_bits,
+                ),
             }
         } else {
             (
-                storage.seed_writable(bit_offset, used_bits, tail, bit_len),
+                storage.seed_writable(bit_offset, used_bits, tail, bit_len, total_bits),
                 used_bits,
             )
         };
@@ -1761,7 +1849,24 @@ impl Term {
         } else {
             Term::from_boxed(Boxed::BitBinary(BitBinary::new(storage, 0, total_bits)))
         };
-        Some(WritableAppend { term, copied_bits })
+        Ok(WritableAppend { term, copied_bits })
+    }
+
+    /// Test-observability seam for a reachable construction-limit boundary.
+    ///
+    /// Production always uses [`crate::binary_storage::BINARY_SYSTEM_LIMIT_BITS`].
+    /// A small explicit limit lets the interpreter prove moved-source rollback
+    /// without attempting a physically impossible allocation.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn append_writable_bitstring_with_limit_for_test(
+        self,
+        tail: &[u8],
+        bit_len: u64,
+        mode: WritableAppendMode,
+        limit: u64,
+    ) -> Result<WritableAppend, WritableAppendFailure> {
+        self.append_writable_bitstring_with_limit(tail, bit_len, mode, limit)
     }
 
     /// Construct a bitstring `Term` from a bit-granular view.
@@ -8796,7 +8901,7 @@ mod tests {
             );
             let chunk = [step as u8; 16];
             let appended = accumulator
-                .append_writable_bitstring(&chunk, 128)
+                .append_writable_bitstring(&chunk, 128, WritableAppendMode::Private)
                 .expect("the accumulator is a bitstring");
             copied += appended.copied_bits;
             accumulator = appended.term;
@@ -8807,6 +8912,124 @@ mod tests {
                 .expect("the accumulator is a binary"),
         );
         (allocations.len(), copied / 8, accumulator)
+    }
+
+    fn sole_binary_root(term: &Term) -> crate::BinaryRefcInfo {
+        let mut roots = Vec::new();
+        term.for_each_refc_binary(|info| roots.push(info));
+        assert_eq!(roots.len(), 1, "the fixture has one writable binary root");
+        roots[0]
+    }
+
+    #[test]
+    fn writable_zero_append_preserves_checked_and_private_pin_states() {
+        let checked = Term::writable_binary(256);
+        let checked_before = sole_binary_root(&checked);
+        let checked = checked
+            .append_writable_bitstring(&[], 0, WritableAppendMode::Checked)
+            .unwrap()
+            .term;
+        assert_eq!(sole_binary_root(&checked), checked_before);
+
+        let private = Term::writable_binary(256);
+        let private_id = sole_binary_root(&private).id;
+        let private = private
+            .append_writable_bitstring(&[], 0, WritableAppendMode::Private)
+            .unwrap()
+            .term;
+        assert_eq!(sole_binary_root(&private).id, private_id);
+        #[cfg(feature = "unsafe-arena")]
+        {
+            let shallow = private.clone();
+            assert_eq!(sole_binary_root(&shallow).id, private_id);
+            assert_eq!(sole_binary_root(&shallow).size, 256);
+            drop(shallow);
+        }
+        let private_alias = private.copy_into(&mut crate::Arena::off_heap());
+        assert_eq!(sole_binary_root(&private).size, 0);
+        assert_eq!(sole_binary_root(&private_alias).size, 0);
+
+        let used = Term::writable_binary(256)
+            .append_writable_bitstring(&[0xa5], 8, WritableAppendMode::Private)
+            .unwrap()
+            .term;
+        let used_id = sole_binary_root(&used).id;
+        let used = used
+            .append_writable_bitstring(&[], 0, WritableAppendMode::Checked)
+            .unwrap()
+            .term;
+        assert_eq!(sole_binary_root(&used).id, used_id);
+        let used = used
+            .append_writable_bitstring(&[], 0, WritableAppendMode::Private)
+            .unwrap()
+            .term;
+        assert_eq!(used.as_binary(), Some(&[0xa5][..]));
+        assert_eq!(sole_binary_root(&used).id, used_id);
+        let used_alias = used.copy_into(&mut crate::Arena::off_heap());
+        assert_eq!(sole_binary_root(&used).size, 1);
+        assert_eq!(sole_binary_root(&used_alias).size, 1);
+
+        let checked_shared = Term::writable_binary(256);
+        let checked_alias = checked_shared.copy_into(&mut crate::Arena::off_heap());
+        let checked_root = sole_binary_root(&checked_shared);
+        let checked_shared = checked_shared
+            .append_writable_bitstring(&[], 0, WritableAppendMode::Checked)
+            .unwrap()
+            .term;
+        assert_eq!(sole_binary_root(&checked_shared), checked_root);
+        assert_eq!(sole_binary_root(&checked_alias).id, checked_root.id);
+    }
+
+    #[test]
+    fn private_zero_fallback_has_no_ordinary_writable_floor() {
+        let empty = Term::writable_binary(256);
+        let empty_alias = empty.copy_into(&mut crate::Arena::off_heap());
+        let empty_before = sole_binary_root(&empty);
+        let empty = empty
+            .append_writable_bitstring(&[], 0, WritableAppendMode::Private)
+            .unwrap();
+        assert_eq!(empty.copied_bits, 0);
+        assert_eq!(empty.term.as_binary(), Some(&[][..]));
+        assert_eq!(sole_binary_root(&empty.term).size, 0);
+        assert_ne!(sole_binary_root(&empty.term).id, empty_before.id);
+        assert_eq!(sole_binary_root(&empty_alias).id, empty_before.id);
+        assert_eq!(empty_alias.as_binary(), Some(&[][..]));
+
+        let partial = Term::writable_binary(256)
+            .append_writable_bitstring(&[0xa0], 4, WritableAppendMode::Private)
+            .unwrap()
+            .term;
+        let partial_alias = partial.copy_into(&mut crate::Arena::off_heap());
+        let partial_before = sole_binary_root(&partial);
+        let partial = partial
+            .append_writable_bitstring(&[], 0, WritableAppendMode::Private)
+            .unwrap();
+        assert_eq!(partial.copied_bits, 4);
+        assert_ne!(sole_binary_root(&partial.term).id, partial_before.id);
+        assert_eq!(sole_binary_root(&partial.term).size, 2);
+        assert_eq!(partial.term.bit_size(), Some(4));
+        assert_eq!(partial.term.as_bit_binary().unwrap().data()[0], 0xa0);
+        assert_eq!(sole_binary_root(&partial_alias).id, partial_before.id);
+        assert_eq!(partial_alias.bit_size(), Some(4));
+        assert_eq!(partial_alias.as_bit_binary().unwrap().data()[0], 0xa0);
+    }
+
+    #[test]
+    fn writable_system_limit_returns_the_exact_source_before_mutation() {
+        for mode in [WritableAppendMode::Checked, WritableAppendMode::Private] {
+            let source = Term::writable_binary(256)
+                .append_writable_bitstring(&[0xa5], 8, WritableAppendMode::Private)
+                .unwrap()
+                .term;
+            let before = sole_binary_root(&source);
+            let failure = source
+                .append_writable_bitstring_with_limit(&[0xff], 8, mode, 8)
+                .expect_err("source plus tail exceeds the test construction limit");
+
+            assert_eq!(failure.rejection, WritableAppendRejection::SystemLimit);
+            assert_eq!(failure.source.as_binary(), Some(&[0xa5][..]));
+            assert_eq!(sole_binary_root(&failure.source), before);
+        }
     }
 
     /// Appending in a loop has to change SHAPE, not constant factor.
@@ -8852,7 +9075,7 @@ mod tests {
         let (_, _, accumulator) = accumulate(4);
         let alias = accumulator.clone();
         let appended = accumulator
-            .append_writable_bitstring(&[0xFF; 16], 128)
+            .append_writable_bitstring(&[0xFF; 16], 128, WritableAppendMode::Checked)
             .expect("the accumulator is a bitstring")
             .term;
 
@@ -8876,7 +9099,7 @@ mod tests {
         for _ in 0..100 {
             // Three bits per step, so most steps land unaligned.
             accumulator = accumulator
-                .append_writable_bitstring(&[0b1010_0000], 3)
+                .append_writable_bitstring(&[0b1010_0000], 3, WritableAppendMode::Private)
                 .expect("the accumulator is a bitstring")
                 .term;
         }

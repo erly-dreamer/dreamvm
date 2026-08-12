@@ -38,7 +38,7 @@ use dreamvm_ir::{
 };
 use dreamvm_term::{
     BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags,
-    ReprOwned, ReprView, Term, ValueFail,
+    ReprOwned, ReprView, Term, ValueFail, WritableAppendMode, WritableAppendRejection,
 };
 use smallvec::SmallVec;
 
@@ -793,6 +793,36 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
     dst: Register,
     segments: &[BsConstructSegment],
 ) -> Result<(), InterpError> {
+    #[cfg(feature = "test-observability")]
+    {
+        create_bin_inner(process, module, fail, dst, segments, None)
+    }
+    #[cfg(not(feature = "test-observability"))]
+    {
+        create_bin_inner(process, module, fail, dst, segments)
+    }
+}
+
+#[cfg(all(test, feature = "test-observability"))]
+fn create_bin_with_writable_limit_for_test<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    dst: Register,
+    segments: &[BsConstructSegment],
+    writable_limit: u64,
+) -> Result<(), InterpError> {
+    create_bin_inner(process, module, fail, dst, segments, Some(writable_limit))
+}
+
+fn create_bin_inner<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    dst: Register,
+    segments: &[BsConstructSegment],
+    #[cfg(feature = "test-observability")] writable_limit: Option<u64>,
+) -> Result<(), InterpError> {
     let mut builder = BinaryBuilder::new();
     let mut copied_bits: u64 = 0;
 
@@ -801,7 +831,8 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
     // construction can be appended to the accumulator's own allocation instead
     // of the accumulator being copied into a new buffer. That is what makes
     // `<<Acc/binary, Chunk>>` in a loop linear rather than quadratic.
-    let (mut accumulator, moved_from, rest) = match segments.first() {
+    let (mut accumulator, moved_from, append_private, append_segment, rest) = match segments.first()
+    {
         Some(
             first @ BsConstructSegment::Append {
                 value,
@@ -810,12 +841,18 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
                 ..
             },
         ) => match take_append_accumulator(process, dst, &segments[1..], value, *private, *unit)? {
-            Ok((term, moved_from)) => (Some(term), moved_from, &segments[1..]),
+            Ok((term, moved_from)) => (
+                Some(term),
+                moved_from,
+                *private,
+                first.seg() as usize,
+                &segments[1..],
+            ),
             Err(build_err) => {
                 return finish_build_error(process, module, fail, first.seg() as usize, build_err);
             }
         },
-        _ => (None, None, segments),
+        _ => (None, None, false, 0, segments),
     };
 
     for seg in rest {
@@ -847,9 +884,48 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
         None => builder.finish(),
         Some(accumulator) => {
             let (tail, tail_bits) = builder.finish_bits();
-            let appended = accumulator
-                .append_writable_bitstring(&tail, tail_bits)
-                .expect("the append segment already accepted this source as a bitstring");
+            let append_mode = if append_private {
+                WritableAppendMode::Private
+            } else {
+                WritableAppendMode::Checked
+            };
+            #[cfg(feature = "test-observability")]
+            let append_result = match writable_limit {
+                Some(limit) => accumulator.append_writable_bitstring_with_limit_for_test(
+                    &tail,
+                    tail_bits,
+                    append_mode,
+                    limit,
+                ),
+                None => accumulator.append_writable_bitstring(&tail, tail_bits, append_mode),
+            };
+            #[cfg(not(feature = "test-observability"))]
+            let append_result =
+                accumulator.append_writable_bitstring(&tail, tail_bits, append_mode);
+            let appended = match append_result {
+                Ok(appended) => appended,
+                Err(failure) => {
+                    let rejection_kind = failure.rejection;
+                    let source = failure.source;
+                    let cause = if let Some(reg) = moved_from {
+                        let cause = source.clone();
+                        store_register(reg, source, process)?;
+                        cause
+                    } else {
+                        source
+                    };
+                    let rejection = match rejection_kind {
+                        WritableAppendRejection::SystemLimit => SegmentFail::SystemLimit {
+                            type_atom: "binary",
+                            value: cause,
+                        },
+                        WritableAppendRejection::NotBitstring => unreachable!(
+                            "the append segment classified its source before construction"
+                        ),
+                    };
+                    return finish_build_error(process, module, fail, append_segment, rejection);
+                }
+            };
             // OTP charges only for the accumulated payload it had to move to a
             // larger allocation (`BUMP_REDS(p, position / ERL_BITS_PER_REDUCTION)`
             // guarded by the realloc in `erts_bs_private_append_checked`), not
@@ -1513,11 +1589,13 @@ pub(crate) fn init_writable<P: SchedulingPolicy>(
 /// at this instruction, so it is safe to destructively consume the value.
 ///
 /// On success, `create_bin` overwrites the destination before another
-/// instruction runs. On failure the source is not restored, but it is still
-/// unobservable: OTP emits `private_append` only when alias/liveness analysis
-/// proves that the source dies here and does not appear in any later segment
-/// (`beam_ssa_alias.erl`, `first_fragment_dies`). Nil is therefore sufficient
-/// and avoids allocating a boxed empty binary for a dead register.
+/// instruction runs. A later segment or cumulative-size failure restores this
+/// exact value before branching or raising, so a failed instruction cannot
+/// leave the moved register holding the temporary nil sentinel. OTP emits
+/// `private_append` only when alias/liveness analysis proves that the source
+/// dies here and does not appear in a later segment (`beam_ssa_alias.erl`,
+/// `first_fragment_dies`); the restoration is still required by the
+/// instruction's no-destination-write failure law.
 fn take_register<P: SchedulingPolicy>(
     reg: Register,
     process: &mut ProcessImpl<P>,
@@ -1842,15 +1920,17 @@ enum SegmentFail {
         /// The offending term: the bad segment value, or the bad size operand.
         value: Term,
     },
-    /// A size that exceeds what a binary can hold -- `error:system_limit`.
+    /// A size that exceeds what a binary can hold: `error:system_limit`.
     ///
-    /// The `Error` atom is always `size`: every 64-bit `SYSTEM_LIMIT` exit in
-    /// `bs_instrs.tab`'s sizing loop passes `am_size`, and the value it names is
-    /// the SIZE operand, not the segment value.
+    /// The `Error` atom is always `size`. Sizing-loop failures name the size
+    /// operand, while cumulative append overflow names the exact accumulator
+    /// source, matching `erts_bs_append_checked` and private append.
     SystemLimit {
         /// The `Type` atom for the segment.
         type_atom: &'static str,
-        /// The size operand that could not be honoured.
+        /// The value OTP names in the failure cause. For ordinary size failures
+        /// this is the size operand. For cumulative append overflow it is the
+        /// original accumulator source.
         value: Term,
     },
 }
@@ -2097,13 +2177,41 @@ fn raise_or_branch<P: SchedulingPolicy>(
 mod observability_tests {
     use std::sync::Arc;
 
-    use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
-    use dreamvm_term::BinaryMatchContext;
+    use dreamvm_ir::{
+        BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, Label, Operand, Register,
+    };
+    use dreamvm_term::{Arena, AtomIndex, BinaryMatchContext, ReprView, Term};
 
     use super::{
-        BsMatchObservability, BsMatchObservabilityEvent, bs_match_observability_snapshot,
+        BsMatchObservability, BsMatchObservabilityEvent, bs_fail_error_info,
+        bs_match_observability_snapshot, create_bin, create_bin_with_writable_limit_for_test,
         record_bs_match_observability, reset_bs_match_observability, run_bs_match_commands,
     };
+    use crate::{InterpError, Process};
+
+    fn process() -> Process {
+        let pid = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(0, 0)
+            .expect("test pid");
+        Process::new(pid)
+    }
+
+    fn module() -> DreamModule {
+        let name = AtomIndex::pack("binary_dispatch_test".parse().unwrap(), 0, 0);
+        DreamModule::with_defaults(
+            name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        )
+    }
+
+    fn binary_root_id(term: &Term) -> usize {
+        let mut roots = Vec::new();
+        term.for_each_refc_binary(|root| roots.push(root));
+        assert_eq!(roots.len(), 1);
+        roots[0].id
+    }
 
     #[test]
     fn one_field_records_one_commit_then_one_rollback() {
@@ -2143,6 +2251,87 @@ mod observability_tests {
         assert_eq!(
             bs_match_observability_snapshot(),
             BsMatchObservability::default()
+        );
+    }
+
+    #[test]
+    fn append_mode_routes_private_zero_and_checked_zero_distinctly() {
+        for (private, expected_shared_size) in [(false, 256), (true, 0)] {
+            let mut process = process();
+            let source = Term::writable_binary(256);
+            let source_id = binary_root_id(&source);
+            process.x_regs[0] = source;
+            let segments = [BsConstructSegment::Append {
+                seg: 9,
+                value: Operand::Register(Register::X(0)),
+                unit: 8,
+                private,
+            }];
+
+            create_bin(
+                &mut process,
+                &module(),
+                Label::NO_FAIL,
+                Register::X(0),
+                &segments,
+            )
+            .expect("zero append succeeds");
+
+            assert_eq!(binary_root_id(&process.x_regs[0]), source_id);
+            let observed = process.x_regs[0].copy_into(&mut Arena::off_heap());
+            let mut roots = Vec::new();
+            observed.for_each_refc_binary(|root| roots.push(root));
+            assert_eq!(roots[0].size, expected_shared_size);
+        }
+    }
+
+    #[test]
+    fn append_system_limit_restores_source_destination_and_exact_cause() {
+        let mut process = process();
+        let source = Term::writable_binary(256)
+            .append_writable_bitstring(&[0xa5], 8, dreamvm_term::WritableAppendMode::Private)
+            .unwrap()
+            .term;
+        let source_id = binary_root_id(&source);
+        let source_value = source.clone();
+        let destination = Term::tuple(vec![Term::int(4), Term::int(2)]);
+        process.x_regs[0] = source;
+        process.x_regs[1] = destination.clone();
+        let segments = [
+            BsConstructSegment::Append {
+                seg: 7,
+                value: Operand::Register(Register::X(0)),
+                unit: 8,
+                private: true,
+            },
+            BsConstructSegment::String {
+                seg: 11,
+                bytes: vec![0xff],
+            },
+        ];
+
+        let error = create_bin_with_writable_limit_for_test(
+            &mut process,
+            &module(),
+            Label::NO_FAIL,
+            Register::X(1),
+            &segments,
+            8,
+        )
+        .expect_err("source plus tail exceeds the test construction limit");
+
+        assert_eq!(process.x_regs[0], source_value);
+        assert_eq!(binary_root_id(&process.x_regs[0]), source_id);
+        assert_eq!(process.x_regs[1], destination);
+        let InterpError::Exception(exception) = error else {
+            panic!("append limit must raise a BEAM exception");
+        };
+        assert!(
+            matches!(exception.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "system_limit")
+        );
+        assert_eq!(
+            exception.top_frame_error_info.as_deref(),
+            Some(&bs_fail_error_info(7, "binary", "size", source_value))
         );
     }
 }

@@ -43,7 +43,7 @@ use std::process::Command;
 
 /// The probe. Every line prints one verdict; nothing else is compared.
 const PROBE_SRC: &str = r#"-module(dream_binary_append_probe).
--export([main/0, private/1, shared/1, steps/1]).
+-export([main/0, private/1, shared/1, steps/1, zero_source/1]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -61,6 +61,21 @@ priv_loop(N, Acc) -> priv_loop(N - 1, <<Acc/binary, 0:128>>).
 shared(N) -> shared_loop(N, id(<<>>)).
 shared_loop(0, Acc) -> Acc;
 shared_loop(N, Acc) -> shared_loop(N - 1, <<Acc/binary, 0:128>>).
+
+%% An empty comprehension materialises as bs_init_writable(256). The list
+%% context makes private_zero's value unique while ordinary_zero keeps one
+%% alias alive, forcing private_append and append respectively.
+zero_source(V) -> << <<C>> || <<C:4>> <= V >>.
+private_zero() -> [F] = [zero_source(<<>>) || _ <- [1]], <<F/binary, 0:0>>.
+ordinary_zero() ->
+    [F] = [zero_source(<<>>) || _ <- [1]],
+    {F, <<F/binary, 0:0>>}.
+
+pin_size(B) ->
+    Parent = self(),
+    Pid = spawn(fun() -> receive {Parent, V} -> Parent ! {self(), r(V)} end end),
+    Pid ! {Parent, B},
+    receive {Pid, Size} -> Size end.
 
 %% How many DISTINCT allocations the schedule passes through on the way to N
 %% appends. Each build is independent and finished before it is measured, so
@@ -98,6 +113,10 @@ main() ->
     io:format("a_concat      -> ~0p~n", [r(a_concat())]),
     io:format("a_bits        -> ~0p~n", [r(a_bits())]),
     io:format("a_subbyte     -> ~p ~0p~n", [bit_size(a_subbyte()), binary:referenced_byte_size(a_subbyte())]),
+    io:format("zero_private  -> ~0p~n", [pin_size(private_zero())]),
+    {ZeroSource, ZeroResult} = ordinary_zero(),
+    io:format("zero_ordinary -> ~0p~n",
+              [{pin_size(ZeroSource), pin_size(ZeroResult)}]),
     %% The accumulated VALUE must be unaffected by the allocation schedule.
     io:format("value         -> ~0p~n",
               [begin
@@ -177,6 +196,8 @@ fn dream_binary_append_growth_matches_otp() {
         "no_append     -> [{3,3},{5,5}]",
         // The smallest append still takes OTP's 256-byte floor.
         "a_tiny        -> {5,256}",
+        "zero_private  -> {0,0}",
+        "zero_ordinary -> {{0,256},{0,256}}",
     ] {
         assert!(
             oracle_verdicts.contains(expected),

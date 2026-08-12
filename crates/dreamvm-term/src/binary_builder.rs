@@ -120,7 +120,7 @@ impl BuildFlags {
 /// OTP's limit is `ERTS_UWORD_MAX / 8` bits effectively; we use 2^48 bits
 /// (32 TiB), comfortably larger than any real acceptance-path binary and
 /// small enough that the multiply cannot overflow `usize` on 64-bit.
-const MAX_BITS: u64 = 1 << 48;
+const MAX_BITS: u64 = crate::binary_storage::BINARY_SYSTEM_LIMIT_BITS;
 
 /// A growable bit buffer that binary-construction segments push into.
 ///

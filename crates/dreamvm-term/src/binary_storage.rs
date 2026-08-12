@@ -14,6 +14,13 @@ use bytes::Bytes;
 
 use crate::NativeResourceBinaryLease;
 
+/// The construction-wide binary system limit used before allocation.
+///
+/// This also leaves room for the in-band `used_bits + 1` writable state. The
+/// checked construction preflight rejects an accumulated extent beyond this
+/// bound before the source is moved or mutated.
+pub(crate) const BINARY_SYSTEM_LIMIT_BITS: u64 = 1 << 48;
+
 /// OTP's `GROW_PROC_BIN_SIZE`: an accumulator that outgrows its allocation
 /// doubles, or grows by a fifth once it passes 16 MiB
 /// (`erts/emulator/beam/erl_bits.c`).
@@ -37,17 +44,19 @@ const WRITABLE_PIN_SLACK: usize = 8;
 
 /// One binary accumulator's allocation: OTP's writable refc binary.
 ///
-/// `bytes` is the whole allocation (OTP's `orig_size`) and `apparent_bits` is
-/// how much of it the accumulator currently uses (OTP's `apparent_size`, kept
-/// in bits so a `<<Acc/bitstring, ...>>` loop is representable). Bits at or
-/// past `apparent_bits` are always zero, so appending only ever fills them in.
+/// `bytes` is the whole allocation (OTP's `orig_size`). `extent` uses zero for
+/// untouched and `used_bits + 1` for a used accumulator. This preserves OTP's
+/// distinct initial state without widening the allocation: `bs_init_writable`
+/// has value length zero while its pin-apparent extent remains the allocation
+/// hint. Once an append uses the accumulator, the decoded bit count determines
+/// the byte extent OTP keeps when it pins.
 ///
 /// The allocation is an ordinary `Arc<[u8]>`, so a derived view retains it
 /// through the same root an ordinary binary uses and nothing else in the
 /// storage layout has to know about accumulators.
 pub(crate) struct WritableBinaryAlloc {
     bytes: Arc<[u8]>,
-    apparent_bits: u64,
+    extent: u64,
 }
 
 impl WritableBinaryAlloc {
@@ -56,15 +65,31 @@ impl WritableBinaryAlloc {
     fn empty(capacity: usize) -> Self {
         Self {
             bytes: std::iter::repeat_n(0, capacity).collect(),
-            apparent_bits: 0,
+            extent: 0,
         }
+    }
+
+    #[inline]
+    fn logical_bits(&self) -> u64 {
+        if self.extent == 0 { 0 } else { self.extent - 1 }
     }
 
     /// The accumulator's used bytes, flooring a partial final byte the way
     /// OTP's `NBYTES`/`BYTE_SIZE` pair does at this boundary.
     #[inline]
     fn apparent_byte_size(&self) -> usize {
-        self.apparent_bits.div_ceil(8) as usize
+        if self.extent == 0 {
+            self.bytes.len()
+        } else {
+            self.logical_bits().div_ceil(8) as usize
+        }
+    }
+
+    #[inline]
+    fn mark_used(&mut self, bits: u64) {
+        self.extent = bits
+            .checked_add(1)
+            .expect("the construction-wide binary limit leaves room for the state tag");
     }
 }
 
@@ -185,17 +210,21 @@ impl RetainedBinaryRoot {
 /// `binary:referenced_byte_size/1`.
 ///
 /// While the accumulator is the allocation's only owner it reports the whole
-/// allocation, exactly as OTP's writable refc binary does. The moment a second
-/// owner appears -- a message copy, an ETS insert, a derived sub-binary -- OTP
-/// pins the binary and reallocates it down to its used bytes
-/// (`erts_pin_writable_binary`), keeping the slack only when it is under eight
-/// bytes. Ownership count is DREAM's pin: a shared allocation reports the used
-/// bytes, so both the escaping value and the value it escaped from agree with
-/// C BEAM without a separate writable flag to clear.
+/// allocation, exactly as OTP's writable refc binary does. A shared allocation
+/// reports its pin-apparent bytes, keeping slack only when it is under eight
+/// bytes. The untouched state is distinct: `bs_init_writable` has logical end
+/// zero but retains the allocation hint until a private append marks the
+/// current logical extent as used.
+///
+/// Ownership count is DREAM's current safe-Rust approximation of OTP's
+/// persistent writable flag. It models the pin while an alias is live but does
+/// not remember cross-owner pin history after that alias disappears. A later
+/// B5 owner must snapshot the observed charge before creating its own clones;
+/// persistent alias-cohort pin state remains a separate owner-cutover problem.
 #[inline]
 fn writable_retained_byte_size(alloc: &WritableBinaryAlloc, owners: usize) -> usize {
     let allocated = alloc.bytes.len();
-    if owners == 1 {
+    if owners == 1 && Arc::strong_count(&alloc.bytes) == 1 {
         return allocated;
     }
     let apparent = alloc.apparent_byte_size();
@@ -286,6 +315,13 @@ pub(crate) enum BinaryStorage {
     Retained(Arc<RetainedBinaryStorage>),
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<WritableBinaryAlloc>() == 24);
+    assert!(std::mem::size_of::<RetainedBinaryRoot>() == 16);
+    assert!(std::mem::size_of::<RetainedBinaryStorage>() == 56);
+    assert!(std::mem::size_of::<BinaryStorage>() == 16);
+};
+
 impl BinaryStorage {
     #[inline]
     pub(crate) fn ordinary(bytes: Arc<[u8]>) -> Self {
@@ -325,14 +361,16 @@ impl BinaryStorage {
         used_bits: u64,
         tail: &[u8],
         bit_len: u64,
+        total_bits: u64,
     ) -> Result<Self, Self> {
         let Self::Retained(mut storage) = self else {
             return Err(self);
         };
-        let needed = (used_bits + bit_len).div_ceil(8) as usize;
+        debug_assert_eq!(used_bits.checked_add(bit_len), Some(total_bits));
+        let needed = total_bits.div_ceil(8) as usize;
         match &*storage {
             RetainedBinaryStorage::Writable(alloc)
-                if alloc.apparent_bits == used_bits && alloc.bytes.len() >= needed => {}
+                if alloc.logical_bits() == used_bits && alloc.bytes.len() >= needed => {}
             _ => return Err(Self::Retained(storage)),
         }
         // Sole ownership is the whole safety argument: no other value can be
@@ -344,8 +382,31 @@ impl BinaryStorage {
             return Err(Self::Retained(storage));
         };
         copy_bits(bytes, used_bits, tail, 0, bit_len);
-        alloc.apparent_bits = used_bits + bit_len;
+        alloc.mark_used(total_bits);
         Ok(Self::Retained(storage))
+    }
+
+    /// Copy a shared writable value into OTP's private-append fallback.
+    ///
+    /// Unlike ordinary append seeding, this path has no 256-byte floor. OTP
+    /// grows from the exact used byte count, including a zero-capacity result
+    /// when tracing made an untouched empty writable non-writable.
+    pub(crate) fn seed_private_writable(
+        &self,
+        bit_offset: u64,
+        bit_len: u64,
+        tail: &[u8],
+        tail_bits: u64,
+        total_bits: u64,
+    ) -> Self {
+        debug_assert_eq!(bit_len.checked_add(tail_bits), Some(total_bits));
+        let capacity = grown_writable_bytes(total_bits.div_ceil(8) as usize);
+        let mut alloc = WritableBinaryAlloc::empty(capacity);
+        let bytes = Arc::get_mut(&mut alloc.bytes).expect("a just-created allocation is unshared");
+        copy_bits(bytes, 0, self.as_slice(), bit_offset, bit_len);
+        copy_bits(bytes, bit_len, tail, 0, tail_bits);
+        alloc.mark_used(total_bits);
+        Self::Retained(Arc::new(RetainedBinaryStorage::Writable(alloc)))
     }
 
     /// Seed a fresh accumulator from `bit_len` bits of this storage at
@@ -360,15 +421,16 @@ impl BinaryStorage {
         bit_len: u64,
         tail: &[u8],
         tail_bits: u64,
+        total_bits: u64,
     ) -> Self {
-        let total_bits = bit_len + tail_bits;
+        debug_assert_eq!(bit_len.checked_add(tail_bits), Some(total_bits));
         let capacity =
             grown_writable_bytes(total_bits.div_ceil(8) as usize).max(MIN_WRITABLE_BYTES);
         let mut alloc = WritableBinaryAlloc::empty(capacity);
         let bytes = Arc::get_mut(&mut alloc.bytes).expect("a just-created allocation is unshared");
         copy_bits(bytes, 0, self.as_slice(), bit_offset, bit_len);
         copy_bits(bytes, bit_len, tail, 0, tail_bits);
-        alloc.apparent_bits = total_bits;
+        alloc.mark_used(total_bits);
         Self::Retained(Arc::new(RetainedBinaryStorage::Writable(alloc)))
     }
 

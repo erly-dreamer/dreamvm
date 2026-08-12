@@ -283,6 +283,7 @@ pub use term::{
 #[doc(hidden)]
 pub use term::{
     HamtIterationSnapshot, HamtIterationSnapshotBuilder, HamtIterationSnapshotData, WritableAppend,
+    WritableAppendFailure, WritableAppendMode, WritableAppendRejection,
 };
 #[doc(hidden)]
 pub use transfer::{TermTransferError, transfer_off_heap_term_to_vm};
