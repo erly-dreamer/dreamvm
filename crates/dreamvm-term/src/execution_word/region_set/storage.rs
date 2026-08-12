@@ -8,7 +8,8 @@
 //! cold-record projection, stopped growth and relocation for tuple, cons, and
 //! the exact typed big-int, float, ref, port, pid, flat-map, and native-record
 //! resident descriptor subset, plus the detached `PersistentMapStore` HAMT
-//! record, ordinary binary leases, windows, and match contexts. It also closes
+//! record, immutable binary owners over every current storage form, windows,
+//! and match contexts. It also closes
 //! pre-swap rollback, stopped full-reachability collection, and terminal
 //! teardown for that admitted graph. An inactive private transaction also
 //! copies the empty-manifest portable immediate, tuple, cons, finite-float,
@@ -37,10 +38,10 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 
-use crate::{
-    AtomIndex, MigrationTermFamily, NativeResourceBinaryLease, OwnerDescriptorFamilyCode, Pid,
-    Port, Ref,
-};
+#[cfg(test)]
+use crate::NativeResourceBinaryLease;
+use crate::binary_storage::{BinaryOwnerLease, BinaryOwnerLeaseRejection, BinaryStorage};
+use crate::{AtomIndex, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port, Ref};
 
 use super::{
     RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
@@ -85,7 +86,6 @@ const DESCRIPTOR_KIND_SHIFT: u32 = 56;
 const DESCRIPTOR_WORD_OFFSET_MASK: u64 = (1_u64 << DESCRIPTOR_KIND_SHIFT) - 1;
 const STARTS_PER_BYTE: usize = 4;
 const BINARY_INLINE_BITS_LIMIT: u64 = 512;
-const BINARY_MAX_BITS: u64 = 1_u64 << 48;
 const BINARY_WINDOW_INLINE: u64 = 0x4249_4e41_5259_0001;
 const BINARY_WINDOW_LEASED: u64 = 0x4249_4e41_5259_0002;
 const BEAM_WORD_BYTES: usize = size_of::<u64>();
@@ -254,68 +254,58 @@ enum BinaryLeaseGeneration {
     Old = 2,
 }
 
-/// Closed storage classes considered by the B5 binary lease constructor.
-enum BinaryLeaseSource {
-    Ordinary(Arc<[u8]>),
-    NativeResource(NativeResourceBinaryLease),
-}
-
-impl BinaryLeaseSource {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Ordinary(bytes) => bytes,
-            Self::NativeResource(lease) => lease.as_slice(),
-        }
-    }
-
-    fn clone_exact(&self) -> Self {
-        match self {
-            Self::Ordinary(bytes) => Self::Ordinary(Arc::clone(bytes)),
-            Self::NativeResource(lease) => Self::NativeResource(lease.clone()),
-        }
-    }
-}
-
 /// Exact owner-local equivalent of one OTP BinRef.
 ///
-/// The containing qualified cold slot is the lease identity. `bytes` is only
-/// shared immutable payload and is deliberately not used as identity: two
-/// records may clone the same Arc and must still be charged independently.
+/// The containing qualified cold slot is the lease identity. The captured
+/// owner preserves canonical accessible bytes, its exact retained root, and a
+/// retained-byte charge snapped before the storage moves into B5. Payload or
+/// root identity is deliberately not slot identity: two records may retain
+/// one root and must still be charged independently.
 #[repr(C)]
 struct ResidentBinaryLeaseDescriptor {
-    source: BinaryLeaseSource,
+    owner: BinaryOwnerLease,
     generation: BinaryLeaseGeneration,
 }
 
 impl ResidentBinaryLeaseDescriptor {
-    fn new(
+    fn try_from_storage(
         generation: BinaryLeaseGeneration,
-        source: BinaryLeaseSource,
-    ) -> Result<Self, DescriptorInputRejection> {
-        let descriptor = Self { source, generation };
-        descriptor
-            .validate()
-            .map_err(DescriptorInputRejection::BinaryLease)?;
-        Ok(descriptor)
+        storage: BinaryStorage,
+    ) -> Result<Self, ResidentBinaryLeaseInputFailure> {
+        let owner = match BinaryOwnerLease::try_from_storage(storage) {
+            Ok(owner) => owner,
+            Err(failure) => {
+                return Err(ResidentBinaryLeaseInputFailure {
+                    storage: failure.storage,
+                    rejection: failure.rejection,
+                });
+            }
+        };
+        Ok(Self { owner, generation })
     }
 
-    fn validate(&self) -> Result<(), BinaryLeasePayloadRejection> {
-        let bits = u64::try_from(self.source.as_slice().len())
-            .ok()
-            .and_then(|bytes| bytes.checked_mul(8))
-            .ok_or(BinaryLeasePayloadRejection::BitExtentOverflow)?;
-        if bits <= BINARY_INLINE_BITS_LIMIT {
-            return Err(BinaryLeasePayloadRejection::InlineSizedPayload);
-        }
-        if bits > BINARY_MAX_BITS {
-            return Err(BinaryLeasePayloadRejection::BitExtentLimit);
+    fn validate(&self) -> Result<(), BinaryOwnerLeaseRejection> {
+        self.owner.validate()?;
+        let bits = self
+            .owner
+            .accessible_bit_len()
+            .ok_or(BinaryOwnerLeaseRejection::BitExtentOverflow)?;
+        let accessible_bytes = u64::try_from(self.owner.accessible_bytes().len())
+            .map_err(|_| BinaryOwnerLeaseRejection::BitExtentOverflow)?;
+        if bits.div_ceil(8) != accessible_bytes {
+            return Err(BinaryOwnerLeaseRejection::BitExtentOverflow);
         }
         Ok(())
     }
 
     fn retained_words(&self) -> usize {
-        self.source.as_slice().len() / BEAM_WORD_BYTES
+        self.owner.retained_byte_charge() / BEAM_WORD_BYTES
     }
+}
+
+struct ResidentBinaryLeaseInputFailure {
+    storage: BinaryStorage,
+    rejection: BinaryOwnerLeaseRejection,
 }
 
 /// Exact mutable cursor owner for one admitted B5 match context.
@@ -786,7 +776,7 @@ const _: () = {
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
     assert!(size_of::<HamtDescriptor>() == 8);
     assert!(align_of::<HamtDescriptor>() == 8);
-    assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 24);
+    assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 32);
     assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
     assert!(size_of::<ResidentNativeRecordDescriptor>() == 88);
 };
@@ -2027,12 +2017,6 @@ impl<'owner> LiveB5Source<'owner> {
                 })
             }
             BINARY_WINDOW_LEASED => {
-                if bit_len <= BINARY_INLINE_BITS_LIMIT {
-                    return Err(DescriptorPayloadRejection::BinaryWindow(
-                        BinaryWindowPayloadRejection::LeasedLengthThreshold,
-                    )
-                    .into());
-                }
                 if payload_words != 5 {
                     return Err(DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::WrongPayloadWords,
@@ -2120,12 +2104,21 @@ impl<'owner> LiveB5Source<'owner> {
                 lease
                     .validate()
                     .map_err(DescriptorPayloadRejection::BinaryLease)?;
-                let lease_bits = u64::try_from(lease.source.as_slice().len())
-                    .ok()
-                    .and_then(|bytes| bytes.checked_mul(8))
-                    .ok_or(DescriptorPayloadRejection::BinaryWindow(
+                let lease_bits = lease.owner.accessible_bit_len().ok_or(
+                    DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::BitExtentOverflow,
-                    ))?;
+                    ),
+                )?;
+                if bit_len <= BINARY_INLINE_BITS_LIMIT
+                    && (!lease.owner.is_forced_retained()
+                        || bit_start != 0
+                        || bit_len != lease_bits)
+                {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::SmallLeaseMustBeForcedWhole,
+                    )
+                    .into());
+                }
                 let bit_end = bit_start.checked_add(bit_len).ok_or(
                     DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::BitExtentOverflow,
@@ -2493,7 +2486,7 @@ enum DescriptorInputRejection {
     BigInt(BigIntPayloadRejection),
     Float(FloatPayloadRejection),
     FlatMapChildCount { pair_count: usize, children: usize },
-    BinaryLease(BinaryLeasePayloadRejection),
+    BinaryLease(BinaryOwnerLeaseRejection),
     MatchContext(MatchContextPayloadRejection),
     NativeRecordChildCount { field_names: usize, children: usize },
 }
@@ -2505,17 +2498,10 @@ enum DescriptorPayloadRejection {
     Float(FloatPayloadRejection),
     FlatMapChildCount { pair_count: usize, children: usize },
     HamtMap(HamtDescriptorRejection),
-    BinaryLease(BinaryLeasePayloadRejection),
+    BinaryLease(BinaryOwnerLeaseRejection),
     BinaryWindow(BinaryWindowPayloadRejection),
     MatchContext(MatchContextPayloadRejection),
     NativeRecordChildCount { field_names: usize, children: usize },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BinaryLeasePayloadRejection {
-    InlineSizedPayload,
-    BitExtentOverflow,
-    BitExtentLimit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2525,7 +2511,7 @@ enum BinaryWindowPayloadRejection {
     NoncanonicalFamilyLength,
     InlineLengthLimit,
     InlinePadding,
-    LeasedLengthThreshold,
+    SmallLeaseMustBeForcedWhole,
     LeaseReferenceShape,
     LeaseReferenceOffset(u64),
     LeaseSlotOutOfBounds,
@@ -5920,7 +5906,7 @@ fn initialize_relocated_descriptors(
                     .validate()
                     .map_err(DescriptorPayloadRejection::BinaryLease)?;
                 ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor {
-                    source: source_descriptor.source.clone_exact(),
+                    owner: source_descriptor.owner.clone_exact(),
                     generation: source_descriptor.generation,
                 })
             }
@@ -11154,23 +11140,32 @@ mod tests {
         generation: BinaryLeaseGeneration,
         bytes: Arc<[u8]>,
     ) -> ResidentDescriptorInput {
+        binary_storage_lease(generation, BinaryStorage::ordinary(bytes))
+    }
+
+    fn binary_storage_lease(
+        generation: BinaryLeaseGeneration,
+        storage: BinaryStorage,
+    ) -> ResidentDescriptorInput {
         ResidentDescriptorInput::BinaryLease(
-            ResidentBinaryLeaseDescriptor::new(generation, BinaryLeaseSource::Ordinary(bytes))
-                .unwrap(),
+            ResidentBinaryLeaseDescriptor::try_from_storage(generation, storage)
+                .ok()
+                .expect("the fixture storage is one admitted lease owner"),
         )
+    }
+
+    fn writable_binary_storage(capacity: usize, bit_len: u64) -> BinaryStorage {
+        let bytes = vec![0xa5; bit_len.div_ceil(8) as usize];
+        BinaryStorage::writable(capacity)
+            .continue_writable(0, &bytes, bit_len, bit_len)
+            .expect("a fresh writable allocation has exact spare capacity")
     }
 
     fn native_resource_binary_descriptor(
         generation: BinaryLeaseGeneration,
         lease: NativeResourceBinaryLease,
     ) -> ResidentDescriptorInput {
-        ResidentDescriptorInput::BinaryLease(
-            ResidentBinaryLeaseDescriptor::new(
-                generation,
-                BinaryLeaseSource::NativeResource(lease),
-            )
-            .unwrap(),
-        )
+        binary_storage_lease(generation, BinaryStorage::native_resource(lease))
     }
 
     fn flat_map(pair_count: usize) -> ResidentDescriptorInput {
@@ -11799,6 +11794,7 @@ mod tests {
         BinaryLease {
             reference: DescriptorReference,
             payload_address: usize,
+            root_identity: usize,
             retained_bytes: usize,
             generation: BinaryLeaseGeneration,
         },
@@ -11889,8 +11885,9 @@ mod tests {
                 ResidentDescriptorView::BinaryLease(descriptor) => {
                     DescriptorProjectionState::BinaryLease {
                         reference,
-                        payload_address: descriptor.source.as_slice().as_ptr().addr(),
-                        retained_bytes: descriptor.source.as_slice().len(),
+                        payload_address: descriptor.owner.accessible_bytes().as_ptr().addr(),
+                        root_identity: descriptor.owner.root_identity(),
+                        retained_bytes: descriptor.owner.retained_byte_charge(),
                         generation: descriptor.generation,
                     }
                 }
@@ -12016,6 +12013,11 @@ mod tests {
         assert_eq!(size_of::<CanonicalDescriptor>(), 48);
         assert_eq!(size_of::<ColdDescriptorSlot>(), 16);
         assert_eq!(size_of::<ResidentFlatMapDescriptor>(), 32);
+        assert_eq!(size_of::<BinaryStorage>(), 16);
+        assert_eq!(size_of::<BinaryOwnerLease>(), 24);
+        assert_eq!(size_of::<ResidentBinaryLeaseDescriptor>(), 32);
+        assert_eq!(size_of::<ResidentBinaryLeaseDescriptor>() - 24, 8);
+        assert_eq!(size_of::<ResidentMatchContextDescriptor>(), 24);
         assert_eq!(size_of::<ResidentNativeRecordDescriptor>(), 88);
         assert_eq!(size_of::<FixedMaximumWidthSlotCost>(), 104);
         assert_eq!(
@@ -12048,6 +12050,52 @@ mod tests {
         assert!(
             plan.records[1].offset + size_of::<ResidentNativeRecordDescriptor>()
                 <= plan.allocation.size()
+        );
+
+        let binary_input = |count| FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: (0..count)
+                .map(|_| {
+                    Some(binary_lease(
+                        BinaryLeaseGeneration::Young,
+                        Arc::from(vec![0x5a; 65]),
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: count,
+        };
+        let one_binary = B5LayoutPlan::prepare(&binary_input(1)).unwrap();
+        let two_binaries = B5LayoutPlan::prepare(&binary_input(2)).unwrap();
+        assert_eq!(one_binary.allocation.size(), 128);
+        assert_eq!(two_binaries.allocation.size(), 176);
+        assert_eq!(
+            two_binaries.allocation.size() - one_binary.allocation.size(),
+            size_of::<ColdDescriptorSlot>() + size_of::<ResidentBinaryLeaseDescriptor>()
+        );
+        assert_eq!(
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                520,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            )
+            .len(),
+            6,
+        );
+        assert_eq!(
+            leased_binary_words(
+                ObjectKind::BitBinary,
+                3,
+                513,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            )
+            .len(),
+            6,
         );
     }
 
@@ -13590,7 +13638,8 @@ mod tests {
 
         match owner.project_descriptor(references[7]).unwrap() {
             ResidentDescriptorView::BinaryLease(descriptor) => {
-                assert_eq!(descriptor.source.as_slice().len(), 1024);
+                assert_eq!(descriptor.owner.accessible_bytes().len(), 1024);
+                assert_eq!(descriptor.owner.retained_byte_charge(), 1024);
                 assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
             }
             ResidentDescriptorView::BigInt(_)
@@ -13724,10 +13773,11 @@ mod tests {
 
         let native_drops = Arc::new(AtomicUsize::new(0));
         let native = native_binary_lease(vec![0x5a; 1_024], Arc::clone(&native_drops));
-        let native_descriptor = ResidentBinaryLeaseDescriptor::new(
+        let native_descriptor = ResidentBinaryLeaseDescriptor::try_from_storage(
             BinaryLeaseGeneration::Young,
-            BinaryLeaseSource::NativeResource(native.clone()),
+            BinaryStorage::native_resource(native.clone()),
         )
+        .ok()
         .expect("an exact native-resource binary lease is admitted");
         assert_eq!(native_descriptor.retained_words(), 128);
         drop(native_descriptor);
@@ -13735,6 +13785,441 @@ mod tests {
         assert_eq!(native_drops.load(Ordering::SeqCst), 1);
         fixture.owner.close();
         assert_eq!(Arc::strong_count(&fixture.payload), 1);
+    }
+
+    #[test]
+    fn b5_binary_owner_lease_covers_every_storage_form_and_small_retention_law() {
+        let domain = Domain::new();
+        let ordinary: Arc<[u8]> = Arc::from(vec![0x11; 65]);
+        let native_drops = Arc::new(AtomicUsize::new(0));
+        let native = native_binary_lease(vec![0x22; 3], Arc::clone(&native_drops));
+
+        let writable = writable_binary_storage(256, 512);
+        let writable_alias = writable.clone();
+        let writable_root = writable.refc_info().id;
+        assert_eq!(writable.retained_byte_size(), 64);
+        let sole_writable = writable_binary_storage(256, 512);
+        let sole_writable_root = sole_writable.refc_info().id;
+        assert_eq!(sole_writable.retained_byte_size(), 256);
+
+        let repacked_root: Arc<[u8]> = Arc::from(vec![0x33; 1_024]);
+        let repacked_root_id = repacked_root.as_ptr() as usize;
+        let repacked = BinaryStorage::ordinary(Arc::clone(&repacked_root)).repacked(vec![0x44; 65]);
+
+        let mut young = FreshDirectInput::empty();
+        let ordinary_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                520,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let native_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                24,
+                2,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let writable_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                512,
+                3,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let sole_writable_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                512,
+                4,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let repacked_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                520,
+                5,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let source_capacity = young.capacity;
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(binary_lease(
+                        BinaryLeaseGeneration::Young,
+                        Arc::clone(&ordinary),
+                    )),
+                    Some(native_resource_binary_descriptor(
+                        BinaryLeaseGeneration::Young,
+                        native.clone(),
+                    )),
+                    Some(binary_storage_lease(BinaryLeaseGeneration::Young, writable)),
+                    Some(binary_storage_lease(
+                        BinaryLeaseGeneration::Young,
+                        sole_writable,
+                    )),
+                    Some(binary_storage_lease(BinaryLeaseGeneration::Young, repacked)),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 5,
+            },
+        )
+        .expect("all real binary storage forms admit one exact owner lease");
+        let roots = [
+            ordinary_index,
+            native_index,
+            writable_index,
+            sole_writable_index,
+            repacked_index,
+        ]
+        .map(|index| {
+            owner
+                .direct_execution_word_for_test(DirectSpace::Young, index, DirectKind::Boxed)
+                .unwrap()
+        });
+
+        drop(writable_alias);
+        assert_eq!(
+            owner.scan_binary_vheap(&roots).unwrap(),
+            B5BinaryVHeapScan {
+                young_words: 152,
+                old_words: 0,
+                young_leases: 5,
+                old_leases: 0,
+            },
+            "each qualified lease keeps its mint-time retained-byte charge",
+        );
+
+        for (slot, expected_bits) in [(1, 520), (2, 24), (3, 512), (4, 512), (5, 520)] {
+            let reference = owner
+                .descriptor_reference(NonZeroU32::new(slot).unwrap())
+                .unwrap();
+            let ResidentDescriptorView::BinaryLease(descriptor) =
+                owner.project_descriptor(reference).unwrap()
+            else {
+                panic!("every binary storage form must retain the lease descriptor family");
+            };
+            assert_eq!(descriptor.owner.accessible_bit_len(), Some(expected_bits));
+            assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+            match slot {
+                1 => assert!(Arc::ptr_eq(
+                    descriptor.owner.storage().ordinary_arc().unwrap(),
+                    &ordinary,
+                )),
+                2 => assert!(
+                    descriptor
+                        .owner
+                        .storage()
+                        .native_resource_lease()
+                        .unwrap()
+                        .same_binary_lease(&native)
+                ),
+                3 => {
+                    assert_eq!(descriptor.owner.storage().refc_info().id, writable_root);
+                    assert_eq!(descriptor.owner.accessible_bytes(), &[0xa5; 64]);
+                    assert_eq!(descriptor.owner.retained_byte_charge(), 64);
+                }
+                4 => {
+                    assert_eq!(
+                        descriptor.owner.storage().refc_info().id,
+                        sole_writable_root
+                    );
+                    assert_eq!(descriptor.owner.accessible_bytes(), &[0xa5; 64]);
+                    assert_eq!(descriptor.owner.retained_byte_charge(), 64);
+                }
+                5 => {
+                    assert_eq!(descriptor.owner.storage().refc_info().id, repacked_root_id);
+                    assert_eq!(descriptor.owner.accessible_bytes(), &[0x44; 65]);
+                    assert_eq!(descriptor.owner.retained_byte_charge(), 1_024);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        drop(repacked_root);
+        let grown = owner
+            .grow_stopped(
+                roots.to_vec().into_boxed_slice(),
+                B5Growth {
+                    young_capacity: source_capacity + 3,
+                    old_capacity: 2,
+                    cold_capacity: 7,
+                },
+            )
+            .ok()
+            .expect("every immutable binary owner relocates together");
+        let expected = B5BinaryVHeapScan {
+            young_words: 152,
+            old_words: 0,
+            young_leases: 5,
+            old_leases: 0,
+        };
+        assert_eq!(
+            grown.owner.scan_binary_vheap(&grown.roots).unwrap(),
+            expected
+        );
+        let collected = grown
+            .owner
+            .collect_stopped(grown.roots)
+            .ok()
+            .expect("every reachable immutable owner survives collection");
+        assert_eq!(
+            collected.owner.scan_binary_vheap(&collected.roots).unwrap(),
+            expected
+        );
+        for (slot, expected_root, expected_charge) in [
+            (3, writable_root, 64),
+            (4, sole_writable_root, 64),
+            (5, repacked_root_id, 1_024),
+        ] {
+            let reference = collected
+                .owner
+                .descriptor_reference(NonZeroU32::new(slot).unwrap())
+                .unwrap();
+            let ResidentDescriptorView::BinaryLease(descriptor) =
+                collected.owner.project_descriptor(reference).unwrap()
+            else {
+                panic!("relocation must preserve every frozen owner lease");
+            };
+            assert_eq!(descriptor.owner.storage().refc_info().id, expected_root);
+            assert_eq!(descriptor.owner.retained_byte_charge(), expected_charge);
+        }
+        collected.owner.close();
+        assert_eq!(native_drops.load(Ordering::SeqCst), 0);
+        drop(native);
+        assert_eq!(native_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn b5_binary_owner_faults_retire_candidate_edges_and_preserve_sources() {
+        let domain = Domain::new();
+        for fault in [
+            BuildFaultPoint::AfterDescriptorRecord(1),
+            BuildFaultPoint::AfterDescriptorSlot(1),
+            BuildFaultPoint::BeforePublication,
+        ] {
+            let writable = writable_binary_storage(256, 520);
+            let root_id = writable.refc_info().id;
+            let alias = writable.clone();
+            reset_test_lifecycle();
+            let rejection = RegionSetOwner::build_with_fault(
+                &domain.lease,
+                FreshB5Input {
+                    young: FreshDirectInput::empty(),
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: vec![Some(binary_storage_lease(
+                        BinaryLeaseGeneration::Young,
+                        writable,
+                    ))]
+                    .into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 1,
+                },
+                fault,
+            )
+            .err()
+            .expect("each build fault retires the transferred candidate owner");
+            assert!(matches!(rejection, B5BuildRejection::Injected(observed) if observed == fault));
+            assert_eq!(alias.refc_info().id, root_id);
+            assert_eq!(&alias.as_slice()[..65], &[0xa5; 65]);
+            let snapshot = test_lifecycle();
+            assert_eq!(snapshot.allocations, 1);
+            assert_eq!(snapshot.deallocations, 1);
+            assert_eq!(snapshot.initialized_records_dropped, 1);
+            drop(alias);
+        }
+
+        let writable = writable_binary_storage(256, 520);
+        let root_id = writable.refc_info().id;
+        let alias = writable.clone();
+        let repacked = writable.repacked(vec![0x61; 65]);
+        let mut young = FreshDirectInput::empty();
+        let index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                520,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(binary_storage_lease(
+                    BinaryLeaseGeneration::Young,
+                    repacked,
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let root = owner
+            .direct_execution_word_for_test(DirectSpace::Young, index, DirectKind::Boxed)
+            .unwrap();
+        let roots = vec![root].into_boxed_slice();
+        let roots_address = roots.as_ptr().addr();
+        let before = owner_projection_state(&owner);
+        reset_test_lifecycle();
+        let B5RelocationFailure {
+            owner,
+            roots,
+            rejection,
+        } = owner
+            .grow_stopped_with_fault(
+                roots,
+                B5Growth {
+                    young_capacity: 8,
+                    old_capacity: 0,
+                    cold_capacity: 2,
+                },
+                RelocationFaultPoint::AfterDescriptorRecord(1),
+            )
+            .err()
+            .expect("a cloned Repacked owner fault remains pre-swap");
+        assert!(matches!(
+            rejection,
+            B5RelocationRejection::Injected(RelocationFaultPoint::AfterDescriptorRecord(1))
+        ));
+        assert_eq!(roots.as_ptr().addr(), roots_address);
+        assert_eq!(owner_projection_state(&owner), before);
+        assert_eq!(alias.refc_info().id, root_id);
+        assert_eq!(&alias.as_slice()[..65], &[0xa5; 65]);
+        let snapshot = test_lifecycle();
+        assert_eq!(snapshot.allocations, 1);
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 1);
+        assert_eq!(snapshot.relocation_commits, 0);
+        owner.close();
+        drop(alias);
+        drop(writable);
+    }
+
+    #[test]
+    fn b5_repacked_roots_and_unreachable_writable_retire_exactly() {
+        let domain = Domain::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let native = native_binary_lease(vec![0x52; 1_024], Arc::clone(&drops));
+        let repacked_native =
+            BinaryStorage::native_resource(native.clone()).repacked(vec![0x53; 65]);
+
+        let writable = writable_binary_storage(256, 512);
+        let writable_root = writable.refc_info().id;
+        let nested_repacked = writable.repacked(vec![0x54; 65]).repacked(vec![0x55; 66]);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(binary_storage_lease(
+                        BinaryLeaseGeneration::Young,
+                        repacked_native,
+                    )),
+                    Some(binary_storage_lease(
+                        BinaryLeaseGeneration::Young,
+                        nested_repacked,
+                    )),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+
+        for (slot, expected_bytes, expected_charge) in
+            [(1, &[0x53; 65][..], 1_024), (2, &[0x55; 66][..], 64)]
+        {
+            let reference = owner
+                .descriptor_reference(NonZeroU32::new(slot).unwrap())
+                .unwrap();
+            let ResidentDescriptorView::BinaryLease(descriptor) =
+                owner.project_descriptor(reference).unwrap()
+            else {
+                panic!("each Repacked root must retain its binary descriptor");
+            };
+            assert_eq!(descriptor.owner.accessible_bytes(), expected_bytes);
+            assert_eq!(descriptor.owner.retained_byte_charge(), expected_charge);
+            if slot == 1 {
+                assert!(
+                    descriptor
+                        .owner
+                        .storage()
+                        .native_resource_lease()
+                        .unwrap()
+                        .same_binary_lease(&native)
+                );
+            } else {
+                assert_eq!(descriptor.owner.root_identity(), writable_root);
+            }
+        }
+        owner.close();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(native);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        drop(writable);
+
+        let writable = writable_binary_storage(256, 520);
+        let alias = writable.clone();
+        assert_eq!(alias.refc_info().refcount, 2);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(binary_storage_lease(
+                    BinaryLeaseGeneration::Young,
+                    writable,
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        reset_test_lifecycle();
+        let collected = owner
+            .collect_stopped(Box::new([]))
+            .ok()
+            .expect("an unreachable binary owner retires during collection");
+        assert_eq!(collected.report.reachable_descriptors, 0);
+        assert_eq!(alias.refc_info().refcount, 1);
+        assert_eq!(alias.as_slice()[..65], [0xa5; 65]);
+        let snapshot = test_lifecycle();
+        assert_eq!(snapshot.allocation_attempts, 1);
+        assert_eq!(snapshot.allocations, 1);
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 1);
+        assert_eq!(snapshot.relocation_attempts, 1);
+        assert_eq!(snapshot.relocation_commits, 1);
+        collected.owner.close();
+        drop(alias);
     }
 
     #[test]
@@ -13834,9 +14319,11 @@ mod tests {
             else {
                 panic!("native lease slot must retain its exact descriptor family");
             };
-            let BinaryLeaseSource::NativeResource(relocated) = &descriptor.source else {
-                panic!("native lease slot must retain its exact source family");
-            };
+            let relocated = descriptor
+                .owner
+                .storage()
+                .native_resource_lease()
+                .expect("native lease slot must retain its exact source family");
             assert!(relocated.same_binary_lease(source));
             assert!(relocated.allocation().same_allocation(&source.allocation()));
         }
@@ -13956,6 +14443,14 @@ mod tests {
                 )
             ))
         ));
+        assert!(matches!(
+            scan_window(0, 512, DescriptorSlotGeneration::INITIAL),
+            B5RelocationRejection::Source(B5ProjectionRejection::DescriptorPayload(
+                DescriptorPayloadRejection::BinaryWindow(
+                    BinaryWindowPayloadRejection::SmallLeaseMustBeForcedWhole
+                )
+            ))
+        ));
 
         let mut young = FreshDirectInput::empty();
         let binary_index = append_direct_object(
@@ -14003,6 +14498,279 @@ mod tests {
             ))
         ));
         owner.close();
+    }
+
+    #[test]
+    fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
+        let domain = Domain::new();
+        let ordinary: Arc<[u8]> = Arc::from(vec![0x5a; 64]);
+        let ordinary_id = ordinary.as_ptr() as usize;
+        let failure = ResidentBinaryLeaseDescriptor::try_from_storage(
+            BinaryLeaseGeneration::Young,
+            BinaryStorage::ordinary(ordinary),
+        )
+        .err()
+        .expect("a right-sized small ordinary owner must stay inline");
+        assert_eq!(
+            failure.rejection,
+            BinaryOwnerLeaseRejection::UnforcedInlineSizedOwner
+        );
+        assert_eq!(failure.storage.refc_info().id, ordinary_id);
+
+        for bit_len in [0_u64, 1, 511, 512, 513] {
+            let kind = if bit_len.is_multiple_of(8) {
+                ObjectKind::Binary
+            } else {
+                ObjectKind::BitBinary
+            };
+
+            if bit_len <= BINARY_INLINE_BITS_LIMIT {
+                let inline_words = vec![0; bit_len.div_ceil(64) as usize];
+                let mut inline = FreshDirectInput::empty();
+                let inline_index = append_direct_object(
+                    &mut inline,
+                    inline_binary_words(kind, bit_len, &inline_words),
+                );
+                let inline_owner = RegionSetOwner::build(
+                    &domain.lease,
+                    FreshB5Input {
+                        young: inline,
+                        old: FreshDirectInput::empty(),
+                        resident_descriptors: Box::new([]),
+                        hamt_descriptors: Box::new([]),
+                        descriptor_capacity: 0,
+                    },
+                )
+                .expect("an ordinary value through the threshold stays inline");
+                let inline_root = inline_owner
+                    .direct_execution_word_for_test(
+                        DirectSpace::Young,
+                        inline_index,
+                        DirectKind::Boxed,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    inline_owner.scan_binary_vheap(&[inline_root]).unwrap(),
+                    B5BinaryVHeapScan::default(),
+                );
+                inline_owner.close();
+            }
+
+            let capacity = bit_len.div_ceil(8) as usize;
+            let writable = writable_binary_storage(capacity, bit_len);
+            let retained_words = writable.retained_byte_size() / BEAM_WORD_BYTES;
+            let mut leased = FreshDirectInput::empty();
+            let leased_index = append_direct_object(
+                &mut leased,
+                leased_binary_words(kind, 0, bit_len, 1, DescriptorSlotGeneration::INITIAL),
+            );
+            let leased_owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: leased,
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: vec![Some(binary_storage_lease(
+                        BinaryLeaseGeneration::Young,
+                        writable,
+                    ))]
+                    .into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 1,
+                },
+            )
+            .expect("a forced retained owner may keep its exact small whole value");
+            let leased_root = leased_owner
+                .direct_execution_word_for_test(DirectSpace::Young, leased_index, DirectKind::Boxed)
+                .unwrap();
+            assert_eq!(
+                leased_owner.scan_binary_vheap(&[leased_root]).unwrap(),
+                B5BinaryVHeapScan {
+                    young_words: retained_words,
+                    old_words: 0,
+                    young_leases: 1,
+                    old_leases: 0,
+                },
+            );
+            let reference = leased_owner
+                .descriptor_reference(NonZeroU32::new(1).unwrap())
+                .unwrap();
+            let ResidentDescriptorView::BinaryLease(descriptor) =
+                leased_owner.project_descriptor(reference).unwrap()
+            else {
+                panic!("the forced whole value must keep its binary owner");
+            };
+            assert_eq!(descriptor.owner.accessible_bit_len(), Some(bit_len));
+            assert_eq!(
+                descriptor.owner.accessible_bytes().len(),
+                bit_len.div_ceil(8) as usize
+            );
+            leased_owner.close();
+        }
+
+        for (storage, expected_charge) in [
+            (BinaryStorage::writable(256), 256),
+            (writable_binary_storage(256, 0), 0),
+        ] {
+            let mut young = FreshDirectInput::empty();
+            let index = append_direct_object(
+                &mut young,
+                leased_binary_words(
+                    ObjectKind::Binary,
+                    0,
+                    0,
+                    1,
+                    DescriptorSlotGeneration::INITIAL,
+                ),
+            );
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young,
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: vec![Some(binary_storage_lease(
+                        BinaryLeaseGeneration::Young,
+                        storage,
+                    ))]
+                    .into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 1,
+                },
+            )
+            .expect("each exact empty writable state admits its whole value");
+            let root = owner
+                .direct_execution_word_for_test(DirectSpace::Young, index, DirectKind::Boxed)
+                .unwrap();
+            assert_eq!(
+                owner.scan_binary_vheap(&[root]).unwrap(),
+                B5BinaryVHeapScan {
+                    young_words: expected_charge / BEAM_WORD_BYTES,
+                    old_words: 0,
+                    young_leases: 1,
+                    old_leases: 0,
+                }
+            );
+            let grown = owner
+                .grow_stopped(
+                    vec![root].into_boxed_slice(),
+                    B5Growth {
+                        young_capacity: 8,
+                        old_capacity: 0,
+                        cold_capacity: 2,
+                    },
+                )
+                .ok()
+                .expect("each empty writable state grows with its captured charge");
+            let collected = grown
+                .owner
+                .collect_stopped(grown.roots)
+                .ok()
+                .expect("each empty writable state survives collection");
+            let reference = collected
+                .owner
+                .descriptor_reference(NonZeroU32::new(1).unwrap())
+                .unwrap();
+            let ResidentDescriptorView::BinaryLease(descriptor) =
+                collected.owner.project_descriptor(reference).unwrap()
+            else {
+                panic!("the empty owner must retain its descriptor family");
+            };
+            assert!(descriptor.owner.accessible_bytes().is_empty());
+            assert_eq!(descriptor.owner.accessible_bit_len(), Some(0));
+            assert_eq!(descriptor.owner.retained_byte_charge(), expected_charge);
+            collected.owner.close();
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let native = native_binary_lease(vec![0x5a; 65], Arc::clone(&drops));
+        let mut young = FreshDirectInput::empty();
+        let derived_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                8,
+                512,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(native_resource_binary_descriptor(
+                    BinaryLeaseGeneration::Young,
+                    native.clone(),
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let derived = owner
+            .direct_execution_word_for_test(DirectSpace::Young, derived_index, DirectKind::Boxed)
+            .unwrap();
+        assert!(matches!(
+            owner.scan_binary_vheap(&[derived]),
+            Err(B5RelocationRejection::Source(
+                B5ProjectionRejection::DescriptorPayload(DescriptorPayloadRejection::BinaryWindow(
+                    BinaryWindowPayloadRejection::SmallLeaseMustBeForcedWhole
+                ))
+            ))
+        ));
+        owner.close();
+
+        for (bit_start, bit_len) in [(1_u64, 23_u64), (0, 16)] {
+            let native = native_binary_lease(vec![0x5a; 3], Arc::clone(&drops));
+            let mut young = FreshDirectInput::empty();
+            let index = append_direct_object(
+                &mut young,
+                leased_binary_words(
+                    if bit_len.is_multiple_of(8) {
+                        ObjectKind::Binary
+                    } else {
+                        ObjectKind::BitBinary
+                    },
+                    bit_start,
+                    bit_len,
+                    1,
+                    DescriptorSlotGeneration::INITIAL,
+                ),
+            );
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young,
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: vec![Some(native_resource_binary_descriptor(
+                        BinaryLeaseGeneration::Young,
+                        native,
+                    ))]
+                    .into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 1,
+                },
+            )
+            .unwrap();
+            let root = owner
+                .direct_execution_word_for_test(DirectSpace::Young, index, DirectKind::Boxed)
+                .unwrap();
+            let rejection = owner
+                .scan_binary_vheap(&[root])
+                .expect_err("a small derived native window must stay inline");
+            assert!(matches!(
+                rejection,
+                B5RelocationRejection::Source(B5ProjectionRejection::DescriptorPayload(
+                    DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::SmallLeaseMustBeForcedWhole
+                    )
+                ))
+            ));
+            owner.close();
+        }
+        drop(native);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -14080,9 +14848,11 @@ mod tests {
         );
         match success.owner.project_descriptor(source_lease).unwrap() {
             ResidentDescriptorView::BinaryLease(descriptor) => {
-                let BinaryLeaseSource::Ordinary(bytes) = &descriptor.source else {
-                    panic!("ordinary fixture must retain ordinary binary storage");
-                };
+                let bytes = descriptor
+                    .owner
+                    .storage()
+                    .ordinary_arc()
+                    .expect("ordinary fixture must retain ordinary binary storage");
                 assert!(Arc::ptr_eq(bytes, &fixture.payload));
                 assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
             }
@@ -14181,9 +14951,11 @@ mod tests {
         );
         match success.owner.project_descriptor(source_reference).unwrap() {
             ResidentDescriptorView::BinaryLease(descriptor) => {
-                let BinaryLeaseSource::NativeResource(relocated) = &descriptor.source else {
-                    panic!("native fixture must retain native-resource storage");
-                };
+                let relocated = descriptor
+                    .owner
+                    .storage()
+                    .native_resource_lease()
+                    .expect("native fixture must retain native-resource storage");
                 assert!(relocated.same_binary_lease(&fixture.lease));
                 assert!(
                     relocated
@@ -15753,17 +16525,14 @@ mod tests {
             prop_assert_eq!(success.owner.scan_binary_vheap(&success.roots).unwrap(), expected);
             match success.owner.project_descriptor(source_lease).unwrap() {
                 ResidentDescriptorView::BinaryLease(descriptor) => {
-                    match &descriptor.source {
-                        BinaryLeaseSource::Ordinary(bytes) => {
-                            prop_assert!(Arc::ptr_eq(bytes, &payload));
-                        }
-                        BinaryLeaseSource::NativeResource(_) => {
-                            prop_assert!(
-                                false,
-                                "ordinary fixture must retain ordinary binary storage"
-                            );
-                        }
+                    let Some(bytes) = descriptor.owner.storage().ordinary_arc() else {
+                        prop_assert!(
+                            false,
+                            "ordinary fixture must retain ordinary binary storage"
+                        );
+                        unreachable!()
                     };
+                    prop_assert!(Arc::ptr_eq(bytes, &payload));
                     prop_assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
                 }
                 ResidentDescriptorView::BigInt(_)
@@ -15863,17 +16632,14 @@ mod tests {
             prop_assert_eq!(success.owner.scan_binary_vheap(&success.roots).unwrap(), expected);
             match success.owner.project_descriptor(source_reference).unwrap() {
                 ResidentDescriptorView::BinaryLease(descriptor) => {
-                    match &descriptor.source {
-                        BinaryLeaseSource::NativeResource(relocated) => {
-                            prop_assert!(relocated.same_binary_lease(&lease));
-                            prop_assert!(
-                                relocated.allocation().same_allocation(&lease.allocation())
-                            );
-                        }
-                        BinaryLeaseSource::Ordinary(_) => {
-                            prop_assert!(false, "native fixture must retain native storage");
-                        }
-                    }
+                    let Some(relocated) =
+                        descriptor.owner.storage().native_resource_lease()
+                    else {
+                        prop_assert!(false, "native fixture must retain native storage");
+                        unreachable!()
+                    };
+                    prop_assert!(relocated.same_binary_lease(&lease));
+                    prop_assert!(relocated.allocation().same_allocation(&lease.allocation()));
                     prop_assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
                 }
                 ResidentDescriptorView::BigInt(_)

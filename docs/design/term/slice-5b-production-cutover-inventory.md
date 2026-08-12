@@ -209,6 +209,10 @@ Slice 4 and Slice 5a are necessary but insufficient:
   keys, values, or entries.
 - `RegionSetOwner` can shallow-validate roots, privately attach one unique tuple
   or cons proof, and run the inactive closed-family Fragment copy transaction.
+  Its separate inactive binary precursor captures immutable owners for
+  Ordinary, NativeResource, frozen Writable, and Repacked storage, with exact
+  accessible-window and retained-charge laws. This is B5 storage evidence only;
+  it adds no Fragment manifest carrier or transfer authority.
   It still cannot allocate production process objects or install arbitrary
   valid graphs, and no production holder supplies its exhaustive root set.
 - Portable immediates, tuple, cons, finite float, canonical bignum, and VM-local

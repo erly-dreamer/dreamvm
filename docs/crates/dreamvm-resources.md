@@ -253,10 +253,12 @@ unaligned repacks share that binary lease, whose inner retains exactly one
 allocation-manifest edge; values through the 512-bit copy threshold release it.
 Selector panics are contained before any term is exposed and release the
 temporary lease. On the pinned toolchain, the cold path requests a 56-byte
-binary-lease allocation and a 64-byte retained wrapper beyond the preexisting
-resource allocation. It leaves the ordinary 16-byte `BinaryStorage` and
-32-byte binary, bit-binary, and match-context records unchanged and adds no
-`ProcessHeap` field.
+binary-lease allocation. Its retained wrapper requests 72 bytes ordinarily
+and 80 bytes under `term-heap-kernel-migration`; the latter feature adds
+private pinned-Writable root metadata. Those allocation requests include the
+`Arc` header around 56-byte and 64-byte payloads, respectively. The path leaves
+the ordinary 16-byte `BinaryStorage` and 32-byte binary, bit-binary, and
+match-context records unchanged and adds no `ProcessHeap` field.
 
 This follows pinned OTP 29.0.5's lifecycle shape rather than its C layout.
 `erts/emulator/beam/erl_nif.c::enif_make_resource_binary` increments the exact

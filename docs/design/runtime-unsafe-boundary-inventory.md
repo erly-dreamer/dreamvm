@@ -329,7 +329,9 @@ Flags: `GATED`, `PLANNED`.
   contain each descriptor and header destructor and complete deallocation after
   a panic. This does not expand the audited module or its authority, and the
   central repair reduces its net unsafe-site inventory. Qualified descriptor
-  slots own typed family and binary leases under three nonwrapping clocks. No
+  slots own typed family and immutable binary-owner leases under three
+  nonwrapping clocks. The safe private owner covers Ordinary, NativeResource,
+  frozen Writable, and Repacked storage without adding raw authority. No
   raw pointer, address integer, layout handle, draft, projection, or access
   authority escapes the module. The doc-hidden owner alone may move by value.
 - Current gate and default: `term-heap-kernel-migration` compiles the inactive

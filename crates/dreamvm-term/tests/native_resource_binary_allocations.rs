@@ -23,8 +23,13 @@ static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 // native lease and the unaligned repack. Two shapes fitted a niche; three do
 // not. The eight bytes buy `binary:referenced_byte_size/1` parity for an
 // accumulator on both sides of a copy, and land on the cold path only.
+// The migration-only PinnedWritable root widens the retained storage payload,
+// so its Arc request is 80 bytes while the ordinary request remains 72.
 const LEASE_REQUESTED_BYTES: usize = 56;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const RETAINED_WRAPPER_REQUESTED_BYTES: usize = 72;
+#[cfg(feature = "term-heap-kernel-migration")]
+const RETAINED_WRAPPER_REQUESTED_BYTES: usize = 80;
 
 struct Allocation {
     bytes: Vec<u8>,

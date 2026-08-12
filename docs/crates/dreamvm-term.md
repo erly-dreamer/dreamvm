@@ -79,15 +79,18 @@ Whole-byte binaries keep their backing window private. `as_binary()` and the
 read-only slice because binaries and their offsets are immutable. Ordinary
 binaries retain the direct `Arc<[u8]>` path with no metadata allocation. A
 private cold backing path carries one exact native-resource binary lease, one
-binary accumulator's allocation, or canonical `Bytes` plus an ordinary or
-native retained root. The same storage abstraction is threaded through
+binary accumulator's allocation, or canonical `Bytes` plus an ordinary,
+native, or migration-only pinned-Writable retained root. The same storage
+abstraction is threaded through
 `BinaryData`, `BitBinary`, and `BinaryMatchContext`, so a large derived view
 cannot accidentally lose its root during matching or an unaligned repack. The
 outer `BinaryStorage` remains 16 bytes and all three value records remain 32
 bytes. The cold native path adds two requested allocations beyond a preexisting
-native allocation: 56 bytes for the binary lease and 72 bytes for the retained
-wrapper on the pinned toolchain. Those are allocator `Layout::size()` requests,
-not usable-size or RSS claims.
+native allocation: 56 bytes for the binary lease and, on the pinned toolchain,
+72 bytes for the retained wrapper ordinarily or 80 bytes with
+`term-heap-kernel-migration`. Those are allocator `Layout::size()` requests,
+not the 56-byte ordinary or 64-byte migration retained-storage payload sizes,
+usable-size, or RSS claims.
 
 ### Binary accumulators
 
@@ -487,17 +490,24 @@ float, ref, port, pid, flat-map, and native-record descriptors. The descriptor
 codes match `owner-descriptor-v1`; identity records retain their exact VM or
 external-node lease, while flat-map and native-record records expose every
 resident child. A detached `0x8b` HAMT record owns one exact
-`Arc<PersistentMapStore>` and no execution-word children. The ordinary-binary
-prerequisite adds a concrete `BinaryLease` whose qualified cold slot is
-owner-local lease identity and whose
-`Arc<[u8]>` is only shared payload identity. The same descriptor has a closed
-native-resource source variant carrying `NativeResourceBinaryLease`; its lease
-identity remains distinct from the exact retained allocation identity. Direct
-binary and bit-binary windows name that slot, inline values through 512 bits
-name no lease, and a typed match-context record exposes its exact source window
-and cursor. A bounded nonrecursive scan charges one reachable qualified lease
-once, charges distinct lease slots over one payload or native allocation
-separately, and preserves that slot bijection during relocation. Checked
+`Arc<PersistentMapStore>` and no execution-word children. The binary
+prerequisite captures a private immutable `BinaryOwnerLease` from every real
+`BinaryStorage` form. Its qualified cold slot remains owner-local lease
+identity, independent of payload or retained-root identity. Ordinary and
+repacked values through 512 bits remain inline. An exact whole small
+native-resource Binary or frozen Writable can retain its required owner;
+small derived views still copy inline. Larger windows may select a checked
+subrange. Writable capture freezes a retained-byte charge from its Untouched
+or Used pin-apparent state without recomputing from later `Arc` counts, while
+canonical accessible bytes remain separate from physical retained capacity.
+Repacked values over Writable preserve a migration-only root identity and
+charge snapshot but remain derived and unforced. The physical allocation may
+remain larger, and mutable alias-cohort or shrink authority remains open.
+Direct binary and bit-binary windows name that slot, and a typed match-context
+record exposes its exact source window and cursor. A bounded nonrecursive scan
+charges one reachable qualified lease once, charges distinct lease slots over
+one payload or retained allocation separately, and preserves that slot
+bijection during relocation. Checked
 traversal, allocation, and accounting overflow fail as typed errors without
 changing the source authority. Relocation clones the closed binary lease by
 source slot, so rollback and commit retain the same allocation and final drop
@@ -519,8 +529,9 @@ touching the source; after commit, unreachable descriptor payloads and the old
 allocation retire exactly once. The binary-vheap projection uses this one
 traversal law rather than a second binary-only graph walker.
 
-The exhaustive family table now admits ordinary and native-resource binary
-windows and match contexts while retaining exact dependency rejections for
+The exhaustive family table now admits binary windows over private immutable
+Ordinary, NativeResource, frozen Writable, and Repacked owners, plus match
+contexts, while retaining exact dependency rejections for
 magic refs, funs, resources, and complete HAMT family semantics. A dedicated
 private input can already install the physical HAMT record, but the broad HAMT
 family remains deferred until its remaining semantic adapters close. The

@@ -647,10 +647,12 @@ Big-int digits and native-record field names clone fallibly before
 publication; identity records clone the concrete identity value and therefore
 retain its exact VM or external-node lease without lookup. The scanner table
 is exhaustive across `MigrationTermFamily::ALL`. It admits tuple and cons
-direct storage and those concrete descriptor records. The ordinary-binary
-prerequisite additionally gives binary and bit-binary direct storage two exact
-forms. Values through 512 bits are inline and have no lease charge. Larger
-windows name a concrete `BinaryLease` by its qualified cold slot. That slot is
+direct storage and those concrete descriptor records. The binary prerequisite
+gives binary and bit-binary direct storage two exact forms. Ordinary and
+derived Repacked values through 512 bits are inline and have no lease charge.
+An exact whole small NativeResource Binary or frozen Writable may retain its
+required owner; other small derived windows remain inline. Larger windows name
+a concrete `BinaryLease` by its qualified cold slot. That slot is
 owner-local BinRef identity; its `Arc<[u8]>` is only the potentially shared
 payload. Two windows naming one slot charge once, while two slots over one Arc
 charge twice. Cross-owner copy must mint a destination slot even when it shares
@@ -662,9 +664,18 @@ every typed edge, and reports one charge per reachable lease slot by its young
 or old generation. Traversal bounds, scratch allocation, and generation totals
 are checked and reject without changing source authority. Stopped relocation
 clones each source lease once through the stable descriptor-slot bijection and
-does not use Arc pointer identity. Ordinary payloads carry `Arc<[u8]>`. A closed
-native-resource variant carries one `NativeResourceBinaryLease`, whose BinRef
-identity is distinct from its retained allocation identity. The term-layer
+does not use Arc pointer identity. The private descriptor captures an immutable
+owner from Ordinary, NativeResource, Writable, and Repacked storage. Only an
+exact whole byte-aligned small NativeResource value or exact whole small frozen
+Writable remains leased through 512 bits; small derived windows stay inline,
+while larger checked subranges remain valid. Accessible bytes and bit extent
+are distinct from the immutable retained-byte charge. Writable capture freezes
+Untouched or Used pin state without later owner-count recomputation, and
+migration-only Repacked metadata preserves a Writable root and its captured
+charge without making Repacked a forced-small form. Ordinary payloads carry
+`Arc<[u8]>`. A closed native-resource variant carries one
+`NativeResourceBinaryLease`, whose BinRef identity is distinct from its
+retained allocation identity. The term-layer
 manifest exposes only exact `Ref`, payload `TypeId`, and resources-only checked
 recovery. It carries no byte-provider, finalizer, down callback, registry
 lookup, raw reconstruction, or general owner interface. One higher-ranked
@@ -674,9 +685,16 @@ enforced by a structural source guard. Relocation memoizes the qualified source
 lease, so aliases and repacks preserve one allocation-manifest edge while two
 selectors over one allocation remain distinct chargeable leases. Exact layout
 guards retain 16-byte `BinaryStorage` and 32-byte binary, bit-binary, and match
-context records. The cold resource path requests one 56-byte lease allocation
-and one 64-byte retained wrapper on the pinned toolchain, without changing
-`ProcessHeap` or production binary-vheap authority.
+context records. Ordinary builds retain the 16-byte retained-root and 56-byte
+retained-storage layouts. Under the migration feature, pinned-Writable root
+metadata makes those layouts 32 and 64 bytes, while the private resident binary
+descriptor grows from 24 to 32 bytes. Each occupied binary slot therefore adds
+eight descriptor bytes and costs 48 bytes for its slot plus record. The cold
+resource path requests one 56-byte lease allocation. Its retained wrapper
+requests 72 bytes ordinarily and 80 bytes under the migration feature on the
+pinned toolchain. These allocation requests are distinct from the 56-byte and
+64-byte payload layouts. None changes `ProcessHeap` or production binary-vheap
+authority.
 
 One private consuming stopped transaction now uses the same exhaustive
 nonrecursive trace for binary-vheap observation and collection. Its transient
@@ -2238,8 +2256,9 @@ work.
   Persistent keys and independently replaceable
   values must use independently retireable Fragment backings and manifests.
 - Private exact ref, port, and pid records now retain their concrete identity
-  leases. Private ordinary and native-resource binary windows, match contexts,
-  and qualified lease accounting are also implemented, but cross-owner
+  leases. Private immutable owners now cover Ordinary, NativeResource, frozen
+  Writable, and Repacked binary storage, with windows, match contexts, and
+  qualified lease accounting. Cross-owner
   destination-lease minting, production usage, resource, magic, identity,
   literal, and other deferred-family adapters still have not joined Fragment
   storage and the consuming manifest nucleus.

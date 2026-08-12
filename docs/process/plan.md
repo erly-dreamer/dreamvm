@@ -175,8 +175,9 @@ private selected
 `execution_word/region_set/storage.rs` module now contains an inactive B5
 precursor for checked fresh-owner layout and construction, initialized-prefix
 rollback, provenance-derived direct and qualified cold-record projection,
-stopped relocation, typed family and binary leases, retained deallocation
-layout, and exactly-once terminal teardown. Canonical shared Fragment roots and
+stopped relocation, typed family and immutable binary-owner leases, retained
+deallocation layout, and exactly-once terminal teardown. Canonical shared
+Fragment roots and
 the closed admitted-universe `PersistentMapStore` are also implemented. The
 inactive private heap-copy transaction consumes an empty-manifest Fragment for
 the portable-immediate, tuple, cons, finite-float, canonical-bignum, and
