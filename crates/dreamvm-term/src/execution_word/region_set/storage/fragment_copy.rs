@@ -1,0 +1,447 @@
+//! Full-locus planning for the private Fragment-to-B5 copy transaction.
+
+use std::collections::HashMap;
+
+use super::*;
+use crate::execution_word::structural_fragment::{
+    FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
+    FragmentProjectionRejection, ResolvedFragmentRoot,
+};
+use crate::execution_word::{DecodedFragmentStorageWord, FragmentStorageWordError};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FragmentLocus {
+    segment: u32,
+    word_offset: u64,
+}
+
+impl From<ResolvedFragmentRoot> for FragmentLocus {
+    fn from(root: ResolvedFragmentRoot) -> Self {
+        Self {
+            segment: root.segment(),
+            word_offset: root.word_offset(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Complete,
+}
+
+#[derive(Clone, Copy)]
+struct VisitFrame {
+    root: ResolvedFragmentRoot,
+    exit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FragmentCopyPlacement {
+    Direct { index: usize, kind: DirectKind },
+    Cold { zero_based_slot: usize },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PlannedFragmentObject {
+    pub(super) root: ResolvedFragmentRoot,
+    pub(super) placement: FragmentCopyPlacement,
+}
+
+pub(super) struct FragmentCopyPlan {
+    objects: Box<[PlannedFragmentObject]>,
+    by_locus: HashMap<FragmentLocus, usize>,
+    exported: Box<[usize]>,
+    pub(super) direct_words: usize,
+    pub(super) direct_starts: Box<[DirectStartShape]>,
+    pub(super) descriptor_inputs: Box<[Option<ResidentDescriptorInput>]>,
+}
+
+impl FragmentCopyPlan {
+    pub(super) fn prepare(
+        source: &FragmentHeapCopySource,
+        first_direct_index: usize,
+        first_descriptor_slot: usize,
+    ) -> Result<Self, FragmentHeapCopyRejection> {
+        let root_count = source.root_count();
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(root_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        for index in 0..root_count {
+            roots.push(
+                source
+                    .resolve_root(index)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?,
+            );
+        }
+
+        let mut states = HashMap::new();
+        states
+            .try_reserve(root_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut discovered = Vec::new();
+        discovered
+            .try_reserve(root_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut stack = Vec::new();
+        stack
+            .try_reserve(root_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        for root in roots.iter().rev().copied() {
+            stack.push(VisitFrame { root, exit: false });
+        }
+
+        while let Some(frame) = stack.pop() {
+            let locus = FragmentLocus::from(frame.root);
+            if frame.exit {
+                states.insert(locus, VisitState::Complete);
+                continue;
+            }
+            match states.get(&locus) {
+                Some(VisitState::Visiting) => return Err(FragmentHeapCopyRejection::Cycle),
+                Some(VisitState::Complete) => continue,
+                None => {}
+            }
+            states
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            states.insert(locus, VisitState::Visiting);
+            discovered
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            discovered.push(frame.root);
+            stack
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            stack.push(VisitFrame {
+                root: frame.root,
+                exit: true,
+            });
+            if matches!(
+                frame.root.shape(),
+                FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+            ) {
+                let fields = source
+                    .storage()
+                    .object_fields(frame.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                stack
+                    .try_reserve(fields.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for field in fields.iter().rev() {
+                    match field.decode().map_err(FragmentHeapCopyRejection::Word)? {
+                        DecodedFragmentStorageWord::Local(reference) => {
+                            let child = source
+                                .storage()
+                                .resolve_reference(reference)
+                                .map_err(FragmentHeapCopyRejection::Projection)?;
+                            stack.push(VisitFrame {
+                                root: child,
+                                exit: false,
+                            });
+                        }
+                        DecodedFragmentStorageWord::Small(_)
+                        | DecodedFragmentStorageWord::Atom(_)
+                        | DecodedFragmentStorageWord::Nil => {}
+                        DecodedFragmentStorageWord::Header(_) => {
+                            return Err(FragmentHeapCopyRejection::NonTermField);
+                        }
+                    }
+                }
+            } else {
+                source
+                    .storage()
+                    .numeric_projection(frame.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+            }
+        }
+
+        let object_count = discovered.len();
+        let mut by_locus = HashMap::new();
+        by_locus
+            .try_reserve(discovered.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut objects = Vec::new();
+        objects
+            .try_reserve_exact(discovered.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        if !has_exact_capacity(&objects, discovered.len()) {
+            return Err(FragmentHeapCopyRejection::Allocation);
+        }
+        let descriptor_count = discovered
+            .iter()
+            .filter(|root| {
+                matches!(
+                    root.shape(),
+                    FragmentObjectShape::Float | FragmentObjectShape::BigInt
+                )
+            })
+            .count();
+        let mut descriptor_inputs = Vec::new();
+        descriptor_inputs
+            .try_reserve_exact(descriptor_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        if !has_exact_capacity(&descriptor_inputs, descriptor_count) {
+            return Err(FragmentHeapCopyRejection::Allocation);
+        }
+        let mut direct_words = 0_usize;
+        for root in discovered {
+            let placement = match root.shape() {
+                FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+                    let fields = source
+                        .storage()
+                        .object_fields(root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    let object_words = if root.shape() == FragmentObjectShape::Tuple {
+                        fields
+                            .len()
+                            .checked_add(1)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?
+                    } else {
+                        2
+                    };
+                    let index = first_direct_index
+                        .checked_add(direct_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    direct_words = direct_words
+                        .checked_add(object_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    FragmentCopyPlacement::Direct {
+                        index,
+                        kind: if root.shape() == FragmentObjectShape::Cons {
+                            DirectKind::Cons
+                        } else {
+                            DirectKind::Boxed
+                        },
+                    }
+                }
+                FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                    let zero_based_slot = first_descriptor_slot
+                        .checked_add(descriptor_inputs.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let input = match source
+                        .storage()
+                        .numeric_projection(root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?
+                    {
+                        FragmentNumericProjection::FloatBits(bits) => {
+                            let value = f64::from_bits(bits);
+                            ResidentDescriptorInput::Float(
+                                ResidentFloatDescriptor::new(value)
+                                    .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
+                            )
+                        }
+                        FragmentNumericProjection::BigInt { sign, limbs } => {
+                            let mut copied = Vec::new();
+                            copied
+                                .try_reserve_exact(limbs.len())
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            if !has_exact_capacity(&copied, limbs.len()) {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            copied.extend(limbs.iter());
+                            let sign = match sign {
+                                FragmentBigIntSign::Positive => ResidentBigIntSign::Positive,
+                                FragmentBigIntSign::Negative => ResidentBigIntSign::Negative,
+                            };
+                            ResidentDescriptorInput::BigInt(
+                                ResidentBigIntDescriptor::new(
+                                    sign,
+                                    finish_exact_box(copied, limbs.len())
+                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+                                )
+                                .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
+                            )
+                        }
+                    };
+                    descriptor_inputs.push(Some(input));
+                    FragmentCopyPlacement::Cold { zero_based_slot }
+                }
+            };
+            let index = objects.len();
+            if by_locus.insert(FragmentLocus::from(root), index).is_some() {
+                return Err(FragmentHeapCopyRejection::DuplicateObject);
+            }
+            objects.push(PlannedFragmentObject { root, placement });
+        }
+
+        let mut direct_starts = Vec::new();
+        direct_starts
+            .try_reserve_exact(direct_words)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        if !has_exact_capacity(&direct_starts, direct_words) {
+            return Err(FragmentHeapCopyRejection::Allocation);
+        }
+        direct_starts.resize(direct_words, DirectStartShape::Interior);
+        for object in &objects {
+            if let FragmentCopyPlacement::Direct { index, kind } = object.placement {
+                let local = index
+                    .checked_sub(first_direct_index)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                *direct_starts
+                    .get_mut(local)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)? = match kind {
+                    DirectKind::Boxed => DirectStartShape::Boxed,
+                    DirectKind::Cons => DirectStartShape::Cons,
+                };
+            }
+        }
+
+        let mut exported = Vec::new();
+        exported
+            .try_reserve_exact(roots.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        if !has_exact_capacity(&exported, roots.len()) {
+            return Err(FragmentHeapCopyRejection::Allocation);
+        }
+        for root in roots {
+            exported.push(
+                *by_locus
+                    .get(&FragmentLocus::from(root))
+                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?,
+            );
+        }
+        Ok(Self {
+            objects: finish_exact_box(objects, object_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            by_locus,
+            exported: finish_exact_box(exported, root_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            direct_words,
+            direct_starts: finish_exact_box(direct_starts, direct_words)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            descriptor_inputs: finish_exact_box(descriptor_inputs, descriptor_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+        })
+    }
+
+    pub(super) fn objects(&self) -> &[PlannedFragmentObject] {
+        &self.objects
+    }
+
+    pub(super) fn exported(&self) -> &[usize] {
+        &self.exported
+    }
+
+    pub(super) fn placement(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<FragmentCopyPlacement, FragmentHeapCopyRejection> {
+        self.by_locus
+            .get(&FragmentLocus::from(root))
+            .and_then(|index| self.objects.get(*index))
+            .map(|object| object.placement)
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)
+    }
+
+    pub(super) fn take_descriptor_input(
+        &mut self,
+        zero_based_slot: usize,
+        first_descriptor_slot: usize,
+    ) -> Result<ResidentDescriptorInput, FragmentHeapCopyRejection> {
+        let index = zero_based_slot
+            .checked_sub(first_descriptor_slot)
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+        self.descriptor_inputs
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FragmentHeapCopyRejection {
+    Admission(FragmentHeapCopyAdmissionRejection),
+    Transfer(UniqueFragmentTransferRejection),
+    TermDomain(TermDomainClockRejection),
+    Destination,
+    InvalidRoot,
+    InvalidReference,
+    InvalidNumeric,
+    NonTermField,
+    DuplicateObject,
+    Cycle,
+    Word(FragmentStorageWordError),
+    Projection(FragmentProjectionRejection),
+    Capacity,
+    Allocation,
+    PreparationPanicked,
+    #[cfg(test)]
+    Injected(FragmentHeapCopyFaultPoint),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FragmentHeapCopyFaultPoint {
+    Existing(RelocationFaultPoint),
+    BeforePlanning,
+    AfterPlanning,
+    AfterImportedWord(usize),
+    AfterImportedRecord(usize),
+    AfterImportedSlot(usize),
+    AfterImportedStartByte(usize),
+    AfterExportedRoot(usize),
+    AfterCandidateValidation,
+    BeforeFinalMatch,
+    BeforeSwap,
+    PanicAfterImportedRecord(usize),
+    PanicOnSourceRetirement,
+}
+
+#[cfg(test)]
+struct FragmentHeapCopyPanicPayload;
+
+#[cfg(test)]
+impl Drop for FragmentHeapCopyPanicPayload {
+    fn drop(&mut self) {
+        panic!("injected Fragment copy panic payload drop");
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FragmentHeapCopyFaultSelector {
+    #[cfg(test)]
+    selected: Option<FragmentHeapCopyFaultPoint>,
+}
+
+impl FragmentHeapCopyFaultSelector {
+    #[cfg(test)]
+    pub(super) const fn selected(point: FragmentHeapCopyFaultPoint) -> Self {
+        Self {
+            selected: Some(point),
+        }
+    }
+
+    pub(super) fn check(
+        &self,
+        #[cfg_attr(not(test), allow(unused_variables))] point: FragmentHeapCopyFaultPoint,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        #[cfg(test)]
+        if self.selected == Some(point) {
+            if matches!(point, FragmentHeapCopyFaultPoint::PanicOnSourceRetirement) {
+                return Ok(());
+            }
+            if matches!(
+                point,
+                FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(_)
+            ) {
+                std::panic::panic_any(FragmentHeapCopyPanicPayload);
+            }
+            return Err(FragmentHeapCopyRejection::Injected(point));
+        }
+        Ok(())
+    }
+
+    pub(super) fn relocation(&self) -> RelocationFaultSelector {
+        #[cfg(test)]
+        if let Some(FragmentHeapCopyFaultPoint::Existing(point)) = self.selected {
+            return RelocationFaultSelector::selected(point);
+        }
+        RelocationFaultSelector::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn panics_on_source_retirement(&self) -> bool {
+        self.selected == Some(FragmentHeapCopyFaultPoint::PanicOnSourceRetirement)
+    }
+}

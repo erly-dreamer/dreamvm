@@ -178,10 +178,14 @@ rollback, provenance-derived direct and qualified cold-record projection,
 stopped relocation, typed family and binary leases, retained deallocation
 layout, and exactly-once terminal teardown. Canonical shared Fragment roots and
 the closed admitted-universe `PersistentMapStore` are also implemented. The
-store has exact VM-bound Fragment admission, one private typed semantic-source
-walker, immutable path-copy nodes, and an O(depth) owning cursor. Its
-production adapter admits only small integers, atoms, nil, tuples, and cons
-cells. The private physical B5 HAMT join now adds one exact detached store edge,
+inactive private heap-copy transaction consumes an empty-manifest Fragment for
+the portable-immediate, tuple, cons, finite-float, and canonical-bignum cohort,
+builds a complete replacement B5 allocation, and rewrites its explicitly
+supplied roots. It has no production consumer or exhaustive `RootInventory`
+join. The store has exact VM-bound Fragment admission, one private typed
+semantic-source walker, immutable path-copy nodes, and an O(depth) owning
+cursor. Its production adapter admits only small integers, atoms, nil, tuples,
+and cons cells. The private physical B5 HAMT join now adds one exact detached store edge,
 qualified projection, stopped relocation, rollback, and current-universe
 zero-lease scanning. Full-family adapters and semantic HAMT admission remain
 open. These precursors remain unreachable from `ProcessHeap` and grant no

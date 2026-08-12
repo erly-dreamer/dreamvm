@@ -320,10 +320,16 @@ Flags: `GATED`, `PLANNED`.
 - Current operation and invariant: the selected B5 precursor performs checked
   coallocated layout, partial initialization, projection from allocation
   provenance, stopped relocation, root and interior rewriting, rollback, and
-  exact retirement inside one private module. Qualified descriptor slots own
-  typed family and binary leases under three nonwrapping clocks. No raw pointer,
-  address integer, layout handle, draft, projection, or access authority escapes
-  the module. The doc-hidden owner alone may move by value.
+  exact retirement inside one private module. Its safe nonrecursive Fragment
+  planner and private transaction copy the closed empty-manifest immediate,
+  tuple, cons, float, and bignum cohort into a complete replacement allocation.
+  The existing audited retirement boundary now uses an allocation-free plan to
+  contain each descriptor and header destructor and complete deallocation after
+  a panic. This does not expand the audited module or its authority, and the
+  central repair reduces its net unsafe-site inventory. Qualified descriptor
+  slots own typed family and binary leases under three nonwrapping clocks. No
+  raw pointer, address integer, layout handle, draft, projection, or access
+  authority escapes the module. The doc-hidden owner alone may move by value.
 - Current gate and default: `term-heap-kernel-migration` compiles the inactive
   precursor. It rejects the legacy `unsafe-arena` and owning native ABI and has
   no `ProcessHeap`, collector, mailbox, facade, or public SDK constructor.

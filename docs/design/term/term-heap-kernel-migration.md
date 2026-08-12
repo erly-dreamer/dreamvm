@@ -474,10 +474,15 @@ owner with every opaque `RootId`; checked reserve, exact retained-root
 validation, accounting exhaustion, and deterministic partial-construction
 failure all return without changing the borrowed shared owner. Only the final
 shared capability retires the backing, root group, statically empty manifest,
-and registration. This is not the full 5b Fragment lifecycle: remaining graph
-families, unique transfer consumption, receiver heap-copy installation, and
-durable holders stay open. The same cohort now admits selected finite-float and
-canonical-bignum roots through the private persistent-map semantic adapter.
+and registration. This is not the full 5b Fragment lifecycle. A separate
+inactive private `HeapCopyTransit` now consumes the empty-manifest portable
+immediate, tuple, cons, finite-float, and canonical-bignum cohort into a
+complete replacement B5 allocation and rewrites its explicitly supplied roots.
+Remaining graph families, production transfer consumers, the exhaustive
+`RootInventory` join, and durable holders stay open. The same cohort also
+admits selected finite-float and canonical-bignum roots through the private
+persistent-map semantic adapter. The historical public `InTransit` attachment
+transaction remains 5c-only evidence.
 
 Structural failure accounting records consumed candidate storage and temporary
 state. It owns no lease and therefore records no manifest release or
@@ -953,11 +958,13 @@ word or object remains there. An initialized object not reached by a root is
 malformed storage rather than slack.
 
 The authoritative 5b lifecycle is consuming. `Building` seals to
-`SealedUnique`; a unique owner moves through `InTransit` or is explicitly
-shared as `SharedImmutable`; heap-copy installation consumes the transit owner;
-and cancellation, failure, final drop, or completed copy reaches terminal
-`Retired` exactly once. No 5b state is attached or integrated. Failure cannot
-roll back to an earlier state and release the same manifest twice.
+`SealedUnique`; a unique owner moves through the private `HeapCopyTransit` or
+is explicitly shared as `SharedImmutable`; heap-copy installation consumes the
+transit owner; and cancellation, failure, final drop, or completed copy reaches
+terminal `Retired` exactly once. No 5b state is attached or integrated.
+Failure cannot roll back to an earlier state and release the same manifest
+twice. The public `InTransit` state below belongs only to historical 5c
+attachment evidence.
 
 `AttachedUnique`, `AttachedShared`, `Integrated`, publication guards, attached
 receipts, and the policies for retention, adoption, and integration are
@@ -2161,8 +2168,12 @@ work.
   clocks, and leaves source owner projections and original roots unchanged on
   every pre-swap failure. The same owner now implements consuming stopped
   full-reachability collection over the admitted universe and alone backs the
-  scheduler's shallow root-admission proof. Unrestricted valid-graph and
-  deferred family coverage, all five binary-vheap policy laws, final density,
+  scheduler's shallow root-admission proof. Its inactive empty-manifest
+  Fragment copy transaction installs the portable-immediate, tuple, cons,
+  finite-float, and canonical-bignum cohort into a complete replacement B5 and
+  rewrites an explicitly supplied root cohort. It has no production consumer
+  or exhaustive `RootInventory` join. Unrestricted valid-graph and deferred
+  family coverage, all five binary-vheap policy laws, final density,
   and allocator evidence remain before the durable-owner proof can close. The
   maintained
   64-byte heap-policy model is a layout obligation only. The atomic heap-only

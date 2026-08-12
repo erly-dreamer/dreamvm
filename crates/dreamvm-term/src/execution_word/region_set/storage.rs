@@ -10,21 +10,27 @@
 //! resident descriptor subset, plus the detached `PersistentMapStore` HAMT
 //! record, ordinary binary leases, windows, and match contexts. It also closes
 //! pre-swap rollback, stopped full-reachability collection, and terminal
-//! teardown for that admitted graph. Broad HAMT semantic admission remains
-//! deferred until its full family adapters close. This module deliberately
-//! does not claim attachment, unrestricted fresh graph admission, or complete
-//! term-family coverage.
+//! teardown for that admitted graph. An inactive private transaction also
+//! copies the empty-manifest portable immediate, tuple, cons, finite-float, and
+//! canonical-bignum Fragment cohort into B5 and rewrites its supplied roots.
+//! Broad HAMT semantic admission remains deferred until its full family
+//! adapters close. This module deliberately does not claim attachment,
+//! unrestricted fresh graph admission, or complete term-family coverage.
 
 #![allow(
     dead_code,
     reason = "the B5 owner remains private until the atomic holder cutover"
 )]
 
+mod fragment_copy;
+
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::num::NonZeroU64;
 use core::ptr::NonNull;
 use std::alloc::{Layout, alloc, dealloc};
+#[cfg(test)]
+use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -38,16 +44,36 @@ use super::{
     RegionSetOwnerBuildRejection,
 };
 
+use self::fragment_copy::{
+    FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
+    FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection,
+};
+use super::super::fragment_lifecycle::{
+    FragmentHeapCopyAdmissionFailure, FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource,
+    FragmentHeapCopyTransferFailure, FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit,
+    SealedUniqueFragment, UniqueFragmentTransferRejection,
+};
+#[cfg(test)]
+use super::super::fragment_lifecycle::{
+    arm_fragment_heap_copy_admission_panic_for_test,
+    arm_fragment_heap_copy_rejection_panic_for_test, arm_fragment_heap_copy_retire_panic_for_test,
+    arm_fragment_heap_copy_transfer_panic_for_test,
+};
 use super::super::persistent_map_store::{
     PersistentMapObservation, PersistentMapRejection, PersistentMapStore,
 };
+use super::super::structural_fragment::ResolvedFragmentRoot;
+#[cfg(test)]
+use super::super::term_domain::FragmentHeapCopyBindingRejection;
 use super::super::term_domain::{
-    PublicationTargetMarker, SchedulerTermLease, TermDomainClockRejection,
+    FragmentHeapCopyDestination, PublicationTargetMarker, SchedulerTermLease,
+    TermDomainClockRejection,
 };
 use super::super::{
-    DecodedExecutionWord, DirectKind, DirectReference, ExecutionWord, ExecutionWordError,
-    ExternalKind, ExternalReference, MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS,
-    ObjectKind, ObjectStorageControl, ObjectStorageWord, RegionOwnerGeneration, TermScopeEpoch,
+    DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord,
+    ExecutionWordError, ExternalKind, ExternalReference, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+    MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl, ObjectStorageWord,
+    RegionOwnerGeneration, TermScopeEpoch,
 };
 
 const B5_FORMAT_TAG: u64 = 0b001;
@@ -60,6 +86,33 @@ const BINARY_MAX_BITS: u64 = 1_u64 << 48;
 const BINARY_WINDOW_INLINE: u64 = 0x4249_4e41_5259_0001;
 const BINARY_WINDOW_LEASED: u64 = 0x4249_4e41_5259_0002;
 const BEAM_WORD_BYTES: usize = size_of::<u64>();
+
+fn has_exact_capacity<T>(values: &Vec<T>, expected: usize) -> bool {
+    #[cfg(test)]
+    if EXACT_BOX_OVERCAPACITY_FAULT.with(|armed| armed.replace(false)) {
+        return false;
+    }
+    size_of::<T>() != 0 && values.len() <= expected && values.capacity() == expected
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXACT_BOX_OVERCAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+fn arm_exact_box_overcapacity_fault() {
+    EXACT_BOX_OVERCAPACITY_FAULT.with(|armed| armed.set(true));
+}
+
+fn finish_exact_box<T>(values: Vec<T>, expected: usize) -> Result<Box<[T]>, Vec<T>> {
+    if size_of::<T>() == 0 || values.len() != expected || values.capacity() != expected {
+        return Err(values);
+    }
+    // `Vec::into_boxed_slice` only shrinks when capacity exceeds length. This
+    // exact-capacity precondition makes the conversion allocation-free.
+    Ok(values.into_boxed_slice())
+}
 
 /// The third nonzero, nonwrapping clock in the 5b RegionSet contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -669,6 +722,24 @@ impl PackedDescriptorRecordLocator {
             .ok_or(DescriptorControlRejection::RecordOffsetOverflow)?;
         Ok((kind, byte_offset))
     }
+
+    fn trusted_kind(self) -> DescriptorRecordKind {
+        let raw = self.0.get();
+        let code = (raw >> DESCRIPTOR_KIND_SHIFT) as u8;
+        match code {
+            0x81 => DescriptorRecordKind::ResidentBigInt,
+            0x82 => DescriptorRecordKind::ResidentFloat,
+            0x83 => DescriptorRecordKind::ResidentRef,
+            0x86 => DescriptorRecordKind::ResidentPort,
+            0x88 => DescriptorRecordKind::ResidentPid,
+            0x8a => DescriptorRecordKind::ResidentFlatMap,
+            0x8b => DescriptorRecordKind::HamtMap,
+            0x8c => DescriptorRecordKind::ResidentBinaryLease,
+            0x8e => DescriptorRecordKind::ResidentMatchContext,
+            0x8f => DescriptorRecordKind::ResidentNativeRecord,
+            _ => unreachable!("a published B5 slot retains its validated record kind"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -853,6 +924,7 @@ struct B5RelocationSuccess {
     owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
     report: B5RelocationReport,
+    retirement_incident: Option<B5RetirementIncident>,
 }
 
 struct B5RelocationFailure {
@@ -861,10 +933,31 @@ struct B5RelocationFailure {
     rejection: B5RelocationRejection,
 }
 
+struct FragmentHeapCopySuccess {
+    owner: RegionSetOwner,
+    existing_roots: Box<[ExecutionWord]>,
+    exported_roots: Box<[ExecutionWord]>,
+    retirement_incident: Option<B5RetirementIncident>,
+}
+
+struct FragmentHeapCopyFailure {
+    owner: RegionSetOwner,
+    existing_roots: Box<[ExecutionWord]>,
+    rejection: FragmentHeapCopyRejection,
+    retirement_incident: Option<B5RetirementIncident>,
+}
+
+#[derive(Debug)]
+struct FragmentHeapCopyTransitFailure {
+    rejection: FragmentHeapCopyRejection,
+    retirement_incident: Option<B5RetirementIncident>,
+}
+
 struct B5CollectionSuccess {
     owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
     report: B5CollectionReport,
+    retirement_incident: Option<B5RetirementIncident>,
 }
 
 struct B5CollectionFailure {
@@ -946,12 +1039,106 @@ struct PreparedB5Relocation {
     draft: B5Draft,
     roots: Box<[ExecutionWord]>,
     report: B5RelocationReport,
+    retirement: B5RetirementPlan,
 }
 
 struct PreparedB5Collection {
     candidate: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
     report: B5CollectionReport,
+    retirement: B5RetirementPlan,
+}
+
+struct PreparedFragmentHeapCopy {
+    candidate: RegionSetOwner,
+    existing_roots: Box<[ExecutionWord]>,
+    exported_roots: Box<[ExecutionWord]>,
+    retirement: B5RetirementPlan,
+}
+
+#[derive(Clone, Copy)]
+struct B5RetirementPlan {
+    base: NonNull<u8>,
+    allocation: Layout,
+    cold_len: usize,
+    cold_slots_offset: usize,
+    first_record_offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum B5RetirementIncident {
+    Descriptor(usize),
+    Header,
+    FragmentSource,
+}
+
+struct B5RetirementGuard {
+    handle: B5Handle,
+    plan: B5RetirementPlan,
+    next_record: usize,
+    next_record_offset: usize,
+    header_pending: bool,
+    allocation_pending: bool,
+    first_incident: Option<B5RetirementIncident>,
+}
+
+impl B5RetirementPlan {
+    fn prevalidate(handle: B5Handle) -> Result<Self, B5RelocationRejection> {
+        let base = handle.0.cast::<u8>();
+        // SAFETY: the sole live handle names the initialized leading header.
+        let header = unsafe { &*handle.0.as_ptr() };
+        let allocation = header
+            .layout_format
+            .decode()
+            .map_err(B5ProjectionRejection::LayoutControl)?;
+        if allocation.size() == size_of::<B5Header>() {
+            return Ok(Self {
+                base,
+                allocation,
+                cold_len: 0,
+                cold_slots_offset: 0,
+                first_record_offset: allocation.size(),
+            });
+        }
+        let descriptor = read_canonical_descriptor(base, allocation)?;
+        let direct = DirectLayout::reconstruct(descriptor)?;
+        if direct.through_cold_slots.size() > allocation.size() {
+            return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
+        }
+        let mut record_layout = direct.through_cold_slots;
+        for index in 0..descriptor.cold_len {
+            let slot = LiveB5Source::read_slot_raw(
+                base,
+                allocation,
+                direct.cold_slots_offset,
+                descriptor.cold_capacity,
+                index,
+            )?;
+            let (kind, observed_offset) = slot.locator.decode()?;
+            let (next, expected_offset) = record_layout
+                .extend(kind.layout())
+                .map_err(|_| B5ProjectionRejection::AllocationExtentMismatch)?;
+            if observed_offset != expected_offset {
+                return Err(DescriptorControlRejection::WrongRecordOffset {
+                    expected: expected_offset,
+                    observed: observed_offset,
+                }
+                .into());
+            }
+            validate_record_extent(observed_offset, kind.layout(), allocation.size())?;
+            record_layout = next;
+        }
+        if record_layout.pad_to_align() != allocation {
+            return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
+        }
+        Ok(Self {
+            base,
+            allocation,
+            cold_len: descriptor.cold_len,
+            cold_slots_offset: direct.cold_slots_offset,
+            first_record_offset: direct.through_cold_slots.size(),
+        })
+    }
 }
 
 const COLLECTION_UNMAPPED: usize = usize::MAX;
@@ -1273,6 +1460,9 @@ impl B5LayoutPlan {
         records
             .try_reserve_exact(kinds.len())
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        if !has_exact_capacity(&records, kinds.len()) {
+            return Err(B5BuildRejection::AllocationFailure);
+        }
         for &kind in kinds {
             let record_layout = kind.layout();
             if record_layout.align() > header.align() {
@@ -1299,7 +1489,8 @@ impl B5LayoutPlan {
             old_starts_offset: Some(old_starts_offset),
             old_start_bytes,
             cold_slots_offset: Some(cold_slots_offset),
-            records: records.into_boxed_slice(),
+            records: finish_exact_box(records, kinds.len())
+                .map_err(|_| B5BuildRejection::AllocationFailure)?,
         })
     }
 
@@ -1400,6 +1591,9 @@ impl<'owner> LiveB5Source<'owner> {
         records
             .try_reserve_exact(descriptor.cold_len)
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        if !has_exact_capacity(&records, descriptor.cold_len) {
+            return Err(B5BuildRejection::AllocationFailure.into());
+        }
         let mut record_layout = direct.through_cold_slots;
         for index in 0..descriptor.cold_len {
             let slot = Self::read_slot_raw(
@@ -1436,7 +1630,8 @@ impl<'owner> LiveB5Source<'owner> {
             allocation,
             descriptor,
             direct,
-            records: records.into_boxed_slice(),
+            records: finish_exact_box(records, descriptor.cold_len)
+                .map_err(|_| B5BuildRejection::AllocationFailure)?,
             _owner: PhantomData,
         })
     }
@@ -1450,6 +1645,16 @@ impl<'owner> LiveB5Source<'owner> {
         // allocation format. The leading header remains initialized for this
         // source borrow.
         unsafe { &(*self.base.cast::<B5Header>().as_ptr()).marker }
+    }
+
+    fn retirement_plan(&self) -> B5RetirementPlan {
+        B5RetirementPlan {
+            base: self.base,
+            allocation: self.allocation,
+            cold_len: self.descriptor.cold_len,
+            cold_slots_offset: self.direct.cold_slots_offset,
+            first_record_offset: self.direct.through_cold_slots.size(),
+        }
     }
 
     fn word(
@@ -1601,13 +1806,24 @@ impl<'owner> LiveB5Source<'owner> {
                 self.direct.old_words_offset,
             ),
         ] {
-            // SAFETY: the checked section offset is within the live
-            // allocation. `addr` observes the allocation-derived address
-            // without discarding the provenance retained by `self.base`.
-            let first = unsafe { self.base.as_ptr().add(words_offset) }.addr();
+            if capacity == 0 {
+                continue;
+            }
+            let first = self
+                .base
+                .as_ptr()
+                .addr()
+                .checked_add(words_offset)
+                .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
             let bytes = capacity
                 .checked_mul(size_of::<ObjectStorageWord>())
                 .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
+            let section_end = words_offset
+                .checked_add(bytes)
+                .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
+            if section_end > self.allocation.size() {
+                return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
+            }
             let end = first
                 .checked_add(bytes)
                 .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
@@ -2262,6 +2478,12 @@ enum DirectSpace {
     Old,
 }
 
+#[derive(Clone, Copy)]
+enum DirectRelocationTail {
+    PreserveCapacity,
+    AppendAtLiveEnd,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DescriptorInputRejection {
     ChildCountOverflow,
@@ -2773,6 +2995,8 @@ struct TestLifecycleSnapshot {
     cold_directory_reads: usize,
     relocation_attempts: usize,
     relocation_commits: usize,
+    fragment_copy_attempts: usize,
+    fragment_copy_commits: usize,
 }
 
 #[cfg(test)]
@@ -2790,6 +3014,8 @@ thread_local! {
             cold_directory_reads: 0,
             relocation_attempts: 0,
             relocation_commits: 0,
+            fragment_copy_attempts: 0,
+            fragment_copy_commits: 0,
         }) };
 }
 
@@ -2985,6 +3211,249 @@ impl Drop for B5Draft {
 }
 
 impl RegionSetOwner {
+    fn begin_fragment_heap_copy(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        (
+            FragmentHeapCopyDestination,
+            super::super::term_domain::FragmentHeapCopyBinding,
+        ),
+        TermDomainClockRejection,
+    > {
+        let marker = self
+            .publication_marker()
+            .map_err(|_| TermDomainClockRejection::DomainMismatch)?;
+        Ok((
+            marker.fragment_heap_copy_destination(lease)?,
+            marker.fragment_heap_copy_binding(lease)?,
+        ))
+    }
+
+    fn prepare_fragment_heap_copy_transit(
+        &self,
+        lease: &SchedulerTermLease,
+        fragment: SealedUniqueFragment,
+    ) -> Result<FragmentHeapCopyTransit, FragmentHeapCopyTransitFailure> {
+        let (_, binding) = match self.begin_fragment_heap_copy(lease) {
+            Ok(pair) => pair,
+            Err(rejection) => {
+                let terminal = fragment.reject_heap_copy_destination(rejection);
+                return Err(FragmentHeapCopyTransitFailure {
+                    rejection: if terminal.accounting_panicked {
+                        FragmentHeapCopyRejection::Admission(
+                            FragmentHeapCopyAdmissionRejection::AccountingPanicked,
+                        )
+                    } else {
+                        FragmentHeapCopyRejection::TermDomain(rejection)
+                    },
+                    retirement_incident: terminal
+                        .retirement_panicked
+                        .then_some(B5RetirementIncident::FragmentSource),
+                });
+            }
+        };
+        fragment.into_heap_copy_transit(binding).map_err(
+            |FragmentHeapCopyTransferFailure {
+                 rejection,
+                 retirement_panicked,
+             }| FragmentHeapCopyTransitFailure {
+                rejection: match rejection {
+                    FragmentHeapCopyTransferRejection::Transfer(rejection) => {
+                        FragmentHeapCopyRejection::Transfer(rejection)
+                    }
+                    FragmentHeapCopyTransferRejection::AccountingPanicked => {
+                        FragmentHeapCopyRejection::Admission(
+                            FragmentHeapCopyAdmissionRejection::AccountingPanicked,
+                        )
+                    }
+                },
+                retirement_incident: retirement_panicked
+                    .then_some(B5RetirementIncident::FragmentSource),
+            },
+        )
+    }
+
+    fn install_fragment_copy(
+        self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        transit: FragmentHeapCopyTransit,
+    ) -> Result<FragmentHeapCopySuccess, FragmentHeapCopyFailure> {
+        self.install_fragment_copy_inner(
+            lease,
+            existing_roots,
+            transit,
+            FragmentHeapCopyFaultSelector::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn install_fragment_copy_with_fault(
+        self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        transit: FragmentHeapCopyTransit,
+        fault: FragmentHeapCopyFaultPoint,
+    ) -> Result<FragmentHeapCopySuccess, FragmentHeapCopyFailure> {
+        self.install_fragment_copy_inner(
+            lease,
+            existing_roots,
+            transit,
+            FragmentHeapCopyFaultSelector::selected(fault),
+        )
+    }
+
+    fn install_fragment_copy_inner(
+        mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        transit: FragmentHeapCopyTransit,
+        copy_faults: FragmentHeapCopyFaultSelector,
+    ) -> Result<FragmentHeapCopySuccess, FragmentHeapCopyFailure> {
+        #[cfg(test)]
+        update_test_lifecycle(|snapshot| snapshot.fragment_copy_attempts += 1);
+        let (destination, _) = match self.begin_fragment_heap_copy(lease) {
+            Ok(pair) => pair,
+            Err(rejection) => {
+                let terminal = transit.reject_destination_clock(rejection);
+                return Err(FragmentHeapCopyFailure {
+                    owner: self,
+                    existing_roots,
+                    rejection: if terminal.accounting_panicked {
+                        FragmentHeapCopyRejection::Admission(
+                            FragmentHeapCopyAdmissionRejection::AccountingPanicked,
+                        )
+                    } else {
+                        FragmentHeapCopyRejection::TermDomain(rejection)
+                    },
+                    retirement_incident: terminal
+                        .retirement_panicked
+                        .then_some(B5RetirementIncident::FragmentSource),
+                });
+            }
+        };
+        let source = match transit.into_heap_copy_source(&destination) {
+            Ok(source) => source,
+            Err(FragmentHeapCopyAdmissionFailure {
+                rejection,
+                retirement_panicked,
+            }) => {
+                return Err(FragmentHeapCopyFailure {
+                    owner: self,
+                    existing_roots,
+                    rejection: FragmentHeapCopyRejection::Admission(rejection),
+                    retirement_incident: retirement_panicked
+                        .then_some(B5RetirementIncident::FragmentSource),
+                });
+            }
+        };
+
+        let prepared = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.prepare_fragment_heap_copy(
+                lease,
+                &destination,
+                &existing_roots,
+                &source,
+                &copy_faults,
+            )
+        })) {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(rejection)) => {
+                let retirement_incident = source
+                    .retire_contained()
+                    .then_some(B5RetirementIncident::FragmentSource);
+                return Err(FragmentHeapCopyFailure {
+                    owner: self,
+                    existing_roots,
+                    rejection,
+                    retirement_incident,
+                });
+            }
+            Err(payload) => {
+                core::mem::forget(payload);
+                let retirement_incident = source
+                    .retire_contained()
+                    .then_some(B5RetirementIncident::FragmentSource);
+                return Err(FragmentHeapCopyFailure {
+                    owner: self,
+                    existing_roots,
+                    rejection: FragmentHeapCopyRejection::PreparationPanicked,
+                    retirement_incident,
+                });
+            }
+        };
+        if let Err(rejection) = copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch) {
+            drop(prepared);
+            let retirement_incident = source
+                .retire_contained()
+                .then_some(B5RetirementIncident::FragmentSource);
+            return Err(FragmentHeapCopyFailure {
+                owner: self,
+                existing_roots,
+                rejection,
+                retirement_incident,
+            });
+        }
+        let marker = self
+            .publication_marker()
+            .expect("a stopped copy retains one live B5 allocation");
+        match marker.validate_fragment_heap_copy_destination(&destination, lease) {
+            Ok(()) => {}
+            Err(rejection) => {
+                drop(prepared);
+                let retirement_incident = source
+                    .retire_contained()
+                    .then_some(B5RetirementIncident::FragmentSource);
+                return Err(FragmentHeapCopyFailure {
+                    owner: self,
+                    existing_roots,
+                    rejection: FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::Binding(rejection),
+                    ),
+                    retirement_incident,
+                });
+            }
+        }
+        if let Err(rejection) = copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap) {
+            drop(prepared);
+            let retirement_incident = source
+                .retire_contained()
+                .then_some(B5RetirementIncident::FragmentSource);
+            return Err(FragmentHeapCopyFailure {
+                owner: self,
+                existing_roots,
+                rejection,
+                retirement_incident,
+            });
+        }
+        #[cfg(test)]
+        if copy_faults.panics_on_source_retirement() {
+            arm_fragment_heap_copy_retire_panic_for_test();
+        }
+
+        let mut candidate = prepared.candidate;
+        let retirement_incident = self.commit_stopped_replacement(
+            &mut candidate,
+            prepared.retirement,
+            "a validated Fragment copy publishes one handle",
+        );
+        #[cfg(test)]
+        update_test_lifecycle(|snapshot| {
+            snapshot.fragment_copy_commits += 1;
+        });
+        let source_incident = source
+            .retire_contained()
+            .then_some(B5RetirementIncident::FragmentSource);
+        let retirement_incident = retirement_incident.or(source_incident);
+        Ok(FragmentHeapCopySuccess {
+            owner: self,
+            existing_roots: prepared.existing_roots,
+            exported_roots: prepared.exported_roots,
+            retirement_incident,
+        })
+    }
+
     pub(super) fn build_empty(
         lease: &SchedulerTermLease,
     ) -> Result<Self, RegionSetOwnerBuildRejection> {
@@ -3186,12 +3655,7 @@ impl RegionSetOwner {
                     let record = input.resident_descriptors[input_index]
                         .take()
                         .ok_or(B5BuildRejection::MissingDescriptorInput)?;
-                    // SAFETY: the checked record plan reserves an exact,
-                    // aligned extent for this concrete resident input and no
-                    // prior record uses it.
-                    unsafe {
-                        write_resident_descriptor_record(draft.base(), record_plan, record);
-                    }
+                    write_resident_descriptor_record(&mut draft, index, record)?;
                 }
                 FreshDescriptorInputIndex::Hamt(input_index) => {
                     let record = input.hamt_descriptors[input_index]
@@ -3203,9 +3667,9 @@ impl RegionSetOwner {
                     // SAFETY: the checked record plan fixes the HamtMap kind,
                     // alignment, extent, and one-time initialization.
                     unsafe { write_hamt_descriptor_record(draft.base(), record_plan, record) };
+                    draft.descriptor_records_initialized += 1;
                 }
             }
-            draft.descriptor_records_initialized += 1;
             #[cfg(test)]
             faults.check(BuildFaultPoint::AfterDescriptorRecord(index + 1))?;
 
@@ -3312,8 +3776,9 @@ impl RegionSetOwner {
         };
 
         let mut candidate = prepared.candidate;
-        self.commit_stopped_replacement(
+        let retirement_incident = self.commit_stopped_replacement(
             &mut candidate,
+            prepared.retirement,
             "a validated collection candidate publishes one handle",
         );
         #[cfg(test)]
@@ -3323,6 +3788,7 @@ impl RegionSetOwner {
             owner: self,
             roots: prepared.roots,
             report: prepared.report,
+            retirement_incident,
         })
     }
 
@@ -3356,8 +3822,9 @@ impl RegionSetOwner {
         };
 
         let mut candidate = prepared.draft.publish();
-        self.commit_stopped_replacement(
+        let retirement_incident = self.commit_stopped_replacement(
             &mut candidate,
+            prepared.retirement,
             "a validated relocation draft publishes one handle",
         );
         #[cfg(test)]
@@ -3367,19 +3834,28 @@ impl RegionSetOwner {
             owner: self,
             roots: prepared.roots,
             report: prepared.report,
+            retirement_incident,
         })
     }
 
-    fn commit_stopped_replacement(&mut self, candidate: &mut Self, message: &str) {
-        let replacement = candidate.handle.take().expect(message);
+    fn commit_stopped_replacement(
+        &mut self,
+        candidate: &mut Self,
+        retirement: B5RetirementPlan,
+        message: &str,
+    ) -> Option<B5RetirementIncident> {
+        let replacement = candidate.handle.expect(message);
         let previous = self
             .handle
-            .replace(replacement)
             .expect("a stopped replacement consumes one live owner");
-        // SAFETY: all fallible validation precedes the sole handle swap. The
-        // replaced allocation retains its trusted layout and initialized
-        // records until this exact terminal retirement.
-        unsafe { retire_handle(previous) };
+        assert_eq!(
+            previous.0.cast::<u8>(),
+            retirement.base,
+            "the prepared retirement plan names the replaced allocation"
+        );
+        candidate.handle = None;
+        self.handle = Some(replacement);
+        B5RetirementGuard::new(previous, retirement).finish()
     }
 
     fn prepare_stopped_relocation(
@@ -3438,6 +3914,7 @@ impl RegionSetOwner {
             replacement_descriptor.young_capacity,
             faults,
             &mut work,
+            DirectRelocationTail::PreserveCapacity,
         )?;
         initialize_relocated_direct_space(
             &mut draft,
@@ -3447,6 +3924,7 @@ impl RegionSetOwner {
             replacement_descriptor.old_capacity,
             faults,
             &mut work,
+            DirectRelocationTail::PreserveCapacity,
         )?;
 
         let rewritten_roots = rewrite_stopped_roots(
@@ -3481,6 +3959,196 @@ impl RegionSetOwner {
             draft,
             roots: rewritten_roots,
             report,
+            retirement: source.retirement_plan(),
+        })
+    }
+
+    fn prepare_fragment_heap_copy(
+        &self,
+        lease: &SchedulerTermLease,
+        destination_stamp: &FragmentHeapCopyDestination,
+        existing_roots: &[ExecutionWord],
+        fragment: &FragmentHeapCopySource,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+    ) -> Result<PreparedFragmentHeapCopy, FragmentHeapCopyRejection> {
+        copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
+        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        for word in existing_roots.iter().copied() {
+            let decoded = word
+                .decode()
+                .map_err(|_| FragmentHeapCopyRejection::Destination)?;
+            match decoded {
+                DecodedExecutionWord::Direct(reference) => {
+                    source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| FragmentHeapCopyRejection::Destination)?;
+                }
+                DecodedExecutionWord::External(reference) => source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| FragmentHeapCopyRejection::Destination)?,
+                DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil
+                | DecodedExecutionWord::NonValue => {}
+            }
+        }
+
+        let plan = FragmentCopyPlan::prepare(
+            fragment,
+            source.descriptor.young_len,
+            source.descriptor.cold_len,
+        )?;
+        copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
+        for index in source.descriptor.young_len..source.descriptor.young_capacity {
+            if source
+                .start(DirectSpace::Young, index)
+                .map_err(map_fragment_relocation_rejection)?
+                != DirectStartShape::Vacant
+                || !matches!(
+                    source
+                        .word(DirectSpace::Young, index)
+                        .map_err(map_fragment_relocation_rejection)?
+                        .decode_control(),
+                    Ok(ObjectStorageControl::Uninitialized)
+                )
+            {
+                return Err(FragmentHeapCopyRejection::Destination);
+            }
+        }
+        let young_len = source
+            .descriptor
+            .young_len
+            .checked_add(plan.direct_words)
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let cold_len = source
+            .descriptor
+            .cold_len
+            .checked_add(plan.descriptor_inputs.len())
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        if cold_len > MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize {
+            return Err(FragmentHeapCopyRejection::Capacity);
+        }
+        let descriptor = CanonicalDescriptor {
+            young_len,
+            young_capacity: source.descriptor.young_capacity.max(young_len),
+            old_len: source.descriptor.old_len,
+            old_capacity: source.descriptor.old_capacity,
+            cold_len,
+            cold_capacity: source.descriptor.cold_capacity.max(cold_len),
+        };
+        validate_canonical_descriptor_for_build(descriptor)
+            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+        let mut record_kinds = Vec::new();
+        record_kinds
+            .try_reserve_exact(cold_len)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        record_kinds.extend(source.record_kinds());
+        record_kinds.extend(plan.descriptor_inputs.iter().map(|input| {
+            input
+                .as_ref()
+                .expect("planned descriptor is present")
+                .kind()
+        }));
+        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor), &record_kinds)
+            .map_err(map_fragment_build_rejection)?;
+        let faults = copy_faults.relocation();
+        let (mut draft, direct) = begin_stopped_replacement(&source, descriptor, layout, &faults)
+            .map_err(map_fragment_relocation_rejection)?;
+        let mut work = B5RelocationWork::default();
+        initialize_relocated_direct_space(
+            &mut draft,
+            &source,
+            &direct,
+            DirectSpace::Young,
+            descriptor.young_capacity,
+            &faults,
+            &mut work,
+            DirectRelocationTail::AppendAtLiveEnd,
+        )
+        .map_err(map_fragment_relocation_rejection)?;
+        initialize_relocated_direct_space(
+            &mut draft,
+            &source,
+            &direct,
+            DirectSpace::Old,
+            descriptor.old_capacity,
+            &faults,
+            &mut work,
+            DirectRelocationTail::PreserveCapacity,
+        )
+        .map_err(map_fragment_relocation_rejection)?;
+        let existing_roots = rewrite_stopped_roots(
+            existing_roots,
+            &source,
+            draft.base(),
+            &direct,
+            &faults,
+            &mut work,
+        )
+        .map_err(map_fragment_relocation_rejection)?;
+        initialize_relocated_descriptors(&mut draft, &source, &direct, None, &faults, &mut work)
+            .map_err(map_fragment_relocation_rejection)?;
+        let mut plan = plan;
+        initialize_fragment_copy(
+            &mut draft,
+            &source,
+            &direct,
+            fragment,
+            &mut plan,
+            descriptor.young_capacity,
+            descriptor.young_len,
+            copy_faults,
+        )?;
+
+        let exported_roots = fragment_copy_roots(&plan, &draft, &direct, copy_faults)?;
+        draft
+            .validate_before_publication(Some(descriptor))
+            .map_err(|_| FragmentHeapCopyRejection::Destination)?;
+        let candidate = draft.publish();
+        let candidate_source =
+            LiveB5Source::open(&candidate).map_err(map_fragment_relocation_rejection)?;
+        candidate
+            .publication_marker()
+            .map_err(|_| FragmentHeapCopyRejection::Destination)?
+            .validate_fragment_heap_copy_destination(destination_stamp, lease)
+            .map_err(|rejection| {
+                FragmentHeapCopyRejection::Admission(FragmentHeapCopyAdmissionRejection::Binding(
+                    rejection,
+                ))
+            })?;
+        let total_roots = existing_roots
+            .len()
+            .checked_add(exported_roots.len())
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let mut all_roots = Vec::new();
+        all_roots
+            .try_reserve_exact(total_roots)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        all_roots.extend(existing_roots.iter().copied());
+        all_roots.extend(exported_roots.iter().copied());
+        let reachability = trace_b5_reachability(&candidate_source, &all_roots)
+            .map_err(|_| FragmentHeapCopyRejection::Destination)?;
+        for object in plan.objects() {
+            match object.placement {
+                FragmentCopyPlacement::Direct { index, .. }
+                    if reachability.object_marks(DirectSpace::Young)[index] == 0 =>
+                {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+                FragmentCopyPlacement::Cold { zero_based_slot }
+                    if reachability.descriptors[zero_based_slot] == 0 =>
+                {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+                _ => {}
+            }
+        }
+        copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
+        Ok(PreparedFragmentHeapCopy {
+            candidate,
+            existing_roots,
+            exported_roots,
+            retirement: source.retirement_plan(),
         })
     }
 
@@ -3578,6 +4246,7 @@ impl RegionSetOwner {
                 cold_references_rewritten: work.cold_references_validated,
                 region_set_allocations_live_before_swap: 2,
             },
+            retirement: source.retirement_plan(),
         })
     }
 
@@ -3909,13 +4578,13 @@ impl RegionSetOwner {
     }
 
     fn retire(&mut self, reason: TerminalReason) {
-        let Some(handle) = self.handle.take() else {
+        let Some(handle) = self.handle else {
             return;
         };
-        // SAFETY: taking the sole private handle consumes all future access;
-        // published metadata and every record remain initialized until this
-        // routine drops them and deallocates exactly once.
-        unsafe { retire_handle(handle) };
+        let retirement = B5RetirementPlan::prevalidate(handle)
+            .expect("a published B5 retains its validated retirement geometry");
+        self.handle = None;
+        let _incident = B5RetirementGuard::new(handle, retirement).finish();
         #[cfg(not(test))]
         let _ = reason;
         #[cfg(test)]
@@ -4342,6 +5011,10 @@ fn validate_growth_capacity(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the stopped-copy initializer keeps each source, destination, fault, work, and tail authority explicit"
+)]
 fn initialize_relocated_direct_space(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
@@ -4350,6 +5023,7 @@ fn initialize_relocated_direct_space(
     destination_capacity: usize,
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
+    tail: DirectRelocationTail,
 ) -> Result<(), B5RelocationRejection> {
     let (live_len, source_capacity) = match space {
         DirectSpace::Young => (
@@ -4540,6 +5214,9 @@ fn initialize_relocated_direct_space(
         }
     }
 
+    if matches!(tail, DirectRelocationTail::AppendAtLiveEnd) {
+        return Ok(());
+    }
     for tail_index in live_len..source_capacity {
         let observed = source.start(space, tail_index)?;
         if observed != DirectStartShape::Vacant {
@@ -4968,6 +5645,9 @@ fn rewrite_stopped_roots(
     rewritten
         .try_reserve_exact(roots.len())
         .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
+    if !has_exact_capacity(&rewritten, roots.len()) {
+        return Err(B5RelocationRejection::RootAllocationFailure);
+    }
     for (index, word) in roots.iter().copied().enumerate() {
         let location = RelocationWordLocation::Root(index);
         rewritten.push(source.rewrite_execution_word(
@@ -4983,7 +5663,8 @@ fn rewrite_stopped_roots(
             .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
         faults.check(RelocationFaultPoint::AfterRootRewrite(index + 1))?;
     }
-    Ok(rewritten.into_boxed_slice())
+    finish_exact_box(rewritten, roots.len())
+        .map_err(|_| B5RelocationRejection::RootAllocationFailure)
 }
 
 #[allow(
@@ -5004,6 +5685,9 @@ fn rewrite_collected_roots(
     rewritten
         .try_reserve_exact(roots.len())
         .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
+    if !has_exact_capacity(&rewritten, roots.len()) {
+        return Err(B5RelocationRejection::RootAllocationFailure);
+    }
     for (index, word) in roots.iter().copied().enumerate() {
         let location = RelocationWordLocation::Root(index);
         rewritten.push(source.rewrite_collected_execution_word(
@@ -5020,7 +5704,8 @@ fn rewrite_collected_roots(
             .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
         faults.check(RelocationFaultPoint::AfterRootRewrite(index + 1))?;
     }
-    Ok(rewritten.into_boxed_slice())
+    finish_exact_box(rewritten, roots.len())
+        .map_err(|_| B5RelocationRejection::RootAllocationFailure)
 }
 
 fn initialize_relocated_descriptors(
@@ -5097,9 +5782,16 @@ fn initialize_relocated_descriptors(
                     .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure {
                         one_based_slot,
                     })?;
+                if !has_exact_capacity(&limbs, source_descriptor.limbs.len()) {
+                    return Err(B5RelocationRejection::DescriptorAllocationFailure {
+                        one_based_slot,
+                    });
+                }
                 limbs.extend_from_slice(&source_descriptor.limbs);
                 ResidentDescriptorInput::BigInt(ResidentBigIntDescriptor {
-                    limbs: limbs.into_boxed_slice(),
+                    limbs: finish_exact_box(limbs, source_descriptor.limbs.len()).map_err(
+                        |_| B5RelocationRejection::DescriptorAllocationFailure { one_based_slot },
+                    )?,
                     sign: source_descriptor.sign,
                 })
             }
@@ -5246,6 +5938,11 @@ fn initialize_relocated_descriptors(
                     .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure {
                         one_based_slot,
                     })?;
+                if !has_exact_capacity(&field_names, source_descriptor.field_names.len()) {
+                    return Err(B5RelocationRejection::DescriptorAllocationFailure {
+                        one_based_slot,
+                    });
+                }
                 field_names.extend(source_descriptor.field_names.iter().cloned());
                 let children = rewrite_descriptor_children(
                     &source_descriptor.children.slots,
@@ -5260,7 +5957,10 @@ fn initialize_relocated_descriptors(
                 ResidentDescriptorInput::NativeRecord(ResidentNativeRecordDescriptor {
                     module: source_descriptor.module.clone(),
                     name: source_descriptor.name.clone(),
-                    field_names: field_names.into_boxed_slice(),
+                    field_names: finish_exact_box(field_names, source_descriptor.field_names.len())
+                        .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure {
+                            one_based_slot,
+                        })?,
                     children: ResidentChildren::new(children),
                     is_exported: source_descriptor.is_exported,
                 })
@@ -5271,10 +5971,7 @@ fn initialize_relocated_descriptors(
         ))?;
 
         let destination_plan = draft.plan.records[destination_index];
-        // SAFETY: the replacement plan reserves one exact concrete record at
-        // this offset and the initialized-record prefix excludes it so far.
-        unsafe { write_resident_descriptor_record(draft.base(), destination_plan, record) };
-        draft.descriptor_records_initialized += 1;
+        write_resident_descriptor_record(draft, destination_index, record)?;
         faults.check(RelocationFaultPoint::AfterDescriptorRecord(
             destination_index + 1,
         ))?;
@@ -5322,6 +6019,302 @@ fn initialize_relocated_descriptor_slot(
     faults.check(RelocationFaultPoint::AfterDescriptorSlot(index + 1))
 }
 
+fn initialize_fragment_descriptor(
+    draft: &mut B5Draft,
+    index: usize,
+    record: ResidentDescriptorInput,
+    copy_faults: &FragmentHeapCopyFaultSelector,
+) -> Result<(), FragmentHeapCopyRejection> {
+    let record_plan = write_resident_descriptor_record(draft, index, record)
+        .map_err(map_fragment_build_rejection)?;
+    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(index + 1))?;
+    copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(
+        index + 1,
+    ))?;
+    initialize_relocated_descriptor_slot(
+        draft,
+        index,
+        DescriptorSlotGeneration::INITIAL,
+        record_plan,
+        &RelocationFaultSelector::default(),
+    )
+    .map_err(map_fragment_relocation_rejection)?;
+    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(index + 1))
+}
+
+fn map_fragment_relocation_rejection(
+    rejection: B5RelocationRejection,
+) -> FragmentHeapCopyRejection {
+    match rejection {
+        B5RelocationRejection::Build(B5BuildRejection::AllocationFailure)
+        | B5RelocationRejection::RootAllocationFailure
+        | B5RelocationRejection::TraversalAllocationFailure
+        | B5RelocationRejection::DescriptorAllocationFailure { .. } => {
+            FragmentHeapCopyRejection::Allocation
+        }
+        B5RelocationRejection::Build(B5BuildRejection::InvalidAllocationLayout)
+        | B5RelocationRejection::Build(B5BuildRejection::DirectWordLimitExceeded { .. })
+        | B5RelocationRejection::Build(B5BuildRejection::ColdSlotLimitExceeded(_)) => {
+            FragmentHeapCopyRejection::Capacity
+        }
+        #[cfg(test)]
+        B5RelocationRejection::Injected(point) => {
+            FragmentHeapCopyRejection::Injected(FragmentHeapCopyFaultPoint::Existing(point))
+        }
+        _ => FragmentHeapCopyRejection::Destination,
+    }
+}
+
+fn map_fragment_build_rejection(rejection: B5BuildRejection) -> FragmentHeapCopyRejection {
+    match rejection {
+        B5BuildRejection::AllocationFailure => FragmentHeapCopyRejection::Allocation,
+        B5BuildRejection::InvalidAllocationLayout
+        | B5BuildRejection::DirectWordLimitExceeded { .. }
+        | B5BuildRejection::ColdSlotLimitExceeded(_)
+        | B5BuildRejection::ColdLengthExceedsCapacity { .. }
+        | B5BuildRejection::DirectLengthExceedsCapacity { .. } => {
+            FragmentHeapCopyRejection::Capacity
+        }
+        _ => FragmentHeapCopyRejection::Destination,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the private Fragment initializer keeps exact source, destination, extent, and fault authorities explicit"
+)]
+fn initialize_fragment_copy(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    destination: &DirectLayout,
+    fragment: &FragmentHeapCopySource,
+    plan: &mut FragmentCopyPlan,
+    young_capacity: usize,
+    young_len: usize,
+    copy_faults: &FragmentHeapCopyFaultSelector,
+) -> Result<(), FragmentHeapCopyRejection> {
+    let first_descriptor_slot = source.descriptor.cold_len;
+    for object_index in 0..plan.objects().len() {
+        let object = plan.objects()[object_index];
+        match object.placement {
+            FragmentCopyPlacement::Direct { index, kind } => {
+                let fields = fragment
+                    .storage()
+                    .object_fields(object.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                match kind {
+                    DirectKind::Boxed => {
+                        let header = ObjectStorageWord::header(
+                            ObjectKind::Tuple,
+                            u64::try_from(fields.len())
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                        )
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                        write_relocated_direct_word(
+                            draft,
+                            DirectSpace::Young,
+                            index,
+                            header,
+                            &RelocationFaultSelector::default(),
+                        )
+                        .map_err(map_fragment_relocation_rejection)?;
+                        copy_faults
+                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(index + 1))?;
+                        for (offset, field) in fields.iter().enumerate() {
+                            let word = fragment_term_word(
+                                fragment,
+                                plan,
+                                *field,
+                                draft.base(),
+                                destination,
+                            )?;
+                            write_relocated_direct_word(
+                                draft,
+                                DirectSpace::Young,
+                                index + offset + 1,
+                                ObjectStorageWord::execution(word),
+                                &RelocationFaultSelector::default(),
+                            )
+                            .map_err(map_fragment_relocation_rejection)?;
+                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                index + offset + 2,
+                            ))?;
+                        }
+                    }
+                    DirectKind::Cons => {
+                        for (offset, field) in fields.iter().enumerate() {
+                            let word = fragment_term_word(
+                                fragment,
+                                plan,
+                                *field,
+                                draft.base(),
+                                destination,
+                            )?;
+                            write_relocated_direct_word(
+                                draft,
+                                DirectSpace::Young,
+                                index + offset,
+                                ObjectStorageWord::execution(word),
+                                &RelocationFaultSelector::default(),
+                            )
+                            .map_err(map_fragment_relocation_rejection)?;
+                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                index + offset + 1,
+                            ))?;
+                        }
+                    }
+                }
+            }
+            FragmentCopyPlacement::Cold { zero_based_slot } => {
+                let record = plan.take_descriptor_input(zero_based_slot, first_descriptor_slot)?;
+                initialize_fragment_descriptor(draft, zero_based_slot, record, copy_faults)?;
+            }
+        }
+    }
+    for index in draft.young_words_initialized..young_capacity {
+        write_relocated_direct_word(
+            draft,
+            DirectSpace::Young,
+            index,
+            ObjectStorageWord::uninitialized(),
+            &RelocationFaultSelector::default(),
+        )
+        .map_err(map_fragment_relocation_rejection)?;
+    }
+    initialize_fragment_starts(draft, source, plan, young_capacity, young_len, copy_faults)
+}
+
+fn initialize_fragment_starts(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    plan: &FragmentCopyPlan,
+    young_capacity: usize,
+    young_len: usize,
+    copy_faults: &FragmentHeapCopyFaultSelector,
+) -> Result<(), FragmentHeapCopyRejection> {
+    let offset = draft
+        .plan
+        .young_starts_offset
+        .ok_or(FragmentHeapCopyRejection::Destination)?;
+    for byte_index in 0..draft.plan.young_start_bytes {
+        let mut packed = 0_u8;
+        for within_byte in 0..STARTS_PER_BYTE {
+            let index = byte_index * STARTS_PER_BYTE + within_byte;
+            if index >= young_capacity {
+                continue;
+            }
+            let shape = if index < source.descriptor.young_len {
+                source
+                    .start(DirectSpace::Young, index)
+                    .map_err(map_fragment_relocation_rejection)?
+            } else {
+                if index < young_len {
+                    plan.direct_starts
+                        .get(index - source.descriptor.young_len)
+                        .copied()
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?
+                } else {
+                    DirectStartShape::Vacant
+                }
+            };
+            packed |= (shape as u8) << (within_byte * 2);
+        }
+        write_relocated_start_byte(draft, DirectSpace::Young, offset, byte_index, packed)
+            .map_err(map_fragment_relocation_rejection)?;
+        copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedStartByte(
+            byte_index + 1,
+        ))?;
+    }
+    Ok(())
+}
+
+fn fragment_term_word(
+    fragment: &FragmentHeapCopySource,
+    plan: &FragmentCopyPlan,
+    word: super::super::super::FragmentStorageWord,
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
+    match word.decode().map_err(FragmentHeapCopyRejection::Word)? {
+        DecodedFragmentStorageWord::Small(value) => {
+            ExecutionWord::small(value).map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+        }
+        DecodedFragmentStorageWord::Atom(index) => {
+            ExecutionWord::atom(index).map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+        }
+        DecodedFragmentStorageWord::Nil => Ok(ExecutionWord::nil()),
+        DecodedFragmentStorageWord::Header(_) => Err(FragmentHeapCopyRejection::NonTermField),
+        DecodedFragmentStorageWord::Local(reference) => {
+            let root = fragment
+                .storage()
+                .resolve_reference(reference)
+                .map_err(FragmentHeapCopyRejection::Projection)?;
+            fragment_root_word(plan, root, destination_base, destination)
+        }
+    }
+}
+
+fn fragment_root_word(
+    plan: &FragmentCopyPlan,
+    root: ResolvedFragmentRoot,
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
+    match plan.placement(root)? {
+        FragmentCopyPlacement::Direct { index, kind } => {
+            let pointer = destination_direct_pointer(
+                destination_base,
+                destination,
+                DirectSpace::Young,
+                index,
+            )
+            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+            ExecutionWord::direct(pointer, kind)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+        }
+        FragmentCopyPlacement::Cold { zero_based_slot } => {
+            let one_based = u32::try_from(
+                zero_based_slot
+                    .checked_add(1)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            )
+            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+            ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+        }
+    }
+}
+
+fn fragment_copy_roots(
+    plan: &FragmentCopyPlan,
+    draft: &B5Draft,
+    destination: &DirectLayout,
+    copy_faults: &FragmentHeapCopyFaultSelector,
+) -> Result<Box<[ExecutionWord]>, FragmentHeapCopyRejection> {
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(plan.exported().len())
+        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+    if !has_exact_capacity(&roots, plan.exported().len()) {
+        return Err(FragmentHeapCopyRejection::Allocation);
+    }
+    for index in plan.exported() {
+        let object = plan
+            .objects()
+            .get(*index)
+            .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+        roots.push(fragment_root_word(
+            plan,
+            object.root,
+            draft.base(),
+            destination,
+        )?);
+        copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(roots.len()))?;
+    }
+    finish_exact_box(roots, plan.exported().len())
+        .map_err(|_| FragmentHeapCopyRejection::Allocation)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the stopped descriptor rewrite keeps both owner loci and fault progress explicit"
@@ -5340,6 +6333,9 @@ fn rewrite_descriptor_children(
     rewritten
         .try_reserve_exact(children.len())
         .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure { one_based_slot })?;
+    if !has_exact_capacity(&rewritten, children.len()) {
+        return Err(B5RelocationRejection::DescriptorAllocationFailure { one_based_slot });
+    }
     for (index, word) in children.iter().copied().enumerate() {
         let location = RelocationWordLocation::DescriptorChild {
             one_based_slot,
@@ -5371,7 +6367,8 @@ fn rewrite_descriptor_children(
             completed: index + 1,
         })?;
     }
-    Ok(rewritten.into_boxed_slice())
+    finish_exact_box(rewritten, children.len())
+        .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure { one_based_slot })
 }
 
 fn trace_b5_reachability(
@@ -6255,16 +7252,24 @@ fn validate_record_extent(
     Ok(())
 }
 
-unsafe fn write_resident_descriptor_record(
-    base: NonNull<u8>,
-    plan: DescriptorRecordPlan,
+fn write_resident_descriptor_record(
+    draft: &mut B5Draft,
+    index: usize,
     record: ResidentDescriptorInput,
-) {
-    assert_eq!(
-        plan.kind,
-        record.kind(),
-        "the safe preparation plan fixes each concrete record kind"
-    );
+) -> Result<DescriptorRecordPlan, B5BuildRejection> {
+    if index != draft.descriptor_records_initialized {
+        return Err(B5BuildRejection::InvalidAllocationLayout);
+    }
+    let plan = *draft
+        .plan
+        .records
+        .get(index)
+        .ok_or(B5BuildRejection::MissingDescriptorInput)?;
+    if plan.kind != record.kind() {
+        return Err(B5BuildRejection::MissingDescriptorInput);
+    }
+    validate_record_extent(plan.offset, plan.kind.layout(), draft.layout.size())?;
+    let base = draft.base();
     match record {
         ResidentDescriptorInput::BigInt(record) => {
             // SAFETY: caller validated the concrete kind, exact offset,
@@ -6352,6 +7357,8 @@ unsafe fn write_resident_descriptor_record(
             }
         }
     }
+    draft.descriptor_records_initialized += 1;
+    Ok(plan)
 }
 
 unsafe fn write_hamt_descriptor_record(
@@ -6476,63 +7483,91 @@ unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) 
     update_test_lifecycle(|snapshot| snapshot.initialized_records_dropped += 1);
 }
 
-unsafe fn retire_handle(handle: B5Handle) {
-    let base = handle.0.cast::<u8>();
-    // SAFETY: the sole live handle names a completely initialized header.
-    let header = unsafe { &*handle.0.as_ptr() };
-    let allocation = header
-        .layout_format
-        .decode()
-        .expect("published B5 layout control is private and immutable");
-    if allocation.size() != size_of::<B5Header>() {
-        let descriptor = read_canonical_descriptor(base, allocation)
-            .expect("published canonical descriptor is private and immutable");
-        let direct = DirectLayout::reconstruct(descriptor)
-            .expect("published direct geometry was validated before publication");
-        let mut record_layout = direct.through_cold_slots;
-        for index in 0..descriptor.cold_len {
-            // SAFETY: the published directory is private immutable owner
-            // control and the index is bounded by its validated descriptor.
+impl B5RetirementGuard {
+    fn new(handle: B5Handle, plan: B5RetirementPlan) -> Self {
+        Self {
+            handle,
+            plan,
+            next_record: 0,
+            next_record_offset: plan.first_record_offset,
+            header_pending: true,
+            allocation_pending: true,
+            first_incident: None,
+        }
+    }
+
+    fn record_incident(
+        &mut self,
+        incident: B5RetirementIncident,
+        payload: Box<dyn std::any::Any + Send>,
+    ) {
+        self.first_incident.get_or_insert(incident);
+        core::mem::forget(payload);
+    }
+
+    fn drain(&mut self) {
+        while self.next_record < self.plan.cold_len {
+            let index = self.next_record;
+            // SAFETY: the retirement plan was derived from a validated live
+            // source before ownership moved. Its immutable directory contains
+            // this copyable slot at the exact bounded index.
             let slot = unsafe {
-                base.as_ptr()
-                    .add(direct.cold_slots_offset)
+                self.plan
+                    .base
+                    .as_ptr()
+                    .add(self.plan.cold_slots_offset)
                     .cast::<ColdDescriptorSlot>()
                     .add(index)
                     .read()
             };
-            let (kind, observed_offset) = slot
-                .locator
-                .decode()
-                .expect("published slot control was validated before publication");
-            let (next, expected_offset) = record_layout
-                .extend(kind.layout())
-                .expect("published record layout was checked before allocation");
-            assert_eq!(
-                observed_offset, expected_offset,
-                "published descriptor record start is immutable"
-            );
-            // SAFETY: the immutable trusted directory kind and exact start
-            // select the concrete initialized record exactly once.
-            unsafe {
-                drop_descriptor_record(
-                    base,
-                    DescriptorRecordPlan {
-                        kind,
-                        offset: observed_offset,
-                    },
-                );
+            let kind = slot.locator.trusted_kind();
+            let layout = kind.layout();
+            let alignment_mask = layout.align() - 1;
+            let offset = (self.next_record_offset + alignment_mask) & !alignment_mask;
+            self.next_record += 1;
+            self.next_record_offset = offset + layout.size();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: the prevalidated sequential layout and immutable
+                // slot kind identify this initialized record exactly once.
+                unsafe {
+                    drop_descriptor_record(self.plan.base, DescriptorRecordPlan { kind, offset });
+                }
+            }));
+            if let Err(payload) = result {
+                self.record_incident(B5RetirementIncident::Descriptor(index), payload);
             }
-            record_layout = next;
+        }
+        if self.header_pending {
+            self.header_pending = false;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: every record cursor advanced before its destructor;
+                // the initialized leading header remains and retires once.
+                unsafe { self.handle.0.as_ptr().drop_in_place() };
+            }));
+            if let Err(payload) = result {
+                self.record_incident(B5RetirementIncident::Header, payload);
+            }
+        }
+        if self.allocation_pending {
+            self.allocation_pending = false;
+            // SAFETY: the plan retains the independently prevalidated layout,
+            // and all initialized owners have reached a terminal attempt.
+            unsafe { dealloc(self.plan.base.as_ptr(), self.plan.allocation) };
+            #[cfg(test)]
+            update_test_lifecycle(|snapshot| snapshot.deallocations += 1);
         }
     }
-    // SAFETY: every cold record has retired and the complete header remains
-    // initialized. Dropping it releases the marker's weak authority once.
-    unsafe { handle.0.as_ptr().drop_in_place() };
-    // SAFETY: deallocation uses only the independently decoded trusted header
-    // format, never canonical descriptor or descriptor payload geometry.
-    unsafe { dealloc(base.as_ptr(), allocation) };
-    #[cfg(test)]
-    update_test_lifecycle(|snapshot| snapshot.deallocations += 1);
+
+    fn finish(mut self) -> Option<B5RetirementIncident> {
+        self.drain();
+        self.first_incident
+    }
+}
+
+impl Drop for B5RetirementGuard {
+    fn drop(&mut self) {
+        self.drain();
+    }
 }
 
 #[cfg(test)]
@@ -6573,6 +7608,47 @@ mod tests {
         bytes: Box<[u8]>,
         reference: Ref,
         drops: Arc<AtomicUsize>,
+    }
+
+    struct PanickingRetirementPayload {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for PanickingRetirementPayload {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            panic!("a contained retirement panic payload must be forgotten");
+        }
+    }
+
+    struct PanickingNativeAllocation {
+        bytes: Box<[u8]>,
+        reference: Ref,
+        drops: Arc<AtomicUsize>,
+        payload_drops: Arc<AtomicUsize>,
+    }
+
+    impl crate::NativeResourceAllocationManifest for PanickingNativeAllocation {
+        fn reference(&self) -> &Ref {
+            &self.reference
+        }
+
+        fn value_type_id(&self) -> std::any::TypeId {
+            std::any::TypeId::of::<Self>()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl Drop for PanickingNativeAllocation {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            std::panic::panic_any(PanickingRetirementPayload {
+                drops: Arc::clone(&self.payload_drops),
+            });
+        }
     }
 
     impl crate::NativeResourceAllocationManifest for TestNativeAllocation {
@@ -6625,9 +7701,33 @@ mod tests {
         native_binary_lease_from_allocation(native_binary_allocation(bytes, drops))
     }
 
+    fn panicking_native_binary_lease(
+        drops: Arc<AtomicUsize>,
+        payload_drops: Arc<AtomicUsize>,
+    ) -> NativeResourceBinaryLease {
+        let allocation = crate::NativeResourceAllocationLease::from_manifest(Arc::new(
+            PanickingNativeAllocation {
+                bytes: vec![0x51; 1_024].into_boxed_slice(),
+                reference: Ref::external(
+                    erly_symbols::Ref::new(Atom::known("nonode@nohost"), 0, &[74, 0, 0])
+                        .expect("test reference"),
+                ),
+                drops,
+                payload_drops,
+            },
+        ));
+        NativeResourceBinaryLease::from_selector(allocation, |manifest| {
+            &manifest
+                .as_any()
+                .downcast_ref::<PanickingNativeAllocation>()
+                .expect("panicking test allocation")
+                .bytes
+        })
+    }
+
     struct Domain {
         vm: VmIdentityDomain,
-        _runtime_owner: VmIdentityRuntimeOwner,
+        runtime_owner: Option<VmIdentityRuntimeOwner>,
         owner: super::super::super::term_domain::TermDomainOwner,
         lease: SchedulerTermLease,
     }
@@ -6639,10 +7739,14 @@ mod tests {
             let (owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
             Self {
                 vm,
-                _runtime_owner: runtime_owner,
+                runtime_owner: Some(runtime_owner),
                 owner,
                 lease,
             }
+        }
+
+        fn terminalize_vm(&mut self) {
+            drop(self.runtime_owner.take());
         }
     }
 
@@ -6718,6 +7822,1718 @@ mod tests {
             let root = PersistentRoot::from_fragment_group(group, 0).unwrap();
             (root, weak)
         }
+
+        fn sealed_tuple(&self, values: &[i64]) -> (SealedUniqueFragment, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let mut words = vec![
+                proof
+                    .fragment_header(ObjectKind::Tuple, u64::try_from(values.len()).unwrap())
+                    .unwrap(),
+            ];
+            words.extend(
+                values
+                    .iter()
+                    .map(|value| proof.fragment_small(*value).unwrap()),
+            );
+            let extent = WordCount::new(u64::try_from(words.len()).unwrap()).unwrap();
+            let structural = proof.structural_fragment_segment(
+                segment,
+                extent,
+                words,
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Tuple,
+                )],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let manifest = self.fragment_domain.empty_local_manifest().unwrap();
+            let sealed = self
+                .fragment_domain
+                .begin_local(storage, manifest)
+                .unwrap()
+                .seal()
+                .unwrap();
+            (sealed, weak)
+        }
+
+        fn sealed_alias_numeric_graph(&self) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 3).unwrap(),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Cons,
+                    segment,
+                    WordOffset::new(4).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Cons,
+                    segment,
+                    WordOffset::new(4).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(6).unwrap(),
+                ),
+                proof.fragment_small(7).unwrap(),
+                proof.fragment_nil(),
+                proof.fragment_header(ObjectKind::Float, 1).unwrap(),
+                proof.fragment_float_payload(-0.0).unwrap(),
+                proof.fragment_header(ObjectKind::BigInt, 3).unwrap(),
+                proof.fragment_bigint_sign(super::super::super::FragmentBigIntSign::Negative),
+                proof.fragment_bigint_limb(9),
+                proof.fragment_bigint_limb(1),
+            ];
+            let extent = WordCount::new(words.len() as u64).unwrap();
+            let starts = vec![
+                proof
+                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+                proof.fragment_object_start(WordOffset::new(4).unwrap(), FragmentObjectShape::Cons),
+                proof
+                    .fragment_object_start(WordOffset::new(6).unwrap(), FragmentObjectShape::Float),
+                proof.fragment_object_start(
+                    WordOffset::new(8).unwrap(),
+                    FragmentObjectShape::BigInt,
+                ),
+            ];
+            let structural = proof.structural_fragment_segment(segment, extent, words, starts);
+            let roots = [
+                (FragmentRootShape::Boxed, 0),
+                (FragmentRootShape::Boxed, 0),
+                (FragmentRootShape::Cons, 4),
+                (FragmentRootShape::Boxed, 6),
+                (FragmentRootShape::Boxed, 8),
+            ]
+            .into_iter()
+            .map(|(shape, offset)| {
+                proof.fragment_root_location(shape, segment, WordOffset::new(offset).unwrap())
+            })
+            .collect();
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_two_segment_alias_graph(&self) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let first = SegmentId::new(1).unwrap();
+            let second = SegmentId::new(2).unwrap();
+            let first_words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 3).unwrap(),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Cons,
+                    first,
+                    WordOffset::new(4).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Cons,
+                    first,
+                    WordOffset::new(4).unwrap(),
+                ),
+                proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    second,
+                    WordOffset::new(0).unwrap(),
+                ),
+                proof.fragment_small(19).unwrap(),
+                proof.fragment_nil(),
+            ];
+            let first_structural = proof.structural_fragment_segment(
+                first,
+                WordCount::new(first_words.len() as u64).unwrap(),
+                first_words,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(4).unwrap(),
+                        FragmentObjectShape::Cons,
+                    ),
+                ],
+            );
+            let second_words = vec![
+                proof.fragment_header(ObjectKind::BigInt, 3).unwrap(),
+                proof.fragment_bigint_sign(super::super::super::FragmentBigIntSign::Positive),
+                proof.fragment_bigint_limb(17),
+                proof.fragment_bigint_limb(3),
+            ];
+            let second_structural = proof.structural_fragment_segment(
+                second,
+                WordCount::new(second_words.len() as u64).unwrap(),
+                second_words,
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::BigInt,
+                )],
+            );
+            let roots = [
+                (FragmentRootShape::Boxed, first, 0),
+                (FragmentRootShape::Boxed, first, 0),
+                (FragmentRootShape::Cons, first, 4),
+            ]
+            .into_iter()
+            .map(|(shape, segment, offset)| {
+                proof.fragment_root_location(shape, segment, WordOffset::new(offset).unwrap())
+            })
+            .collect();
+            let candidate = proof
+                .fragment_storage_seal_candidate(vec![first_structural, second_structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_deep_cons_chain(&self, depth: usize) -> SealedUniqueFragment {
+            assert!(depth > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let mut words = Vec::with_capacity(depth * 2);
+            let mut starts = Vec::with_capacity(depth);
+            for index in 0..depth {
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new((index * 2) as u64).unwrap(),
+                    FragmentObjectShape::Cons,
+                ));
+                words.push(proof.fragment_small(index as i64).unwrap());
+                if index + 1 == depth {
+                    words.push(proof.fragment_nil());
+                } else {
+                    words.push(proof.fragment_local(
+                        super::super::super::FragmentReferenceKind::Cons,
+                        segment,
+                        WordOffset::new(((index + 1) * 2) as u64).unwrap(),
+                    ));
+                }
+            }
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                starts,
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Cons,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_roots_beyond_compact_segment_envelope(&self) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let mut segments = Vec::with_capacity(513);
+            let mut roots = Vec::with_capacity(514);
+            for raw_segment in 1..=513 {
+                let segment = SegmentId::new(raw_segment).unwrap();
+                let words = vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()];
+                segments.push(proof.structural_fragment_segment(
+                    segment,
+                    WordCount::new(1).unwrap(),
+                    words,
+                    vec![proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    )],
+                ));
+                roots.push(proof.fragment_root_location(
+                    FragmentRootShape::Boxed,
+                    segment,
+                    WordOffset::new(0).unwrap(),
+                ));
+            }
+            roots.insert(1, roots[0]);
+            let candidate = proof.fragment_storage_seal_candidate(segments, roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_success_and_cancellation_retire_exactly_once() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let identity = owner.owner_identity().unwrap();
+        let before = fragments.fragment_domain.lifecycle_snapshot();
+        let (fragment, probe) = fragments.sealed_tuple(&[11, 22]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        assert!(probe.upgrade().is_some());
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("closed Fragment copy must install"),
+        };
+        assert_eq!(success.owner.owner_identity().unwrap(), identity);
+        assert!(success.existing_roots.is_empty());
+        assert_eq!(success.exported_roots.len(), 1);
+        let candidate = LiveB5Source::open(&success.owner).unwrap();
+        let DecodedExecutionWord::Direct(reference) = success.exported_roots[0].decode().unwrap()
+        else {
+            panic!("tuple root must be direct");
+        };
+        let (space, index, kind) = candidate
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert_eq!(
+            (space, index, kind),
+            (DirectSpace::Young, 0, DirectKind::Boxed)
+        );
+        assert_eq!(
+            candidate
+                .word(space, 1)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+            ExecutionWord::small(11).unwrap()
+        );
+        assert_eq!(
+            candidate
+                .word(space, 2)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+            ExecutionWord::small(22).unwrap()
+        );
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            before.retirements + 1
+        );
+        assert!(probe.upgrade().is_none());
+
+        let (fragment, cancel_probe) = fragments.sealed_tuple(&[33]);
+        let transit = success
+            .owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        drop(transit);
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        assert!(cancel_probe.upgrade().is_none());
+        drop(success.owner);
+    }
+
+    #[test]
+    fn fragment_heap_copy_binding_rejections_and_receiver_loss_retire_once() {
+        let _ = <PhantomData<FragmentHeapCopyDestination> as AmbiguousIfSend<_>>::proof;
+        let _ = <PhantomData<FragmentHeapCopyDestination> as AmbiguousIfSync<_>>::proof;
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+
+        let source_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let destination_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let destination_before = owner_projection_state(&destination_owner);
+        let roots = vec![ExecutionWord::small(31).unwrap()].into_boxed_slice();
+        let roots_ptr = roots.as_ptr();
+        let (fragment, probe) = fragments.sealed_tuple(&[1]);
+        let transit = source_owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let private_before = fragments
+            .fragment_domain
+            .fragment_heap_copy_lifecycle_snapshot();
+        let failure = destination_owner
+            .install_fragment_copy(&domain.lease, roots, transit)
+            .err()
+            .expect("a sibling owner generation cannot consume the binding");
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::Admission(FragmentHeapCopyAdmissionRejection::Binding(
+                FragmentHeapCopyBindingRejection::OwnerGenerationMismatch,
+            ),)
+        );
+        assert_eq!(owner_projection_state(&failure.owner), destination_before);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert_eq!(
+            fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot()
+                .owner_generation_rejections,
+            private_before.owner_generation_rejections + 1
+        );
+        assert!(probe.upgrade().is_none());
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        source_owner.close();
+        failure.owner.close();
+
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (fragment, probe) = fragments.sealed_tuple(&[2]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        owner.advance_scope_epoch_for_test(&domain.lease).unwrap();
+        let before = owner_projection_state(&owner);
+        let roots = vec![ExecutionWord::small(32).unwrap()].into_boxed_slice();
+        let roots_ptr = roots.as_ptr();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let private_before = fragments
+            .fragment_domain
+            .fragment_heap_copy_lifecycle_snapshot();
+        let failure = owner
+            .install_fragment_copy(&domain.lease, roots, transit)
+            .err()
+            .expect("an advanced scope epoch cannot consume the old binding");
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::Admission(FragmentHeapCopyAdmissionRejection::Binding(
+                FragmentHeapCopyBindingRejection::ScopeEpochMismatch,
+            ),)
+        );
+        assert_eq!(owner_projection_state(&failure.owner), before);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert_eq!(
+            fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot()
+                .scope_epoch_rejections,
+            private_before.scope_epoch_rejections + 1
+        );
+        assert!(probe.upgrade().is_none());
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        failure.owner.close();
+
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let foreign = Domain::new();
+        let before = owner_projection_state(&owner);
+        let roots = vec![ExecutionWord::small(33).unwrap()].into_boxed_slice();
+        let roots_ptr = roots.as_ptr();
+        let (fragment, probe) = fragments.sealed_tuple(&[3]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let private_before = fragments
+            .fragment_domain
+            .fragment_heap_copy_lifecycle_snapshot();
+        let failure = owner
+            .install_fragment_copy(&foreign.lease, roots, transit)
+            .err()
+            .expect("a foreign term-domain lease cannot consume the binding");
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::TermDomain(TermDomainClockRejection::DomainMismatch)
+        );
+        assert_eq!(owner_projection_state(&failure.owner), before);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert_eq!(
+            fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot()
+                .domain_rejections,
+            private_before.domain_rejections + 1
+        );
+        assert!(probe.upgrade().is_none());
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        failure.owner.close();
+
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (fragment, probe) = fragments.sealed_tuple(&[4]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    arm_fragment_heap_copy_retire_panic_for_test();
+                    drop(transit);
+                })
+                .join()
+                .expect("receiver-loss retirement panic must be contained");
+        });
+        assert!(probe.upgrade().is_none());
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        owner.close();
+
+        let foreign_fragments = HamtFragmentDomain::new(&foreign.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (fragment, probe) = foreign_fragments.sealed_tuple(&[5]);
+        let retirements = foreign_fragments
+            .fragment_domain
+            .lifecycle_snapshot()
+            .retirements;
+        let vm_rejections = foreign_fragments
+            .fragment_domain
+            .lifecycle_snapshot()
+            .transfer_vm_rejections;
+        let rejection = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .err()
+            .expect("a foreign Fragment VM must reject before transit");
+        assert_eq!(
+            rejection.rejection,
+            FragmentHeapCopyRejection::Transfer(
+                UniqueFragmentTransferRejection::DestinationVmMismatch,
+            )
+        );
+        assert_eq!(rejection.retirement_incident, None);
+        assert!(probe.upgrade().is_none());
+        assert_eq!(
+            foreign_fragments
+                .fragment_domain
+                .lifecycle_snapshot()
+                .retirements,
+            retirements + 1
+        );
+        assert_eq!(
+            foreign_fragments
+                .fragment_domain
+                .lifecycle_snapshot()
+                .transfer_vm_rejections,
+            vm_rejections + 1
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_closing_destination_preserves_owner_and_retires_source() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let before = owner_projection_state(&owner);
+        let roots = vec![ExecutionWord::small(34).unwrap()].into_boxed_slice();
+        let roots_ptr = roots.as_ptr();
+        let (fragment, probe) = fragments.sealed_tuple(&[6]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        domain.owner.begin_close();
+        let failure = owner
+            .install_fragment_copy(&domain.lease, roots, transit)
+            .err()
+            .expect("a closing term domain cannot install a Fragment");
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::TermDomain(TermDomainClockRejection::Closing)
+        );
+        assert_eq!(owner_projection_state(&failure.owner), before);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert!(probe.upgrade().is_none());
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        failure.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_vm_terminal_preserves_owner_and_retires_source() {
+        let mut domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let before = owner_projection_state(&owner);
+        let roots = vec![ExecutionWord::small(35).unwrap()].into_boxed_slice();
+        let roots_ptr = roots.as_ptr();
+        let (fragment, probe) = fragments.sealed_tuple(&[7]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let private_before = fragments
+            .fragment_domain
+            .fragment_heap_copy_lifecycle_snapshot();
+        domain.terminalize_vm();
+        let failure = owner
+            .install_fragment_copy(&domain.lease, roots, transit)
+            .err()
+            .expect("a VM-terminal destination cannot install a Fragment");
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::TermDomain(TermDomainClockRejection::VmIdentityTerminal,)
+        );
+        assert_eq!(owner_projection_state(&failure.owner), before);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert!(probe.upgrade().is_none());
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        assert_eq!(
+            fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot()
+                .destination_terminal_rejections,
+            private_before.destination_terminal_rejections + 1
+        );
+        failure.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_contains_source_retirement_panics_at_every_terminal() {
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&owner);
+            let (fragment, probe) = fragments.sealed_tuple(&[71]);
+            let before = fragments.fragment_domain.lifecycle_snapshot();
+            let private_before = fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot();
+            domain.owner.begin_close();
+            arm_fragment_heap_copy_retire_panic_for_test();
+            let failure = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .err()
+                .expect("a closing destination rejects before transit");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::TermDomain(TermDomainClockRejection::Closing)
+            );
+            assert_eq!(
+                failure.retirement_incident,
+                Some(B5RetirementIncident::FragmentSource)
+            );
+            assert_eq!(owner_projection_state(&owner), projection);
+            let after = fragments.fragment_domain.lifecycle_snapshot();
+            let private_after = fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot();
+            assert_eq!(after.admission_attempts, before.admission_attempts + 1);
+            assert_eq!(after.admitted_candidates, before.admitted_candidates);
+            assert_eq!(after.retirements, before.retirements + 1);
+            assert_eq!(
+                private_after.admission_attempts,
+                private_before.admission_attempts + 1
+            );
+            assert_eq!(
+                private_after.destination_terminal_rejections,
+                private_before.destination_terminal_rejections + 1
+            );
+            assert!(probe.upgrade().is_none());
+            owner.close();
+        }
+
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&owner);
+            let (fragment, probe) = fragments.sealed_tuple(&[70]);
+            let before = fragments.fragment_domain.lifecycle_snapshot();
+            arm_fragment_heap_copy_transfer_panic_for_test();
+            arm_fragment_heap_copy_retire_panic_for_test();
+            let failure = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .err()
+                .expect("a transfer accounting unwind becomes a typed terminal");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Admission(
+                    FragmentHeapCopyAdmissionRejection::AccountingPanicked,
+                )
+            );
+            assert_eq!(
+                failure.retirement_incident,
+                Some(B5RetirementIncident::FragmentSource)
+            );
+            assert_eq!(owner_projection_state(&owner), projection);
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                before.retirements + 1
+            );
+            assert!(probe.upgrade().is_none());
+            owner.close();
+        }
+
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let source_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let destination_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&destination_owner);
+            let roots = vec![ExecutionWord::small(72).unwrap()].into_boxed_slice();
+            let roots_ptr = roots.as_ptr();
+            let (fragment, probe) = fragments.sealed_tuple(&[72]);
+            let transit = source_owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let before = fragments.fragment_domain.lifecycle_snapshot();
+            let private_before = fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot();
+            arm_fragment_heap_copy_retire_panic_for_test();
+            let failure = destination_owner
+                .install_fragment_copy(&domain.lease, roots, transit)
+                .err()
+                .expect("a sibling owner binding rejects admission");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Admission(FragmentHeapCopyAdmissionRejection::Binding(
+                    FragmentHeapCopyBindingRejection::OwnerGenerationMismatch,
+                ),)
+            );
+            assert_eq!(
+                failure.retirement_incident,
+                Some(B5RetirementIncident::FragmentSource)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(
+                failure.existing_roots.as_ref(),
+                &[ExecutionWord::small(72).unwrap()]
+            );
+            let after = fragments.fragment_domain.lifecycle_snapshot();
+            let private_after = fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot();
+            assert_eq!(after.admission_attempts, before.admission_attempts + 1);
+            assert_eq!(after.admitted_candidates, before.admitted_candidates);
+            assert_eq!(after.retirements, before.retirements + 1);
+            assert_eq!(
+                private_after.owner_generation_rejections,
+                private_before.owner_generation_rejections + 1
+            );
+            assert!(probe.upgrade().is_none());
+            source_owner.close();
+            failure.owner.close();
+        }
+
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let source_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let destination_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&destination_owner);
+            let roots = vec![ExecutionWord::small(77).unwrap()].into_boxed_slice();
+            let roots_ptr = roots.as_ptr();
+            let (fragment, probe) = fragments.sealed_tuple(&[77]);
+            let transit = source_owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let before = fragments.fragment_domain.lifecycle_snapshot();
+            arm_fragment_heap_copy_rejection_panic_for_test();
+            arm_fragment_heap_copy_retire_panic_for_test();
+            let failure = destination_owner
+                .install_fragment_copy(&domain.lease, roots, transit)
+                .err()
+                .expect("rejection accounting unwind becomes an accounting terminal");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Admission(
+                    FragmentHeapCopyAdmissionRejection::AccountingPanicked,
+                )
+            );
+            assert_eq!(
+                failure.retirement_incident,
+                Some(B5RetirementIncident::FragmentSource)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                before.retirements + 1
+            );
+            assert!(probe.upgrade().is_none());
+            source_owner.close();
+            failure.owner.close();
+        }
+
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![ExecutionWord::small(76).unwrap()].into_boxed_slice();
+            let roots_ptr = roots.as_ptr();
+            let (fragment, probe) = fragments.sealed_tuple(&[76]);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let before = fragments.fragment_domain.lifecycle_snapshot();
+            domain.owner.begin_close();
+            arm_fragment_heap_copy_admission_panic_for_test();
+            arm_fragment_heap_copy_retire_panic_for_test();
+            let failure = owner
+                .install_fragment_copy(&domain.lease, roots, transit)
+                .err()
+                .expect("destination-clock accounting unwind remains failure-atomic");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Admission(
+                    FragmentHeapCopyAdmissionRejection::AccountingPanicked,
+                )
+            );
+            assert_eq!(
+                failure.retirement_incident,
+                Some(B5RetirementIncident::FragmentSource)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(
+                failure.existing_roots.as_ref(),
+                &[ExecutionWord::small(76).unwrap()]
+            );
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                before.retirements + 1
+            );
+            assert!(probe.upgrade().is_none());
+            failure.owner.close();
+        }
+
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![ExecutionWord::small(75).unwrap()].into_boxed_slice();
+            let roots_ptr = roots.as_ptr();
+            let (fragment, probe) = fragments.sealed_tuple(&[75]);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let before = fragments.fragment_domain.lifecycle_snapshot();
+            let private_before = fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot();
+            arm_fragment_heap_copy_admission_panic_for_test();
+            arm_fragment_heap_copy_retire_panic_for_test();
+            let failure = owner
+                .install_fragment_copy(&domain.lease, roots, transit)
+                .err()
+                .expect("an admission unwind becomes a typed consuming rejection");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Admission(
+                    FragmentHeapCopyAdmissionRejection::AccountingPanicked,
+                )
+            );
+            assert_eq!(
+                failure.retirement_incident,
+                Some(B5RetirementIncident::FragmentSource)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(
+                failure.existing_roots.as_ref(),
+                &[ExecutionWord::small(75).unwrap()]
+            );
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                before.retirements + 1
+            );
+            assert_eq!(
+                fragments
+                    .fragment_domain
+                    .fragment_heap_copy_lifecycle_snapshot()
+                    .accounting_panics,
+                private_before.accounting_panics + 1
+            );
+            assert!(probe.upgrade().is_none());
+            failure.owner.close();
+        }
+
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&owner);
+            let mut unrelated = 0_u64;
+            let invalid =
+                ExecutionWord::direct(NonNull::from(&mut unrelated), DirectKind::Boxed).unwrap();
+            let roots = vec![invalid].into_boxed_slice();
+            let roots_ptr = roots.as_ptr();
+            let (fragment, probe) = fragments.sealed_tuple(&[73]);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let before = fragments.fragment_domain.lifecycle_snapshot();
+            arm_fragment_heap_copy_retire_panic_for_test();
+            let failure = owner
+                .install_fragment_copy(&domain.lease, roots, transit)
+                .err()
+                .expect("an invalid destination root rejects preparation");
+            assert_eq!(failure.rejection, FragmentHeapCopyRejection::Destination);
+            assert_eq!(
+                failure.retirement_incident,
+                Some(B5RetirementIncident::FragmentSource)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(failure.existing_roots.as_ref(), &[invalid]);
+            let after = fragments.fragment_domain.lifecycle_snapshot();
+            assert_eq!(after.admission_attempts, before.admission_attempts + 1);
+            assert_eq!(after.admitted_candidates, before.admitted_candidates + 1);
+            assert_eq!(after.retirements, before.retirements + 1);
+            assert!(probe.upgrade().is_none());
+            failure.owner.close();
+        }
+
+        {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let (fragment, probe) = fragments.sealed_tuple(&[74]);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let before = fragments.fragment_domain.lifecycle_snapshot();
+            let private_before = fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot();
+            let success = match owner.install_fragment_copy_with_fault(
+                &domain.lease,
+                Box::new([]),
+                transit,
+                FragmentHeapCopyFaultPoint::PanicOnSourceRetirement,
+            ) {
+                Ok(success) => success,
+                Err(_) => panic!("post-commit source retirement panic remains committed"),
+            };
+            assert_eq!(
+                success.retirement_incident,
+                Some(B5RetirementIncident::FragmentSource)
+            );
+            let source = LiveB5Source::open(&success.owner).unwrap();
+            let DecodedExecutionWord::Direct(reference) =
+                success.exported_roots[0].decode().unwrap()
+            else {
+                panic!("committed tuple root remains direct")
+            };
+            assert_eq!(
+                source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .unwrap(),
+                (DirectSpace::Young, 0, DirectKind::Boxed)
+            );
+            let after = fragments.fragment_domain.lifecycle_snapshot();
+            let private_after = fragments
+                .fragment_domain
+                .fragment_heap_copy_lifecycle_snapshot();
+            assert_eq!(after.admission_attempts, before.admission_attempts + 1);
+            assert_eq!(after.admitted_candidates, before.admitted_candidates + 1);
+            assert_eq!(after.retirements, before.retirements + 1);
+            assert_eq!(
+                private_after.admitted_sources,
+                private_before.admitted_sources + 1
+            );
+            assert!(probe.upgrade().is_none());
+            success.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_rejection_preserves_destination_and_retires_source() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let original_identity = owner.owner_identity().unwrap();
+        let original_bytes = owner.requested_bytes().unwrap();
+        let original_projection = owner_projection_state(&owner);
+        let foreign = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let foreign_word = foreign
+            .direct_address_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap_err();
+        assert!(matches!(foreign_word, B5RelocationRejection::Source(_)));
+        let mut unrelated = 0_u64;
+        let invalid =
+            ExecutionWord::direct(NonNull::from(&mut unrelated), DirectKind::Boxed).unwrap();
+        let (fragment, probe) = fragments.sealed_tuple(&[44]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let roots = vec![invalid].into_boxed_slice();
+        let roots_ptr = roots.as_ptr();
+        let failure = match owner.install_fragment_copy(&domain.lease, roots, transit) {
+            Ok(_) => panic!("foreign destination root must reject"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.owner.owner_identity().unwrap(), original_identity);
+        assert_eq!(failure.owner.requested_bytes().unwrap(), original_bytes);
+        assert_eq!(owner_projection_state(&failure.owner), original_projection);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert_eq!(failure.existing_roots.as_ref(), &[invalid]);
+        assert_eq!(failure.rejection, FragmentHeapCopyRejection::Destination);
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        assert!(probe.upgrade().is_none());
+        drop(foreign);
+        drop(failure.owner);
+    }
+
+    #[test]
+    fn fragment_heap_copy_faults_preserve_destination_and_retire_source() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let mut faults = vec![
+            FragmentHeapCopyFaultPoint::BeforePlanning,
+            FragmentHeapCopyFaultPoint::AfterPlanning,
+            FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+            FragmentHeapCopyFaultPoint::BeforeSwap,
+        ];
+        faults.extend((1..=6).map(FragmentHeapCopyFaultPoint::AfterImportedWord));
+        faults.extend((1..=2).flat_map(|index| {
+            [
+                FragmentHeapCopyFaultPoint::AfterImportedRecord(index),
+                FragmentHeapCopyFaultPoint::AfterImportedSlot(index),
+            ]
+        }));
+        faults.extend((1..=2).map(FragmentHeapCopyFaultPoint::AfterImportedStartByte));
+        faults.extend((1..=5).map(FragmentHeapCopyFaultPoint::AfterExportedRoot));
+        for fault in faults {
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let identity = owner.owner_identity().unwrap();
+            let bytes = owner.requested_bytes().unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![ExecutionWord::small(91).unwrap()].into_boxed_slice();
+            let roots_ptr = roots.as_ptr();
+            let fragment = fragments.sealed_alias_numeric_graph();
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let physical_before = test_lifecycle();
+            let failure = match owner.install_fragment_copy_with_fault(
+                &domain.lease,
+                roots,
+                transit,
+                fault,
+            ) {
+                Ok(_) => panic!("fault {fault:?} must reject before publication"),
+                Err(failure) => failure,
+            };
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(failure.owner.owner_identity().unwrap(), identity);
+            assert_eq!(failure.owner.requested_bytes().unwrap(), bytes);
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(
+                failure.existing_roots.as_ref(),
+                &[ExecutionWord::small(91).unwrap()]
+            );
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                retirements + 1
+            );
+            let physical_after = test_lifecycle();
+            assert_eq!(
+                physical_after.fragment_copy_commits,
+                physical_before.fragment_copy_commits
+            );
+            assert_eq!(
+                physical_after.allocations - physical_before.allocations,
+                physical_after.deallocations - physical_before.deallocations
+            );
+            let expected_drops = match fault {
+                FragmentHeapCopyFaultPoint::AfterImportedRecord(1)
+                | FragmentHeapCopyFaultPoint::AfterImportedSlot(1) => 1,
+                FragmentHeapCopyFaultPoint::AfterImportedRecord(2)
+                | FragmentHeapCopyFaultPoint::AfterImportedSlot(2)
+                | FragmentHeapCopyFaultPoint::AfterImportedStartByte(_)
+                | FragmentHeapCopyFaultPoint::AfterExportedRoot(_)
+                | FragmentHeapCopyFaultPoint::AfterCandidateValidation
+                | FragmentHeapCopyFaultPoint::BeforeFinalMatch
+                | FragmentHeapCopyFaultPoint::BeforeSwap => 2,
+                _ => 0,
+            };
+            assert_eq!(
+                physical_after.initialized_records_dropped
+                    - physical_before.initialized_records_dropped,
+                expected_drops
+            );
+            drop(failure.owner);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_faults_cover_existing_b5_replacement() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for point in [
+            RelocationFaultPoint::BeforeAllocation,
+            RelocationFaultPoint::AfterHeader,
+            RelocationFaultPoint::AfterDescriptor,
+            RelocationFaultPoint::AfterYoungWord(1),
+            RelocationFaultPoint::AfterOldWord(1),
+            RelocationFaultPoint::AfterOldStartByte(1),
+            RelocationFaultPoint::BeforeRootAllocation,
+            RelocationFaultPoint::AfterRootRewrite(1),
+            RelocationFaultPoint::BeforeDescriptorAllocation(1),
+            RelocationFaultPoint::AfterDescriptorPayloadClone(1),
+            RelocationFaultPoint::AfterDescriptorRecord(1),
+            RelocationFaultPoint::AfterDescriptorSlot(1),
+        ] {
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 5, DirectStartShape::Boxed),
+                    old: direct_input(2, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 2,
+                },
+            )
+            .unwrap();
+            let identity = owner.owner_identity().unwrap();
+            let bytes = owner.requested_bytes().unwrap();
+            let projection = owner_projection_state(&owner);
+            let root = owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                .unwrap();
+            let roots = vec![root].into_boxed_slice();
+            let roots_ptr = roots.as_ptr();
+            let (fragment, probe) = fragments.sealed_tuple(&[66]);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let physical_before = test_lifecycle();
+            let fault = FragmentHeapCopyFaultPoint::Existing(point);
+            let failure = match owner.install_fragment_copy_with_fault(
+                &domain.lease,
+                roots,
+                transit,
+                fault,
+            ) {
+                Ok(_) => panic!("replacement fault {point:?} must reject"),
+                Err(failure) => failure,
+            };
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(failure.owner.owner_identity().unwrap(), identity);
+            assert_eq!(failure.owner.requested_bytes().unwrap(), bytes);
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(failure.existing_roots.as_ref(), &[root]);
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                retirements + 1
+            );
+            assert!(probe.upgrade().is_none());
+            let physical_after = test_lifecycle();
+            assert_eq!(
+                physical_after.fragment_copy_commits,
+                physical_before.fragment_copy_commits
+            );
+            assert_eq!(
+                physical_after.allocations - physical_before.allocations,
+                physical_after.deallocations - physical_before.deallocations
+            );
+            drop(failure.owner);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_preserves_aliases_and_numeric_payloads() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let fragment = fragments.sealed_alias_numeric_graph();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("closed alias graph must install"),
+        };
+        assert_eq!(success.exported_roots.len(), 5);
+        assert_eq!(success.exported_roots[0], success.exported_roots[1]);
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        let DecodedExecutionWord::Direct(tuple) = success.exported_roots[0].decode().unwrap()
+        else {
+            panic!("tuple must be direct");
+        };
+        let (space, index, _) = source
+            .direct_coordinate(tuple, RelocationWordLocation::Root(0))
+            .unwrap();
+        let first = source
+            .word(space, index + 1)
+            .unwrap()
+            .decode_execution()
+            .unwrap();
+        let second = source
+            .word(space, index + 2)
+            .unwrap()
+            .decode_execution()
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first, success.exported_roots[2]);
+        match success.exported_roots[3].decode().unwrap() {
+            DecodedExecutionWord::External(reference) => match success
+                .owner
+                .project_descriptor(
+                    success
+                        .owner
+                        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            {
+                ResidentDescriptorView::Float(value) => {
+                    assert_eq!(value.bits, 0x8000_0000_0000_0000);
+                }
+                _ => panic!("float must retain its typed descriptor"),
+            },
+            _ => panic!("float must be cold"),
+        }
+        match success.exported_roots[4].decode().unwrap() {
+            DecodedExecutionWord::External(reference) => match success
+                .owner
+                .project_descriptor(
+                    success
+                        .owner
+                        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            {
+                ResidentDescriptorView::BigInt(value) => {
+                    assert_eq!(value.sign, ResidentBigIntSign::Negative);
+                    assert_eq!(value.limbs.as_ref(), &[9, 1]);
+                }
+                _ => panic!("bignum must retain its typed descriptor"),
+            },
+            _ => panic!("bignum must be cold"),
+        }
+        drop(success.owner);
+    }
+
+    #[test]
+    fn fragment_heap_copy_uses_full_segment_and_offset_loci() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_two_segment_alias_graph(),
+            )
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("the two-segment graph must install"),
+        };
+        assert_eq!(success.exported_roots.len(), 3);
+        assert_eq!(success.exported_roots[0], success.exported_roots[1]);
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        let DecodedExecutionWord::Direct(tuple) = success.exported_roots[0].decode().unwrap()
+        else {
+            panic!("the first-segment tuple must remain direct");
+        };
+        let (space, tuple_index, _) = source
+            .direct_coordinate(tuple, RelocationWordLocation::Root(0))
+            .unwrap();
+        let first_alias = source
+            .word(space, tuple_index + 1)
+            .unwrap()
+            .decode_execution()
+            .unwrap();
+        let second_alias = source
+            .word(space, tuple_index + 2)
+            .unwrap()
+            .decode_execution()
+            .unwrap();
+        let nested_bigint = source
+            .word(space, tuple_index + 3)
+            .unwrap()
+            .decode_execution()
+            .unwrap();
+        assert_eq!(first_alias, second_alias);
+        assert_eq!(first_alias, success.exported_roots[2]);
+        assert_ne!(nested_bigint, success.exported_roots[0]);
+        let DecodedExecutionWord::External(reference) = nested_bigint.decode().unwrap() else {
+            panic!("the same-offset second-segment bignum must remain cold");
+        };
+        match success
+            .owner
+            .project_descriptor(
+                success
+                    .owner
+                    .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        {
+            ResidentDescriptorView::BigInt(value) => {
+                assert_eq!(value.sign, ResidentBigIntSign::Positive);
+                assert_eq!(value.limbs.as_ref(), &[17, 3]);
+            }
+            _ => panic!("the nested second-segment value must be a bignum"),
+        }
+        drop(success.owner);
+    }
+
+    #[test]
+    fn fragment_heap_copy_plans_deep_chains_without_native_recursion() {
+        const DEPTH: usize = 1_024;
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_deep_cons_chain(DEPTH),
+            )
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("the deep cons graph must install"),
+        };
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        let mut current = success.exported_roots[0];
+        for expected in 0..DEPTH {
+            let DecodedExecutionWord::Direct(reference) = current.decode().unwrap() else {
+                panic!("each chain locus before the tail must be a cons");
+            };
+            let (space, index, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            assert_eq!(kind, DirectKind::Cons);
+            assert_eq!(
+                source
+                    .word(space, index)
+                    .unwrap()
+                    .decode_execution()
+                    .unwrap(),
+                ExecutionWord::small(expected as i64).unwrap()
+            );
+            current = source
+                .word(space, index + 1)
+                .unwrap()
+                .decode_execution()
+                .unwrap();
+        }
+        assert_eq!(current, ExecutionWord::nil());
+        success.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_uses_roots_beyond_compact_segment_envelope() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_roots_beyond_compact_segment_envelope(),
+            )
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("roots outside the compact 5c envelope must install in 5b"),
+        };
+        assert_eq!(success.exported_roots.len(), 514);
+        assert_eq!(success.exported_roots[0], success.exported_roots[1]);
+        assert_ne!(success.exported_roots[0], success.exported_roots[513]);
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        for (root_index, root) in success.exported_roots.iter().copied().enumerate() {
+            let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
+                panic!("every compact-envelope fixture root must remain direct");
+            };
+            source
+                .direct_coordinate(reference, RelocationWordLocation::Root(root_index))
+                .unwrap();
+        }
+        success.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_result_grows_collects_and_closes() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(
+                &domain.lease,
+                fragments.sealed_alias_numeric_graph(),
+            )
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("the closed Fragment graph must install"),
+        };
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        let growth = B5Growth {
+            young_capacity: source.descriptor.young_capacity + 4,
+            old_capacity: source.descriptor.old_capacity + 2,
+            cold_capacity: source.descriptor.cold_capacity + 2,
+        };
+        let grown = match success.owner.grow_stopped(success.exported_roots, growth) {
+            Ok(grown) => grown,
+            Err(_) => panic!("the copied graph must remain relocatable"),
+        };
+        let collected = match grown.owner.collect_stopped(grown.roots) {
+            Ok(collected) => collected,
+            Err(_) => panic!("the copied graph must remain collectible"),
+        };
+        let source = LiveB5Source::open(&collected.owner).unwrap();
+        for (root_index, root) in collected.roots.iter().copied().enumerate() {
+            match root.decode().unwrap() {
+                DecodedExecutionWord::Direct(reference) => {
+                    source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(root_index))
+                        .unwrap();
+                }
+                DecodedExecutionWord::External(reference) => {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(root_index))
+                        .unwrap();
+                }
+                DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil => {}
+                DecodedExecutionWord::NonValue => panic!("a copied root cannot be nonvalue"),
+            }
+        }
+        collected.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_preserves_inhabited_destination_and_root_cohort() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(3, 5, DirectStartShape::Boxed),
+                old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let source = LiveB5Source::open(&owner).unwrap();
+        let before = source.descriptor;
+        let young = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let old = owner
+            .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
+            .unwrap();
+        let cold = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
+        let (fragment, _) = fragments.sealed_tuple(&[77]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = match owner.install_fragment_copy(
+            &domain.lease,
+            vec![young, old, cold].into_boxed_slice(),
+            transit,
+        ) {
+            Ok(success) => success,
+            Err(_) => panic!("inhabited destination copy must install"),
+        };
+        let after = LiveB5Source::open(&success.owner).unwrap();
+        assert_eq!(success.existing_roots.len(), 3);
+        assert_ne!(success.existing_roots[0], young);
+        assert_ne!(success.existing_roots[1], old);
+        assert_eq!(success.existing_roots[2], cold);
+        assert!(after.descriptor.young_capacity >= before.young_capacity);
+        assert_eq!(after.descriptor.old_capacity, before.old_capacity);
+        assert!(after.descriptor.cold_capacity >= before.cold_capacity);
+        assert_eq!(after.descriptor.young_len, before.young_len + 2);
+        for (root_index, root) in success.existing_roots.iter().copied().enumerate() {
+            let location = RelocationWordLocation::Root(root_index);
+            match root.decode().unwrap() {
+                DecodedExecutionWord::Direct(reference) => {
+                    after.direct_coordinate(reference, location).unwrap();
+                }
+                DecodedExecutionWord::External(reference) => {
+                    after.validate_external(reference, location).unwrap();
+                }
+                _ => panic!("inhabited fixture roots are storage-backed"),
+            }
+        }
+        let ObjectStorageControl::Header(young_header) = after
+            .word(DirectSpace::Young, 0)
+            .unwrap()
+            .decode_control()
+            .unwrap()
+        else {
+            panic!("rewritten young root must retain its tuple header");
+        };
+        assert_eq!(young_header.kind(), ObjectKind::Tuple);
+        assert_eq!(young_header.payload_words(), 2);
+        assert_eq!(
+            after
+                .word(DirectSpace::Young, 1)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+            nil_word()
+        );
+        assert_eq!(
+            after
+                .word(DirectSpace::Young, 2)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+            nil_word()
+        );
+        assert_eq!(
+            after
+                .word(DirectSpace::Old, 0)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+            nil_word()
+        );
+        assert_eq!(
+            after
+                .word(DirectSpace::Old, 1)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+            nil_word()
+        );
+        let DecodedExecutionWord::Direct(imported) = success.exported_roots[0].decode().unwrap()
+        else {
+            panic!("imported tuple must be direct");
+        };
+        let (_, imported_index, _) = after
+            .direct_coordinate(imported, RelocationWordLocation::Root(3))
+            .unwrap();
+        assert_eq!(imported_index, before.young_len);
+        match success
+            .owner
+            .project_descriptor(
+                success
+                    .owner
+                    .descriptor_reference(NonZeroU32::new(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        {
+            ResidentDescriptorView::Float(value) => assert_eq!(value.bits, 1.25_f64.to_bits()),
+            _ => panic!("existing cold root must preserve its descriptor"),
+        }
+        let mut roots = success.existing_roots.to_vec();
+        roots.extend(success.exported_roots.iter().copied());
+        trace_b5_reachability(&after, &roots).unwrap();
+        drop(success.owner);
+    }
+
+    #[test]
+    fn fragment_heap_copy_catches_unwind_after_drop_bearing_record() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let identity = owner.owner_identity().unwrap();
+        let projection = owner_projection_state(&owner);
+        let roots = vec![ExecutionWord::small(12).unwrap()].into_boxed_slice();
+        let roots_ptr = roots.as_ptr();
+        let fragment = fragments.sealed_alias_numeric_graph();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let physical_before = test_lifecycle();
+        let failure = match owner.install_fragment_copy_with_fault(
+            &domain.lease,
+            roots,
+            transit,
+            FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(2),
+        ) {
+            Ok(_) => panic!("injected preparation panic must be contained"),
+            Err(failure) => failure,
+        };
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::PreparationPanicked
+        );
+        assert_eq!(failure.owner.owner_identity().unwrap(), identity);
+        assert_eq!(owner_projection_state(&failure.owner), projection);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert_eq!(
+            failure.existing_roots.as_ref(),
+            &[ExecutionWord::small(12).unwrap()]
+        );
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        let physical_after = test_lifecycle();
+        assert_eq!(
+            physical_after.fragment_copy_commits,
+            physical_before.fragment_copy_commits
+        );
+        assert_eq!(
+            physical_after.allocations - physical_before.allocations,
+            physical_after.deallocations - physical_before.deallocations
+        );
+        assert_eq!(
+            physical_after.initialized_records_dropped
+                - physical_before.initialized_records_dropped,
+            2
+        );
+        drop(failure.owner);
+    }
+
+    #[test]
+    fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
+        let domain = Domain::new();
+        let manifest_drops = Arc::new(AtomicUsize::new(0));
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let lease = panicking_native_binary_lease(
+            Arc::clone(&manifest_drops),
+            Arc::clone(&panic_payload_drops),
+        );
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(native_resource_binary_descriptor(
+                        BinaryLeaseGeneration::Young,
+                        lease,
+                    )),
+                    Some(big_int(ResidentBigIntSign::Positive, &[5, 1])),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let weak_with_old_header = domain.lease.domain_weak_count();
+        reset_test_lifecycle();
+        let success = owner
+            .collect_stopped(Box::new([]))
+            .ok()
+            .expect("a retirement panic cannot retract the committed collection");
+        assert_eq!(
+            success.retirement_incident,
+            Some(B5RetirementIncident::Descriptor(0))
+        );
+        assert!(success.roots.is_empty());
+        assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        let snapshot = test_lifecycle();
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 1);
+        assert_eq!(snapshot.relocation_commits, 1);
+        assert!(success.owner.owner_identity().is_ok());
+        assert_eq!(
+            domain.lease.domain_weak_count(),
+            weak_with_old_header,
+            "the old header edge retires while the replacement retains one edge",
+        );
+        success.owner.close();
+        assert_eq!(
+            domain.lease.domain_weak_count(),
+            weak_with_old_header - 1,
+            "terminal retirement releases the replacement header edge",
+        );
+        assert_eq!(test_lifecycle().deallocations, 2);
+        assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+
+        let manifest_drops = Arc::new(AtomicUsize::new(0));
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let lease = panicking_native_binary_lease(
+            Arc::clone(&manifest_drops),
+            Arc::clone(&panic_payload_drops),
+        );
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(native_resource_binary_descriptor(
+                        BinaryLeaseGeneration::Young,
+                        lease,
+                    )),
+                    Some(big_int(ResidentBigIntSign::Negative, &[7, 2])),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let weak_with_terminal_header = domain.lease.domain_weak_count();
+        let before = test_lifecycle();
+        owner.close();
+        let after = test_lifecycle();
+        assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            domain.lease.domain_weak_count(),
+            weak_with_terminal_header - 1,
+            "descriptor panic cannot skip terminal header retirement",
+        );
+        assert_eq!(after.deallocations, before.deallocations + 1);
+        assert_eq!(
+            after.initialized_records_dropped,
+            before.initialized_records_dropped + 1
+        );
+        assert_eq!(
+            after.close_terminalizations,
+            before.close_terminalizations + 1
+        );
     }
 
     fn atom(name: &str) -> AtomIndex {
@@ -7654,6 +10470,50 @@ mod tests {
         failure.owner.close();
     }
 
+    #[cfg(miri)]
+    #[test]
+    fn b5_miri_fragment_copy_alias_numeric_rollback_and_retirement() {
+        fragment_heap_copy_preserves_aliases_and_numeric_payloads();
+        fragment_heap_copy_uses_full_segment_and_offset_loci();
+        fragment_heap_copy_rejection_preserves_destination_and_retires_source();
+        fragment_heap_copy_faults_preserve_destination_and_retire_source();
+        fragment_heap_copy_success_and_cancellation_retire_exactly_once();
+    }
+
+    #[test]
+    fn fragment_heap_copy_exact_box_overcapacity_is_failure_atomic() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let projection = owner_projection_state(&owner);
+        let roots = vec![ExecutionWord::small(88).unwrap()].into_boxed_slice();
+        let roots_ptr = roots.as_ptr();
+        let (fragment, probe) = fragments.sealed_tuple(&[88]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        arm_exact_box_overcapacity_fault();
+        let failure = owner
+            .install_fragment_copy(&domain.lease, roots, transit)
+            .err()
+            .expect("simulated overcapacity must reject before publication");
+        assert_eq!(failure.rejection, FragmentHeapCopyRejection::Allocation);
+        assert_eq!(failure.retirement_incident, None);
+        assert_eq!(owner_projection_state(&failure.owner), projection);
+        assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+        assert_eq!(
+            failure.existing_roots.as_ref(),
+            &[ExecutionWord::small(88).unwrap()]
+        );
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
+        assert!(probe.upgrade().is_none());
+        failure.owner.close();
+    }
+
     #[test]
     fn b5_layout_is_exact_and_variable_records_avoid_max_width_slots() {
         #[repr(C)]
@@ -8206,10 +11066,12 @@ mod tests {
                 owner,
                 roots,
                 report,
+                retirement_incident,
             } = owner
                 .grow_stopped(roots, ALL_ADMITTED_GROWTH)
                 .ok()
                 .expect("a moved stopped owner retains its exact graph authority");
+            assert_eq!(retirement_incident, None);
             assert_eq!(report.previous, source.descriptor);
             let relocated = owner_projection_state(&owner);
             assert_ne!(relocated.base_address, source.base_address);
@@ -8223,10 +11085,12 @@ mod tests {
                 owner,
                 roots,
                 report,
+                retirement_incident,
             } = owner
                 .collect_stopped(roots)
                 .ok()
                 .expect("the moved owner collects its complete admitted graph");
+            assert_eq!(retirement_incident, None);
             assert_eq!(
                 report.reachable_descriptors,
                 DescriptorRecordKind::ALL.len() - 1
@@ -8586,10 +11450,12 @@ mod tests {
             owner,
             roots,
             report,
+            retirement_incident,
         } = owner
             .grow_stopped(roots, RELOCATION_GROWTH)
             .ok()
             .expect("the admitted graph grows successfully");
+        assert_eq!(retirement_incident, None);
         let after = owner_projection_state(&owner);
         assert_ne!(after.base_address, before.base_address);
         assert_ne!(roots.as_ptr().addr(), source_roots_address);
@@ -8735,10 +11601,12 @@ mod tests {
             owner,
             roots,
             report,
+            retirement_incident,
         } = owner
             .collect_stopped(roots)
             .ok()
             .expect("the complete reachable graph collects");
+        assert_eq!(retirement_incident, None);
         let after = owner_projection_state(&owner);
         assert_ne!(after.base_address, before.base_address);
         assert_ne!(roots.as_ptr().addr(), original_roots_address);
@@ -9098,10 +11966,12 @@ mod tests {
             owner,
             roots,
             report,
+            retirement_incident,
         } = owner
             .grow_stopped(roots, ALL_ADMITTED_GROWTH)
             .ok()
             .expect("the expanded exact typed graph relocates");
+        assert_eq!(retirement_incident, None);
         let after = owner_projection_state(&owner);
         assert_ne!(after.base_address, original_base);
         assert_ne!(roots.as_ptr().addr(), original_roots_address);

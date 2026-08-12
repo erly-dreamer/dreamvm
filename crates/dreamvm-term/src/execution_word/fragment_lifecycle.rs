@@ -2,17 +2,20 @@
 //!
 //! This packet admits tuple, cons, finite-float, and canonical boxed-bignum
 //! scanners. None has an external descriptor position, so the exact manifest
-//! is statically empty. Unique ownership can either enter the existing
-//! transfer precursor or irreversibly become immutable shared ownership. A
-//! shared root capability always carries both the exact shared owner and its
-//! opaque [`RootId`]. The last shared capability is the sole authority that
-//! retires the backing, root group, manifest, and lifecycle registration.
+//! is statically empty. Unique ownership can enter the historical attachment
+//! precursor, enter the private B5 heap-copy precursor, or irreversibly become
+//! immutable shared ownership. A shared root capability always carries both
+//! the exact shared owner and its opaque [`RootId`]. The last shared capability
+//! is the sole authority that retires the backing, root group, manifest, and
+//! lifecycle registration.
 //!
-//! The transfer lifecycle still stops at [`UniqueAttachmentCandidate`]. That
-//! value is destination admission evidence, not an attached Fragment: it
-//! reserves no `RegionSet` slot and grants no projection or storage-install
-//! authority. The private RegionSet module consumes it through the guarded
-//! slice 4 transaction. Shared owners have no transfer or attachment path.
+//! The historical attachment transfer stops at [`UniqueAttachmentCandidate`].
+//! That value remains destination admission evidence, not an attached
+//! Fragment. Separately, the private B5 heap-copy transfer consumes unique
+//! backing into a destination-bound transit which retires on rejection,
+//! cancellation, receiver loss, or unwind. That path uses no attachment,
+//! compact-coordinate, publication-guard, or witness authority. Shared owners
+//! have neither transfer path.
 
 use core::convert::Infallible;
 use core::marker::PhantomData;
@@ -39,7 +42,10 @@ use super::structural_fragment::{
     FragmentNumericProjection, FragmentProjectionRejection, ResolvedFragmentRoot,
     ValidatedFragmentRootTable,
 };
-use super::term_domain::{PublicationTargetClaim, RegionOwnerGeneration, TermScopeEpoch};
+use super::term_domain::{
+    FragmentHeapCopyBinding, FragmentHeapCopyBindingRejection, FragmentHeapCopyDestination,
+    PublicationTargetClaim, RegionOwnerGeneration, TermDomainClockRejection, TermScopeEpoch,
+};
 use super::{FragmentBackingRejection, FragmentBackingV1, ValidatedFragmentStorageProof};
 
 fn increment(counter: &AtomicU64, name: &str) {
@@ -410,6 +416,16 @@ pub enum UniqueFragmentTransferRejection {
     CompactAttachmentRootRequired,
 }
 
+/// Why the private B5 heap-copy admission rejected a consumed transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FragmentHeapCopyAdmissionRejection {
+    Binding(FragmentHeapCopyBindingRejection),
+    SourceVmMismatch,
+    SourceVmTerminal,
+    NonEmptyManifest,
+    AccountingPanicked,
+}
+
 impl fmt::Display for UniqueFragmentTransferRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -574,6 +590,18 @@ pub struct FragmentLifecycleSnapshot {
     pub live_backing_requested_allocations: u64,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FragmentHeapCopyLifecycleSnapshot {
+    pub(super) admission_attempts: u64,
+    pub(super) admitted_sources: u64,
+    pub(super) domain_rejections: u64,
+    pub(super) owner_generation_rejections: u64,
+    pub(super) scope_epoch_rejections: u64,
+    pub(super) destination_terminal_rejections: u64,
+    pub(super) accounting_panics: u64,
+}
+
 struct FragmentDomainState {
     vm: VmIdentityDomain,
     manifest: ExternalManifestDomain,
@@ -603,6 +631,20 @@ struct FragmentDomainCounters {
     destination_vm_terminal_rejections: AtomicU64,
     destination_generation_rejections: AtomicU64,
     destination_epoch_rejections: AtomicU64,
+    #[cfg(test)]
+    heap_copy_admission_attempts: AtomicU64,
+    #[cfg(test)]
+    heap_copy_admitted_sources: AtomicU64,
+    #[cfg(test)]
+    heap_copy_domain_rejections: AtomicU64,
+    #[cfg(test)]
+    heap_copy_owner_generation_rejections: AtomicU64,
+    #[cfg(test)]
+    heap_copy_scope_epoch_rejections: AtomicU64,
+    #[cfg(test)]
+    heap_copy_destination_terminal_rejections: AtomicU64,
+    #[cfg(test)]
+    heap_copy_accounting_panics: AtomicU64,
     retirements: AtomicU64,
     live_registrations: AtomicU64,
     live_backing_requested_bytes: AtomicU64,
@@ -799,6 +841,30 @@ impl FragmentVmDomain {
             live_backing_requested_allocations: counters
                 .live_backing_requested_allocations
                 .load(Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fragment_heap_copy_lifecycle_snapshot(
+        &self,
+    ) -> FragmentHeapCopyLifecycleSnapshot {
+        let counters = &self.0.counters;
+        FragmentHeapCopyLifecycleSnapshot {
+            admission_attempts: counters
+                .heap_copy_admission_attempts
+                .load(Ordering::Relaxed),
+            admitted_sources: counters.heap_copy_admitted_sources.load(Ordering::Relaxed),
+            domain_rejections: counters.heap_copy_domain_rejections.load(Ordering::Relaxed),
+            owner_generation_rejections: counters
+                .heap_copy_owner_generation_rejections
+                .load(Ordering::Relaxed),
+            scope_epoch_rejections: counters
+                .heap_copy_scope_epoch_rejections
+                .load(Ordering::Relaxed),
+            destination_terminal_rejections: counters
+                .heap_copy_destination_terminal_rejections
+                .load(Ordering::Relaxed),
+            accounting_panics: counters.heap_copy_accounting_panics.load(Ordering::Relaxed),
         }
     }
 }
@@ -1010,7 +1076,41 @@ impl Drop for SealedFragmentBacking {
             .take()
             .expect("live Fragment backing owns its manifest")
             .retire();
+        #[cfg(test)]
+        FRAGMENT_HEAP_COPY_RETIRE_PANIC.with(|armed| {
+            if armed.replace(false) {
+                panic!("injected Fragment heap-copy terminal panic");
+            }
+        });
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRAGMENT_HEAP_COPY_RETIRE_PANIC: Cell<bool> = const { Cell::new(false) };
+    static FRAGMENT_HEAP_COPY_ADMISSION_PANIC: Cell<bool> = const { Cell::new(false) };
+    static FRAGMENT_HEAP_COPY_REJECTION_PANIC: Cell<bool> = const { Cell::new(false) };
+    static FRAGMENT_HEAP_COPY_TRANSFER_PANIC: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn arm_fragment_heap_copy_retire_panic_for_test() {
+    FRAGMENT_HEAP_COPY_RETIRE_PANIC.with(|armed| armed.set(true));
+}
+
+#[cfg(test)]
+pub(super) fn arm_fragment_heap_copy_admission_panic_for_test() {
+    FRAGMENT_HEAP_COPY_ADMISSION_PANIC.with(|armed| armed.set(true));
+}
+
+#[cfg(test)]
+pub(super) fn arm_fragment_heap_copy_rejection_panic_for_test() {
+    FRAGMENT_HEAP_COPY_REJECTION_PANIC.with(|armed| armed.set(true));
+}
+
+#[cfg(test)]
+pub(super) fn arm_fragment_heap_copy_transfer_panic_for_test() {
+    FRAGMENT_HEAP_COPY_TRANSFER_PANIC.with(|armed| armed.set(true));
 }
 
 /// Private mutable Building state for the admitted local families.
@@ -1070,6 +1170,68 @@ pub struct SealedUniqueFragment {
 }
 
 impl SealedUniqueFragment {
+    pub(super) fn reject_heap_copy_destination(
+        self,
+        rejection: TermDomainClockRejection,
+    ) -> FragmentHeapCopyClockFailure {
+        let Self { backing } = self;
+        FragmentHeapCopyTerminal::new(backing).reject_clock(rejection)
+    }
+
+    /// Consume unique authority into the private B5 heap-copy transfer kind.
+    pub(super) fn into_heap_copy_transit(
+        self,
+        destination: FragmentHeapCopyBinding,
+    ) -> Result<FragmentHeapCopyTransit, FragmentHeapCopyTransferFailure> {
+        let Self { backing } = self;
+        let transit = FragmentHeapCopyTransit {
+            backing: Some(backing),
+            destination,
+        };
+        let backing = transit
+            .backing
+            .as_ref()
+            .expect("a fresh heap-copy transit owns one backing");
+        let transfer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            FRAGMENT_HEAP_COPY_TRANSFER_PANIC.with(|armed| {
+                if armed.replace(false) {
+                    panic!("injected Fragment heap-copy transfer panic");
+                }
+            });
+            if !transit.destination.belongs_to_vm(backing.vm()) {
+                increment(
+                    &backing.domain().0.counters.transfer_vm_rejections,
+                    "Fragment heap-copy transfer rejection",
+                );
+                return Err(UniqueFragmentTransferRejection::DestinationVmMismatch);
+            }
+            if !backing.vm().accepts_fragment_publication() {
+                increment(
+                    &backing.domain().0.counters.transfer_vm_terminal_rejections,
+                    "terminal Fragment transfer rejection",
+                );
+                return Err(UniqueFragmentTransferRejection::DestinationVmTerminal);
+            }
+            increment(&backing.domain().0.counters.transfers, "Fragment transfer");
+            Ok(())
+        }));
+        match transfer {
+            Ok(Ok(())) => Ok(transit),
+            Ok(Err(rejection)) => Err(FragmentHeapCopyTransferFailure {
+                rejection: FragmentHeapCopyTransferRejection::Transfer(rejection),
+                retirement_panicked: transit.retire_contained(),
+            }),
+            Err(payload) => {
+                core::mem::forget(payload);
+                Err(FragmentHeapCopyTransferFailure {
+                    rejection: FragmentHeapCopyTransferRejection::AccountingPanicked,
+                    retirement_panicked: transit.retire_contained(),
+                })
+            }
+        }
+    }
+
     /// Exact Fragment and manifest generations.
     #[must_use]
     pub fn identity(&self) -> UniqueFragmentIdentity {
@@ -1439,6 +1601,390 @@ impl fmt::Debug for SharedFragmentRootGroup {
 pub struct InTransitUniqueFragment {
     backing: SealedFragmentBacking,
     ticket: UniqueFragmentTransferTicket,
+}
+
+pub(super) struct FragmentHeapCopyTransit {
+    backing: Option<SealedFragmentBacking>,
+    destination: FragmentHeapCopyBinding,
+}
+
+struct FragmentHeapCopyTerminal {
+    backing: Option<SealedFragmentBacking>,
+}
+
+impl FragmentHeapCopyTerminal {
+    fn new(backing: SealedFragmentBacking) -> Self {
+        Self {
+            backing: Some(backing),
+        }
+    }
+
+    fn backing(&self) -> &SealedFragmentBacking {
+        self.backing
+            .as_ref()
+            .expect("a live heap-copy terminal owns one backing")
+    }
+
+    fn reject_clock(mut self, rejection: TermDomainClockRejection) -> FragmentHeapCopyClockFailure {
+        let accounting = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            FRAGMENT_HEAP_COPY_ADMISSION_PANIC.with(|armed| {
+                if armed.replace(false) {
+                    panic!("injected Fragment heap-copy admission panic");
+                }
+            });
+            let backing = self.backing();
+            increment(
+                &backing.domain().0.counters.admission_attempts,
+                "Fragment heap-copy admission",
+            );
+            #[cfg(test)]
+            increment(
+                &backing.domain().0.counters.heap_copy_admission_attempts,
+                "private Fragment heap-copy admission",
+            );
+            #[cfg(test)]
+            record_heap_copy_clock_rejection(backing, rejection);
+            let _ = rejection;
+        }));
+        let accounting_panicked = match accounting {
+            Ok(()) => false,
+            Err(payload) => {
+                core::mem::forget(payload);
+                true
+            }
+        };
+        FragmentHeapCopyClockFailure {
+            retirement_panicked: retire_fragment_heap_copy_backing(
+                self.backing
+                    .take()
+                    .expect("a rejected heap-copy terminal retires one backing"),
+            ),
+            accounting_panicked,
+        }
+    }
+}
+
+impl Drop for FragmentHeapCopyTerminal {
+    fn drop(&mut self) {
+        if let Some(backing) = self.backing.take() {
+            let _ = retire_fragment_heap_copy_backing(backing);
+        }
+    }
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    const fn assert_sync<T: Sync>() {}
+    assert_send::<FragmentHeapCopyTransit>();
+    assert_sync::<FragmentHeapCopyTransit>();
+};
+
+trait AmbiguousIfFragmentHeapCopyClone<Marker> {
+    fn proof() {}
+}
+
+impl<T: ?Sized> AmbiguousIfFragmentHeapCopyClone<()> for T {}
+
+struct FragmentHeapCopyCloneMarker;
+
+impl<T: Clone> AmbiguousIfFragmentHeapCopyClone<FragmentHeapCopyCloneMarker> for T {}
+
+const _: () = {
+    let _ = <FragmentHeapCopyTransit as AmbiguousIfFragmentHeapCopyClone<_>>::proof;
+    let _ = <FragmentHeapCopySource as AmbiguousIfFragmentHeapCopyClone<_>>::proof;
+};
+
+pub(super) struct FragmentHeapCopySource {
+    backing: Option<SealedFragmentBacking>,
+}
+
+pub(super) struct FragmentHeapCopyAdmissionFailure {
+    pub(super) rejection: FragmentHeapCopyAdmissionRejection,
+    pub(super) retirement_panicked: bool,
+}
+
+pub(super) struct FragmentHeapCopyClockFailure {
+    pub(super) retirement_panicked: bool,
+    pub(super) accounting_panicked: bool,
+}
+
+pub(super) struct FragmentHeapCopyTransferFailure {
+    pub(super) rejection: FragmentHeapCopyTransferRejection,
+    pub(super) retirement_panicked: bool,
+}
+
+pub(super) enum FragmentHeapCopyTransferRejection {
+    Transfer(UniqueFragmentTransferRejection),
+    AccountingPanicked,
+}
+
+impl FragmentHeapCopySource {
+    fn backing(&self) -> &SealedFragmentBacking {
+        self.backing
+            .as_ref()
+            .expect("a live heap-copy source owns one Fragment backing")
+    }
+
+    pub(super) fn storage(&self) -> &FragmentBackingV1 {
+        self.backing().fragment_storage()
+    }
+
+    pub(super) fn root_count(&self) -> usize {
+        self.backing().root_group.roots.count().get() as usize
+    }
+
+    pub(super) fn retire_contained(mut self) -> bool {
+        retire_fragment_heap_copy_backing(
+            self.backing
+                .take()
+                .expect("a consumed heap-copy source retires one backing"),
+        )
+    }
+
+    pub(super) fn resolve_root(
+        &self,
+        index: usize,
+    ) -> Result<ResolvedFragmentRoot, RootResolutionRejection> {
+        let root = self
+            .backing()
+            .root_id(index)
+            .ok_or(RootResolutionRejection::UnknownRoot)?;
+        self.backing().resolve_root(&root)
+    }
+}
+
+impl Drop for FragmentHeapCopySource {
+    fn drop(&mut self) {
+        if let Some(backing) = self.backing.take() {
+            let _ = retire_fragment_heap_copy_backing(backing);
+        }
+    }
+}
+
+impl FragmentHeapCopyTransit {
+    pub(super) fn into_heap_copy_source(
+        mut self,
+        destination: &FragmentHeapCopyDestination,
+    ) -> Result<FragmentHeapCopySource, FragmentHeapCopyAdmissionFailure> {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.validate_heap_copy_admission(destination)
+        }));
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(rejection)) => return Err(self.reject(rejection)),
+            Err(payload) => {
+                core::mem::forget(payload);
+                return Err(self.reject(FragmentHeapCopyAdmissionRejection::AccountingPanicked));
+            }
+        }
+        let backing = self
+            .backing
+            .take()
+            .expect("an admitted heap-copy transit owns one backing");
+        Ok(FragmentHeapCopySource {
+            backing: Some(backing),
+        })
+    }
+
+    fn validate_heap_copy_admission(
+        &self,
+        destination: &FragmentHeapCopyDestination,
+    ) -> Result<(), FragmentHeapCopyAdmissionRejection> {
+        #[cfg(test)]
+        FRAGMENT_HEAP_COPY_ADMISSION_PANIC.with(|armed| {
+            if armed.replace(false) {
+                panic!("injected Fragment heap-copy admission panic");
+            }
+        });
+        let backing = self
+            .backing
+            .as_ref()
+            .expect("a live heap-copy transit owns one backing");
+        let counters = &backing.domain().0.counters;
+        increment(&counters.admission_attempts, "Fragment heap-copy admission");
+        #[cfg(test)]
+        increment(
+            &counters.heap_copy_admission_attempts,
+            "private Fragment heap-copy admission",
+        );
+        if let Err(rejection) = destination.validate_binding(&self.destination) {
+            return Err(FragmentHeapCopyAdmissionRejection::Binding(rejection));
+        }
+        if !destination.belongs_to_vm(backing.vm()) {
+            return Err(FragmentHeapCopyAdmissionRejection::SourceVmMismatch);
+        }
+        if !backing.vm().accepts_fragment_publication() {
+            return Err(FragmentHeapCopyAdmissionRejection::SourceVmTerminal);
+        }
+        if backing
+            .manifest
+            .as_ref()
+            .is_none_or(|manifest| !manifest.is_empty())
+        {
+            return Err(FragmentHeapCopyAdmissionRejection::NonEmptyManifest);
+        }
+        increment(
+            &backing.domain().0.counters.admitted_candidates,
+            "Fragment heap-copy admitted source",
+        );
+        #[cfg(test)]
+        increment(
+            &backing.domain().0.counters.heap_copy_admitted_sources,
+            "private Fragment heap-copy admitted source",
+        );
+        Ok(())
+    }
+
+    fn reject(
+        mut self,
+        rejection: FragmentHeapCopyAdmissionRejection,
+    ) -> FragmentHeapCopyAdmissionFailure {
+        #[cfg(test)]
+        let rejection = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            record_heap_copy_admission_rejection(
+                self.backing
+                    .as_ref()
+                    .expect("a rejected heap-copy transit owns one backing"),
+                rejection,
+            );
+        })) {
+            Ok(()) => rejection,
+            Err(payload) => {
+                core::mem::forget(payload);
+                FragmentHeapCopyAdmissionRejection::AccountingPanicked
+            }
+        };
+        FragmentHeapCopyAdmissionFailure {
+            rejection,
+            retirement_panicked: retire_fragment_heap_copy_backing(
+                self.backing
+                    .take()
+                    .expect("a rejected heap-copy transit retires one backing"),
+            ),
+        }
+    }
+
+    pub(super) fn retire_contained(mut self) -> bool {
+        retire_fragment_heap_copy_backing(
+            self.backing
+                .take()
+                .expect("a consumed heap-copy transit retires one backing"),
+        )
+    }
+
+    pub(super) fn reject_destination_clock(
+        mut self,
+        rejection: TermDomainClockRejection,
+    ) -> FragmentHeapCopyClockFailure {
+        FragmentHeapCopyTerminal::new(
+            self.backing
+                .take()
+                .expect("a rejected heap-copy transit owns one backing"),
+        )
+        .reject_clock(rejection)
+    }
+}
+
+#[cfg(test)]
+fn record_heap_copy_admission_rejection(
+    backing: &SealedFragmentBacking,
+    rejection: FragmentHeapCopyAdmissionRejection,
+) {
+    FRAGMENT_HEAP_COPY_REJECTION_PANIC.with(|armed| {
+        if armed.replace(false) {
+            panic!("injected Fragment heap-copy rejection accounting panic");
+        }
+    });
+    let counters = &backing.domain().0.counters;
+    let Some((counter, name)) = (match rejection {
+        FragmentHeapCopyAdmissionRejection::Binding(
+            FragmentHeapCopyBindingRejection::DomainMismatch,
+        ) => Some((
+            &counters.heap_copy_domain_rejections,
+            "Fragment heap-copy domain rejection",
+        )),
+        FragmentHeapCopyAdmissionRejection::Binding(
+            FragmentHeapCopyBindingRejection::VmMismatch,
+        ) => None,
+        FragmentHeapCopyAdmissionRejection::Binding(
+            FragmentHeapCopyBindingRejection::OwnerGenerationMismatch,
+        ) => Some((
+            &counters.heap_copy_owner_generation_rejections,
+            "Fragment heap-copy owner generation rejection",
+        )),
+        FragmentHeapCopyAdmissionRejection::Binding(
+            FragmentHeapCopyBindingRejection::ScopeEpochMismatch,
+        ) => Some((
+            &counters.heap_copy_scope_epoch_rejections,
+            "Fragment heap-copy scope epoch rejection",
+        )),
+        FragmentHeapCopyAdmissionRejection::Binding(
+            FragmentHeapCopyBindingRejection::Closing
+            | FragmentHeapCopyBindingRejection::Terminal
+            | FragmentHeapCopyBindingRejection::VmTerminal,
+        ) => Some((
+            &counters.heap_copy_destination_terminal_rejections,
+            "terminal Fragment heap-copy destination rejection",
+        )),
+        FragmentHeapCopyAdmissionRejection::Binding(
+            FragmentHeapCopyBindingRejection::OwnerGenerationExhausted
+            | FragmentHeapCopyBindingRejection::ScopeEpochExhausted,
+        ) => None,
+        FragmentHeapCopyAdmissionRejection::SourceVmMismatch
+        | FragmentHeapCopyAdmissionRejection::SourceVmTerminal
+        | FragmentHeapCopyAdmissionRejection::NonEmptyManifest => None,
+        FragmentHeapCopyAdmissionRejection::AccountingPanicked => Some((
+            &counters.heap_copy_accounting_panics,
+            "Fragment heap-copy admission panic",
+        )),
+    }) else {
+        return;
+    };
+    increment(counter, name);
+}
+
+#[cfg(test)]
+fn record_heap_copy_clock_rejection(
+    backing: &SealedFragmentBacking,
+    rejection: TermDomainClockRejection,
+) {
+    let counters = &backing.domain().0.counters;
+    let Some((counter, name)) = (match rejection {
+        TermDomainClockRejection::DomainMismatch => Some((
+            &counters.heap_copy_domain_rejections,
+            "Fragment heap-copy domain rejection",
+        )),
+        TermDomainClockRejection::Closing
+        | TermDomainClockRejection::Terminal
+        | TermDomainClockRejection::VmIdentityTerminal => Some((
+            &counters.heap_copy_destination_terminal_rejections,
+            "terminal Fragment heap-copy destination rejection",
+        )),
+        TermDomainClockRejection::RegionOwnerGenerationExhausted
+        | TermDomainClockRejection::TermScopeEpochExhausted => None,
+    }) else {
+        return;
+    };
+    increment(counter, name);
+}
+
+impl Drop for FragmentHeapCopyTransit {
+    fn drop(&mut self) {
+        if let Some(backing) = self.backing.take() {
+            let _ = retire_fragment_heap_copy_backing(backing);
+        }
+    }
+}
+
+fn retire_fragment_heap_copy_backing(backing: SealedFragmentBacking) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(backing))) {
+        Ok(()) => false,
+        Err(payload) => {
+            core::mem::forget(payload);
+            true
+        }
+    }
 }
 
 impl InTransitUniqueFragment {
@@ -2479,7 +3025,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<SharedFragmentRootGroup>(), 24);
         assert_eq!(
             std::mem::size_of::<FragmentDomainCounters>(),
-            24 * std::mem::size_of::<AtomicU64>()
+            (24 + 7) * std::mem::size_of::<AtomicU64>(),
+            "ordinary builds erase the seven cfg(test) heap-copy subtype counters"
         );
     }
 

@@ -339,8 +339,24 @@ batch is 24 bytes. Focused final-drop evidence releases the last root while the
 Fragment admission mutex is held. Retirement does not reacquire that lock, and
 the statically empty `Infallible` manifest has no carrier callback to invoke.
 This closes tuple-and-cons shared ownership only. Production graph building,
-transfer consumers, heap-copy installation, durable holders, and the remaining
-term families stay open for the direct 5b cutover.
+transfer consumers, durable holders, and the remaining term families stay open
+for the direct 5b cutover.
+
+The feature-gated term kernel also contains one inactive private 5b heap-copy
+transaction for the closed portable-immediate, tuple, cons, finite-float, and
+canonical-bignum cohort. It consumes a separate move-only heap-copy transit,
+copies an empty-manifest Fragment into a complete replacement B5 allocation,
+rewrites the explicitly supplied existing and exported root cohorts, and
+publishes through the existing owner-handle replacement. Repeated roots and
+shared descendants preserve their locus identity. Rejection, cancellation,
+receiver loss, allocation failure, and unwind retire the Fragment once while
+leaving the destination owner and supplied roots exact. This path uses no 5c
+attachment candidate, coordinate, claim, guard, receipt, or slot authority.
+It has no production consumer. The supplied root box is not an exhaustive
+runtime root inventory; joining the transaction to `RootInventory` remains an
+atomic 5b cutover obligation. Heap-copy rejection subtype counters are
+test-only proof telemetry until such a consumer exists, while the existing
+generic transfer and admission totals remain lifecycle-wide.
 
 The following destination transaction is private Slice 4 evidence for a
 possible 5c design only. It selects no 5b slot, clock, guard, receipt, or
@@ -474,6 +490,15 @@ with one owner-handle replacement only after complete candidate validation. The
 source owner and original roots remain authoritative on every failure. The
 precursor remains unreachable from `ProcessHeap` and exposes no production
 constructor.
+
+Replacement and terminal retirement use one private allocation-free B5
+retirement plan. It advances a progress cursor before independently containing
+each descriptor and header destructor, forgets a caught panic payload, and
+still deallocates the old allocation exactly once. A committed replacement
+therefore keeps its returned owner and roots even when an unreachable old
+descriptor destructor panics. The returned private incident identifies that
+contained terminal event; it never converts a completed owner swap into a
+failure.
 Fresh arbitrary-input graph admission remains open: the current private build
 surface does not establish unrestricted graph closure, so collection success
 proves only the already admitted physical universe. The remaining deferred
@@ -1014,18 +1039,22 @@ protocol has no forced finalization hook, boxed callback, dynamic-dispatch
 release path, or inferred `L: Clone` operation. Cross-VM use is rejected unless
 a concrete adapter explicitly reacquires every destination carrier.
 
-That generic form remains the safe protocol nucleus. Production uses the
-closed concrete `ExternalLease` enum with binary, resource, magic payload,
-exact literal-generation, identity or external-node, and typed deferred-family
-variants, and therefore `ExternalManifest<ExternalLease>`. Ordinary enum-field
-`Drop` performs release. No production manifest calls a carrier trait object,
+That generic form remains the safe protocol nucleus. The current closed
+Fragment cohort instantiates `ExternalManifest<Infallible>` because it admits
+no external-owner positions. B5 holds its currently admitted qualified
+descriptor payloads and binary leases rather than a production `ExternalLease`
+sum. Magic, resource, literal, deferred-family, and complete map
+external-carrier closure remains open. The production manifest carrier for all
+migrated Fragment families remains a 5b cutover obligation. No current
+production manifest calls a carrier trait object,
 vtable, boxed callback, or type-erased release operation.
 
-Concrete carrier destructors must not unwind. The existing `Arc`-backed term
-carriers satisfy that invariant. Surrounding fragment construction and
-transfer may unwind safely because every partial batch remains a typed owner;
-a carrier destructor that panics cannot promise completion telemetry and a
-double panic may abort the process.
+Fragment-manifest carrier destructors must not unwind. The current closed
+empty manifest satisfies that invariant by construction. Surrounding Fragment
+construction and transfer may unwind safely because every partial batch remains
+a typed owner. B5 descriptor payloads have a different terminal law: central
+retirement contains each destructor independently, forgets a panicking payload,
+continues through later descriptors and the header, and deallocates once.
 
 The manifest protocol is below the higher Fragment lifecycle state machine.
 Its `Standalone` and `Attached` locations describe only where carrier
@@ -1462,6 +1491,7 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority \
   execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact \
   execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners \
+  execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_rollback_and_retirement \
   execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout \
   execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \

@@ -190,9 +190,12 @@ Slice 4 and Slice 5a are necessary but insufficient:
   shared branch is one-way safe `Arc` ownership,
   publishes complete root-capability batches pairing the exact owner with each
   `RootId`, rolls back partial preparation, and gives final-owner drop the sole
-  retirement authority. The unique transfer path still ends at an attachment
-  candidate. Neither branch supplies a production graph builder, public owner,
-  durable holder, or receiver heap-copy installer.
+  retirement authority. The historical unique transfer path still ends at an
+  attachment candidate. A separate inactive private heap-copy transit can copy
+  the empty-manifest portable-immediate, tuple, cons, finite-float, and
+  canonical-bignum cohort into B5 while preserving a caller-supplied root
+  cohort. Neither path supplies a production graph builder, public owner,
+  durable holder, exhaustive runtime root join, or receiver consumer.
 - The closed `PersistentRoot` precursor consumes one complete shared root
   group into one selected semantic root and one canonical shared owner. It
   preserves the backing's complete root group as one unpartitioned retirement
@@ -201,12 +204,14 @@ Slice 4 and Slice 5a are necessary but insufficient:
   bounded cursor, descriptor, or production consumer. The later store must
   reject sharing that unpartitioned backing across independently replaceable
   keys, values, or entries.
-- `RegionSetOwner` can shallow-validate a root word and privately attach one
-  unique tuple or cons proof. It cannot allocate production process objects,
-  trace complete interiors, rewrite words, or install a copied Fragment root.
-- Only tuple and cons have compact Fragment storage. Every other family still
-  needs its exact owner-level descriptor before arbitrary execution slots can
-  switch to `ExecutionWord`.
+- `RegionSetOwner` can shallow-validate roots, privately attach one unique tuple
+  or cons proof, and run the inactive closed-family Fragment copy transaction.
+  It still cannot allocate production process objects or install arbitrary
+  valid graphs, and no production holder supplies its exhaustive root set.
+- Portable immediates, tuple, cons, finite float, and canonical bignum have the
+  closed Fragment storage and scanner forms used by the inactive copy cohort.
+  Every other family still needs its exact owner-level descriptor before
+  arbitrary execution slots can switch to `ExecutionWord`.
 
 Every transport-specific signal, staged handoff, resume recipe, literal build,
 ETF conversion, cross-VM carrier, and durable subsystem holder admitted in 5b

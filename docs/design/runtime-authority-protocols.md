@@ -247,11 +247,15 @@ This is a narrow runtime-boundary claim, not a claim that Rust forbids every
 ## Fragment and manifest lifecycle
 
 A fragment owns one flat, self-contained term graph plus a manifest of external
-payload leases. Slice 5b uses the build, seal, transfer, copy-install, share,
-and retirement states only:
+payload leases. The private kernel currently has two distinct transfer
+transactions. Historical 5c evidence consumes the public `InTransit` state into
+an attachment candidate. The inactive 5b precursor instead consumes a private
+heap-copy transit into a complete replacement B5 allocation and never borrows
+attachment authority. Slice 5b uses build, seal, heap-copy transfer and
+installation, share, and retirement states only:
 
 ```text
-Building -> SealedUnique -> InTransit -> Retired after heap-copy installation
+Building -> SealedUnique -> HeapCopyTransit -> Retired after heap-copy installation
                   |
                   +-> SharedImmutable -> Retired after copies or owners end
 ```
@@ -259,6 +263,18 @@ Building -> SealedUnique -> InTransit -> Retired after heap-copy installation
 `Building` is private and mutable. Construction failure releases every manifest
 entry already recorded. Sealing validates graph bounds, directed reachability,
 the root offset, and the external manifest before publication.
+
+The implemented heap-copy precursor is limited to empty manifests and the
+portable immediate, tuple, cons, finite-float, and canonical-bignum families.
+Its lexical destination stamp binds one live VM, owner generation, and scope
+epoch. Failure, cancellation, receiver loss, and unwind retire the transit
+instead of returning it, while the destination and caller-supplied roots stay
+exact. The final live-stamp check is the admission versus close linearization:
+an Open result lets that already-admitted transaction finish. Physical
+publication linearizes later at the sole owner-handle swap. Only contained
+terminal retirements follow that swap.
+The supplied roots are a bounded test cohort, not proof that the runtime's
+whole `RootInventory` was presented. No runtime consumer mints this path.
 
 Only `SealedUnique` can transfer without shared ownership. Sharing makes the
 fragment immutable. Slice 5b copies every resident destination into its heap,

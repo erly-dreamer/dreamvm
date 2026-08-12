@@ -532,6 +532,24 @@ pub struct SchedulerTermLease {
 }
 
 impl SchedulerTermLease {
+    #[cfg(test)]
+    pub(super) fn domain_weak_count(&self) -> usize {
+        Arc::weak_count(&self.state)
+    }
+
+    fn validate_fragment_heap_copy_open(&self) -> Result<(), TermDomainClockRejection> {
+        let control = self.state.lock_control();
+        match control.phase {
+            TermPublicationPhase::Open => {}
+            TermPublicationPhase::Closing => return Err(TermDomainClockRejection::Closing),
+            TermPublicationPhase::Terminal => return Err(TermDomainClockRejection::Terminal),
+        }
+        if !self.state.vm.accepts_fragment_publication() {
+            return Err(TermDomainClockRejection::VmIdentityTerminal);
+        }
+        Ok(())
+    }
+
     /// Snapshot mutually consistent cold lifecycle accounting.
     #[must_use]
     pub fn lifecycle_snapshot(&self) -> TermDomainLifecycleSnapshot {
@@ -822,11 +840,146 @@ pub(super) struct PublicationTargetMarker {
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
+/// Move-only, thread-bound identity of one exact B5 heap-copy destination.
+///
+/// This stamp grants no allocation, root, or publication authority. It binds
+/// a private Fragment transfer to the live term domain, VM, owner generation,
+/// and scope epoch that must still be present when the stopped copy begins.
+pub(super) struct FragmentHeapCopyDestination {
+    domain: Weak<TermDomainState>,
+    vm: VmIdentityDomain,
+    generation: RegionOwnerGeneration,
+    epoch: TermScopeEpoch,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// Move-only destination binding carried by the VM-local Fragment transfer.
+pub(super) struct FragmentHeapCopyBinding {
+    domain: Weak<TermDomainState>,
+    vm: VmIdentityDomain,
+    generation: RegionOwnerGeneration,
+    epoch: TermScopeEpoch,
+}
+
+/// Why the private heap-copy binding no longer names the exact live target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FragmentHeapCopyBindingRejection {
+    DomainMismatch,
+    VmMismatch,
+    OwnerGenerationMismatch,
+    ScopeEpochMismatch,
+    Closing,
+    Terminal,
+    VmTerminal,
+    OwnerGenerationExhausted,
+    ScopeEpochExhausted,
+}
+
+impl FragmentHeapCopyBinding {
+    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.vm.same_vm(vm)
+    }
+}
+
+impl FragmentHeapCopyDestination {
+    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.vm.same_vm(vm)
+    }
+
+    pub(super) fn validate_binding(
+        &self,
+        binding: &FragmentHeapCopyBinding,
+    ) -> Result<(), FragmentHeapCopyBindingRejection> {
+        if !Weak::ptr_eq(&self.domain, &binding.domain) {
+            return Err(FragmentHeapCopyBindingRejection::DomainMismatch);
+        }
+        if !self.vm.same_vm(&binding.vm) {
+            return Err(FragmentHeapCopyBindingRejection::VmMismatch);
+        }
+        if self.generation != binding.generation {
+            return Err(FragmentHeapCopyBindingRejection::OwnerGenerationMismatch);
+        }
+        if self.epoch != binding.epoch {
+            return Err(FragmentHeapCopyBindingRejection::ScopeEpochMismatch);
+        }
+        Ok(())
+    }
+}
+
 #[allow(
     dead_code,
     reason = "the private RegionSet path is not embedded in production storage"
 )]
 impl PublicationTargetMarker {
+    pub(super) fn fragment_heap_copy_binding(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<FragmentHeapCopyBinding, TermDomainClockRejection> {
+        let destination = self.fragment_heap_copy_destination(lease)?;
+        Ok(FragmentHeapCopyBinding {
+            domain: destination.domain,
+            vm: destination.vm,
+            generation: destination.generation,
+            epoch: destination.epoch,
+        })
+    }
+
+    pub(super) fn fragment_heap_copy_destination(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<FragmentHeapCopyDestination, TermDomainClockRejection> {
+        let own_domain = Arc::downgrade(&lease.state);
+        if !Weak::ptr_eq(&self.domain, &own_domain) {
+            return Err(TermDomainClockRejection::DomainMismatch);
+        }
+        lease.validate_fragment_heap_copy_open()?;
+        Ok(FragmentHeapCopyDestination {
+            domain: self.domain.clone(),
+            vm: lease.state.vm.clone(),
+            generation: self.generation,
+            epoch: self.epoch,
+            _thread_bound: PhantomData,
+        })
+    }
+
+    pub(super) fn validate_fragment_heap_copy_destination(
+        &self,
+        destination: &FragmentHeapCopyDestination,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), FragmentHeapCopyBindingRejection> {
+        let current = self
+            .fragment_heap_copy_destination(lease)
+            .map_err(|rejection| match rejection {
+                TermDomainClockRejection::Closing => FragmentHeapCopyBindingRejection::Closing,
+                TermDomainClockRejection::Terminal => FragmentHeapCopyBindingRejection::Terminal,
+                TermDomainClockRejection::VmIdentityTerminal => {
+                    FragmentHeapCopyBindingRejection::VmTerminal
+                }
+                TermDomainClockRejection::DomainMismatch => {
+                    FragmentHeapCopyBindingRejection::DomainMismatch
+                }
+                TermDomainClockRejection::RegionOwnerGenerationExhausted => {
+                    FragmentHeapCopyBindingRejection::OwnerGenerationExhausted
+                }
+                TermDomainClockRejection::TermScopeEpochExhausted => {
+                    FragmentHeapCopyBindingRejection::ScopeEpochExhausted
+                }
+            })?;
+        if !Weak::ptr_eq(&self.domain, &destination.domain) {
+            return Err(FragmentHeapCopyBindingRejection::DomainMismatch);
+        }
+        if !current.vm.same_vm(&destination.vm) {
+            return Err(FragmentHeapCopyBindingRejection::VmMismatch);
+        }
+        if current.generation != destination.generation {
+            return Err(FragmentHeapCopyBindingRejection::OwnerGenerationMismatch);
+        }
+        if current.epoch != destination.epoch {
+            return Err(FragmentHeapCopyBindingRejection::ScopeEpochMismatch);
+        }
+        Ok(())
+    }
+
     /// Duplicate only the cold marker ownership needed by a stopped RegionSet
     /// relocation candidate.
     ///

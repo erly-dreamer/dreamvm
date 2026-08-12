@@ -494,6 +494,12 @@ RegionSet convergence uses these review boundaries:
   canonical Fragment protocol. The Slice 5b resident mailbox value is exactly
   `Heap(ExecutionWord)`; 5c may later select and atomically introduce the
   heap-or-attached schema.
+  The inactive private prerequisite now copies the empty-manifest portable
+  immediate, tuple, cons, finite-float, and canonical-bignum cohort into a
+  complete replacement B5 allocation, preserves full-locus aliases, rewrites
+  the caller-supplied root cohorts, and retires its source on every terminal.
+  It does not close arbitrary families, external manifests, production holders,
+  or the exhaustive `RootInventory` join required to check this item.
 - [ ] Account for descriptor registries and children; persistent HAMT nodes,
   roots, Fragment backings, caches, snapshots, and `Arc` operations; queued
   detached carriers; resume recipes; large nested HAMTs; and deep signal and

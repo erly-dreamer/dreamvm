@@ -3,11 +3,13 @@
 //!
 //! This module is available only under `term-heap-kernel-migration`. It fixes
 //! one representation contract and contains the private term-only RegionSet
-//! owner, guarded append, projection core, and Slice 5a shallow root-admission
-//! identity without changing current [`crate::Term`] constructors, production
-//! ownership, or collector paths. All minting and raw
-//! classification stays behind [`ExecutionWordProof`]. Decoding a direct word
-//! yields an address candidate only. A heap owner must validate that candidate
+//! owner, guarded append, projection core, Slice 5a shallow root-admission
+//! identity, and an inactive safe empty-manifest Fragment-to-B5 copy precursor
+//! for the currently closed families. It does not change current
+//! [`crate::Term`] constructors, production ownership, root inventory, or
+//! collector paths. All minting and raw classification stays behind
+//! [`ExecutionWordProof`]. Decoding a direct word yields an address candidate
+//! only. A heap owner must validate that candidate
 //! against its live allocation and recover provenance from the allocation's
 //! own pointer before any dereference.
 

@@ -249,6 +249,7 @@ jobs:
             execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority
             execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact
             execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners
+            execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_rollback_and_retirement
             execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout
             execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal
             execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact
