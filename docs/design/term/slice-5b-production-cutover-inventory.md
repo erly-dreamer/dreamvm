@@ -237,9 +237,12 @@ Slice 4 and Slice 5a are necessary but insufficient:
   code `0x87`; its prepublication and terminal guards contain hostile final
   Drop without invoking explicit close. The inactive private Fragment copy is
   its sole Fragment consumer. It has no 5c, public term, or production
-  consumer. Every other family
-  still needs its exact owner-level descriptor before
-  arbitrary execution slots can switch to `ExecutionWord`.
+  consumer. The private physical B5 table also admits one cold `0x84`
+  MagicRef descriptor that preserves every constructible `Ref` shell and the
+  complete payload without invoking save or recovery. Its Fragment carrier,
+  public term, 5c, and production consumers remain closed. The remaining Fun
+  owner and full map semantic adapters must close before arbitrary execution
+  slots can switch to `ExecutionWord`.
 
 Every transport-specific signal, staged handoff, resume recipe, literal build,
 ETF conversion, cross-VM carrier, and durable subsystem holder admitted in 5b

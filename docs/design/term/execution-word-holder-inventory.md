@@ -94,18 +94,24 @@ allowed.
 The inactive term-only owner now has one private Fragment copy transaction for
 portable immediates, tuple, cons, finite float, canonical bignum, VM-local
 `Ref`/`Port`/`Pid`, self-describing NativeRecord, and validated
-Binary/BitBinary and Resource graphs. Inline binary windows remain direct. Each joined
-leased locus receives one fresh B5 support slot without pointer deduplication.
+Binary/BitBinary and Resource graphs. Inline binary windows remain direct.
+Each joined leased locus receives one fresh B5 support slot without pointer
+deduplication.
 Each joined Resource locus receives one fresh cold `0x87` descriptor and
 qualified `INITIAL` slot, preserving exact Arc identity and state without
 invoking explicit close.
-It copies into a complete replacement B5 allocation and rewrites
-only the explicitly supplied destination and exported roots. That proves
-full-locus alias preservation, consuming transfer retirement, inhabited-space
-replacement, and failure identity for this closed family cohort. It does not
-prove that `RootInventory` supplied every runtime root and has no process,
-mailbox, holder, or other production consumer. The atomic holder conversion
-and exhaustive root join therefore remain open.
+The physical B5 family table also admits one private cold `0x84` MagicRef
+descriptor. It retains the complete constructible `Ref` provenance and
+`MagicPayload`, including an optional save hook, while invoking neither save
+nor recovery. MagicRef Fragment representation and manifest ownership remain
+open, so this record has no Fragment or production consumer.
+The inactive Binary/Resource Fragment copy builds a complete replacement B5
+allocation and rewrites only the explicitly supplied destination and exported
+roots. That proves full-locus alias preservation, consuming transfer
+retirement, inhabited-space replacement, and failure identity for this closed
+family cohort. The evidence does not prove that `RootInventory` supplied every
+runtime root and has no process, mailbox, holder, or other production consumer.
+The atomic holder conversion and exhaustive root join therefore remain open.
 PersistentRoot still rejects NativeRecord because its representation-neutral
 record semantic kernel is open; this copy transaction mints no map authority.
 Resident descriptors use `ResidentChildren` execution-word slots. Immutable

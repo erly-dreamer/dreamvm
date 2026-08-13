@@ -105,12 +105,30 @@ fn magic_reference_transfer_stays_safe_narrow_and_destination_aware() {
     rust_sources(&manifest.join("src"), &mut sources);
     let same_shell_consumers: Vec<_> = sources
         .into_iter()
-        .filter(|path| fs::read_to_string(path).is_ok_and(|source| source.contains(".same_shell(")))
+        .filter(|path| {
+            fs::read_to_string(path).is_ok_and(|source| {
+                source
+                    .split("#[cfg(test)]\nmod tests")
+                    .next()
+                    .expect("production source prefix")
+                    .contains(".same_shell(")
+            })
+        })
         .collect();
     assert_eq!(
         same_shell_consumers,
         vec![manifest.join("src/transfer.rs")],
         "only destination-aware transfer may pair private MagicPayload shells"
+    );
+    let storage = fs::read_to_string(manifest.join("src/execution_word/region_set/storage.rs"))
+        .expect("B5 storage source");
+    let (_, storage_tests) = storage
+        .split_once("#[cfg(test)]\nmod tests")
+        .expect("B5 test boundary");
+    assert_eq!(
+        storage_tests.matches(".same_shell(").count(),
+        4,
+        "private B5 tests compare exact MagicPayload shells without granting production authority"
     );
     let native_resource = fs::read_to_string(workspace_path(
         manifest,

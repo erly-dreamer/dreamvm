@@ -330,6 +330,11 @@ Flags: `GATED`, `PLANNED`.
   Each joined Resource locus adds only one fresh cold `0x87` descriptor and
   qualified `INITIAL` slot, preserving the exact Arc and open or closed state
   without invoking explicit close.
+  The private cold `0x84` MagicRef record safely owns one exact `Ref` and
+  complete `MagicPayload`. Internal references must match the B5 VM, while
+  External references preserve their retained incarnation provenance. Its
+  relocation and retirement paths never invoke the optional save or recovery
+  hooks.
   NativeRecord
   metadata and value planning remains safe and adds no raw authority.
   The existing audited retirement boundary now uses an allocation-free plan to
@@ -340,7 +345,9 @@ Flags: `GATED`, `PLANNED`.
   nonwrapping clocks. The private `0x87` resource record holds one exact
   `ResourceRef` Arc identity. Contained prepublication and terminal guards
   prevent a hostile final Drop from skipping typed rollback or deallocation,
-  and relocation never invokes explicit close. The safe private owner covers
+  and relocation never invokes explicit close. The corresponding contained
+  MagicRef input and terminal plan preserve hostile opaque-payload Drop under
+  the same typed rollback law. The safe private owner covers
   Ordinary, NativeResource,
   frozen Writable, and Repacked storage without adding raw authority. No
   raw pointer, address integer, layout handle, draft, projection, or access

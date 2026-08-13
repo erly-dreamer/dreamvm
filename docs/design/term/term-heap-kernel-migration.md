@@ -491,7 +491,8 @@ NativeRecord, and joined Binary/BitBinary and Resource cohort into a complete re
 B5 allocation and
 rewrites its explicitly supplied roots. Local identity shells preserve their
 numeric shape and bind to the exact Fragment VM during same-VM admission;
-external identities and `MagicRef` remain deferred.
+structural Fragment copy for external identities and `MagicRef` remains
+deferred.
 Each joined Resource locus becomes one fresh cold `0x87` descriptor and
 qualified `INITIAL` slot. Same-locus aliases share an Arc edge, pointer-equal
 distinct loci remain distinct, and rollback preserves state without invoking
@@ -724,24 +725,27 @@ owner and roots byte-for-byte, and rollback clones retire without mutating the
 source. After commit, unreachable Arc-backed payloads and the replaced owner
 retire once.
 
-Fun remains deferred until the final callable-generation and code lease exists;
-magic refs need a concrete manifest carrier. The private resource family now
-has an exact `0x87` resident descriptor retaining one `ResourceRef` Arc
-identity. Build, relocation, collection, rollback, receiver loss, and terminal
-retirement preserve that identity and never invoke explicit close. This is not
-a production constructor. The private Fragment carrier and heap-copy join now
-preserve the same identity and terminal law. HAMTs now have their
-physical B5 descriptor but still need full semantic adapters around
-`PersistentMapStore`. This is current private implementation evidence, not a
-production constructor, holder cutover, production Resource holder or root
-integration, magic-ref carrier, or claim of unrestricted fresh-input family
-closure. The current build path
-does not yet establish arbitrary graph admission, so a successful stopped
-collection proves closure only for the already admitted physical universe.
-Production usage accounting,
-cross-owner destination-lease minting, Fragment and message transfer,
-alias-sensitive introspection, and complete five-word binary-vheap adoption
-remain joined to the holder cut.
+Fun remains deferred until the final callable-generation and code lease exists.
+MagicRef now has a private cold `0x84` B5 descriptor that preserves every
+currently constructible `Ref` shell and the complete opaque payload, including
+an optional save hook. Internal references must match the B5 VM and External
+references retain their exact provenance. B5 never invokes save or recovery.
+The separate MagicRef Fragment manifest carrier and copy join remain open.
+The private resource family now has an exact `0x87` resident descriptor
+retaining one `ResourceRef` Arc identity. Build, relocation, collection,
+rollback, receiver loss, and terminal retirement preserve that identity and
+never invoke explicit close. This is not a production constructor. The private
+Fragment carrier and heap-copy join now preserve the same identity and terminal
+law. HAMTs now have their physical B5 descriptor but still need full semantic
+adapters around `PersistentMapStore`. This is current private implementation
+evidence, not a production constructor, holder cutover, production Resource
+holder or root integration, or a claim of unrestricted fresh-input family
+closure. The current build path does not yet establish arbitrary graph
+admission, so a successful stopped collection proves closure only for the
+already admitted physical universe. Production usage accounting, cross-owner
+destination-lease minting, Fragment and message transfer, alias-sensitive
+introspection, and complete five-word binary-vheap adoption remain joined to
+the holder cut.
 
 Every field in a migrated cons or tuple can contain any BEAM term, so every
 deferred family must have its descriptor before the first constructor changes.

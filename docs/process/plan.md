@@ -179,31 +179,34 @@ stopped relocation, typed family and immutable binary-owner leases, retained
 deallocation layout, and exactly-once terminal teardown. Canonical shared
 resource identity now has one private `0x87` descriptor whose contained
 prepublication and terminal paths preserve the exact `ResourceRef` Arc without
-invoking explicit close. Canonical shared Fragment roots and
+invoking explicit close. MagicRef now has one private cold `0x84` descriptor.
+It preserves every constructible Internal or External `Ref` shell and its
+complete opaque payload, including the optional save hook, but never invokes
+save or recovery. This is physical B5 closure only; a MagicRef Fragment
+carrier and production holder remain open. Canonical shared Fragment roots and
 the closed admitted-universe `PersistentMapStore` are also implemented. The
 inactive private heap-copy transaction consumes a validated Fragment for the
 portable-immediate, tuple, cons, finite-float, canonical-bignum, VM-local
 `Ref`/`Port`/`Pid`, self-describing NativeRecord, and Binary/BitBinary and
 Resource cohort. It builds a complete replacement B5 allocation and rewrites
-its explicitly supplied roots. Inline binary values remain direct, while each distinct joined
-leased locus receives one fresh B5 support slot. Each joined Resource locus
-receives one fresh cold `0x87` descriptor and qualified `INITIAL` slot without
-invoking explicit close. It has no production consumer or exhaustive
-`RootInventory`
-join. The store has exact VM-bound Fragment admission, one private typed
-semantic-source walker, immutable path-copy nodes, and an O(depth) owning
-cursor. Its production adapter admits only small integers, atoms, nil, tuples,
-and cons cells. The private physical B5 HAMT join now adds one exact detached store edge,
-qualified projection, stopped relocation, rollback, and current-universe
-zero-lease scanning. Full-family adapters and semantic HAMT admission remain
-open. These precursors remain unreachable from `ProcessHeap` and grant no
-production constructor.
+its explicitly supplied roots. Inline binary values remain direct, while each
+distinct joined leased locus receives one fresh B5 support slot. Each joined
+Resource locus receives one fresh cold `0x87` descriptor and qualified
+`INITIAL` slot without invoking explicit close. It has no production consumer
+or exhaustive `RootInventory` join. The store has exact VM-bound Fragment
+admission, one private typed semantic-source walker, immutable path-copy nodes,
+and an O(depth) owning cursor. Its production adapter admits only small
+integers, atoms, nil, tuples, and cons cells. The private physical B5 HAMT join
+now adds one exact detached store edge, qualified projection, stopped
+relocation, rollback, and current-universe zero-lease scanning. Full-family
+adapters and semantic HAMT admission remain open. These precursors remain
+unreachable from `ProcessHeap` and grant no production constructor.
 
-The next C1 train closes unrestricted valid graphs, the remaining fun,
-magic-ref, production Resource holders and root integration, and full-HAMT
-semantic families,
-cross-owner binary transfer, production collection, five
-binary-vheap policy words, and current-main density before the direct 5b switch.
+The next C1 train closes unrestricted valid graphs, the MagicRef Fragment
+carrier, the callable-generation/code lease and Fun family, production Resource
+holders and root integration, full-HAMT semantic adapters, cross-owner binary
+transfer, production collection, five binary-vheap policy words, and
+current-main density before the direct 5b switch.
 Slice 5b is heap-only and carries no dormant attachment arm. Slice 5c may
 separately open a heap-or-attached schema only after tracing,
 quiescence, cleanup, retirement, reuse, current-main layout, and density pass.

@@ -412,6 +412,17 @@ live VM identity.
 External identities and `ObjectKind::MagicRef` remain outside this closed copy
 cohort.
 
+The inactive B5 owner nevertheless closes the private physical MagicRef record
+itself. One private cold `0x84` descriptor retains an exact `Ref` plus its
+complete `MagicPayload`, including any optional save hook. Internal references
+must belong to the exact B5 VM; External references retain their existing
+incarnation lease and provenance, even when their node and creation equal the
+current VM. The descriptor accepts every one-to-five-word shell admitted by
+the public MagicRef constructor, not only OTP's canonical three-word magic
+shape. Growth, collection, rollback, and terminal retirement preserve the
+shell and payload without invoking save or recovery. This opens no Fragment,
+PersistentMap, new transfer, 5c, runtime, or public constructor authority.
+
 The NativeRecord Fragment shape stores the exact payload
 `[module, name, exported, field_names..., values...]`, with checked extent
 `3 + 2*N`. Module, name, and ordered field names resolve to canonical atom
@@ -556,11 +567,11 @@ touching the source; after commit, unreachable descriptor payloads and the old
 allocation retire exactly once. The binary-vheap projection uses this one
 traversal law rather than a second binary-only graph walker.
 
-The exhaustive family table now admits the private resource descriptor and
-binary windows over private immutable
+The exhaustive family table now admits the private resource and MagicRef
+descriptors, binary windows over private immutable
 Ordinary, NativeResource, frozen Writable, and Repacked owners, plus match
 contexts, while retaining exact dependency rejections for
-magic refs, funs, and complete HAMT family semantics. A dedicated
+funs and complete HAMT family semantics. A dedicated
 private input can already install the physical HAMT record, but the broad HAMT
 family remains deferred until its remaining semantic adapters close. The
 admitted transaction validates every root and interior reference, rewrites
@@ -1595,6 +1606,7 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority \
   execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact \
   execution_word::region_set::storage::tests::b5_miri_resource_grow_collect_and_receiver_loss_preserve_exact_arc \
+  execution_word::region_set::storage::tests::b5_miri_magic_ref_grow_and_collect_preserve_exact_shell_without_save \
   execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners \
   execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement \
   execution_word::region_set::storage::tests::b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement \
