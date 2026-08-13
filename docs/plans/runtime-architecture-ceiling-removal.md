@@ -295,9 +295,11 @@ RegionSet convergence uses these review boundaries:
   Arc identity, contains hostile final Drop before and after publication, and
   never invokes explicit close during movement or retirement. It adds no
   Fragment carrier, 5c path, public term conversion, or production consumer.
-  The private `0x84` MagicRef record preserves any constructible Internal or
-  External `Ref` shell and its complete payload without invoking the optional
-  save or recovery hook. The locator codes match `owner-descriptor-v1`;
+  The private `0x84` MagicRef record and its private Fragment carrier preserve
+  any constructible Internal or External `Ref` shell and its complete payload
+  without invoking the optional save or recovery hook. The Fragment copy joins
+  each exact locus into one fresh cold descriptor. The locator codes match
+  `owner-descriptor-v1`;
   identity values retain their exact leases, and resident containers expose
   every child. The table exhaustively classifies `MigrationTermFamily::ALL`
   and returns exact dependency rejections for fun and complete HAMT semantic
@@ -402,8 +404,8 @@ RegionSet convergence uses these review boundaries:
   allocation, or aggregate unsafe implementation.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
   collector integration, the callable-generation and code lease for funs,
-  the concrete MagicRef Fragment manifest carrier, production Resource holders
-  and exhaustive root integration, and the full map semantic adapters. Close
+  production Resource holders and exhaustive root integration, and the full
+  map semantic adapters. Close
   the binary family with cross-owner destination-lease
   minting, Fragment and message transfer, alias-sensitive introspection, and
   authoritative B5-to-`ProcessHeap` usage accounting for all five policy
@@ -514,21 +516,22 @@ RegionSet convergence uses these review boundaries:
   heap-or-attached schema.
   The inactive private prerequisite now copies the portable immediate, tuple,
   cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
-  self-describing NativeRecord, and validated Binary/BitBinary and Resource
-  cohort into a
-  complete replacement B5 allocation. Inline binaries stay direct; each
+  self-describing NativeRecord, and validated Binary/BitBinary, Resource, and
+  MagicRef cohort into a complete replacement B5 allocation. Inline binaries
+  stay direct; each
   distinct joined leased locus gets one fresh B5 support slot. It preserves
   full-locus aliases and rewrites the caller-supplied root cohorts. Each joined
   Resource locus receives one fresh cold `0x87` descriptor and qualified
   `INITIAL` slot. Pointer-equal distinct loci retain distinct Arc edges, and
   rollback never invokes explicit close. It retains its source through every
-  transaction terminal.
+  transaction terminal. Each joined MagicRef locus receives one fresh cold
+  `0x84` descriptor and qualified `INITIAL` slot without invoking save or
+  recovery.
   NativeRecord needs no definition lease in this transaction, but
   `PersistentRoot` still rejects it until its representation-neutral semantic
   kernel closes. This prerequisite does not close arbitrary families, external
-  manifest families beyond the closed Binary and Resource carrier, production
-  holders, or
-  the exhaustive `RootInventory` join
+  manifest families beyond the closed Binary, Resource, and MagicRef carrier,
+  production holders, or the exhaustive `RootInventory` join
   required to check this item.
 - [ ] Account for descriptor registries and children; persistent HAMT nodes,
   roots, Fragment backings, caches, snapshots, and `Arc` operations; queued

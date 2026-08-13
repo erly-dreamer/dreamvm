@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::execution_word::fragment_lifecycle::{
-    JoinedFragmentBinaryProjection, JoinedFragmentResourceProjection,
+    JoinedFragmentBinaryProjection, JoinedFragmentMagicProjection, JoinedFragmentResourceProjection,
 };
 use crate::execution_word::structural_fragment::{
     FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
@@ -156,6 +156,10 @@ impl FragmentCopyPlan {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut resource_by_locus = HashMap::new();
         resource_by_locus
+            .try_reserve(root_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut magic_by_locus = HashMap::new();
+        magic_by_locus
             .try_reserve(root_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
 
@@ -322,6 +326,18 @@ impl FragmentCopyPlan {
                     return Err(FragmentHeapCopyRejection::DuplicateObject);
                 }
                 copy_faults.check(FragmentHeapCopyFaultPoint::AfterResourcePrepared)?;
+            } else if frame.root.shape() == FragmentObjectShape::MagicRef {
+                magic_by_locus
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                let JoinedFragmentMagicProjection { identity, payload } = source
+                    .joined_magic_projection(frame.root)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidMagicRef)?;
+                let prepared = ContainedMagicRefDescriptor::new(identity.clone(), payload.clone());
+                if magic_by_locus.insert(locus, prepared).is_some() {
+                    return Err(FragmentHeapCopyRejection::DuplicateObject);
+                }
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterMagicPrepared)?;
             } else {
                 source
                     .storage()
@@ -354,6 +370,7 @@ impl FragmentCopyPlan {
                         | FragmentObjectShape::Pid
                         | FragmentObjectShape::NativeRecord
                         | FragmentObjectShape::Resource
+                        | FragmentObjectShape::MagicRef
                 )
             })
             .count()
@@ -417,7 +434,8 @@ impl FragmentCopyPlan {
                 | FragmentObjectShape::Port
                 | FragmentObjectShape::Pid
                 | FragmentObjectShape::NativeRecord
-                | FragmentObjectShape::Resource => {
+                | FragmentObjectShape::Resource
+                | FragmentObjectShape::MagicRef => {
                     let zero_based_slot = first_descriptor_slot
                         .checked_add(descriptor_inputs.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
@@ -586,6 +604,13 @@ impl FragmentCopyPlan {
                                     .ok_or(FragmentHeapCopyRejection::InvalidResource)?,
                             ))
                         }
+                        FragmentObjectShape::MagicRef => {
+                            PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::MagicRef(
+                                magic_by_locus
+                                    .remove(&FragmentLocus::from(root))
+                                    .ok_or(FragmentHeapCopyRejection::InvalidMagicRef)?,
+                            ))
+                        }
                         FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
                             unreachable!("term-bearing Fragment objects use direct placement")
                         }
@@ -667,6 +692,9 @@ impl FragmentCopyPlan {
         }
         if !resource_by_locus.is_empty() {
             return Err(FragmentHeapCopyRejection::InvalidResource);
+        }
+        if !magic_by_locus.is_empty() {
+            return Err(FragmentHeapCopyRejection::InvalidMagicRef);
         }
 
         let mut direct_starts = Vec::new();
@@ -793,6 +821,7 @@ pub(super) enum FragmentHeapCopyRejection {
     InvalidNativeRecord,
     InvalidBinary,
     InvalidResource,
+    InvalidMagicRef,
     NonTermField,
     DuplicateObject,
     Cycle,
@@ -812,6 +841,7 @@ pub(super) enum FragmentHeapCopyFaultPoint {
     AfterPlanning,
     BeforeBinaryInlineDataBox,
     AfterResourcePrepared,
+    AfterMagicPrepared,
     BeforeNativeRecordFieldNamesBox,
     BeforeNativeRecordSourceChildrenBox,
     BeforeNativeRecordDestinationChildrenBox,

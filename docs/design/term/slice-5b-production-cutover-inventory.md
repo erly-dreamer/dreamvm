@@ -187,18 +187,20 @@ Slice 4 and Slice 5a are necessary but insufficient:
 - `LocalFragmentBuilding`, `SealedUniqueFragment`, and
   `SharedImmutableFragment` prove the local
   tuple, cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
-  self-describing NativeRecord, and validated Binary/BitBinary and Resource lifecycle
+  self-describing NativeRecord, and validated Binary/BitBinary, Resource, and
+  MagicRef lifecycle
   precursor. The
   shared branch is one-way safe `Arc` ownership,
   publishes complete root-capability batches pairing the exact owner with each
   `RootId`, rolls back partial preparation, and gives final-owner drop the sole
-  retirement authority. A nonempty manifest containing Binary and/or Resource
+  retirement authority. A nonempty manifest containing Binary, Resource,
+  and/or MagicRef
   entries can also enter the private
   heap-copy transit. The historical empty-manifest unique transfer path still
   ends at an attachment candidate. That private heap-copy transit can copy
   the portable-immediate, tuple, cons, finite-float, canonical-bignum,
   VM-local `Ref`/`Port`/`Pid`, self-describing NativeRecord, and joined
-  Binary/BitBinary and Resource cohort into B5 while
+  Binary/BitBinary, Resource, and MagicRef cohort into B5 while
   preserving a caller-supplied root cohort. Neither path supplies a production
   graph builder, public owner,
   durable holder, exhaustive runtime root join, or receiver consumer.
@@ -227,7 +229,8 @@ Slice 4 and Slice 5a are necessary but insufficient:
   `Ref`/`Port`/`Pid`, plus self-describing NativeRecord, have the closed
   Fragment storage and scanner forms used by
   the inactive copy cohort. Local identity payloads retain numeric shells only
-  and materialize against the exact same VM. External identities remain open.
+  and materialize against the exact same VM. Ordinary External `Ref`, `Port`,
+  and `Pid` identities remain open.
   NativeRecord retains ordered canonical field-name atoms, export, and its
   values-only child range in the existing resident descriptor. It remains
   rejected by PersistentRoot until the representation-neutral record semantic
@@ -239,8 +242,9 @@ Slice 4 and Slice 5a are necessary but insufficient:
   its sole Fragment consumer. It has no 5c, public term, or production
   consumer. The private physical B5 table also admits one cold `0x84`
   MagicRef descriptor that preserves every constructible `Ref` shell and the
-  complete payload without invoking save or recovery. Its Fragment carrier,
-  public term, 5c, and production consumers remain closed. The remaining Fun
+  complete payload without invoking save or recovery. Its private Fragment
+  carrier and copy join are closed; public term, 5c, and production consumers
+  remain closed. The remaining Fun
   owner and full map semantic adapters must close before arbitrary execution
   slots can switch to `ExecutionWord`.
 

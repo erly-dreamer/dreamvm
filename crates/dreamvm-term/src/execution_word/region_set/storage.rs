@@ -8655,6 +8655,264 @@ mod tests {
                 .unwrap()
         }
 
+        fn sealed_magic(
+            &self,
+            identity: Ref,
+            payload: MagicPayload,
+            root_aliases: usize,
+        ) -> SealedUniqueFragment {
+            assert!(root_aliases > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_magic_source(identity, payload)
+                .unwrap_or_else(|_| panic!("fixture MagicRef owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let id = manifest
+                .acquire_magic(&source, segment, WordOffset::new(1).unwrap())
+                .unwrap();
+            drop(source);
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(2).unwrap(),
+                vec![
+                    proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                    proof.fragment_magic_lease_id(id.get()).unwrap(),
+                ],
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::MagicRef,
+                )],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate =
+                proof.fragment_storage_seal_candidate(vec![structural], vec![root; root_aliases]);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_two_magic(&self, identity: Ref, payload: MagicPayload) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_magic_source(identity, payload)
+                .unwrap_or_else(|_| panic!("fixture MagicRef owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let first_id = manifest
+                .acquire_magic(&source, segment, WordOffset::new(1).unwrap())
+                .unwrap();
+            let second_id = manifest
+                .acquire_magic(&source, segment, WordOffset::new(3).unwrap())
+                .unwrap();
+            drop(source);
+            let words = [first_id, second_id]
+                .into_iter()
+                .flat_map(|id| {
+                    [
+                        proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                        proof.fragment_magic_lease_id(id.get()).unwrap(),
+                    ]
+                })
+                .collect();
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(4).unwrap(),
+                words,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::MagicRef,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::MagicRef,
+                    ),
+                ],
+            );
+            let roots = [0, 2]
+                .map(|offset| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .into();
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_resource_magic(
+            &self,
+            resource: ResourceRef,
+            identity: Ref,
+            payload: MagicPayload,
+            magic_entry_first: bool,
+        ) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let resource_source = self
+                .fragment_domain
+                .begin_resource_source(resource)
+                .unwrap_or_else(|_| panic!("fixture Resource owner must capture"));
+            let magic_source = self
+                .fragment_domain
+                .begin_magic_source(identity, payload)
+                .unwrap_or_else(|_| panic!("fixture MagicRef owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let (resource_id, magic_id) = if magic_entry_first {
+                let magic_id = manifest
+                    .acquire_magic(&magic_source, segment, WordOffset::new(1).unwrap())
+                    .unwrap();
+                let resource_id = manifest
+                    .acquire_resource(&resource_source, segment, WordOffset::new(3).unwrap())
+                    .unwrap();
+                (resource_id, magic_id)
+            } else {
+                let resource_id = manifest
+                    .acquire_resource(&resource_source, segment, WordOffset::new(1).unwrap())
+                    .unwrap();
+                let magic_id = manifest
+                    .acquire_magic(&magic_source, segment, WordOffset::new(3).unwrap())
+                    .unwrap();
+                (resource_id, magic_id)
+            };
+            drop(resource_source);
+            drop(magic_source);
+            let resource_words = [
+                proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                proof.fragment_resource_lease_id(resource_id.get()).unwrap(),
+            ];
+            let magic_words = [
+                proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                proof.fragment_magic_lease_id(magic_id.get()).unwrap(),
+            ];
+            let (words, shapes) = if magic_entry_first {
+                (
+                    [magic_words, resource_words].concat(),
+                    [FragmentObjectShape::MagicRef, FragmentObjectShape::Resource],
+                )
+            } else {
+                (
+                    [resource_words, magic_words].concat(),
+                    [FragmentObjectShape::Resource, FragmentObjectShape::MagicRef],
+                )
+            };
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(4).unwrap(),
+                words,
+                vec![
+                    proof.fragment_object_start(WordOffset::new(0).unwrap(), shapes[0]),
+                    proof.fragment_object_start(WordOffset::new(2).unwrap(), shapes[1]),
+                ],
+            );
+            let roots = [0, 2]
+                .map(|offset| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .into();
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_many_magic(
+            &self,
+            identity: Ref,
+            payload: MagicPayload,
+            count: usize,
+        ) -> SealedUniqueFragment {
+            assert!(count > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_magic_source(identity, payload)
+                .unwrap_or_else(|_| panic!("fixture MagicRef owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let tuple_words = 1 + count;
+            let mut words = Vec::new();
+            words.push(
+                proof
+                    .fragment_header(ObjectKind::Tuple, count as u64)
+                    .unwrap(),
+            );
+            for index in 0..count {
+                let object_offset = tuple_words + index * 2;
+                words.push(proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(object_offset as u64).unwrap(),
+                ));
+            }
+            let mut starts =
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Tuple,
+                )];
+            for index in 0..count {
+                let object_offset = tuple_words + index * 2;
+                let id = manifest
+                    .acquire_magic(
+                        &source,
+                        segment,
+                        WordOffset::new((object_offset + 1) as u64).unwrap(),
+                    )
+                    .unwrap();
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(object_offset as u64).unwrap(),
+                    FragmentObjectShape::MagicRef,
+                ));
+                words.extend([
+                    proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                    proof.fragment_magic_lease_id(id.get()).unwrap(),
+                ]);
+            }
+            drop(source);
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                starts,
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
         fn sealed_many_resources(
             &self,
             resource: ResourceRef,
@@ -10018,6 +10276,685 @@ mod tests {
             drop(alias);
             assert_eq!(drops.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold_geometry() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+
+        let identity = Ref::external(
+            erly_symbols::Ref::new(
+                Atom::known("fragment-magic@copy.test"),
+                7,
+                &[113, (1 << 16) | (1 << 17), 0, 0x43, 0],
+            )
+            .unwrap(),
+        );
+        let expected = identity.clone();
+        let (payload, saves, drops) = tracked_magic_payload(None);
+        let payload_alias = payload.clone();
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let fragment = fragments.sealed_magic(identity, payload, 2);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("aliased MagicRef roots must install once per locus"));
+        let projection = owner_projection_state(&success.owner);
+        assert_eq!(projection.requested_bytes, 160);
+        assert_eq!(projection.descriptor.young_len, 0);
+        assert_eq!(projection.descriptor.cold_len, 1);
+        assert_eq!(
+            success.exported_roots.as_ref(),
+            [external_word(1), external_word(1)]
+        );
+        let reference = success
+            .owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        assert_eq!(reference.kind, DescriptorRecordKind::ResidentMagicRef);
+        assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+        match success.owner.project_descriptor(reference).unwrap() {
+            ResidentDescriptorView::MagicRef(descriptor) => {
+                assert_eq!(descriptor.identity, expected);
+                assert!(!descriptor.identity.is_internal());
+                assert!(descriptor.payload.same_shell(&payload_alias));
+            }
+            _ => panic!("the MagicRef root must select the 0x84 descriptor"),
+        }
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        success.owner.close();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(payload_alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let identity = domain.vm.mint_ref_words(&[127, 0, 5, 0]).unwrap();
+        let expected = identity.clone();
+        let (payload, saves, drops) = tracked_magic_payload(None);
+        let payload_alias = payload.clone();
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let fragment = fragments.sealed_two_magic(identity, payload);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("distinct equal-shell MagicRef loci must stay distinct"));
+        let projection = owner_projection_state(&success.owner);
+        assert_eq!(projection.requested_bytes, 240);
+        assert_eq!(projection.descriptor.young_len, 0);
+        assert_eq!(projection.descriptor.cold_len, 2);
+        assert_eq!(
+            success.exported_roots.as_ref(),
+            [external_word(1), external_word(2)]
+        );
+        for one_based in 1..=2 {
+            let reference = success
+                .owner
+                .descriptor_reference(NonZeroU32::new(one_based).unwrap())
+                .unwrap();
+            assert_eq!(reference.kind, DescriptorRecordKind::ResidentMagicRef);
+            assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+            match success.owner.project_descriptor(reference).unwrap() {
+                ResidentDescriptorView::MagicRef(descriptor) => {
+                    assert_eq!(descriptor.identity, expected);
+                    assert!(descriptor.identity.is_internal());
+                    assert!(descriptor.payload.same_shell(&payload_alias));
+                }
+                _ => panic!("each MagicRef locus must retain one exact shell"),
+            }
+        }
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        success.owner.close();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(payload_alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+        let before = owner_projection_state(&owner);
+        assert_eq!(before.requested_bytes, 256);
+        let (payload, saves, drops) = tracked_magic_payload(None);
+        let payload_alias = payload.clone();
+        let fragment =
+            fragments.sealed_magic(domain.vm.mint_ref_words(&[129]).unwrap(), payload, 1);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("one inhabited MagicRef import must install"));
+        let after = owner_projection_state(&success.owner);
+        assert_eq!(after.requested_bytes, 320);
+        assert_eq!(
+            after.requested_bytes - before.requested_bytes,
+            size_of::<ResidentMagicRefDescriptor>(),
+            "the pre-reserved cold slot leaves only the 64-byte record delta"
+        );
+        assert_eq!(after.descriptor.cold_len, 2);
+        assert_eq!(after.descriptor.cold_capacity, 4);
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        success.owner.close();
+        drop(payload_alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fragment_heap_copy_resource_magic_order_preserves_exact_descriptor_density() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for magic_entry_first in [false, true] {
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let (resource, close_calls, resource_drops) = resource_fixture(None);
+            let resource_alias = resource.clone();
+            let identity = domain
+                .vm
+                .mint_magic_ref(crate::magic_ref_counter_words(131))
+                .unwrap();
+            let expected = identity.clone();
+            let (payload, saves, magic_drops) = tracked_magic_payload(None);
+            let payload_alias = payload.clone();
+            let fragment =
+                fragments.sealed_resource_magic(resource, identity, payload, magic_entry_first);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let success = owner
+                .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                .unwrap_or_else(|_| panic!("Resource and MagicRef must install in locus order"));
+            let projection = owner_projection_state(&success.owner);
+            assert_eq!(projection.requested_bytes, 208);
+            assert_eq!(projection.descriptor.young_len, 0);
+            assert_eq!(projection.descriptor.cold_len, 2);
+            assert_eq!(
+                success.exported_roots.as_ref(),
+                [external_word(1), external_word(2)]
+            );
+            let resource_index = usize::from(magic_entry_first);
+            let magic_index = usize::from(!magic_entry_first);
+            let DescriptorProjectionState::Resource {
+                reference: resource_reference,
+                identity: resource_identity,
+                closed,
+            } = projection.descriptors[resource_index]
+            else {
+                panic!("the Resource structural locus must remain a Resource descriptor")
+            };
+            assert_eq!(
+                resource_reference.kind,
+                DescriptorRecordKind::ResidentResource
+            );
+            assert_eq!(
+                resource_reference.generation,
+                DescriptorSlotGeneration::INITIAL
+            );
+            assert_eq!(resource_identity, resource_alias.as_ptr().addr());
+            assert!(!closed);
+            let magic_reference = success
+                .owner
+                .descriptor_reference(NonZeroU32::new((magic_index + 1) as u32).unwrap())
+                .unwrap();
+            assert_eq!(magic_reference.kind, DescriptorRecordKind::ResidentMagicRef);
+            assert_eq!(
+                magic_reference.generation,
+                DescriptorSlotGeneration::INITIAL
+            );
+            match success.owner.project_descriptor(magic_reference).unwrap() {
+                ResidentDescriptorView::MagicRef(descriptor) => {
+                    assert_eq!(descriptor.identity, expected);
+                    assert!(descriptor.payload.same_shell(&payload_alias));
+                }
+                _ => panic!("the MagicRef structural locus must remain a MagicRef descriptor"),
+            }
+            assert_eq!(saves.load(Ordering::SeqCst), 0);
+            success.owner.close();
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+            drop(resource_alias);
+            drop(payload_alias);
+            assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_magic_faults_preserve_inhabited_owner_roots_and_shell() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for fault in [
+            FragmentHeapCopyFaultPoint::BeforePlanning,
+            FragmentHeapCopyFaultPoint::AfterMagicPrepared,
+            FragmentHeapCopyFaultPoint::AfterPlanning,
+            FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+            FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
+            FragmentHeapCopyFaultPoint::AfterExportedRoot(1),
+            FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+            FragmentHeapCopyFaultPoint::BeforeSwap,
+        ] {
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                    old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 4,
+                },
+            )
+            .unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                    .unwrap(),
+                external_word(1),
+            ]
+            .into_boxed_slice();
+            let roots_content = roots.clone();
+            let roots_ptr = roots.as_ptr();
+            let identity = domain.vm.mint_ref_words(&[137, 0, 0x43]).unwrap();
+            let (payload, saves, drops) = tracked_magic_payload(None);
+            let payload_alias = payload.clone();
+            let manifest_before = fragments.manifest_domain.conservation();
+            let fragment = fragments.sealed_magic(identity, payload, 1);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let physical_before = test_lifecycle();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, roots, transit, fault)
+                .err()
+                .expect("each MagicRef copy boundary must reject before replacement");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(failure.existing_roots, roots_content);
+            assert_eq!(saves.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            let manifest_after = fragments.manifest_domain.conservation();
+            assert_eq!(
+                manifest_after.acquired.magic,
+                manifest_before.acquired.magic + 1
+            );
+            assert_eq!(
+                manifest_after.released.magic,
+                manifest_before.released.magic + 1
+            );
+            let physical_after = test_lifecycle();
+            assert_eq!(
+                physical_after.fragment_copy_commits,
+                physical_before.fragment_copy_commits
+            );
+            let candidate = usize::from(!matches!(
+                fault,
+                FragmentHeapCopyFaultPoint::BeforePlanning
+                    | FragmentHeapCopyFaultPoint::AfterMagicPrepared
+                    | FragmentHeapCopyFaultPoint::AfterPlanning
+            ));
+            assert_eq!(
+                physical_after.allocations - physical_before.allocations,
+                candidate
+            );
+            assert_eq!(
+                physical_after.deallocations - physical_before.deallocations,
+                candidate
+            );
+            failure.owner.close();
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(payload_alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_magic_existing_relocation_and_two_slot_faults_are_atomic() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for point in [
+            RelocationFaultPoint::BeforeAllocation,
+            RelocationFaultPoint::AfterHeader,
+            RelocationFaultPoint::AfterDescriptor,
+            RelocationFaultPoint::AfterDescriptorPayloadClone(1),
+            RelocationFaultPoint::AfterDescriptorRecord(1),
+            RelocationFaultPoint::AfterDescriptorSlot(1),
+        ] {
+            let fault = FragmentHeapCopyFaultPoint::Existing(point);
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                    old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 4,
+                },
+            )
+            .unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![external_word(1)].into_boxed_slice();
+            let identity = domain.vm.mint_ref_words(&[149]).unwrap();
+            let (payload, saves, drops) = tracked_magic_payload(None);
+            let payload_alias = payload.clone();
+            let fragment = fragments.sealed_magic(identity, payload, 1);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, roots, transit, fault)
+                .err()
+                .unwrap_or_else(|| panic!("existing-owner relocation fault {point:?} must reject"));
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(saves.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            failure.owner.close();
+            drop(payload_alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+
+        for fault in (1..=2).flat_map(|ordinal| {
+            [
+                FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal),
+                FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal),
+            ]
+        }) {
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let identity = domain.vm.mint_ref_words(&[151]).unwrap();
+            let (payload, saves, drops) = tracked_magic_payload(None);
+            let payload_alias = payload.clone();
+            let fragment = fragments.sealed_two_magic(identity, payload);
+            let physical_before = test_lifecycle();
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, Box::new([]), transit, fault)
+                .err()
+                .expect("each MagicRef record and slot boundary must reject atomically");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(saves.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            let physical_after = test_lifecycle();
+            let ordinal = match fault {
+                FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal)
+                | FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal) => ordinal,
+                _ => unreachable!("the two-MagicRef fault cohort is closed"),
+            };
+            assert_eq!(
+                physical_after.initialized_records_dropped
+                    - physical_before.initialized_records_dropped,
+                ordinal
+            );
+            failure.owner.close();
+            drop(payload_alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_magic_moves_across_receiver_growth_and_collection_without_save() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let identity = Ref::external(
+            erly_symbols::Ref::new(
+                Atom::known("fragment-magic@movement.test"),
+                11,
+                &[157, 1 << 17, 0, 0x43, 0],
+            )
+            .unwrap(),
+        );
+        let expected = identity.clone();
+        let (payload, saves, drops) = tracked_magic_payload(None);
+        let payload_alias = payload.clone();
+        let fragment = fragments.sealed_magic(identity, payload, 2);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let transit = std::thread::scope(|scope| scope.spawn(move || transit).join().unwrap());
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("a moved MagicRef source must install"));
+        let grown = success
+            .owner
+            .grow_stopped(
+                success.exported_roots,
+                B5Growth {
+                    young_capacity: 2,
+                    old_capacity: 1,
+                    cold_capacity: 3,
+                },
+            )
+            .ok()
+            .expect("the imported MagicRef must survive stopped growth");
+        let collected = grown
+            .owner
+            .collect_stopped(grown.roots)
+            .ok()
+            .expect("the imported MagicRef must survive stopped collection");
+        assert_eq!(
+            collected.roots.as_ref(),
+            [external_word(1), external_word(1)]
+        );
+        let reference = collected
+            .owner
+            .descriptor_reference(NonZeroU32::MIN)
+            .unwrap();
+        assert_eq!(reference.kind, DescriptorRecordKind::ResidentMagicRef);
+        assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+        match collected.owner.project_descriptor(reference).unwrap() {
+            ResidentDescriptorView::MagicRef(descriptor) => {
+                assert_eq!(descriptor.identity, expected);
+                assert!(!descriptor.identity.is_internal());
+                assert!(descriptor.payload.same_shell(&payload_alias));
+            }
+            _ => panic!("movement must preserve the exact MagicRef shell"),
+        }
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        collected.owner.close();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(payload_alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fragment_heap_copy_hostile_magic_prepared_record_and_final_drop_are_contained() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for fault in [
+            FragmentHeapCopyFaultPoint::AfterMagicPrepared,
+            FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+        ] {
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+            let (payload, saves, drops) =
+                tracked_magic_payload(Some(Arc::clone(&panic_payload_drops)));
+            let manifest_before = fragments.manifest_domain.conservation();
+            let fragment =
+                fragments.sealed_magic(domain.vm.mint_ref_words(&[163]).unwrap(), payload, 1);
+            let physical_before = test_lifecycle();
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, Box::new([]), transit, fault)
+                .err()
+                .expect("a hostile MagicRef cannot replace the selected copy rejection");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(failure.retirement_incident, None);
+            assert_eq!(saves.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+            let manifest_after = fragments.manifest_domain.conservation();
+            assert_eq!(
+                manifest_after.acquired.magic,
+                manifest_before.acquired.magic + 1
+            );
+            assert_eq!(
+                manifest_after.released.magic,
+                manifest_before.released.magic + 1
+            );
+            let physical_after = test_lifecycle();
+            let candidate = usize::from(fault != FragmentHeapCopyFaultPoint::AfterMagicPrepared);
+            assert_eq!(
+                physical_after.allocations - physical_before.allocations,
+                candidate
+            );
+            assert_eq!(
+                physical_after.deallocations - physical_before.deallocations,
+                candidate
+            );
+            failure.owner.close();
+        }
+
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let (payload, saves, drops) = tracked_magic_payload(Some(Arc::clone(&panic_payload_drops)));
+        let fragment =
+            fragments.sealed_magic(domain.vm.mint_ref_words(&[167]).unwrap(), payload, 1);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("the hostile MagicRef owner must install"));
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let before = test_lifecycle();
+        success.owner.close();
+        let after = test_lifecycle();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(after.deallocations, before.deallocations + 1);
+        assert_eq!(
+            after.close_terminalizations,
+            before.close_terminalizations + 1
+        );
+    }
+
+    #[test]
+    fn fragment_heap_copy_hostile_magic_second_record_panic_and_later_retirement_continue() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (resource, close_calls, resource_drops) = resource_fixture(None);
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let (payload, saves, magic_drops) =
+            tracked_magic_payload(Some(Arc::clone(&panic_payload_drops)));
+        let fragment = fragments.sealed_resource_magic(
+            resource,
+            domain.vm.mint_ref_words(&[173]).unwrap(),
+            payload,
+            false,
+        );
+        let physical_before = test_lifecycle();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let failure = owner
+            .install_fragment_copy_with_fault(
+                &domain.lease,
+                Box::new([]),
+                transit,
+                FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(2),
+            )
+            .err()
+            .expect("the MagicRef second-record preparation panic must be contained");
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::PreparationPanicked
+        );
+        assert_eq!(failure.retirement_incident, None);
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+        let physical_after = test_lifecycle();
+        assert_eq!(physical_after.allocations, physical_before.allocations + 1);
+        assert_eq!(
+            physical_after.deallocations,
+            physical_before.deallocations + 1
+        );
+        assert_eq!(
+            physical_after.initialized_records_dropped,
+            physical_before.initialized_records_dropped + 2
+        );
+        failure.owner.close();
+
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (resource, close_calls, resource_drops) = resource_fixture(None);
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let (payload, saves, magic_drops) =
+            tracked_magic_payload(Some(Arc::clone(&panic_payload_drops)));
+        let fragment = fragments.sealed_resource_magic(
+            resource,
+            domain.vm.mint_ref_words(&[179]).unwrap(),
+            payload,
+            true,
+        );
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("the hostile MagicRef plus later Resource must install"));
+        let projection = owner_projection_state(&success.owner);
+        assert!(matches!(
+            projection.descriptors[0],
+            DescriptorProjectionState::MagicRef { .. }
+        ));
+        assert!(matches!(
+            projection.descriptors[1],
+            DescriptorProjectionState::Resource { .. }
+        ));
+        let before = test_lifecycle();
+        success.owner.close();
+        let after = test_lifecycle();
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(after.deallocations, before.deallocations + 1);
+        assert_eq!(
+            after.initialized_records_dropped,
+            before.initialized_records_dropped + 1,
+            "the later Resource record retires after the hostile MagicRef"
+        );
+        assert_eq!(
+            after.close_terminalizations,
+            before.close_terminalizations + 1
+        );
+    }
+
+    #[test]
+    fn fragment_heap_copy_one_root_plans_many_magic_loci_iteratively() {
+        const COUNT: usize = 257;
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let identity = domain.vm.mint_ref_words(&[139]).unwrap();
+        let expected = identity.clone();
+        let (payload, saves, drops) = tracked_magic_payload(None);
+        let payload_alias = payload.clone();
+        let fragment = fragments.sealed_many_magic(identity, payload, COUNT);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("one root with many MagicRef descendants must install"));
+        assert_eq!(success.exported_roots.len(), 1);
+        let projection = owner_projection_state(&success.owner);
+        assert_eq!(projection.descriptor.cold_len, COUNT);
+        assert_eq!(projection.descriptor.young_len, 1 + COUNT);
+        for one_based in 1..=COUNT {
+            let reference = success
+                .owner
+                .descriptor_reference(NonZeroU32::new(one_based as u32).unwrap())
+                .unwrap();
+            assert_eq!(reference.kind, DescriptorRecordKind::ResidentMagicRef);
+            assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+            match success.owner.project_descriptor(reference).unwrap() {
+                ResidentDescriptorView::MagicRef(descriptor) => {
+                    assert_eq!(descriptor.identity, expected);
+                    assert!(descriptor.payload.same_shell(&payload_alias));
+                }
+                _ => panic!("each discovered MagicRef locus must own one cold descriptor"),
+            }
+        }
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        success.owner.close();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(payload_alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -14579,6 +15516,16 @@ mod tests {
         fragment_heap_copy_two_resource_record_slot_faults_retire_both_clones();
         fragment_heap_copy_closed_resource_survives_grow_and_collect();
         fragment_heap_copy_resource_receiver_loss_preserves_external_alias();
+    }
+
+    #[cfg(miri)]
+    #[test]
+    fn b5_miri_fragment_magic_copy_alias_fault_relocation_and_retirement() {
+        fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold_geometry();
+        fragment_heap_copy_resource_magic_order_preserves_exact_descriptor_density();
+        fragment_heap_copy_magic_faults_preserve_inhabited_owner_roots_and_shell();
+        fragment_heap_copy_magic_existing_relocation_and_two_slot_faults_are_atomic();
+        fragment_heap_copy_magic_moves_across_receiver_growth_and_collection_without_save();
     }
 
     #[test]

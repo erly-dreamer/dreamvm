@@ -1,4 +1,4 @@
-//! Source boundary for the inactive private B5 MagicRef-owner precursor.
+//! Source boundary for the private B5 MagicRef owner and Fragment consumer.
 
 #![cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 
@@ -17,7 +17,7 @@ fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn b5_magic_ref_owner_stays_private_feature_only_and_unconsumed() {
+fn b5_magic_ref_owner_stays_private_and_narrowly_consumed() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = manifest
         .parent()
@@ -88,8 +88,6 @@ fn b5_magic_ref_owner_stays_private_feature_only_and_unconsumed() {
         ".same_shell(",
         "pub struct ResidentMagicRefDescriptor",
         "pub struct ContainedMagicRefDescriptor",
-        "ExternalManifest",
-        "FragmentObjectShape::MagicRef",
         "Term::MagicRef",
     ] {
         assert!(
@@ -101,11 +99,27 @@ fn b5_magic_ref_owner_stays_private_feature_only_and_unconsumed() {
         assert!(!library.contains(symbol), "private symbol {symbol} escaped");
         assert!(!lifecycle.contains(symbol));
         assert!(!structural.contains(symbol));
-        assert!(!planner.contains(symbol));
     }
-    assert!(!planner.contains("joined_magic"));
+    assert!(!planner.contains("ResidentMagicRefDescriptor"));
+    assert_eq!(
+        planner.matches("ContainedMagicRefDescriptor::new(").count(),
+        1,
+        "the Fragment planner has the sole non-relocation contained preparation"
+    );
+    assert_eq!(
+        lifecycle.matches("struct FragmentMagicOwner {").count(),
+        1,
+        "the private Fragment manifest has one full-shell MagicRef owner"
+    );
+    assert!(structural.contains("FragmentObjectShape::MagicRef"));
+    assert_eq!(
+        planner
+            .matches(".joined_magic_projection(frame.root)")
+            .count(),
+        1,
+        "the private Fragment planner joins each MagicRef locus once"
+    );
     assert!(!planner.contains("magic_reference"));
-    assert!(structural.contains("ObjectKind::MagicRef\n        | ObjectKind::Fun"));
     assert!(
         lifecycle
             .contains("return Err(UniqueFragmentTransferRejection::NonEmptyManifestUnsupported);")
@@ -128,15 +142,21 @@ fn b5_magic_ref_owner_stays_private_feature_only_and_unconsumed() {
             rust_sources(&source_root, &mut sources);
         }
     }
+    let planner_path = manifest.join("src/execution_word/region_set/storage/fragment_copy.rs");
     for source_path in sources {
         if source_path == storage_path {
             continue;
         }
         let source = fs::read_to_string(&source_path).expect("Rust source");
-        for symbol in ["ResidentMagicRefDescriptor", "ContainedMagicRefDescriptor"] {
+        assert!(
+            !source.contains("ResidentMagicRefDescriptor"),
+            "MagicRef-owner authority ResidentMagicRefDescriptor escaped into {}",
+            source_path.display()
+        );
+        if source_path != planner_path {
             assert!(
-                !source.contains(symbol),
-                "MagicRef-owner authority {symbol} escaped into {}",
+                !source.contains("ContainedMagicRefDescriptor"),
+                "contained MagicRef preparation escaped into {}",
                 source_path.display()
             );
         }

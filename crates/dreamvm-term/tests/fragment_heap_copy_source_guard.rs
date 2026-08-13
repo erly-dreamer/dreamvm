@@ -359,6 +359,43 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         1,
         "the prepared Resource cache has one deterministic terminal seam"
     );
+    assert_eq!(
+        lifecycle.matches("fn joined_magic_projection(").count(),
+        2,
+        "one MagicRef backing join and one heap-copy forwarding seam remain"
+    );
+    assert_eq!(
+        lifecycle.matches(".magic_projection(resolved)").count(),
+        1,
+        "lifecycle alone joins structural MagicRef projection to its carrier"
+    );
+    assert_eq!(
+        lifecycle
+            .matches("self.backing().joined_magic_projection(root)")
+            .count(),
+        1,
+        "the heap-copy source forwarding seam remains unique"
+    );
+    assert_eq!(
+        planner
+            .matches(".joined_magic_projection(frame.root)")
+            .count(),
+        1,
+        "the planner has one joined owner-bearing MagicRef projection consumer"
+    );
+    assert_eq!(
+        planner
+            .matches("FragmentHeapCopyFaultPoint::AfterMagicPrepared")
+            .count(),
+        1,
+        "the prepared MagicRef cache has one deterministic terminal seam"
+    );
+    let persistent_map =
+        fs::read_to_string(manifest.join("src/execution_word/persistent_map_store.rs"))
+            .expect("persistent map store source");
+    assert!(persistent_map.contains(
+        "PersistentMapTermFamily::MagicRef => {\n            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)"
+    ));
     assert!(lifecycle.contains("NonEmptyManifestUnsupported"));
     assert!(lifecycle.contains("transition_for_fragment_attachment"));
     assert!(lifecycle.contains("arm_contained_binary_owner_drop_fault"));
@@ -369,7 +406,7 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             "Fragment manifest gained {forbidden}"
         );
     }
-    for forbidden in ["ExternalPid", "ExternalPort", "ExternalRef", "MagicRef"] {
+    for forbidden in ["ExternalPid", "ExternalPort", "ExternalRef"] {
         assert!(
             !planner.contains(forbidden),
             "the private planner must not admit external or magic identity family {forbidden}"
@@ -426,6 +463,41 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             assert!(
                 !source.contains(".joined_binary_projection("),
                 "joined binary projection consumer escaped into {}",
+                source_path.display()
+            );
+        }
+        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+            && source_path
+                != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+        {
+            assert!(
+                !source.contains(".joined_magic_projection("),
+                "joined MagicRef projection consumer escaped into {}",
+                source_path.display()
+            );
+            let production =
+                if source_path == manifest.join("src/execution_word/region_set/storage.rs") {
+                    source
+                        .split("#[cfg(test)]\nmod tests")
+                        .next()
+                        .expect("B5 production prefix")
+                } else {
+                    &source
+                };
+            for constructor in ["begin_magic_source(", "acquire_magic("] {
+                assert!(
+                    !production.contains(constructor),
+                    "MagicRef manifest constructor escaped into {}: {constructor}",
+                    source_path.display()
+                );
+            }
+        }
+        if source_path != manifest.join("src/execution_word/structural_fragment.rs")
+            && source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+        {
+            assert!(
+                !source.contains(".magic_projection("),
+                "raw MagicRef projection consumer escaped into {}",
                 source_path.display()
             );
         }

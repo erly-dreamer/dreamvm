@@ -323,13 +323,16 @@ Flags: `GATED`, `PLANNED`.
   exact retirement inside one private module. Its safe nonrecursive Fragment
   planner and private transaction copy the closed immediate, tuple, cons,
   float, bignum, VM-local Ref/Port/Pid, self-describing NativeRecord, and
-  validated Binary/BitBinary and Resource cohort into a complete replacement
-  allocation.
+  validated Binary/BitBinary, Resource, and MagicRef cohort into a complete
+  replacement allocation.
   Binary placement stays safe: inline values use direct words, while each
   joined leased locus adds one direct window and one fresh cold support slot.
   Each joined Resource locus adds only one fresh cold `0x87` descriptor and
   qualified `INITIAL` slot, preserving the exact Arc and open or closed state
   without invoking explicit close.
+  Each joined MagicRef locus adds only one fresh cold `0x84` descriptor and
+  qualified `INITIAL` slot, preserving the exact Ref and payload shell without
+  invoking save or recovery.
   The private cold `0x84` MagicRef record safely owns one exact `Ref` and
   complete `MagicPayload`. Internal references must match the B5 VM, while
   External references preserve their retained incarnation provenance. Its

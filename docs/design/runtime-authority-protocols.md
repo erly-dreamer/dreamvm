@@ -266,17 +266,20 @@ the root offset, and the external manifest before publication.
 
 The implemented heap-copy precursor admits the portable immediate, tuple,
 cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
-self-describing NativeRecord, and validated Binary/BitBinary and Resource
-families.
+self-describing NativeRecord, and validated Binary/BitBinary, Resource, and
+MagicRef families.
 Binary manifest entries join exact structural loci to frozen owners before the
 copy reacquires each distinct locus into a fresh B5 support slot. Inline
 binaries need no manifest entry. Resource manifest entries likewise join exact
 structural loci before the copy clones each owner into one fresh cold `0x87`
 descriptor and qualified `INITIAL` slot. Same-locus aliases share that Arc
 edge, while pointer-equal distinct loci remain distinct. Rollback and receiver
-loss retire the contained source without invoking explicit close. Historical
-5c transfer and attachment remain
-empty-manifest-only. NativeRecord
+loss retire the contained source without invoking explicit close.
+MagicRef manifest entries join exact structural loci before the copy clones
+each complete Ref and payload shell into one fresh cold `0x84` descriptor and
+qualified `INITIAL` slot. Rollback and receiver loss invoke neither save nor
+recovery. Historical 5c transfer and attachment remain empty-manifest-only.
+NativeRecord
 sealing resolves module, name, ordered field-name, and value atoms through the
 canonical registry. Its exact export bit and values-only child range enter the
 existing resident descriptor without a definition lease.
@@ -291,8 +294,9 @@ The supplied roots are a bounded test cohort, not proof that the runtime's
 whole `RootInventory` was presented. No runtime consumer mints this path.
 The local identity payload is a validated numeric shell, not a node and
 creation snapshot. Same-VM admission materializes it against the exact
-Fragment VM. External identities, `MagicRef`, and identity lease manifests
-remain open.
+Fragment VM. External ordinary identities and identity lease manifests remain
+open. The private MagicRef manifest and copy join retain the exact full shell
+per structural locus, but have no runtime consumer.
 
 Only `SealedUnique` can transfer without shared ownership. Sharing makes the
 fragment immutable. Slice 5b copies every resident destination into its heap,

@@ -403,9 +403,10 @@ backing remains live until that proof or its unique owner retires. The
 structural candidate contains no external carrier whose destructor could be
 mistaken for lease retirement. The superseding local owner join repeats
 failure injection after the report is gone with its exact validated manifest
-and proves separate exactly-once retirement. Binary/BitBinary and Resource
-fixtures now add the closed concrete carriers, bijection, and contained
-destructor evidence.
+and proves separate exactly-once retirement. Binary/BitBinary, Resource, and
+MagicRef fixtures now add the closed concrete carriers, bijection, and
+contained destructor evidence. MagicRef additionally pins the exact full
+shell and contained payload law.
 Other descriptor-bearing families must repeat that evidence after concrete
 carrier acquisition.
 
@@ -437,8 +438,8 @@ owner join, not a production constructor. The superseding local join now:
 2. moves its storage into `FragmentBackingV1`, retains full local coordinate
    identity, and adds exact VM identity and nonzero owner generation;
 3. proves that inline and ordinary noncarrier scanners have zero descriptor
-   edges, while every leased Binary/BitBinary or Resource locus joins exactly
-   one private manifest carrier;
+   edges, while every leased Binary/BitBinary, Resource, or MagicRef locus
+   joins exactly one private manifest carrier;
 4. proves real `Building` failure and terminal manifest conservation; and
 5. moves the complete nonempty root table into one root group before
    registration and mints `SealedUnique` only after all structural and

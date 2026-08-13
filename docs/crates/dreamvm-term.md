@@ -365,19 +365,19 @@ commit needs no second allocation. On the supported 64-bit target, a shared
 owner is 8 bytes, one shared root capability is 32 bytes, and its move-only
 batch is 24 bytes. Focused final-drop evidence releases the last root while the
 Fragment admission mutex is held. Retirement does not reacquire that lock. The
-empty-manifest test path has no carrier to release; Binary and Resource
-carriers use a contained non-unwinding owner shell. This closes private
-Fragment shared ownership only. Production graph building,
+empty-manifest test path has no carrier to release; Binary, Resource, and
+MagicRef carriers use a contained non-unwinding owner shell. This closes
+private Fragment shared ownership only. Production graph building,
 transfer consumers, durable holders, and the remaining term families stay open
 for the direct 5b cutover.
 
 The feature-gated term kernel also contains one inactive private 5b heap-copy
 transaction for the closed portable-immediate, tuple, cons, finite-float,
 canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing `NativeRecord`,
-and validated Binary/BitBinary and Resource cohort. It consumes a separate
-move-only
-heap-copy transit and copies the Fragment into a complete replacement B5
-allocation. Inline binaries become direct windows with no cold owner. A
+and validated Binary/BitBinary, Resource, and MagicRef cohort. It consumes a
+separate move-only heap-copy transit and copies the Fragment into a complete
+replacement B5 allocation. Inline binaries become direct windows with no cold
+owner. A
 joined leased locus becomes a direct window plus one fresh qualified B5
 support slot whose immutable owner is reacquired with `clone_exact`. Aliased
 roots at one locus share that placement, while distinct loci over one retained
@@ -387,10 +387,14 @@ manifest locus before cloning the
 slot. Resource roots at one locus share that Arc edge, while pointer-equal
 owners at distinct loci receive distinct slots. Open or closed state and type
 identity remain exact, and neither rollback nor retirement invokes explicit
-close. The source manifest stays authoritative through candidate validation
-and every pre-swap failure. The transaction rewrites the explicitly supplied
-existing and exported root cohorts, and
-publishes through the existing owner-handle replacement. Repeated roots and
+close. Each joined MagicRef locus becomes one fresh cold `0x84` descriptor and
+qualified `INITIAL` slot. It preserves the exact Internal or External `Ref`
+shell and complete `MagicPayload`, including any optional save hook, without
+invoking save or recovery. Same-locus aliases share one descriptor, while
+distinct equal shells remain distinct loci. The source manifest stays
+authoritative through candidate validation and every pre-swap failure. The
+transaction rewrites the explicitly supplied existing and exported root
+cohorts, and publishes through the existing owner-handle replacement. Repeated roots and
 shared descendants preserve their locus identity. Rejection, cancellation,
 receiver loss, allocation failure, and unwind retire the Fragment once while
 leaving the destination owner and supplied roots exact. This path uses no 5c
@@ -408,9 +412,10 @@ payloads retain their exact one-to-five-word length, including ordinary
 shells, three-word marker fallbacks, and valid five-word pid-reference aliases.
 Materialization binds the shell to the Fragment's exact source VM only after
 same-VM destination admission, so node and creation continue to follow that
-live VM identity.
-External identities and `ObjectKind::MagicRef` remain outside this closed copy
-cohort.
+live VM identity. Structural copy for ordinary External `Ref`, `Port`, and
+`Pid` identities remains outside this closed copy cohort; an External
+provenance inside the owner-bearing MagicRef family follows the MagicRef law
+above.
 
 The inactive B5 owner nevertheless closes the private physical MagicRef record
 itself. One private cold `0x84` descriptor retains an exact `Ref` plus its
@@ -420,8 +425,10 @@ incarnation lease and provenance, even when their node and creation equal the
 current VM. The descriptor accepts every one-to-five-word shell admitted by
 the public MagicRef constructor, not only OTP's canonical three-word magic
 shape. Growth, collection, rollback, and terminal retirement preserve the
-shell and payload without invoking save or recovery. This opens no Fragment,
-PersistentMap, new transfer, 5c, runtime, or public constructor authority.
+shell and payload without invoking save or recovery. The private Fragment
+manifest and heap-copy transaction are the sole additional consumer. This
+opens no PersistentMap, new transfer, 5c, runtime, or public constructor
+authority.
 
 The NativeRecord Fragment shape stores the exact payload
 `[module, name, exported, field_names..., values...]`, with checked extent
@@ -1152,19 +1159,20 @@ a concrete adapter explicitly reacquires every destination carrier.
 
 That generic form remains the safe protocol nucleus. The current private
 Fragment cohort hides an exact carrier manifest behind
-`LocalFragmentManifest`. Only proof-only Binary and Resource builders may
-populate it, and no runtime or public consumer exists. B5 holds its currently
-admitted qualified descriptor payloads, binary leases, and exact Resource Arc
-owners rather than a production `ExternalLease` sum. Magic, literal,
+`LocalFragmentManifest`. Only proof-only Binary, Resource, and MagicRef
+builders may populate it, and no runtime or public consumer exists. B5 holds
+its currently admitted qualified descriptor payloads, binary leases, and exact
+Resource Arc owners rather than a production `ExternalLease` sum. Literal,
 deferred-family, and complete map external-carrier closure remains open. The
 production manifest and root-holder cutover for all migrated Fragment families
-remains a 5b obligation. No current production manifest calls a carrier trait object,
-vtable, boxed callback, or type-erased release operation.
+remains a 5b obligation. No current production manifest calls a carrier trait
+object, vtable, boxed callback, or type-erased release operation.
 
 Fragment-manifest carrier destructors must not unwind. Binary carrier release
 is contained per frozen owner. Resource carrier release is contained per exact
-one-owner box without invoking `ResourceRef::close`, while empty manifests have
-no carrier to drop.
+one-owner box without invoking `ResourceRef::close`. MagicRef carrier release
+is contained per exact one-owner box without invoking save or recovery, while
+empty manifests have no carrier to drop.
 Surrounding Fragment construction and transfer may unwind safely because every
 partial batch remains a typed owner. B5 descriptor payloads have a different
 terminal law: central
@@ -1611,6 +1619,7 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement \
   execution_word::region_set::storage::tests::b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement \
   execution_word::region_set::storage::tests::b5_miri_fragment_resource_copy_alias_fault_relocation_and_retirement \
+  execution_word::region_set::storage::tests::b5_miri_fragment_magic_copy_alias_fault_relocation_and_retirement \
   execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout \
   execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \

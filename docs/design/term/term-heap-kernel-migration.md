@@ -481,22 +481,26 @@ owner with every opaque `RootId`; checked reserve, exact retained-root
 validation, accounting exhaustion, and deterministic partial-construction
 failure all return without changing the borrowed shared owner. Only the final
 shared capability retires the backing, root group, validated manifest, and
-registration. Private Binary and Resource proof builders can populate that
-manifest with one contained owner per exact object locus; ordinary graphs keep
-it empty. This
-is not the full 5b Fragment lifecycle. A separate inactive private
+registration. Private Binary, Resource, and MagicRef proof builders can
+populate that manifest with one contained owner per exact object locus;
+ordinary graphs keep it empty. This is not the full 5b Fragment lifecycle. A
+separate inactive private
 `HeapCopyTransit` now consumes the portable immediate, tuple, cons,
 finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing
-NativeRecord, and joined Binary/BitBinary and Resource cohort into a complete replacement
-B5 allocation and
-rewrites its explicitly supplied roots. Local identity shells preserve their
+NativeRecord, and joined Binary/BitBinary, Resource, and MagicRef cohort into
+a complete replacement B5 allocation and rewrites its explicitly supplied
+roots. Local identity shells preserve their
 numeric shape and bind to the exact Fragment VM during same-VM admission;
-structural Fragment copy for external identities and `MagicRef` remains
-deferred.
+structural Fragment copy for ordinary External `Ref`, `Port`, and `Pid`
+identities remains deferred. External provenance inside MagicRef follows the
+full-shell MagicRef law.
 Each joined Resource locus becomes one fresh cold `0x87` descriptor and
 qualified `INITIAL` slot. Same-locus aliases share an Arc edge, pointer-equal
 distinct loci remain distinct, and rollback preserves state without invoking
 explicit close.
+Each joined MagicRef locus becomes one fresh cold `0x84` descriptor and
+qualified `INITIAL` slot. The exact Ref provenance and complete payload shell
+survive rollback and movement without invoking save or recovery.
 Remaining graph families, production transfer consumers, the exhaustive
 `RootInventory` join, and durable holders stay open. The same cohort also
 admits selected finite-float and canonical-bignum roots through the private
@@ -730,7 +734,8 @@ MagicRef now has a private cold `0x84` B5 descriptor that preserves every
 currently constructible `Ref` shell and the complete opaque payload, including
 an optional save hook. Internal references must match the B5 VM and External
 references retain their exact provenance. B5 never invokes save or recovery.
-The separate MagicRef Fragment manifest carrier and copy join remain open.
+The private MagicRef Fragment manifest carrier and copy join preserve exact
+locus identity and the full payload shell. Production consumers remain open.
 The private resource family now has an exact `0x87` resident descriptor
 retaining one `ResourceRef` Arc identity. Build, relocation, collection,
 rollback, receiver loss, and terminal retirement preserve that identity and
@@ -2231,7 +2236,8 @@ work.
   scheduler's shallow root-admission proof. Its inactive Fragment copy
   transaction installs the portable-immediate, tuple, cons, finite-float,
   canonical-bignum, VM-local Ref/Port/Pid, self-describing NativeRecord, and
-  validated Binary/BitBinary and Resource cohort into a complete replacement B5 and
+  validated Binary/BitBinary, Resource, and MagicRef cohort into a complete
+  replacement B5 and
   rewrites an explicitly supplied root cohort. It has no production consumer
   or exhaustive `RootInventory` join. Unrestricted valid-graph and deferred
   family coverage, all five binary-vheap policy laws, final density,
@@ -2252,12 +2258,11 @@ work.
   returning the 592-byte report separately from runtime backing.
 - The first production-owner join now consumes that proof for tuple, cons,
   finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing
-  NativeRecord, and private Binary/BitBinary and Resource storage through
-  `Building` and `SealedUnique`. A nonempty manifest containing Binary and/or
-  Resource entries may
-  enter `SharedImmutableFragment`
-  or the private heap-copy transit. Only the historical empty-manifest branch
-  enters `InTransit` and a destination-admitted `UniqueAttachmentCandidate`.
+  NativeRecord, and private Binary/BitBinary, Resource, and MagicRef storage
+  through `Building` and `SealedUnique`. A nonempty manifest containing Binary,
+  Resource, and/or MagicRef entries may enter `SharedImmutableFragment` or the
+  private heap-copy transit. Only the historical empty-manifest branch enters
+  `InTransit` and a destination-admitted `UniqueAttachmentCandidate`.
   The lifecycle supplies VM-wide owner generation uniqueness,
   an exact validated manifest, canonical backing and root identity, consuming
   terminals, registry-free lifecycle and retained-byte accounting,

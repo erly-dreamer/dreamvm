@@ -40,7 +40,7 @@ use crate::external_manifest::{
     ManifestAcquireFailure, ManifestBuilder, ManifestLeaseMetadata, ManifestSegment,
 };
 use crate::vm_identity::FragmentGenerationMintError;
-use crate::{ResourceRef, VmIdentityDomain};
+use crate::{MagicPayload, Ref, ResourceRef, VmIdentityDomain};
 
 #[cfg(test)]
 use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
@@ -88,6 +88,8 @@ std::thread_local! {
     static MANIFEST_JOIN_STORAGE_FAULT: Cell<bool> = const { Cell::new(false) };
     static RESOURCE_OWNER_BOX_RESERVE_FAULT: Cell<bool> = const { Cell::new(false) };
     static RESOURCE_OWNER_BOX_CAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
+    static MAGIC_OWNER_BOX_RESERVE_FAULT: Cell<bool> = const { Cell::new(false) };
+    static MAGIC_OWNER_BOX_CAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
     static CONTAINED_BINARY_OWNER_DROP_FAULT: std::cell::RefCell<Option<Arc<AtomicU64>>> = const {
         std::cell::RefCell::new(None)
     };
@@ -142,6 +144,26 @@ fn arm_resource_owner_box_capacity_fault() {
 }
 
 #[cfg(test)]
+fn arm_magic_owner_box_reserve_fault() {
+    MAGIC_OWNER_BOX_RESERVE_FAULT.with(|armed| {
+        assert!(
+            !armed.replace(true),
+            "MagicRef owner box reserve fault already armed"
+        );
+    });
+}
+
+#[cfg(test)]
+fn arm_magic_owner_box_capacity_fault() {
+    MAGIC_OWNER_BOX_CAPACITY_FAULT.with(|armed| {
+        assert!(
+            !armed.replace(true),
+            "MagicRef owner box capacity fault already armed"
+        );
+    });
+}
+
+#[cfg(test)]
 fn arm_post_join_lifecycle_fault() {
     POST_JOIN_LIFECYCLE_FAULT.with(|armed| {
         assert!(!armed.replace(true), "post-join fault already armed");
@@ -184,6 +206,16 @@ fn inject_shared_root_publication_fault(published: usize) -> bool {
 enum FragmentLeaseOwner {
     Binary(BinaryOwnerLease),
     Resource(Box<[ResourceRef]>),
+    Magic(Box<[FragmentMagicOwner]>),
+}
+
+#[allow(
+    dead_code,
+    reason = "the phase-1 manifest owner precedes its reviewed B5 copy consumer"
+)]
+struct FragmentMagicOwner {
+    identity: Ref,
+    payload: MagicPayload,
 }
 
 struct ContainedFragmentLeaseOwner(Option<FragmentLeaseOwner>);
@@ -204,10 +236,17 @@ impl ContainedFragmentLeaseOwner {
         Self(Some(FragmentLeaseOwner::Resource(owner)))
     }
 
+    #[cfg(test)]
+    fn magic(owner: Box<[FragmentMagicOwner]>) -> Self {
+        assert_eq!(owner.len(), 1, "one MagicRef locus owns one manifest entry");
+        Self(Some(FragmentLeaseOwner::Magic(owner)))
+    }
+
     fn binary_owner(&self) -> Option<&BinaryOwnerLease> {
         match self.0.as_ref().expect("live contained Fragment owner") {
             FragmentLeaseOwner::Binary(owner) => Some(owner),
             FragmentLeaseOwner::Resource(_) => None,
+            FragmentLeaseOwner::Magic(_) => None,
         }
     }
 
@@ -217,6 +256,19 @@ impl ContainedFragmentLeaseOwner {
             FragmentLeaseOwner::Resource(owners) => {
                 let [owner] = owners.as_ref() else {
                     panic!("one Resource locus owns one manifest entry");
+                };
+                Some(owner)
+            }
+            FragmentLeaseOwner::Magic(_) => None,
+        }
+    }
+
+    fn magic_owner(&self) -> Option<&FragmentMagicOwner> {
+        match self.0.as_ref().expect("live contained Fragment owner") {
+            FragmentLeaseOwner::Binary(_) | FragmentLeaseOwner::Resource(_) => None,
+            FragmentLeaseOwner::Magic(owners) => {
+                let [owner] = owners.as_ref() else {
+                    panic!("one MagicRef locus owns one manifest entry");
                 };
                 Some(owner)
             }
@@ -231,6 +283,15 @@ impl ContainedFragmentLeaseOwner {
                     return None;
                 };
                 Some((u64::try_from(core::mem::size_of::<ResourceRef>()).ok()?, 1))
+            }
+            FragmentLeaseOwner::Magic(owners) => {
+                let [_] = owners.as_ref() else {
+                    return None;
+                };
+                Some((
+                    u64::try_from(core::mem::size_of::<FragmentMagicOwner>()).ok()?,
+                    1,
+                ))
             }
         }
     }
@@ -290,6 +351,43 @@ impl Drop for ContainedResourceRef {
         };
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(resource);
+        })) {
+            core::mem::forget(payload);
+        }
+    }
+}
+
+#[cfg(test)]
+struct ContainedFragmentMagicOwner(Option<FragmentMagicOwner>);
+
+#[cfg(test)]
+impl ContainedFragmentMagicOwner {
+    fn new(identity: Ref, payload: MagicPayload) -> Self {
+        Self(Some(FragmentMagicOwner { identity, payload }))
+    }
+
+    fn get(&self) -> &FragmentMagicOwner {
+        self.0.as_ref().expect("live contained MagicRef owner")
+    }
+
+    fn take(&mut self) -> FragmentMagicOwner {
+        self.0.take().expect("live contained MagicRef owner")
+    }
+
+    fn into_parts(mut self) -> (Ref, MagicPayload) {
+        let owner = self.take();
+        (owner.identity, owner.payload)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ContainedFragmentMagicOwner {
+    fn drop(&mut self) {
+        let Some(owner) = self.0.take() else {
+            return;
+        };
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(owner);
         })) {
             core::mem::forget(payload);
         }
@@ -444,6 +542,49 @@ impl FragmentManifestBuilder {
         })
     }
 
+    pub(super) fn acquire_magic(
+        &mut self,
+        source: &FragmentMagicSourceGroup,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<ManifestLeaseId, FragmentManifestAcquireRejection> {
+        if source
+            .domain
+            .upgrade()
+            .is_none_or(|domain| !Arc::ptr_eq(&domain, &self.domain.0))
+        {
+            return Err(FragmentManifestAcquireRejection::ForeignDomain);
+        }
+        let owner = source.owner.get();
+        let owner = exact_magic_owner_box(ContainedFragmentMagicOwner::new(
+            owner.identity.clone(),
+            owner.payload.clone(),
+        ))
+        .map_err(|owner| {
+            drop(owner);
+            FragmentManifestAcquireRejection::Storage
+        })?;
+        let carrier = FragmentLeaseCarrier {
+            owner: ContainedFragmentLeaseOwner::magic(owner),
+            owner_generation: source.owner_generation,
+            segment,
+            lease_word_offset,
+        };
+        let metadata = ManifestLeaseMetadata::new(
+            ExternalLeaseKind::Magic,
+            source.owner_generation,
+            ManifestSegment::new(segment.get() - 1),
+        );
+        self.inner.acquire(metadata, carrier).map_err(|error| {
+            let reason = match error.reason() {
+                ManifestAcquireFailure::EntryLimit => FragmentManifestAcquireRejection::EntryLimit,
+                ManifestAcquireFailure::Storage => FragmentManifestAcquireRejection::Storage,
+            };
+            drop(error.into_carrier());
+            reason
+        })
+    }
+
     pub(super) fn seal(self) -> LocalFragmentManifest {
         LocalFragmentManifest {
             inner: self.inner.seal(),
@@ -471,6 +612,13 @@ pub(super) struct FragmentBinarySourceGroup {
 #[cfg(test)]
 pub(super) struct FragmentResourceSourceGroup {
     owner: ContainedResourceRef,
+    owner_generation: ExternalOwnerGeneration,
+    domain: Weak<FragmentDomainState>,
+}
+
+#[cfg(test)]
+pub(super) struct FragmentMagicSourceGroup {
+    owner: ContainedFragmentMagicOwner,
     owner_generation: ExternalOwnerGeneration,
     domain: Weak<FragmentDomainState>,
 }
@@ -504,6 +652,15 @@ pub(super) enum FragmentResourceSourceRejection {
     GenerationExhausted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub(super) enum FragmentMagicSourceRejection {
+    DomainClosed,
+    VmTerminal,
+    GenerationExhausted,
+    ForeignInternal,
+}
+
 #[cfg(test)]
 pub(super) struct FragmentResourceSourceFailure {
     resource: ContainedResourceRef,
@@ -514,6 +671,19 @@ pub(super) struct FragmentResourceSourceFailure {
 impl FragmentResourceSourceFailure {
     pub(super) fn into_resource(self) -> ResourceRef {
         self.resource.into_resource()
+    }
+}
+
+#[cfg(test)]
+pub(super) struct FragmentMagicSourceFailure {
+    owner: ContainedFragmentMagicOwner,
+    pub(super) rejection: FragmentMagicSourceRejection,
+}
+
+#[cfg(test)]
+impl FragmentMagicSourceFailure {
+    pub(super) fn into_parts(self) -> (Ref, MagicPayload) {
+        self.owner.into_parts()
     }
 }
 
@@ -547,6 +717,28 @@ fn exact_resource_owner_box(
     Ok(owners.into_boxed_slice())
 }
 
+#[cfg(test)]
+fn exact_magic_owner_box(
+    mut owner: ContainedFragmentMagicOwner,
+) -> Result<Box<[FragmentMagicOwner]>, ContainedFragmentMagicOwner> {
+    let mut owners = Vec::new();
+    if MAGIC_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
+        || owners.try_reserve_exact(1).is_err()
+        || MAGIC_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false))
+        || owners.capacity() != 1
+    {
+        return Err(owner);
+    }
+    owners.push(owner.take());
+    assert_eq!(
+        owners.len(),
+        1,
+        "one MagicRef locus owns one manifest entry"
+    );
+    assert_eq!(owners.capacity(), 1, "exact MagicRef owner box stays exact");
+    Ok(owners.into_boxed_slice())
+}
+
 pub(super) enum JoinedFragmentBinaryProjection<'backing> {
     Inline {
         kind: ObjectKind,
@@ -565,9 +757,15 @@ pub(super) struct JoinedFragmentResourceProjection<'backing> {
     pub(super) owner: &'backing ResourceRef,
 }
 
+pub(super) struct JoinedFragmentMagicProjection<'backing> {
+    pub(super) identity: &'backing Ref,
+    pub(super) payload: &'backing MagicPayload,
+}
+
 fn validate_fragment_manifest(
     backing: &FragmentBackingV1,
     manifest: &LocalFragmentManifest,
+    vm: &VmIdentityDomain,
 ) -> Result<(), FragmentBuildRejection> {
     let entry_count = manifest.inner.len();
     let mut seen = Vec::new();
@@ -604,6 +802,12 @@ fn validate_fragment_manifest(
                     projection.lease_id,
                     projection.lease_word_offset.get(),
                     ExternalLeaseKind::Resource,
+                    None,
+                ),
+                FragmentManifestProjection::Magic(projection) => (
+                    projection.lease_id,
+                    projection.lease_word_offset.get(),
+                    ExternalLeaseKind::Magic,
                     None,
                 ),
             };
@@ -671,7 +875,19 @@ fn validate_fragment_manifest(
                     }
                 }
                 None => {
-                    if carrier.owner.resource_owner().is_none() {
+                    let correct_owner = match expected_kind {
+                        ExternalLeaseKind::Resource => carrier.owner.resource_owner().is_some(),
+                        ExternalLeaseKind::Magic => {
+                            carrier.owner.magic_owner().is_some_and(|owner| {
+                                owner
+                                    .identity
+                                    .internal_domain()
+                                    .is_none_or(|source| source.same_vm(vm))
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !correct_owner {
                         rejection = Some(FragmentBuildRejection::ManifestMetadata);
                     }
                 }
@@ -1383,6 +1599,57 @@ impl FragmentVmDomain {
     }
 
     #[cfg(test)]
+    pub(super) fn begin_magic_source(
+        &self,
+        identity: Ref,
+        payload: MagicPayload,
+    ) -> Result<FragmentMagicSourceGroup, FragmentMagicSourceFailure> {
+        let owner = ContainedFragmentMagicOwner::new(identity, payload);
+        let admission_open = self
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission_open {
+            return Err(FragmentMagicSourceFailure {
+                owner,
+                rejection: FragmentMagicSourceRejection::DomainClosed,
+            });
+        }
+        if owner
+            .get()
+            .identity
+            .internal_domain()
+            .is_some_and(|vm| !vm.same_vm(&self.0.vm))
+        {
+            return Err(FragmentMagicSourceFailure {
+                owner,
+                rejection: FragmentMagicSourceRejection::ForeignInternal,
+            });
+        }
+        let owner_generation = match self.0.vm.mint_fragment_external_owner_generation() {
+            Ok(generation) => generation,
+            Err(FragmentGenerationMintError::Terminal) => {
+                return Err(FragmentMagicSourceFailure {
+                    owner,
+                    rejection: FragmentMagicSourceRejection::VmTerminal,
+                });
+            }
+            Err(FragmentGenerationMintError::Exhausted) => {
+                return Err(FragmentMagicSourceFailure {
+                    owner,
+                    rejection: FragmentMagicSourceRejection::GenerationExhausted,
+                });
+            }
+        };
+        Ok(FragmentMagicSourceGroup {
+            owner,
+            owner_generation,
+            domain: Arc::downgrade(&self.0),
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn begin_manifest(&self) -> Result<FragmentManifestBuilder, FragmentBuildRejection> {
         let admission_open = self
             .0
@@ -1407,7 +1674,7 @@ impl FragmentVmDomain {
 
     /// Consume a structural proof and exact manifest into real Building state.
     ///
-    /// Private proof-only builders may populate Binary and Resource owner
+    /// Private proof-only builders may populate Binary, Resource, and MagicRef owner
     /// entries. This join proves their complete locus-to-entry bijection and
     /// exact bound manifest domain before registering storage. The structural
     /// attempt report remains with the caller and never enters this lifecycle.
@@ -1465,7 +1732,8 @@ impl FragmentVmDomain {
             return Err(FragmentBuildRejection::AccountingOverflow);
         }
         let (fragment_storage, roots) = backing_parts.into_parts();
-        if let Err(rejection) = validate_fragment_manifest(&fragment_storage, &manifest) {
+        if let Err(rejection) = validate_fragment_manifest(&fragment_storage, &manifest, &self.0.vm)
+        {
             manifest.retire();
             return Err(rejection);
         }
@@ -1961,6 +2229,31 @@ impl SealedFragmentBacking {
                 .owner
                 .resource_owner()
                 .ok_or(FragmentBuildRejection::ManifestMetadata)?,
+        })
+    }
+
+    pub(super) fn joined_magic_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentMagicProjection<'_>, FragmentBuildRejection> {
+        let projection = self
+            .fragment_storage
+            .magic_projection(resolved)
+            .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
+        let id = ManifestLeaseId::from_raw_for_fragment_join(projection.lease_id);
+        let carrier = self
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.inner.lease(id))
+            .map(|lease| lease.carrier())
+            .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
+        let owner = carrier
+            .owner
+            .magic_owner()
+            .ok_or(FragmentBuildRejection::ManifestMetadata)?;
+        Ok(JoinedFragmentMagicProjection {
+            identity: &owner.identity,
+            payload: &owner.payload,
         })
     }
 
@@ -2724,6 +3017,13 @@ impl FragmentHeapCopySource {
     ) -> Result<JoinedFragmentResourceProjection<'_>, FragmentBuildRejection> {
         self.backing().joined_resource_projection(root)
     }
+
+    pub(super) fn joined_magic_projection(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentMagicProjection<'_>, FragmentBuildRejection> {
+        self.backing().joined_magic_projection(root)
+    }
 }
 
 impl Drop for FragmentHeapCopySource {
@@ -3270,6 +3570,55 @@ mod tests {
         )
     }
 
+    struct FragmentMagicSaveProbe {
+        saves: Arc<AtomicU64>,
+    }
+
+    struct HostileFragmentMagic {
+        drops: Arc<AtomicU64>,
+        panic_payload_drops: Arc<AtomicU64>,
+    }
+
+    struct HostileFragmentMagicPanicPayload(Arc<AtomicU64>);
+
+    impl Drop for HostileFragmentMagicPanicPayload {
+        fn drop(&mut self) {
+            increment(&self.0, "hostile Fragment Magic panic payload drop");
+            panic!("hostile Fragment Magic panic payload drop");
+        }
+    }
+
+    impl Drop for HostileFragmentMagic {
+        fn drop(&mut self) {
+            increment(&self.drops, "hostile Fragment Magic drop");
+            std::panic::panic_any(HostileFragmentMagicPanicPayload(Arc::clone(
+                &self.panic_payload_drops,
+            )));
+        }
+    }
+
+    struct CountedFragmentMagic(Arc<AtomicU64>);
+
+    impl Drop for CountedFragmentMagic {
+        fn drop(&mut self) {
+            increment(&self.0, "counted Fragment Magic drop");
+        }
+    }
+
+    fn track_fragment_magic_save(
+        opaque: &Arc<dyn Any + Send + Sync>,
+        _reference: &Ref,
+    ) -> Result<(), crate::MagicReferenceSaveError> {
+        increment(
+            &opaque
+                .downcast_ref::<FragmentMagicSaveProbe>()
+                .expect("Fragment Magic save probe type")
+                .saves,
+            "Fragment Magic save",
+        );
+        Ok(())
+    }
+
     fn nonzero(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).expect("test value is nonzero")
     }
@@ -3376,6 +3725,201 @@ mod tests {
         let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
         proof
             .fragment_storage_seal_candidate(vec![segment], vec![root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn magic_structural_proof(lease_id: u32) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let offset = WordOffset::new(0).unwrap();
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(2).unwrap(),
+            vec![
+                proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                proof
+                    .fragment_magic_lease_id(NonZeroU32::new(lease_id).unwrap())
+                    .unwrap(),
+            ],
+            vec![proof.fragment_object_start(offset, FragmentObjectShape::MagicRef)],
+        );
+        let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
+        proof
+            .fragment_storage_seal_candidate(vec![segment], vec![root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn magic_pair_structural_proof(first_id: u32, second_id: u32) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+            proof
+                .fragment_magic_lease_id(NonZeroU32::new(first_id).unwrap())
+                .unwrap(),
+            proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+            proof
+                .fragment_magic_lease_id(NonZeroU32::new(second_id).unwrap())
+                .unwrap(),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(4).unwrap(),
+            words,
+            vec![
+                proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::MagicRef,
+                ),
+                proof.fragment_object_start(
+                    WordOffset::new(2).unwrap(),
+                    FragmentObjectShape::MagicRef,
+                ),
+            ],
+        );
+        let roots = [0, 2].map(|offset| {
+            proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment_id,
+                WordOffset::new(offset).unwrap(),
+            )
+        });
+        proof
+            .fragment_storage_seal_candidate(vec![segment], roots.into())
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn mixed_binary_magic_structural_proof(
+        binary_id: u32,
+        magic_id: u32,
+    ) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+            proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
+            proof.fragment_bigint_limb(520),
+            proof.fragment_bigint_limb(0),
+            proof.fragment_bigint_limb(u64::from(binary_id)),
+            proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+            proof
+                .fragment_magic_lease_id(NonZeroU32::new(magic_id).unwrap())
+                .unwrap(),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(7).unwrap(),
+            words,
+            vec![
+                proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Binary,
+                ),
+                proof.fragment_object_start(
+                    WordOffset::new(5).unwrap(),
+                    FragmentObjectShape::MagicRef,
+                ),
+            ],
+        );
+        let roots = [0, 5].map(|offset| {
+            proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment_id,
+                WordOffset::new(offset).unwrap(),
+            )
+        });
+        proof
+            .fragment_storage_seal_candidate(vec![segment], roots.into())
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn mixed_binary_resource_magic_structural_proof(
+        binary_id: u32,
+        resource_id: u32,
+        magic_id: u32,
+    ) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+            proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
+            proof.fragment_bigint_limb(520),
+            proof.fragment_bigint_limb(0),
+            proof.fragment_bigint_limb(u64::from(binary_id)),
+            proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+            proof
+                .fragment_resource_lease_id(NonZeroU32::new(resource_id).unwrap())
+                .unwrap(),
+            proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+            proof
+                .fragment_magic_lease_id(NonZeroU32::new(magic_id).unwrap())
+                .unwrap(),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(9).unwrap(),
+            words,
+            vec![
+                proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Binary,
+                ),
+                proof.fragment_object_start(
+                    WordOffset::new(5).unwrap(),
+                    FragmentObjectShape::Resource,
+                ),
+                proof.fragment_object_start(
+                    WordOffset::new(7).unwrap(),
+                    FragmentObjectShape::MagicRef,
+                ),
+            ],
+        );
+        let roots = [
+            (0, FragmentRootShape::Boxed),
+            (5, FragmentRootShape::Boxed),
+            (7, FragmentRootShape::Boxed),
+        ]
+        .map(|(offset, shape)| {
+            proof.fragment_root_location(shape, segment_id, WordOffset::new(offset).unwrap())
+        });
+        proof
+            .fragment_storage_seal_candidate(vec![segment], roots.into())
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn aliased_magic_structural_proof() -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let offset = WordOffset::new(0).unwrap();
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(2).unwrap(),
+            vec![
+                proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                proof
+                    .fragment_magic_lease_id(NonZeroU32::new(1).unwrap())
+                    .unwrap(),
+            ],
+            vec![proof.fragment_object_start(offset, FragmentObjectShape::MagicRef)],
+        );
+        let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
+        proof
+            .fragment_storage_seal_candidate(vec![segment], vec![root, root])
             .seal()
             .unwrap()
             .into_parts()
@@ -3773,6 +4317,849 @@ mod tests {
         assert_eq!(snapshot.live_manifest_requested_bytes, 0);
         assert_eq!(snapshot.live_manifest_requested_allocations, 0);
         assert_eq!(manifest_domain.conservation().released.resource, 1);
+    }
+
+    #[test]
+    fn magic_manifest_join_preserves_full_shell_density_and_5c_closure() {
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
+            protocol(vm.clone());
+        let identity = vm.mint_ref_words(&[7, 8, 9, 10, 11]).unwrap();
+        let payload = MagicPayload::new(Arc::new(0x84_u64));
+        let source = fragment_domain
+            .begin_magic_source(identity.clone(), payload.clone())
+            .unwrap_or_else(|_| panic!("MagicRef owner must capture"));
+        let mut builder = fragment_domain.begin_manifest().unwrap();
+        let id = builder
+            .acquire_magic(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(id.get().get(), 1);
+        let manifest = builder.seal();
+        assert_eq!(manifest.retained_storage_report(), Some((384, 2)));
+        assert_eq!(manifest.retained_binary_charge(), Some(0));
+        let building = fragment_domain
+            .begin_local(magic_structural_proof(1), manifest)
+            .unwrap();
+        let root = building.backing.root_id(0).unwrap();
+        let resolved = building.backing.resolve_root(&root).unwrap();
+        let joined = building.backing.joined_magic_projection(resolved).unwrap();
+        assert_eq!(joined.identity, &identity);
+        assert!(joined.payload.same_shell(&payload));
+        assert_eq!(manifest_domain.conservation().acquired.magic, 1);
+        assert_eq!(
+            building
+                .seal()
+                .unwrap()
+                .into_transit(publication.target().claim())
+                .unwrap_err(),
+            UniqueFragmentTransferRejection::NonEmptyManifestUnsupported
+        );
+        assert_eq!(manifest_domain.conservation().released.magic, 1);
+    }
+
+    #[test]
+    fn magic_source_and_exact_box_failures_return_the_full_shell() {
+        for arm in [
+            arm_magic_owner_box_reserve_fault as fn(),
+            arm_magic_owner_box_capacity_fault as fn(),
+        ] {
+            let vm = VmIdentityDomain::new();
+            let publication = TestPublicationDomain::new(vm.clone());
+            let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+            let identity = vm.mint_ref_words(&[1, 2]).unwrap();
+            let payload = MagicPayload::new(Arc::new(41_u64));
+            let source = domain
+                .begin_magic_source(identity.clone(), payload.clone())
+                .unwrap_or_else(|_| panic!("MagicRef owner must capture"));
+            let mut builder = domain.begin_manifest().unwrap();
+            arm();
+            assert_eq!(
+                builder.acquire_magic(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(1).unwrap(),
+                ),
+                Err(FragmentManifestAcquireRejection::Storage)
+            );
+            assert_eq!(source.owner.get().identity, identity);
+            assert!(source.owner.get().payload.same_shell(&payload));
+            assert_eq!(manifest_domain.conservation().acquired.magic, 0);
+            drop(builder);
+            drop(source);
+            drop(publication);
+        }
+
+        let local_vm = VmIdentityDomain::new();
+        let foreign_vm = VmIdentityDomain::new();
+        let local_publication = TestPublicationDomain::new(local_vm.clone());
+        let foreign_publication = TestPublicationDomain::new(foreign_vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(local_vm);
+        let identity = foreign_vm.mint_ref_words(&[12, 13, 14]).unwrap();
+        let payload = MagicPayload::new(Arc::new(42_u64));
+        let failure = domain
+            .begin_magic_source(identity.clone(), payload.clone())
+            .err()
+            .expect("foreign Internal MagicRef must reject");
+        assert_eq!(
+            failure.rejection,
+            FragmentMagicSourceRejection::ForeignInternal
+        );
+        let (returned_identity, returned_payload) = failure.into_parts();
+        assert_eq!(returned_identity, identity);
+        assert!(returned_payload.same_shell(&payload));
+        assert_eq!(manifest_domain.conservation(), Default::default());
+        drop(local_publication);
+        drop(foreign_publication);
+    }
+
+    #[test]
+    fn magic_manifest_join_revalidates_forged_internal_vm() {
+        let local_vm = VmIdentityDomain::new();
+        let foreign_vm = VmIdentityDomain::new();
+        let local_publication = TestPublicationDomain::new(local_vm.clone());
+        let foreign_publication = TestPublicationDomain::new(foreign_vm.clone());
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(local_vm);
+        let identity = foreign_vm.mint_ref_words(&[21, 22, 23]).unwrap();
+        let payload = MagicPayload::new(Arc::new(43_u64));
+        let owner = match exact_magic_owner_box(ContainedFragmentMagicOwner::new(identity, payload))
+        {
+            Ok(owner) => owner,
+            Err(_) => panic!("test MagicRef owner box must allocate exactly"),
+        };
+        let owner_generation = ExternalOwnerGeneration::new(nonzero(1));
+        let mut builder = domain.begin_manifest().unwrap();
+        let id = builder
+            .inner
+            .acquire(
+                ManifestLeaseMetadata::new(
+                    ExternalLeaseKind::Magic,
+                    owner_generation,
+                    ManifestSegment::new(0),
+                ),
+                FragmentLeaseCarrier {
+                    owner: ContainedFragmentLeaseOwner::magic(owner),
+                    owner_generation,
+                    segment: SegmentId::new(1).unwrap(),
+                    lease_word_offset: WordOffset::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(id.get().get(), 1);
+        assert!(matches!(
+            domain.begin_local(magic_structural_proof(1), builder.seal()),
+            Err(FragmentBuildRejection::ManifestMetadata)
+        ));
+        drop(local_publication);
+        drop(foreign_publication);
+    }
+
+    #[test]
+    fn magic_source_terminal_axes_preserve_shell_and_do_not_publish_manifest_edges() {
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, manifest_domain, fragment_owner, domain) = protocol(vm.clone());
+        fragment_owner.close();
+        let identity = vm.mint_ref_words(&[31]).unwrap();
+        let payload = MagicPayload::new(Arc::new(51_u64));
+        let failure = domain
+            .begin_magic_source(identity.clone(), payload.clone())
+            .err()
+            .expect("closed Fragment domain must reject MagicRef source");
+        assert_eq!(
+            failure.rejection,
+            FragmentMagicSourceRejection::DomainClosed
+        );
+        let (returned, returned_payload) = failure.into_parts();
+        assert_eq!(returned, identity);
+        assert!(returned_payload.same_shell(&payload));
+        assert_eq!(manifest_domain.conservation(), Default::default());
+        drop(publication);
+
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_fragment_owner, domain) =
+            FragmentVmOwner::new(vm.clone(), manifest_domain.clone()).unwrap();
+        let identity = vm.mint_ref_words(&[32, 33]).unwrap();
+        let payload = MagicPayload::new(Arc::new(52_u64));
+        drop(runtime);
+        let failure = domain
+            .begin_magic_source(identity.clone(), payload.clone())
+            .err()
+            .expect("terminal VM must reject MagicRef source");
+        assert_eq!(failure.rejection, FragmentMagicSourceRejection::VmTerminal);
+        let (returned, returned_payload) = failure.into_parts();
+        assert_eq!(returned, identity);
+        assert!(returned_payload.same_shell(&payload));
+        assert_eq!(manifest_domain.conservation(), Default::default());
+
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let identity = vm.mint_ref_words(&[34, 35, 36]).unwrap();
+        let payload = MagicPayload::new(Arc::new(53_u64));
+        vm.exhaust_fragment_generation_for_test();
+        let failure = domain
+            .begin_magic_source(identity.clone(), payload.clone())
+            .err()
+            .expect("exhausted VM cursor must reject MagicRef source");
+        assert_eq!(
+            failure.rejection,
+            FragmentMagicSourceRejection::GenerationExhausted
+        );
+        let (returned, returned_payload) = failure.into_parts();
+        assert_eq!(returned, identity);
+        assert!(returned_payload.same_shell(&payload));
+        assert_eq!(manifest_domain.conservation(), Default::default());
+        drop(publication);
+    }
+
+    #[test]
+    fn closed_magic_source_rejection_does_not_burn_vm_generation() {
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_owner_a, manifest_a) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_owner_b, manifest_b) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (fragment_owner_a, domain_a) = FragmentVmOwner::new(vm.clone(), manifest_a).unwrap();
+        let (_fragment_owner_b, domain_b) = FragmentVmOwner::new(vm.clone(), manifest_b).unwrap();
+        let before = domain_b
+            .begin_magic_source(
+                vm.mint_ref_words(&[71]).unwrap(),
+                MagicPayload::new(Arc::new(71_u64)),
+            )
+            .unwrap_or_else(|_| panic!("live MagicRef source must capture"));
+        fragment_owner_a.close();
+        let failure = domain_a
+            .begin_magic_source(
+                vm.mint_ref_words(&[72]).unwrap(),
+                MagicPayload::new(Arc::new(72_u64)),
+            )
+            .err()
+            .expect("closed Fragment domain must reject MagicRef source");
+        assert_eq!(
+            failure.rejection,
+            FragmentMagicSourceRejection::DomainClosed
+        );
+        let after = domain_b
+            .begin_magic_source(
+                vm.mint_ref_words(&[73]).unwrap(),
+                MagicPayload::new(Arc::new(73_u64)),
+            )
+            .unwrap_or_else(|_| panic!("later MagicRef source must capture"));
+        assert_eq!(
+            after.owner_generation.get().get(),
+            before.owner_generation.get().get() + 1
+        );
+        drop(publication);
+    }
+
+    #[test]
+    fn magic_manifest_entry_limit_and_bijection_failures_remain_typed() {
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let source = domain
+            .begin_magic_source(
+                vm.mint_ref_words(&[81]).unwrap(),
+                MagicPayload::new(Arc::new(81_u64)),
+            )
+            .unwrap_or_else(|_| panic!("MagicRef source must capture"));
+        let inner = domain
+            .0
+            .manifest
+            .begin_manifest_with_limit::<FragmentLeaseCarrier>(1)
+            .unwrap();
+        let mut limited = FragmentManifestBuilder {
+            inner,
+            domain: domain.clone(),
+        };
+        limited
+            .acquire_magic(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            limited.acquire_magic(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(3).unwrap(),
+            ),
+            Err(FragmentManifestAcquireRejection::EntryLimit)
+        );
+        drop(limited);
+        assert_eq!(manifest_domain.conservation().acquired.magic, 1);
+        assert_eq!(manifest_domain.conservation().released.magic, 1);
+
+        assert_eq!(
+            domain
+                .begin_local(
+                    magic_structural_proof(1),
+                    domain.empty_local_manifest().unwrap()
+                )
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestLeaseId
+        );
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_magic(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .begin_local(magic_pair_structural_proof(1, 1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestDuplicateLease
+        );
+        let mut builder = domain.begin_manifest().unwrap();
+        for offset in [1, 3] {
+            builder
+                .acquire_magic(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(offset).unwrap(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            domain
+                .begin_local(magic_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestUnusedLease
+        );
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_magic(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(2).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .begin_local(magic_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestLocus
+        );
+        drop(publication);
+    }
+
+    #[test]
+    fn magic_manifest_rejects_forged_metadata_owner_variant_and_domain() {
+        for wrong_generation in [true, false] {
+            let vm = VmIdentityDomain::new();
+            let publication = TestPublicationDomain::new(vm.clone());
+            let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+            let source = domain
+                .begin_magic_source(
+                    vm.mint_ref_words(&[111]).unwrap(),
+                    MagicPayload::new(Arc::new(111_u64)),
+                )
+                .unwrap_or_else(|_| panic!("MagicRef source must capture"));
+            let source_owner = source.owner.get();
+            let owner = match exact_magic_owner_box(ContainedFragmentMagicOwner::new(
+                source_owner.identity.clone(),
+                source_owner.payload.clone(),
+            )) {
+                Ok(owner) => owner,
+                Err(_) => panic!("test MagicRef owner box must allocate exactly"),
+            };
+            let carrier = FragmentLeaseCarrier {
+                owner: ContainedFragmentLeaseOwner::magic(owner),
+                owner_generation: source.owner_generation,
+                segment: SegmentId::new(1).unwrap(),
+                lease_word_offset: WordOffset::new(1).unwrap(),
+            };
+            let metadata = ManifestLeaseMetadata::new(
+                ExternalLeaseKind::Magic,
+                if wrong_generation {
+                    ExternalOwnerGeneration::new(
+                        NonZeroU64::new(source.owner_generation.get().get() + 1).unwrap(),
+                    )
+                } else {
+                    source.owner_generation
+                },
+                ManifestSegment::new(if wrong_generation { 0 } else { 1 }),
+            );
+            let mut builder = domain.begin_manifest().unwrap();
+            builder.inner.acquire(metadata, carrier).unwrap();
+            assert_eq!(
+                domain
+                    .begin_local(magic_structural_proof(1), builder.seal())
+                    .unwrap_err(),
+                FragmentBuildRejection::ManifestMetadata
+            );
+            drop(publication);
+        }
+
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let magic = domain
+            .begin_magic_source(
+                vm.mint_ref_words(&[112]).unwrap(),
+                MagicPayload::new(Arc::new(112_u64)),
+            )
+            .unwrap_or_else(|_| panic!("MagicRef source must capture"));
+        let resource = domain
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!("Resource source must capture"));
+        let resource_owner =
+            match exact_resource_owner_box(ContainedResourceRef::new(resource.owner.get().clone()))
+            {
+                Ok(owner) => owner,
+                Err(_) => panic!("test Resource owner box must allocate exactly"),
+            };
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .inner
+            .acquire(
+                ManifestLeaseMetadata::new(
+                    ExternalLeaseKind::Magic,
+                    resource.owner_generation,
+                    ManifestSegment::new(0),
+                ),
+                FragmentLeaseCarrier {
+                    owner: ContainedFragmentLeaseOwner::resource(resource_owner),
+                    owner_generation: resource.owner_generation,
+                    segment: SegmentId::new(1).unwrap(),
+                    lease_word_offset: WordOffset::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .begin_local(magic_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestMetadata
+        );
+
+        let magic_owner = magic.owner.get();
+        let magic_box = match exact_magic_owner_box(ContainedFragmentMagicOwner::new(
+            magic_owner.identity.clone(),
+            magic_owner.payload.clone(),
+        )) {
+            Ok(owner) => owner,
+            Err(_) => panic!("test MagicRef owner box must allocate exactly"),
+        };
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .inner
+            .acquire(
+                ManifestLeaseMetadata::new(
+                    ExternalLeaseKind::Resource,
+                    magic.owner_generation,
+                    ManifestSegment::new(0),
+                ),
+                FragmentLeaseCarrier {
+                    owner: ContainedFragmentLeaseOwner::magic(magic_box),
+                    owner_generation: magic.owner_generation,
+                    segment: SegmentId::new(1).unwrap(),
+                    lease_word_offset: WordOffset::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .begin_local(resource_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestMetadata
+        );
+
+        let other_vm = VmIdentityDomain::new();
+        let other_publication = TestPublicationDomain::new(other_vm.clone());
+        let (_other_manifest_owner, _, _other_fragment_owner, other_domain) = protocol(other_vm);
+        let foreign = other_domain
+            .begin_magic_source(
+                Ref::external(
+                    erly_symbols::Ref::new(
+                        erly_symbols::Atom::known("peer@foreign-fragment-magic.test"),
+                        1,
+                        &[1, 2, 3],
+                    )
+                    .unwrap(),
+                ),
+                MagicPayload::new(Arc::new(113_u64)),
+            )
+            .unwrap_or_else(|_| panic!("foreign-domain External MagicRef source must capture"));
+        let mut builder = domain.begin_manifest().unwrap();
+        assert_eq!(
+            builder.acquire_magic(
+                &foreign,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            ),
+            Err(FragmentManifestAcquireRejection::ForeignDomain)
+        );
+        assert!(
+            magic
+                .owner
+                .get()
+                .payload
+                .same_shell(&magic.owner.get().payload)
+        );
+        drop(publication);
+        drop(other_publication);
+    }
+
+    #[test]
+    fn hostile_magic_sources_and_manifest_entries_retire_independently() {
+        let drops = Arc::new(AtomicU64::new(0));
+        let panic_payload_drops = Arc::new(AtomicU64::new(0));
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, _manifest_domain, fragment_owner, domain) = protocol(vm.clone());
+        fragment_owner.close();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            drop(domain.begin_magic_source(
+                vm.mint_ref_words(&[121]).unwrap(),
+                MagicPayload::new(Arc::new(HostileFragmentMagic {
+                    drops: Arc::clone(&drops),
+                    panic_payload_drops: Arc::clone(&panic_payload_drops),
+                })),
+            ));
+        }));
+        assert!(outcome.is_ok());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::Relaxed), 0);
+        drop(publication);
+
+        let hostile_drops = Arc::new(AtomicU64::new(0));
+        let hostile_panic_payload_drops = Arc::new(AtomicU64::new(0));
+        let later_drops = Arc::new(AtomicU64::new(0));
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let hostile = domain
+            .begin_magic_source(
+                vm.mint_ref_words(&[122]).unwrap(),
+                MagicPayload::new(Arc::new(HostileFragmentMagic {
+                    drops: Arc::clone(&hostile_drops),
+                    panic_payload_drops: Arc::clone(&hostile_panic_payload_drops),
+                })),
+            )
+            .unwrap_or_else(|_| panic!("hostile MagicRef source must capture"));
+        let later = domain
+            .begin_magic_source(
+                vm.mint_ref_words(&[123]).unwrap(),
+                MagicPayload::new(Arc::new(CountedFragmentMagic(Arc::clone(&later_drops)))),
+            )
+            .unwrap_or_else(|_| panic!("later MagicRef source must capture"));
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_magic(
+                &hostile,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire_magic(
+                &later,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(3).unwrap(),
+            )
+            .unwrap();
+        drop(hostile);
+        drop(later);
+        let building = domain
+            .begin_local(magic_pair_structural_proof(1, 2), builder.seal())
+            .unwrap();
+        assert_eq!(
+            domain.lifecycle_snapshot().live_manifest_requested_bytes,
+            448
+        );
+        assert_eq!(
+            domain
+                .lifecycle_snapshot()
+                .live_manifest_requested_allocations,
+            3
+        );
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            assert_eq!(
+                building
+                    .seal()
+                    .unwrap()
+                    .into_transit(publication.target().claim())
+                    .unwrap_err(),
+                UniqueFragmentTransferRejection::NonEmptyManifestUnsupported
+            );
+        }));
+        assert!(outcome.is_ok());
+        assert_eq!(hostile_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(hostile_panic_payload_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(later_drops.load(Ordering::Relaxed), 1);
+        let snapshot = domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_manifest_requested_bytes, 0);
+        assert_eq!(snapshot.live_manifest_requested_allocations, 0);
+        let conservation = manifest_domain.conservation();
+        assert_eq!(conservation.acquired.magic, 2);
+        assert_eq!(conservation.released.magic, 2);
+        assert!(conservation.is_fully_released());
+    }
+
+    #[test]
+    fn external_magic_shell_and_mixed_manifest_keep_exact_family_accounting() {
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let external_identity = Ref::external(
+            erly_symbols::Ref::new(
+                erly_symbols::Atom::known("peer@fragment-magic.test"),
+                7,
+                &[41, (1 << 16) | (1 << 17), 42, 0x43, 0],
+            )
+            .unwrap(),
+        );
+        let saves = Arc::new(AtomicU64::new(0));
+        let payload = MagicPayload::with_save_hook(
+            Arc::new(FragmentMagicSaveProbe {
+                saves: Arc::clone(&saves),
+            }),
+            track_fragment_magic_save,
+        );
+        let magic = domain
+            .begin_magic_source(external_identity.clone(), payload.clone())
+            .unwrap_or_else(|_| panic!("External MagicRef source must capture"));
+        let binary = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])))
+            .unwrap_or_else(|_| panic!("binary source must capture"));
+        for magic_first in [false, true] {
+            let mut builder = domain.begin_manifest().unwrap();
+            if magic_first {
+                assert_eq!(
+                    builder
+                        .acquire_magic(
+                            &magic,
+                            SegmentId::new(1).unwrap(),
+                            WordOffset::new(6).unwrap(),
+                        )
+                        .unwrap()
+                        .get()
+                        .get(),
+                    1
+                );
+                assert_eq!(
+                    builder
+                        .acquire(
+                            &binary,
+                            SegmentId::new(1).unwrap(),
+                            WordOffset::new(4).unwrap(),
+                        )
+                        .unwrap()
+                        .get()
+                        .get(),
+                    2
+                );
+            } else {
+                assert_eq!(
+                    builder
+                        .acquire(
+                            &binary,
+                            SegmentId::new(1).unwrap(),
+                            WordOffset::new(4).unwrap(),
+                        )
+                        .unwrap()
+                        .get()
+                        .get(),
+                    1
+                );
+                assert_eq!(
+                    builder
+                        .acquire_magic(
+                            &magic,
+                            SegmentId::new(1).unwrap(),
+                            WordOffset::new(6).unwrap(),
+                        )
+                        .unwrap()
+                        .get()
+                        .get(),
+                    2
+                );
+            }
+            let manifest = builder.seal();
+            assert_eq!(manifest.retained_storage_report(), Some((384, 2)));
+            assert_eq!(manifest.retained_binary_charge(), Some(65));
+            let proof = mixed_binary_magic_structural_proof(
+                if magic_first { 2 } else { 1 },
+                if magic_first { 1 } else { 2 },
+            );
+            let building = domain.begin_local(proof, manifest).unwrap();
+            let magic_root = building.backing.root_id(1).unwrap();
+            let resolved = building.backing.resolve_root(&magic_root).unwrap();
+            let joined = building.backing.joined_magic_projection(resolved).unwrap();
+            assert_eq!(joined.identity, &external_identity);
+            assert!(!joined.identity.is_internal());
+            assert!(joined.payload.same_shell(&payload));
+            assert_eq!(
+                building
+                    .seal()
+                    .unwrap()
+                    .into_transit(publication.target().claim())
+                    .unwrap_err(),
+                UniqueFragmentTransferRejection::NonEmptyManifestUnsupported
+            );
+        }
+        let conservation = manifest_domain.conservation();
+        assert_eq!(conservation.acquired.binary, 2);
+        assert_eq!(conservation.acquired.magic, 2);
+        assert_eq!(conservation.released.binary, 2);
+        assert_eq!(conservation.released.magic, 2);
+        assert_eq!(saves.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn unified_binary_resource_magic_manifest_preserves_all_three_owner_variants() {
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let binary = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0x61; 65])))
+            .unwrap_or_else(|_| panic!("binary source must capture"));
+        let resource = domain
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!("Resource source must capture"));
+        let resource_alias = resource.owner.get().clone();
+        let identity = vm.mint_ref_words(&[91, 92, 93]).unwrap();
+        let payload = MagicPayload::new(Arc::new(91_u64));
+        let magic = domain
+            .begin_magic_source(identity.clone(), payload.clone())
+            .unwrap_or_else(|_| panic!("MagicRef source must capture"));
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_magic(
+                &magic,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(8).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire(
+                &binary,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire_resource(
+                &resource,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(6).unwrap(),
+            )
+            .unwrap();
+        let manifest = builder.seal();
+        assert_eq!(manifest.retained_storage_report(), Some((416, 3)));
+        assert_eq!(manifest.retained_binary_charge(), Some(65));
+        let building = domain
+            .begin_local(
+                mixed_binary_resource_magic_structural_proof(2, 3, 1),
+                manifest,
+            )
+            .unwrap();
+        let resource_root = building.backing.root_id(1).unwrap();
+        let resource_joined = building
+            .backing
+            .joined_resource_projection(building.backing.resolve_root(&resource_root).unwrap())
+            .unwrap();
+        assert!(resource_joined.owner.ptr_eq(&resource_alias));
+        let magic_root = building.backing.root_id(2).unwrap();
+        let magic_joined = building
+            .backing
+            .joined_magic_projection(building.backing.resolve_root(&magic_root).unwrap())
+            .unwrap();
+        assert_eq!(magic_joined.identity, &identity);
+        assert!(magic_joined.payload.same_shell(&payload));
+        assert_eq!(
+            building
+                .seal()
+                .unwrap()
+                .into_transit(publication.target().claim())
+                .unwrap_err(),
+            UniqueFragmentTransferRejection::NonEmptyManifestUnsupported
+        );
+        let conservation = manifest_domain.conservation();
+        assert_eq!(conservation.acquired.binary, 1);
+        assert_eq!(conservation.acquired.resource, 1);
+        assert_eq!(conservation.acquired.magic, 1);
+        assert_eq!(conservation.released, conservation.acquired);
+    }
+
+    #[test]
+    fn magic_aliases_share_one_locus_while_distinct_equal_shells_keep_two_entries() {
+        let vm = VmIdentityDomain::new();
+        let publication = TestPublicationDomain::new(vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let identity = vm.mint_ref_words(&[101, 102, 103]).unwrap();
+        let payload = MagicPayload::new(Arc::new(101_u64));
+        let source = domain
+            .begin_magic_source(identity.clone(), payload.clone())
+            .unwrap_or_else(|_| panic!("MagicRef source must capture"));
+
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_magic(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        let building = domain
+            .begin_local(aliased_magic_structural_proof(), builder.seal())
+            .unwrap();
+        assert_eq!(building.backing.root_group.roots.count().get(), 2);
+        assert_eq!(manifest_domain.conservation().acquired.magic, 1);
+        assert_eq!(
+            building
+                .seal()
+                .unwrap()
+                .into_transit(publication.target().claim())
+                .unwrap_err(),
+            UniqueFragmentTransferRejection::NonEmptyManifestUnsupported
+        );
+
+        let mut builder = domain.begin_manifest().unwrap();
+        for offset in [1, 3] {
+            builder
+                .acquire_magic(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(offset).unwrap(),
+                )
+                .unwrap();
+        }
+        let manifest = builder.seal();
+        assert_eq!(manifest.retained_storage_report(), Some((448, 3)));
+        let building = domain
+            .begin_local(magic_pair_structural_proof(1, 2), manifest)
+            .unwrap();
+        for index in 0..2 {
+            let root = building.backing.root_id(index).unwrap();
+            let joined = building
+                .backing
+                .joined_magic_projection(building.backing.resolve_root(&root).unwrap())
+                .unwrap();
+            assert_eq!(joined.identity, &identity);
+            assert!(joined.payload.same_shell(&payload));
+        }
+        assert_eq!(
+            building
+                .seal()
+                .unwrap()
+                .into_transit(publication.target().claim())
+                .unwrap_err(),
+            UniqueFragmentTransferRejection::NonEmptyManifestUnsupported
+        );
+        assert_eq!(manifest_domain.conservation().acquired.magic, 3);
+        assert_eq!(manifest_domain.conservation().released.magic, 3);
     }
 
     #[test]
@@ -5760,6 +7147,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<SharedFragmentRootGroup>(), 24);
         assert_eq!(std::mem::size_of::<LocalFragmentManifest>(), 48);
         assert_eq!(std::mem::size_of::<ContainedFragmentLeaseOwner>(), 32);
+        assert_eq!(std::mem::size_of::<FragmentMagicOwner>(), 64);
+        assert_eq!(std::mem::align_of::<FragmentMagicOwner>(), 8);
         assert_eq!(std::mem::size_of::<FragmentLeaseCarrier>(), 56);
         assert_eq!(std::mem::size_of::<FragmentBinarySourceGroup>(), 48);
         assert_eq!(std::mem::size_of::<FragmentManifestBuilder>(), 56);

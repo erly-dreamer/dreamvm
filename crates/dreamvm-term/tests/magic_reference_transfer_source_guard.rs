@@ -127,8 +127,8 @@ fn magic_reference_transfer_stays_safe_narrow_and_destination_aware() {
         .expect("B5 test boundary");
     assert_eq!(
         storage_tests.matches(".same_shell(").count(),
-        4,
-        "private B5 tests compare exact MagicPayload shells without granting production authority"
+        9,
+        "private B5 and Fragment tests compare exact MagicPayload shells without granting production authority"
     );
     let native_resource = fs::read_to_string(workspace_path(
         manifest,
