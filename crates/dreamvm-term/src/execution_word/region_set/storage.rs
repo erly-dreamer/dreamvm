@@ -41,7 +41,9 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use crate::NativeResourceBinaryLease;
 use crate::binary_storage::{BinaryOwnerLease, BinaryOwnerLeaseRejection, BinaryStorage};
-use crate::{AtomIndex, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port, Ref};
+use crate::{
+    AtomIndex, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port, Ref, ResourceRef,
+};
 
 use super::{
     RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
@@ -232,6 +234,56 @@ struct ResidentRefDescriptor {
 #[repr(transparent)]
 struct ResidentPortDescriptor {
     identity: Port,
+}
+
+/// Exact owner for one DREAM-native resource identity.
+///
+/// The retained [`ResourceRef`] preserves its existing `Arc` allocation
+/// identity and explicit-close state. RegionSet relocation clones only that
+/// edge. Collection and terminal retirement drop the edge naturally and never
+/// invoke `ResourceRef::close`.
+#[repr(transparent)]
+struct ResidentResourceDescriptor {
+    resource: ResourceRef,
+}
+
+/// Prepublication terminal guard for one resource descriptor.
+///
+/// A custom resource's final `Arc` destructor may panic. Until the descriptor
+/// is written into `B5Draft`, this guard contains that panic so validation,
+/// planning, marker minting, allocation, and record-write rejection preserve
+/// their typed result. `into_inner` is called only after every fallible record
+/// check, immediately before the infallible raw write.
+struct ContainedResourceDescriptor(Option<ResidentResourceDescriptor>);
+
+impl ContainedResourceDescriptor {
+    fn new(resource: ResourceRef) -> Self {
+        Self(Some(ResidentResourceDescriptor { resource }))
+    }
+
+    fn into_inner(mut self) -> ResidentResourceDescriptor {
+        self.0
+            .take()
+            .expect("one checked resource input retains its descriptor")
+    }
+}
+
+impl Drop for ContainedResourceDescriptor {
+    fn drop(&mut self) {
+        let Some(resource) = self.0.take() else {
+            return;
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(resource);
+        }));
+        if let Err(payload) = result {
+            #[cfg(test)]
+            update_test_lifecycle(|snapshot| {
+                snapshot.contained_resource_retirement_incidents += 1;
+            });
+            core::mem::forget(payload);
+        }
+    }
 }
 
 /// Temporary exact owner for one process identity.
@@ -507,6 +559,7 @@ enum ResidentDescriptorInput {
     Float(ResidentFloatDescriptor),
     Ref(ResidentRefDescriptor),
     Port(ResidentPortDescriptor),
+    Resource(ContainedResourceDescriptor),
     Pid(ResidentPidDescriptor),
     FlatMap(ResidentFlatMapDescriptor),
     BinaryLease(ResidentBinaryLeaseDescriptor),
@@ -521,6 +574,7 @@ impl ResidentDescriptorInput {
             Self::Float(_) => DescriptorRecordKind::ResidentFloat,
             Self::Ref(_) => DescriptorRecordKind::ResidentRef,
             Self::Port(_) => DescriptorRecordKind::ResidentPort,
+            Self::Resource(_) => DescriptorRecordKind::ResidentResource,
             Self::Pid(_) => DescriptorRecordKind::ResidentPid,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
@@ -541,6 +595,7 @@ enum DescriptorRecordKind {
     ResidentFloat = 0x82,
     ResidentRef = 0x83,
     ResidentPort = 0x86,
+    ResidentResource = 0x87,
     ResidentPid = 0x88,
     ResidentFlatMap = 0x8a,
     HamtMap = 0x8b,
@@ -550,11 +605,12 @@ enum DescriptorRecordKind {
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::ResidentBigInt,
         Self::ResidentFloat,
         Self::ResidentRef,
         Self::ResidentPort,
+        Self::ResidentResource,
         Self::ResidentPid,
         Self::ResidentFlatMap,
         Self::HamtMap,
@@ -580,6 +636,7 @@ impl DescriptorRecordKind {
             Self::ResidentFloat => Layout::new::<ResidentFloatDescriptor>(),
             Self::ResidentRef => Layout::new::<ResidentRefDescriptor>(),
             Self::ResidentPort => Layout::new::<ResidentPortDescriptor>(),
+            Self::ResidentResource => Layout::new::<ResidentResourceDescriptor>(),
             Self::ResidentPid => Layout::new::<ResidentPidDescriptor>(),
             Self::ResidentFlatMap => Layout::new::<ResidentFlatMapDescriptor>(),
             Self::HamtMap => Layout::new::<HamtDescriptor>(),
@@ -595,7 +652,6 @@ impl DescriptorRecordKind {
 enum DeferredFamilyDependency {
     ConcreteMagicManifestCarrier,
     CallableGenerationCodeLease,
-    ConcreteResourceManifestCarrier,
     CompletePersistentMapFamilyClosure,
 }
 
@@ -633,7 +689,7 @@ const fn b5_family_admission(family: MigrationTermFamily) -> B5FamilyAdmission {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPort)
         }
         MigrationTermFamily::Resource => {
-            B5FamilyAdmission::Deferred(DeferredFamilyDependency::ConcreteResourceManifestCarrier)
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentResource)
         }
         MigrationTermFamily::Pid => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid)
@@ -726,6 +782,7 @@ impl PackedDescriptorRecordLocator {
             0x82 => DescriptorRecordKind::ResidentFloat,
             0x83 => DescriptorRecordKind::ResidentRef,
             0x86 => DescriptorRecordKind::ResidentPort,
+            0x87 => DescriptorRecordKind::ResidentResource,
             0x88 => DescriptorRecordKind::ResidentPid,
             0x8a => DescriptorRecordKind::ResidentFlatMap,
             0x8b => DescriptorRecordKind::HamtMap,
@@ -749,6 +806,9 @@ const _: () = {
     assert!(DescriptorRecordKind::ResidentFloat as u8 == OwnerDescriptorFamilyCode::Float as u8);
     assert!(DescriptorRecordKind::ResidentRef as u8 == OwnerDescriptorFamilyCode::Ref as u8);
     assert!(DescriptorRecordKind::ResidentPort as u8 == OwnerDescriptorFamilyCode::Port as u8);
+    assert!(
+        DescriptorRecordKind::ResidentResource as u8 == OwnerDescriptorFamilyCode::Resource as u8
+    );
     assert!(DescriptorRecordKind::ResidentPid as u8 == OwnerDescriptorFamilyCode::Pid as u8);
     assert!(
         DescriptorRecordKind::ResidentFlatMap as u8 == OwnerDescriptorFamilyCode::FlatMap as u8
@@ -774,6 +834,8 @@ const _: () = {
     assert!(size_of::<ResidentFloatDescriptor>() == 8);
     assert!(size_of::<ResidentRefDescriptor>() == 40);
     assert!(size_of::<ResidentPortDescriptor>() == 24);
+    assert!(size_of::<ResidentResourceDescriptor>() == 32);
+    assert!(align_of::<ResidentResourceDescriptor>() == 8);
     assert!(size_of::<ResidentPidDescriptor>() == 24);
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
     assert!(size_of::<HamtDescriptor>() == 8);
@@ -892,6 +954,7 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
         DescriptorRecordKind::ResidentFloat => assert_send::<ResidentFloatDescriptor>(),
         DescriptorRecordKind::ResidentRef => assert_send::<ResidentRefDescriptor>(),
         DescriptorRecordKind::ResidentPort => assert_send::<ResidentPortDescriptor>(),
+        DescriptorRecordKind::ResidentResource => assert_send::<ResidentResourceDescriptor>(),
         DescriptorRecordKind::ResidentPid => assert_send::<ResidentPidDescriptor>(),
         DescriptorRecordKind::ResidentFlatMap => assert_send::<ResidentFlatMapDescriptor>(),
         DescriptorRecordKind::HamtMap => assert_send::<HamtDescriptor>(),
@@ -1888,6 +1951,11 @@ impl<'owner> LiveB5Source<'owner> {
             DescriptorRecordKind::ResidentPort => {
                 // SAFETY: same trusted concrete-record premise.
                 let _ = unsafe { &*record.cast::<ResidentPortDescriptor>().as_ptr() };
+            }
+            DescriptorRecordKind::ResidentResource => {
+                // SAFETY: same trusted concrete-record premise. Borrowing the
+                // complete descriptor keeps the exact resource Arc live.
+                let _ = unsafe { &*record.cast::<ResidentResourceDescriptor>().as_ptr() };
             }
             DescriptorRecordKind::ResidentPid => {
                 // SAFETY: same trusted concrete-record premise.
@@ -2988,6 +3056,7 @@ struct TestLifecycleSnapshot {
     relocation_commits: usize,
     fragment_copy_attempts: usize,
     fragment_copy_commits: usize,
+    contained_resource_retirement_incidents: usize,
     draft_descriptor_retirement_incidents: usize,
     draft_header_retirement_incidents: usize,
 }
@@ -3009,6 +3078,7 @@ thread_local! {
             relocation_commits: 0,
             fragment_copy_attempts: 0,
             fragment_copy_commits: 0,
+            contained_resource_retirement_incidents: 0,
             draft_descriptor_retirement_incidents: 0,
             draft_header_retirement_incidents: 0,
         }) };
@@ -4444,6 +4514,12 @@ impl RegionSetOwner {
                     &*record.cast::<ResidentPortDescriptor>().as_ptr()
                 }))
             }
+            DescriptorRecordKind::ResidentResource => {
+                // SAFETY: same qualified concrete-record premise.
+                Ok(ResidentDescriptorView::Resource(unsafe {
+                    &*record.cast::<ResidentResourceDescriptor>().as_ptr()
+                }))
+            }
             DescriptorRecordKind::ResidentPid => {
                 // SAFETY: same qualified concrete-record premise.
                 Ok(ResidentDescriptorView::Pid(unsafe {
@@ -4813,6 +4889,7 @@ impl RegionSetOwner {
             | DescriptorRecordKind::ResidentFloat
             | DescriptorRecordKind::ResidentRef
             | DescriptorRecordKind::ResidentPort
+            | DescriptorRecordKind::ResidentResource
             | DescriptorRecordKind::ResidentPid
             | DescriptorRecordKind::HamtMap
             | DescriptorRecordKind::ResidentBinaryLease => {
@@ -5036,6 +5113,7 @@ enum ResidentDescriptorView<'owner> {
     Float(&'owner ResidentFloatDescriptor),
     Ref(&'owner ResidentRefDescriptor),
     Port(&'owner ResidentPortDescriptor),
+    Resource(&'owner ResidentResourceDescriptor),
     Pid(&'owner ResidentPidDescriptor),
     FlatMap(&'owner ResidentFlatMapDescriptor),
     BinaryLease(&'owner ResidentBinaryLeaseDescriptor),
@@ -5867,6 +5945,16 @@ fn initialize_relocated_descriptors(
                 ResidentDescriptorInput::Port(ResidentPortDescriptor {
                     identity: source_descriptor.identity.clone(),
                 })
+            }
+            DescriptorRecordKind::ResidentResource => {
+                // SAFETY: same validated concrete-record premise. Cloning the
+                // exact ResourceRef retains the same Arc allocation identity
+                // and explicit-close state without invoking close.
+                let source_descriptor =
+                    unsafe { &*source_record.cast::<ResidentResourceDescriptor>().as_ptr() };
+                ResidentDescriptorInput::Resource(ContainedResourceDescriptor::new(
+                    source_descriptor.resource.clone(),
+                ))
             }
             DescriptorRecordKind::ResidentPid => {
                 // SAFETY: same validated concrete-record premise.
@@ -6869,6 +6957,7 @@ fn trace_b5_reachability(
                     }
                     DescriptorRecordKind::ResidentRef
                     | DescriptorRecordKind::ResidentPort
+                    | DescriptorRecordKind::ResidentResource
                     | DescriptorRecordKind::ResidentPid => {}
                     DescriptorRecordKind::ResidentFlatMap => {
                         // SAFETY: same checked concrete-record premise.
@@ -7250,6 +7339,7 @@ fn b5_trace_traversal_bound(
             }
             DescriptorRecordKind::ResidentRef
             | DescriptorRecordKind::ResidentPort
+            | DescriptorRecordKind::ResidentResource
             | DescriptorRecordKind::ResidentPid => 0,
             DescriptorRecordKind::ResidentFlatMap => {
                 // SAFETY: checked concrete-record premise.
@@ -7567,6 +7657,16 @@ fn write_resident_descriptor_record(
                     .write(record);
             }
         }
+        ResidentDescriptorInput::Resource(record) => {
+            let record = record.into_inner();
+            // SAFETY: same checked concrete-record premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentResourceDescriptor>()
+                    .write(record);
+            }
+        }
         ResidentDescriptorInput::Pid(record) => {
             // SAFETY: same checked concrete-record premise.
             unsafe {
@@ -7676,6 +7776,17 @@ unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) 
                 base.as_ptr()
                     .add(plan.offset)
                     .cast::<ResidentPortDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::ResidentResource => {
+            // SAFETY: same exact initialized-prefix premise. Dropping the
+            // descriptor releases the Arc edge naturally and never calls the
+            // explicit ResourceRef close operation.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentResourceDescriptor>()
                     .drop_in_place();
             }
         }
@@ -7847,7 +7958,7 @@ mod tests {
     use core::mem::{align_of, align_of_val, size_of, size_of_val};
     use core::num::NonZeroU64;
     use std::sync::Weak;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use erly_symbols::{Atom, NodeName};
     use proptest::prelude::*;
@@ -7885,6 +7996,39 @@ mod tests {
 
     struct PanickingRetirementPayload {
         drops: Arc<AtomicUsize>,
+    }
+
+    struct TestResourcePayload {
+        closed: AtomicBool,
+        close_calls: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+        panic_payload_drops: Option<Arc<AtomicUsize>>,
+    }
+
+    impl crate::ErasedResource for TestResourcePayload {
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
+        }
+
+        fn force_close(&self) {
+            self.close_calls.fetch_add(1, Ordering::SeqCst);
+            self.closed.store(true, Ordering::SeqCst);
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl Drop for TestResourcePayload {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            if let Some(payload_drops) = &self.panic_payload_drops {
+                std::panic::panic_any(PanickingRetirementPayload {
+                    drops: Arc::clone(payload_drops),
+                });
+            }
+        }
     }
 
     impl Drop for PanickingRetirementPayload {
@@ -12106,6 +12250,43 @@ mod tests {
         })
     }
 
+    fn resource(resource: ResourceRef) -> ResidentDescriptorInput {
+        ResidentDescriptorInput::Resource(ContainedResourceDescriptor::new(resource))
+    }
+
+    fn resource_fixture(
+        panic_payload_drops: Option<Arc<AtomicUsize>>,
+    ) -> (ResourceRef, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let close_calls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let payload: Arc<dyn crate::ErasedResource> = Arc::new(TestResourcePayload {
+            closed: AtomicBool::new(false),
+            close_calls: Arc::clone(&close_calls),
+            drops: Arc::clone(&drops),
+            panic_payload_drops,
+        });
+        (
+            ResourceRef::from_erased(payload, "dreamvm_term::tests::B5Resource"),
+            close_calls,
+            drops,
+        )
+    }
+
+    fn ordinary_resource() -> ResidentDescriptorInput {
+        let (resource_ref, _, _) = resource_fixture(None);
+        resource(resource_ref)
+    }
+
+    fn resource_only_input(resource_ref: ResourceRef, descriptor_capacity: usize) -> FreshB5Input {
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(resource(resource_ref))].into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity,
+        }
+    }
+
     fn pid(domain: &Domain, id: u32, serial: u32) -> ResidentDescriptorInput {
         ResidentDescriptorInput::Pid(ResidentPidDescriptor {
             identity: domain.vm.mint_pid(id, serial).unwrap(),
@@ -12351,6 +12532,7 @@ mod tests {
                 Some(float(42.25)),
                 Some(reference(domain, [7, 8, 9])),
                 Some(port(domain, 13)),
+                Some(ordinary_resource()),
                 Some(pid(domain, 17, 19)),
                 Some(flat_map(2)),
                 Some(binary_lease(
@@ -12363,8 +12545,8 @@ mod tests {
                 Some(native_record(2)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: vec![hamt_descriptor(domain, 6)].into_boxed_slice(),
-            descriptor_capacity: 11,
+            hamt_descriptors: vec![hamt_descriptor(domain, 7)].into_boxed_slice(),
+            descriptor_capacity: 12,
         }
     }
 
@@ -12551,13 +12733,14 @@ mod tests {
         let float = external_word(2);
         let reference = external_word(3);
         let port = external_word(4);
-        let pid = external_word(5);
-        let flat_map = external_word(6);
+        let resource = external_word(5);
+        let pid = external_word(6);
+        let flat_map = external_word(7);
         let binary = owner
             .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
             .unwrap();
-        let match_context = external_word(9);
-        let native_record = external_word(10);
+        let match_context = external_word(10);
+        let native_record = external_word(11);
 
         owner
             .overwrite_direct_execution_for_test(DirectSpace::Young, 1, old)
@@ -12575,25 +12758,25 @@ mod tests {
             .overwrite_direct_execution_for_test(DirectSpace::Old, 1, native_record)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 0, old)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 0, old)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 1, big_int)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 1, big_int)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 2, native_record)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 2, native_record)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 3, flat_map)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 3, flat_map)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 0, binary)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(10).unwrap(), 0, binary)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(10).unwrap(), 0, young)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(11).unwrap(), 0, young)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(10).unwrap(), 1, flat_map)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(11).unwrap(), 1, flat_map)
             .unwrap();
 
         let roots = vec![
@@ -12604,6 +12787,7 @@ mod tests {
             float,
             reference,
             port,
+            resource,
             pid,
             flat_map,
             binary,
@@ -12848,6 +13032,11 @@ mod tests {
             reference: DescriptorReference,
             identity: Port,
         },
+        Resource {
+            reference: DescriptorReference,
+            identity: usize,
+            closed: bool,
+        },
         Pid {
             reference: DescriptorReference,
             identity: Pid,
@@ -12944,6 +13133,13 @@ mod tests {
                     reference,
                     identity: descriptor.identity.clone(),
                 },
+                ResidentDescriptorView::Resource(descriptor) => {
+                    DescriptorProjectionState::Resource {
+                        reference,
+                        identity: descriptor.resource.as_ptr().addr(),
+                        closed: descriptor.resource.is_closed(),
+                    }
+                }
                 ResidentDescriptorView::Pid(descriptor) => DescriptorProjectionState::Pid {
                     reference,
                     identity: descriptor.identity.clone(),
@@ -13197,9 +13393,7 @@ mod tests {
                 B5FamilyAdmission::Deferred(DeferredFamilyDependency::ConcreteMagicManifestCarrier,),
                 B5FamilyAdmission::Deferred(DeferredFamilyDependency::CallableGenerationCodeLease,),
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPort),
-                B5FamilyAdmission::Deferred(
-                    DeferredFamilyDependency::ConcreteResourceManifestCarrier,
-                ),
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentResource),
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid),
                 B5FamilyAdmission::DirectTuple,
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap),
@@ -13214,7 +13408,9 @@ mod tests {
         );
         assert_eq!(
             DescriptorRecordKind::ALL.map(DescriptorRecordKind::code),
-            [0x81, 0x82, 0x83, 0x86, 0x88, 0x8a, 0x8b, 0x8c, 0x8e, 0x8f]
+            [
+                0x81, 0x82, 0x83, 0x86, 0x87, 0x88, 0x8a, 0x8b, 0x8c, 0x8e, 0x8f,
+            ]
         );
 
         let domain = Domain::new();
@@ -13231,6 +13427,551 @@ mod tests {
             assert_eq!(record.offset % record.kind.layout().align(), 0);
             assert!(record.offset + record.kind.layout().size() <= plan.allocation.size());
         }
+    }
+
+    #[test]
+    fn b5_resource_owner_has_exact_layout_identity_and_explicit_close_separation() {
+        let domain = Domain::new();
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        let alias = resource_ref.clone();
+        let reserved_slot_only = FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 1,
+        };
+        let reserved_plan = B5LayoutPlan::prepare(&reserved_slot_only).unwrap();
+        let resource_input = resource_only_input(resource_ref, 1);
+        let resource_plan = B5LayoutPlan::prepare(&resource_input).unwrap();
+        let (second_resource, _, second_drops) = resource_fixture(None);
+        let two_resources = FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(resource(alias.clone())),
+                Some(resource(second_resource)),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 2,
+        };
+        let two_plan = B5LayoutPlan::prepare(&two_resources).unwrap();
+        assert_eq!(size_of::<ResidentResourceDescriptor>(), 32);
+        assert_eq!(size_of::<ColdDescriptorSlot>(), 16);
+        assert_eq!(reserved_plan.allocation.size(), 96);
+        assert_eq!(resource_plan.allocation.size(), 128);
+        assert_eq!(two_plan.allocation.size(), 176);
+        assert_eq!(two_plan.records[0].offset, 112);
+        assert_eq!(two_plan.records[1].offset, 144);
+        assert_eq!(
+            two_plan.allocation.size() - resource_plan.allocation.size(),
+            48
+        );
+        assert_eq!(
+            resource_plan.allocation.size() - reserved_plan.allocation.size(),
+            size_of::<ResidentResourceDescriptor>()
+        );
+
+        let owner = RegionSetOwner::build(&domain.lease, resource_input).unwrap();
+        assert_eq!(owner.requested_bytes().unwrap(), 128);
+        assert_eq!(alias.strong_count(), 3);
+        let reference = owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        assert_eq!(reference.kind, DescriptorRecordKind::ResidentResource);
+        match owner.project_descriptor(reference).unwrap() {
+            ResidentDescriptorView::Resource(descriptor) => {
+                assert!(descriptor.resource.ptr_eq(&alias));
+                assert!(!descriptor.resource.is_closed());
+            }
+            _ => panic!("the qualified resource slot must project its exact owner"),
+        }
+        let stale = DescriptorReference {
+            generation: reference.generation.successor().unwrap(),
+            ..reference
+        };
+        assert!(matches!(
+            owner.project_descriptor(stale),
+            Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
+        ));
+        let wrong_kind = DescriptorReference {
+            kind: DescriptorRecordKind::ResidentPort,
+            ..reference
+        };
+        assert!(matches!(
+            owner.project_descriptor(wrong_kind),
+            Err(B5ProjectionRejection::RecordKindMismatch { .. })
+        ));
+
+        owner.close();
+        assert_eq!(alias.strong_count(), 2);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(two_resources);
+        assert_eq!(alias.strong_count(), 1);
+        assert_eq!(second_drops.load(Ordering::SeqCst), 1);
+        alias.close();
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn b5_resource_preallocation_failures_contain_sole_hostile_owner() {
+        let domain = Domain::new();
+        for rejection in [
+            B5BuildRejection::ColdLengthExceedsCapacity {
+                len: 1,
+                capacity: 0,
+            },
+            B5BuildRejection::Injected(BuildFaultPoint::BeforeAllocation),
+        ] {
+            let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+            let (resource_ref, close_calls, drops) =
+                resource_fixture(Some(Arc::clone(&panic_payload_drops)));
+            reset_test_lifecycle();
+            let result = match rejection {
+                B5BuildRejection::Injected(BuildFaultPoint::BeforeAllocation) => {
+                    RegionSetOwner::build_with_fault(
+                        &domain.lease,
+                        resource_only_input(resource_ref, 1),
+                        BuildFaultPoint::BeforeAllocation,
+                    )
+                }
+                B5BuildRejection::ColdLengthExceedsCapacity { .. } => {
+                    RegionSetOwner::build(&domain.lease, resource_only_input(resource_ref, 0))
+                }
+                _ => unreachable!("the fixture has two exact preallocation terminals"),
+            };
+            let observed = result.err().expect("the selected terminal rejects");
+            assert_eq!(format!("{observed:?}"), format!("{rejection:?}"));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            let lifecycle = test_lifecycle();
+            assert_eq!(lifecycle.allocations, 0);
+            assert_eq!(lifecycle.deallocations, 0);
+            assert_eq!(lifecycle.contained_resource_retirement_incidents, 1);
+        }
+
+        let closing_domain = Domain::new();
+        closing_domain.owner.begin_close();
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let (resource_ref, close_calls, drops) =
+            resource_fixture(Some(Arc::clone(&panic_payload_drops)));
+        reset_test_lifecycle();
+        let rejection =
+            RegionSetOwner::build(&closing_domain.lease, resource_only_input(resource_ref, 1))
+                .err()
+                .expect("a closing domain rejects after planning and before allocation");
+        assert!(matches!(
+            rejection,
+            B5BuildRejection::TermDomain(TermDomainClockRejection::Closing)
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        let lifecycle = test_lifecycle();
+        assert_eq!(lifecycle.allocation_attempts, 0);
+        assert_eq!(lifecycle.allocations, 0);
+        assert_eq!(lifecycle.deallocations, 0);
+        assert_eq!(lifecycle.contained_resource_retirement_incidents, 1);
+    }
+
+    #[test]
+    fn b5_resource_build_faults_preserve_exact_alias_and_retire_the_draft() {
+        let domain = Domain::new();
+        for fault in [
+            BuildFaultPoint::AfterDescriptorRecord(1),
+            BuildFaultPoint::AfterDescriptorSlot(1),
+            BuildFaultPoint::BeforePublication,
+            BuildFaultPoint::CorruptLayoutControlBeforeValidation,
+            BuildFaultPoint::CorruptSlotControlBeforeValidation,
+        ] {
+            let (resource_ref, close_calls, drops) = resource_fixture(None);
+            let alias = resource_ref.clone();
+            reset_test_lifecycle();
+            let rejection = RegionSetOwner::build_with_fault(
+                &domain.lease,
+                resource_only_input(resource_ref, 1),
+                fault,
+            )
+            .err()
+            .expect("the postallocation fault cannot publish a resource owner");
+            match fault {
+                BuildFaultPoint::AfterDescriptorRecord(1)
+                | BuildFaultPoint::AfterDescriptorSlot(1)
+                | BuildFaultPoint::BeforePublication => {
+                    assert!(
+                        matches!(rejection, B5BuildRejection::Injected(actual) if actual == fault)
+                    );
+                }
+                BuildFaultPoint::CorruptLayoutControlBeforeValidation => assert!(matches!(
+                    rejection,
+                    B5BuildRejection::LayoutControl(LayoutControlRejection::UnknownFormatTag(7))
+                )),
+                BuildFaultPoint::CorruptSlotControlBeforeValidation => assert!(matches!(
+                    rejection,
+                    B5BuildRejection::DescriptorControl(
+                        DescriptorControlRejection::UnknownRecordKind(0xff)
+                    )
+                )),
+                _ => unreachable!("the fixture selects exact postallocation faults"),
+            }
+            assert_eq!(alias.type_name(), "dreamvm_term::tests::B5Resource");
+            assert!(!alias.is_closed());
+            assert_eq!(alias.strong_count(), 1);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            let lifecycle = test_lifecycle();
+            assert_eq!(lifecycle.allocations, 1);
+            assert_eq!(lifecycle.deallocations, 1);
+            assert_eq!(lifecycle.initialized_records_dropped, 1);
+            assert_eq!(lifecycle.contained_resource_retirement_incidents, 0);
+            drop(alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+
+        for fault in [
+            BuildFaultPoint::AfterDescriptorRecord(1),
+            BuildFaultPoint::AfterDescriptorSlot(1),
+            BuildFaultPoint::BeforePublication,
+        ] {
+            let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+            let (resource_ref, close_calls, drops) =
+                resource_fixture(Some(Arc::clone(&panic_payload_drops)));
+            reset_test_lifecycle();
+            let rejection = RegionSetOwner::build_with_fault(
+                &domain.lease,
+                resource_only_input(resource_ref, 1),
+                fault,
+            )
+            .err()
+            .expect("a hostile sole resource cannot replace the typed build cause");
+            assert!(matches!(rejection, B5BuildRejection::Injected(actual) if actual == fault));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            let lifecycle = test_lifecycle();
+            assert_eq!(lifecycle.allocations, 1);
+            assert_eq!(lifecycle.deallocations, 1);
+            assert_eq!(lifecycle.initialized_records_dropped, 0);
+            assert_eq!(lifecycle.draft_descriptor_retirement_incidents, 1);
+        }
+        for fault in [
+            BuildFaultPoint::AfterHeader,
+            BuildFaultPoint::AfterDescriptor,
+        ] {
+            let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+            let (resource_ref, close_calls, drops) =
+                resource_fixture(Some(Arc::clone(&panic_payload_drops)));
+            reset_test_lifecycle();
+            let rejection = RegionSetOwner::build_with_fault(
+                &domain.lease,
+                resource_only_input(resource_ref, 1),
+                fault,
+            )
+            .err()
+            .expect("a hostile pre-record owner cannot replace the typed build cause");
+            assert!(matches!(rejection, B5BuildRejection::Injected(actual) if actual == fault));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            let lifecycle = test_lifecycle();
+            assert_eq!(lifecycle.allocations, 1);
+            assert_eq!(lifecycle.deallocations, 1);
+            assert_eq!(lifecycle.initialized_records_dropped, 0);
+            assert_eq!(lifecycle.contained_resource_retirement_incidents, 1);
+            assert_eq!(lifecycle.draft_descriptor_retirement_incidents, 0);
+        }
+    }
+
+    #[test]
+    fn b5_resource_relocation_faults_preserve_source_identity_and_state() {
+        let domain = Domain::new();
+        for fault in [
+            RelocationFaultPoint::AfterDescriptorPayloadClone(1),
+            RelocationFaultPoint::AfterDescriptorRecord(1),
+            RelocationFaultPoint::AfterDescriptorSlot(1),
+            RelocationFaultPoint::BeforeSwap,
+        ] {
+            let (resource_ref, close_calls, drops) = resource_fixture(None);
+            let alias = resource_ref.clone();
+            let owner =
+                RegionSetOwner::build(&domain.lease, resource_only_input(resource_ref, 1)).unwrap();
+            let source = owner
+                .descriptor_reference(NonZeroU32::new(1).unwrap())
+                .unwrap();
+            let roots = vec![external_word(1)].into_boxed_slice();
+            reset_test_lifecycle();
+            let failure = owner
+                .grow_stopped_with_fault(
+                    roots,
+                    B5Growth {
+                        young_capacity: 1,
+                        old_capacity: 1,
+                        cold_capacity: 2,
+                    },
+                    fault,
+                )
+                .err()
+                .expect("the selected resource relocation boundary rejects");
+            assert!(matches!(
+                failure.rejection,
+                B5RelocationRejection::Injected(actual) if actual == fault
+            ));
+            assert_eq!(failure.roots.as_ref(), [external_word(1)]);
+            match failure.owner.project_descriptor(source).unwrap() {
+                ResidentDescriptorView::Resource(descriptor) => {
+                    assert!(descriptor.resource.ptr_eq(&alias));
+                    assert_eq!(descriptor.resource.type_name(), alias.type_name());
+                    assert!(!descriptor.resource.is_closed());
+                }
+                _ => panic!("a relocation failure preserves the source resource"),
+            }
+            assert_eq!(alias.strong_count(), 2);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert_eq!(test_lifecycle().relocation_commits, 0);
+            failure.owner.close();
+            assert_eq!(alias.strong_count(), 1);
+            drop(alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn b5_miri_resource_grow_collect_and_receiver_loss_preserve_exact_arc() {
+        let domain = Domain::new();
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        let alias = resource_ref.clone();
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(big_int(ResidentBigIntSign::Positive, &[5])),
+                    Some(resource(resource_ref)),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let source = owner
+            .descriptor_reference(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        let roots = vec![external_word(2), external_word(2)].into_boxed_slice();
+        let grown = owner
+            .grow_stopped(
+                roots,
+                B5Growth {
+                    young_capacity: 1,
+                    old_capacity: 1,
+                    cold_capacity: 3,
+                },
+            )
+            .ok()
+            .expect("the leaf resource owner grows without changing identity");
+        assert_eq!(grown.retirement_incident, None);
+        assert_eq!(grown.roots.as_ref(), [external_word(2), external_word(2)]);
+        match grown.owner.project_descriptor(source).unwrap() {
+            ResidentDescriptorView::Resource(descriptor) => {
+                assert!(descriptor.resource.ptr_eq(&alias));
+            }
+            _ => panic!("growth preserves the exact resource descriptor"),
+        }
+        assert_eq!(alias.strong_count(), 2);
+
+        let collected = grown
+            .owner
+            .collect_stopped(grown.roots)
+            .ok()
+            .expect("the aliased resource root collects into one fresh slot");
+        assert_eq!(collected.retirement_incident, None);
+        assert_eq!(collected.report.reachable_descriptors, 1);
+        assert_eq!(
+            collected.roots.as_ref(),
+            [external_word(1), external_word(1)]
+        );
+        let fresh = collected
+            .owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        assert_eq!(
+            fresh.generation,
+            DescriptorSlotGeneration::INITIAL.successor().unwrap()
+        );
+        match collected.owner.project_descriptor(fresh).unwrap() {
+            ResidentDescriptorView::Resource(descriptor) => {
+                assert!(descriptor.resource.ptr_eq(&alias));
+            }
+            _ => panic!("collection preserves the exact resource descriptor"),
+        }
+        assert!(matches!(
+            collected.owner.project_descriptor(source),
+            Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
+                | Err(B5ProjectionRejection::SlotOutOfBounds)
+        ));
+        drop(collected.owner);
+        assert_eq!(alias.strong_count(), 1);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn b5_resource_closed_state_survives_growth_and_collection_without_reclose() {
+        let domain = Domain::new();
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        resource_ref.close();
+        assert!(resource_ref.is_closed());
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        let alias = resource_ref.clone();
+        let owner =
+            RegionSetOwner::build(&domain.lease, resource_only_input(resource_ref, 1)).unwrap();
+        let initial = owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        match owner.project_descriptor(initial).unwrap() {
+            ResidentDescriptorView::Resource(descriptor) => {
+                assert!(descriptor.resource.ptr_eq(&alias));
+                assert_eq!(descriptor.resource.type_name(), alias.type_name());
+                assert!(descriptor.resource.is_closed());
+            }
+            _ => panic!("the built resource retains closed state"),
+        }
+        let grown = owner
+            .grow_stopped(
+                vec![external_word(1)].into_boxed_slice(),
+                B5Growth {
+                    young_capacity: 1,
+                    old_capacity: 1,
+                    cold_capacity: 2,
+                },
+            )
+            .ok()
+            .expect("a closed opaque resource remains relocatable");
+        match grown.owner.project_descriptor(initial).unwrap() {
+            ResidentDescriptorView::Resource(descriptor) => {
+                assert!(descriptor.resource.ptr_eq(&alias));
+                assert_eq!(descriptor.resource.type_name(), alias.type_name());
+                assert!(descriptor.resource.is_closed());
+            }
+            _ => panic!("the grown resource retains closed state"),
+        }
+        let collected = grown
+            .owner
+            .collect_stopped(grown.roots)
+            .ok()
+            .expect("a closed opaque resource remains collectible");
+        let reference = collected
+            .owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        match collected.owner.project_descriptor(reference).unwrap() {
+            ResidentDescriptorView::Resource(descriptor) => {
+                assert!(descriptor.resource.ptr_eq(&alias));
+                assert_eq!(descriptor.resource.type_name(), alias.type_name());
+                assert!(descriptor.resource.is_closed());
+            }
+            _ => panic!("closed state remains on the exact ResourceRef allocation"),
+        }
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        collected.owner.close();
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(alias.strong_count(), 1);
+        drop(alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn b5_resource_terminals_and_cross_thread_close_release_once_without_close() {
+        let domain = Domain::new();
+        for terminal in [
+            TerminalReason::Close,
+            TerminalReason::Drop,
+            TerminalReason::Exhaustion,
+        ] {
+            let (resource_ref, close_calls, drops) = resource_fixture(None);
+            reset_test_lifecycle();
+            let owner =
+                RegionSetOwner::build(&domain.lease, resource_only_input(resource_ref, 1)).unwrap();
+            match terminal {
+                TerminalReason::Close => owner.close(),
+                TerminalReason::Drop => drop(owner),
+                TerminalReason::Exhaustion => owner.terminalize_exhausted(),
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            let snapshot = test_lifecycle();
+            assert_eq!(snapshot.deallocations, 1);
+            assert_eq!(snapshot.initialized_records_dropped, 1);
+            assert_eq!(
+                (
+                    snapshot.close_terminalizations,
+                    snapshot.drop_terminalizations,
+                    snapshot.exhaustion_terminalizations,
+                ),
+                match terminal {
+                    TerminalReason::Close => (1, 0, 0),
+                    TerminalReason::Drop => (0, 1, 0),
+                    TerminalReason::Exhaustion => (0, 0, 1),
+                }
+            );
+        }
+
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        let owner =
+            RegionSetOwner::build(&domain.lease, resource_only_input(resource_ref, 1)).unwrap();
+        std::thread::spawn(move || owner.close()).join().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn b5_resource_unreachable_retirement_contains_hostile_final_drop() {
+        let domain = Domain::new();
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let (resource_ref, close_calls, drops) =
+            resource_fixture(Some(Arc::clone(&panic_payload_drops)));
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(resource(resource_ref)),
+                    Some(big_int(ResidentBigIntSign::Positive, &[17])),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 3,
+            },
+        )
+        .unwrap();
+        reset_test_lifecycle();
+        let success = owner
+            .collect_stopped(vec![external_word(2)].into_boxed_slice())
+            .ok()
+            .expect("a hostile unreachable resource cannot prevent collection");
+        assert_eq!(
+            success.retirement_incident,
+            Some(B5RetirementIncident::Descriptor(0))
+        );
+        assert_eq!(success.roots.as_ref(), [external_word(1)]);
+        assert_eq!(success.report.reachable_descriptors, 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(test_lifecycle().deallocations, 1);
+        success.owner.close();
+        assert_eq!(test_lifecycle().deallocations, 2);
     }
 
     #[test]
@@ -13672,7 +14413,7 @@ mod tests {
         let domain = Domain::new();
         let (owner, roots) = all_admitted_relocation_fixture(&domain);
         let mut roots = roots.into_vec();
-        roots.push(external_word(7));
+        roots.push(external_word(8));
         let roots = roots.into_boxed_slice();
         let source = owner_projection_state(&owner);
         let worker_lease = domain.owner.acquire_scheduler_lease().unwrap();
@@ -14140,6 +14881,7 @@ mod tests {
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::NativeRecord(_)
             | ResidentDescriptorView::BinaryLease(_)
@@ -14153,6 +14895,7 @@ mod tests {
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::BinaryLease(_)
@@ -14496,7 +15239,7 @@ mod tests {
         assert_eq!(expected_kinds.as_slice(), DescriptorRecordKind::ALL);
         drop(source);
         let mut roots = roots.into_vec();
-        roots.push(external_word(7));
+        roots.push(external_word(8));
 
         let success = owner
             .collect_stopped(roots.into_boxed_slice())
@@ -14573,8 +15316,8 @@ mod tests {
         let original_base = before.base_address;
         let original_roots_address = roots.as_ptr().addr();
         let original_external_roots =
-            [3, 4, 5, 6, 7, 8, 10, 11, 12].map(|index| (index, roots[index]));
-        let references = (1..=10)
+            [3, 4, 5, 6, 7, 8, 9, 11, 12, 13].map(|index| (index, roots[index]));
+        let references = (1..=11)
             .map(|slot| {
                 owner
                     .descriptor_reference(NonZeroU32::new(slot).unwrap())
@@ -14596,8 +15339,8 @@ mod tests {
         let after = owner_projection_state(&owner);
         assert_ne!(after.base_address, original_base);
         assert_ne!(roots.as_ptr().addr(), original_roots_address);
-        assert_eq!(&after.descriptors[..5], &before.descriptors[..5]);
-        assert_eq!(after.descriptors[6], before.descriptors[6]);
+        assert_eq!(&after.descriptors[..6], &before.descriptors[..6]);
+        assert_eq!(after.descriptors[7], before.descriptors[7]);
         assert_eq!(roots[0], roots[1]);
         for (index, original) in original_external_roots {
             assert_eq!(roots[index], original);
@@ -14610,12 +15353,12 @@ mod tests {
             .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
             .unwrap();
         let big_int = external_word(1);
-        let flat_map = external_word(6);
+        let flat_map = external_word(7);
         let binary = owner
             .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
             .unwrap();
-        let match_context = external_word(9);
-        let native_record = external_word(10);
+        let match_context = external_word(10);
+        let native_record = external_word(11);
         assert_eq!(roots[0], young);
         assert_eq!(roots[2], old);
         assert_eq!(execution_at(&owner, DirectSpace::Young, 1), old);
@@ -14623,8 +15366,8 @@ mod tests {
         assert_eq!(execution_at(&owner, DirectSpace::Young, 3), young);
         assert_eq!(execution_at(&owner, DirectSpace::Old, 0), young);
         assert_eq!(execution_at(&owner, DirectSpace::Old, 1), native_record);
-        assert_eq!(roots[9], binary);
-        assert_eq!(roots[10], match_context);
+        assert_eq!(roots[10], binary);
+        assert_eq!(roots[11], match_context);
 
         match owner.project_descriptor(references[0]).unwrap() {
             ResidentDescriptorView::BigInt(descriptor) => {
@@ -14634,6 +15377,7 @@ mod tests {
             ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::NativeRecord(_)
@@ -14647,6 +15391,7 @@ mod tests {
             ResidentDescriptorView::BigInt(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::NativeRecord(_)
@@ -14663,6 +15408,7 @@ mod tests {
             ResidentDescriptorView::BigInt(_)
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::NativeRecord(_)
@@ -14676,6 +15422,7 @@ mod tests {
             ResidentDescriptorView::BigInt(_)
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::NativeRecord(_)
@@ -14683,6 +15430,25 @@ mod tests {
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
         match owner.project_descriptor(references[4]).unwrap() {
+            ResidentDescriptorView::Resource(descriptor) => {
+                let DescriptorProjectionState::Resource { identity, .. } = before.descriptors[4]
+                else {
+                    panic!("wrong source descriptor")
+                };
+                assert_eq!(descriptor.resource.as_ptr().addr(), identity);
+                assert!(!descriptor.resource.is_closed());
+            }
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
+        }
+        match owner.project_descriptor(references[5]).unwrap() {
             ResidentDescriptorView::Pid(descriptor) => {
                 assert_eq!(descriptor.identity.local_parts(&domain.vm), Some((17, 19)));
             }
@@ -14690,12 +15456,13 @@ mod tests {
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::NativeRecord(_)
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[5]).unwrap() {
+        match owner.project_descriptor(references[6]).unwrap() {
             ResidentDescriptorView::FlatMap(descriptor) => assert_eq!(
                 descriptor.children.slots.as_ref(),
                 [old, big_int, native_record, flat_map]
@@ -14704,12 +15471,13 @@ mod tests {
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::NativeRecord(_)
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        let hamt_before = match &before.descriptors[6] {
+        let hamt_before = match &before.descriptors[7] {
             DescriptorProjectionState::HamtMap {
                 store_address,
                 observation,
@@ -14717,11 +15485,11 @@ mod tests {
             } => (*store_address, *observation),
             _ => panic!("wrong detached descriptor"),
         };
-        let hamt = owner.project_hamt_descriptor(references[6]).unwrap();
+        let hamt = owner.project_hamt_descriptor(references[7]).unwrap();
         assert_eq!(Arc::as_ptr(&hamt.store).addr(), hamt_before.0);
         assert_eq!(hamt.observe().unwrap(), hamt_before.1);
 
-        match owner.project_descriptor(references[7]).unwrap() {
+        match owner.project_descriptor(references[8]).unwrap() {
             ResidentDescriptorView::BinaryLease(descriptor) => {
                 assert_eq!(descriptor.owner.accessible_bytes().len(), 1024);
                 assert_eq!(descriptor.owner.retained_byte_charge(), 1024);
@@ -14731,12 +15499,13 @@ mod tests {
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::NativeRecord(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[8]).unwrap() {
+        match owner.project_descriptor(references[9]).unwrap() {
             ResidentDescriptorView::MatchContext(descriptor) => {
                 assert_eq!(descriptor.source, binary);
                 assert_eq!(descriptor.bit_position, 0);
@@ -14746,12 +15515,13 @@ mod tests {
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[9]).unwrap() {
+        match owner.project_descriptor(references[10]).unwrap() {
             ResidentDescriptorView::NativeRecord(descriptor) => {
                 assert_eq!(descriptor.children.slots.as_ref(), [young, flat_map]);
             }
@@ -14759,28 +15529,29 @@ mod tests {
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
 
-        assert_eq!(report.roots_rewritten, 13);
+        assert_eq!(report.roots_rewritten, 14);
         assert_eq!(report.interior_words_rewritten, 14);
         assert_eq!(report.direct_references_rewritten, 10);
-        assert_eq!(report.cold_references_validated, 15);
+        assert_eq!(report.cold_references_validated, 16);
         assert_eq!(report.region_set_allocations_live_before_swap, 2);
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.allocation_attempts, 1);
         assert_eq!(snapshot.allocations, 1);
         assert_eq!(snapshot.deallocations, 1);
-        assert_eq!(snapshot.initialized_records_dropped, 10);
+        assert_eq!(snapshot.initialized_records_dropped, 11);
         assert_eq!(snapshot.relocation_attempts, 1);
         assert_eq!(snapshot.relocation_commits, 1);
         owner.close();
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.deallocations, 2);
-        assert_eq!(snapshot.initialized_records_dropped, 20);
+        assert_eq!(snapshot.initialized_records_dropped, 22);
         assert_eq!(snapshot.close_terminalizations, 1);
     }
 
@@ -16521,6 +17292,11 @@ mod tests {
                 DescriptorRecordKind::ResidentPort,
             ),
             (
+                ObjectKind::Resource,
+                MigrationTermFamily::Resource,
+                DescriptorRecordKind::ResidentResource,
+            ),
+            (
                 ObjectKind::Pid,
                 MigrationTermFamily::Pid,
                 DescriptorRecordKind::ResidentPid,
@@ -16575,11 +17351,6 @@ mod tests {
                 ObjectKind::Fun,
                 MigrationTermFamily::Fun,
                 DeferredFamilyDependency::CallableGenerationCodeLease,
-            ),
-            (
-                ObjectKind::Resource,
-                MigrationTermFamily::Resource,
-                DeferredFamilyDependency::ConcreteResourceManifestCarrier,
             ),
             (
                 ObjectKind::HamtMap,
@@ -16711,7 +17482,7 @@ mod tests {
     fn b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=10 {
+        for one_based_slot in 1..=11 {
             faults.push((
                 RelocationFaultPoint::BeforeDescriptorAllocation(one_based_slot),
                 one_based_slot - 1,
@@ -16768,7 +17539,7 @@ mod tests {
             assert_eq!(snapshot.deallocations, 2);
             assert_eq!(
                 snapshot.initialized_records_dropped,
-                expected_candidate_drops + 10
+                expected_candidate_drops + 11
             );
             assert_eq!(snapshot.close_terminalizations, 1);
         }
@@ -16778,7 +17549,7 @@ mod tests {
     fn b5_miri_expanded_build_faults_drop_only_initialized_typed_records() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=10 {
+        for one_based_slot in 1..=11 {
             faults.push((
                 BuildFaultPoint::AfterDescriptorRecord(one_based_slot),
                 one_based_slot,
@@ -16788,7 +17559,7 @@ mod tests {
                 one_based_slot,
             ));
         }
-        faults.push((BuildFaultPoint::BeforePublication, 10));
+        faults.push((BuildFaultPoint::BeforePublication, 11));
 
         for (fault, expected_drops) in faults {
             reset_test_lifecycle();
@@ -16826,6 +17597,7 @@ mod tests {
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::NativeRecord(_)
             | ResidentDescriptorView::BinaryLease(_)
@@ -16882,6 +17654,7 @@ mod tests {
             | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::BinaryLease(_)
@@ -17300,6 +18073,7 @@ mod tests {
                     | ResidentDescriptorView::Float(_)
                     | ResidentDescriptorView::Ref(_)
                     | ResidentDescriptorView::Port(_)
+                    | ResidentDescriptorView::Resource(_)
                     | ResidentDescriptorView::Pid(_)
                     | ResidentDescriptorView::NativeRecord(_)
                     | ResidentDescriptorView::BinaryLease(_)
@@ -17412,6 +18186,7 @@ mod tests {
                     | ResidentDescriptorView::Float(_)
                     | ResidentDescriptorView::Ref(_)
                     | ResidentDescriptorView::Port(_)
+                    | ResidentDescriptorView::Resource(_)
                     | ResidentDescriptorView::Pid(_)
                     | ResidentDescriptorView::NativeRecord(_)
                     | ResidentDescriptorView::BinaryLease(_)
@@ -17457,7 +18232,7 @@ mod tests {
                 .unwrap();
             owner
                 .overwrite_descriptor_child_for_test(
-                    NonZeroU32::new(9).unwrap(),
+                    NonZeroU32::new(10).unwrap(),
                     0,
                     binary,
                 )
@@ -17470,9 +18245,10 @@ mod tests {
                 external_word(4),
                 external_word(5),
                 external_word(6),
+                external_word(7),
                 binary,
-                external_word(9),
                 external_word(10),
+                external_word(11),
             ]
             .into_boxed_slice();
             let success = owner
@@ -17492,6 +18268,7 @@ mod tests {
                 ResidentDescriptorView::Float(_)
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::FlatMap(_)
                 | ResidentDescriptorView::NativeRecord(_)
@@ -17509,6 +18286,7 @@ mod tests {
                 ResidentDescriptorView::BigInt(_)
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::FlatMap(_)
                 | ResidentDescriptorView::NativeRecord(_)
@@ -17624,6 +18402,7 @@ mod tests {
                 | ResidentDescriptorView::Float(_)
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::FlatMap(_)
                 | ResidentDescriptorView::MatchContext(_)
@@ -17731,6 +18510,7 @@ mod tests {
                 | ResidentDescriptorView::Float(_)
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::FlatMap(_)
                 | ResidentDescriptorView::MatchContext(_)

@@ -720,11 +720,15 @@ source. After commit, unreachable Arc-backed payloads and the replaced owner
 retire once.
 
 Fun remains deferred until the final callable-generation and code lease exists;
-magic refs and resources need concrete manifest carriers. HAMTs now have their
+magic refs need a concrete manifest carrier. The private resource family now
+has an exact `0x87` resident descriptor retaining one `ResourceRef` Arc
+identity. Build, relocation, collection, rollback, receiver loss, and terminal
+retirement preserve that identity and never invoke explicit close. This is not
+a Fragment manifest carrier or production constructor. HAMTs now have their
 physical B5 descriptor but still need full semantic adapters around
 `PersistentMapStore`. This is current private implementation evidence, not a
-production constructor, holder cutover, resource or magic-ref family carrier,
-or claim of unrestricted fresh-input family closure. The current build path
+production constructor, holder cutover, resource Fragment manifest carrier,
+magic-ref carrier, or claim of unrestricted fresh-input family closure. The current build path
 does not yet establish arbitrary graph admission, so a successful stopped
 collection proves closure only for the already admitted physical universe.
 Production usage accounting,
@@ -2204,7 +2208,7 @@ work.
   representation, and deletes the rejected implementation and tournament
   surface. Its private selected precursor now supplies checked fresh
   and spare-capacity layout plus consuming stopped growth for tuple and cons
-  direct storage and exact big-int, float, ref, port, pid, flat-map,
+  direct storage and exact big-int, float, ref, port, resource, pid, flat-map,
   native-record, and detached HAMT descriptors. Its exhaustive table gives each
   deferred family an exact dependency rejection. The admitted scanner handles
   mixed cycles and DAG aliases with checked bounded nonrecursive work, derives
@@ -2266,10 +2270,13 @@ work.
   Persistent keys and independently replaceable
   values must use independently retireable Fragment backings and manifests.
 - Private exact ref, port, and pid records now retain their concrete identity
-  leases. Private immutable owners now cover Ordinary, NativeResource, frozen
+  leases. One private `0x87` resource record retains the exact `ResourceRef`
+  Arc identity, contains hostile final Drop, and never invokes explicit close.
+  It remains outside Fragment, 5c, production, and public term conversion.
+  Private immutable owners now cover Ordinary, NativeResource, frozen
   Writable, and Repacked binary storage, with windows, match contexts, and
   qualified lease accounting. Cross-owner
-  destination-lease minting, production usage, resource, magic, identity,
+  destination-lease minting, production usage, magic, identity,
   literal, and other deferred-family adapters still have not joined Fragment
   storage and the consuming manifest nucleus.
 - Every arbitrary-term interpreter holder named in the

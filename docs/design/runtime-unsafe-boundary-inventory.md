@@ -333,7 +333,11 @@ Flags: `GATED`, `PLANNED`.
   a panic. This does not expand the audited module or its authority, and the
   central repair reduces its net unsafe-site inventory. Qualified descriptor
   slots own typed family and immutable binary-owner leases under three
-  nonwrapping clocks. The safe private owner covers Ordinary, NativeResource,
+  nonwrapping clocks. The private `0x87` resource record holds one exact
+  `ResourceRef` Arc identity. Contained prepublication and terminal guards
+  prevent a hostile final Drop from skipping typed rollback or deallocation,
+  and relocation never invokes explicit close. The safe private owner covers
+  Ordinary, NativeResource,
   frozen Writable, and Repacked storage without adding raw authority. No
   raw pointer, address integer, layout handle, draft, projection, or access
   authority escapes the module. The doc-hidden owner alone may move by value.

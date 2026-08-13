@@ -228,7 +228,11 @@ Slice 4 and Slice 5a are necessary but insufficient:
   values-only child range in the existing resident descriptor. It remains
   rejected by PersistentRoot until the representation-neutral record semantic
   kernel closes. Binary and BitBinary remain rejected by PersistentRoot until
-  their representation-neutral semantic kernel closes. Every other family
+  their representation-neutral semantic kernel closes. The private B5
+  resource descriptor now retains one exact `ResourceRef` Arc identity under
+  code `0x87`; its prepublication and terminal guards contain hostile final
+  Drop without invoking explicit close. It has no Fragment, 5c, public term,
+  or production consumer. Every other family
   still needs its exact owner-level descriptor before
   arbitrary execution slots can switch to `ExecutionWord`.
 

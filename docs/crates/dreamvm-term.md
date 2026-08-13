@@ -500,10 +500,15 @@ provenance-derived direct and qualified cold-record projection, retained
 deallocation layout, checked spare capacity, and exactly-once close,
 exhaustion, and drop terminals. It also closes consuming stopped growth and
 pre-swap rollback for tuple and cons direct objects plus exact typed big-int,
-float, ref, port, pid, flat-map, and native-record descriptors. The descriptor
-codes match `owner-descriptor-v1`; identity records retain their exact VM or
-external-node lease, while flat-map and native-record records expose every
-resident child. A detached `0x8b` HAMT record owns one exact
+float, ref, port, resource, pid, flat-map, and native-record descriptors. The
+descriptor codes match `owner-descriptor-v1`; identity records retain their
+exact VM or
+external-node lease. The private `0x87` resource record owns one exact
+`ResourceRef` Arc identity and never invokes explicit close during relocation
+or retirement. A prepublication guard contains hostile final resource drops
+until the record enters the existing draft and retirement guards. Flat-map
+and native-record records expose every resident child. A detached `0x8b` HAMT
+record owns one exact
 `Arc<PersistentMapStore>` and no execution-word children. The binary
 prerequisite captures a private immutable `BinaryOwnerLease` from every real
 `BinaryStorage` form. Its qualified cold slot remains owner-local lease
@@ -543,10 +548,11 @@ touching the source; after commit, unreachable descriptor payloads and the old
 allocation retire exactly once. The binary-vheap projection uses this one
 traversal law rather than a second binary-only graph walker.
 
-The exhaustive family table now admits binary windows over private immutable
+The exhaustive family table now admits the private resource descriptor and
+binary windows over private immutable
 Ordinary, NativeResource, frozen Writable, and Repacked owners, plus match
 contexts, while retaining exact dependency rejections for
-magic refs, funs, resources, and complete HAMT family semantics. A dedicated
+magic refs, funs, and complete HAMT family semantics. A dedicated
 private input can already install the physical HAMT record, but the broad HAMT
 family remains deferred until its remaining semantic adapters close. The
 admitted transaction validates every root and interior reference, rewrites
@@ -1578,6 +1584,7 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_binary_match_context_only_root_retains_exact_lease \
   execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority \
   execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact \
+  execution_word::region_set::storage::tests::b5_miri_resource_grow_collect_and_receiver_loss_preserve_exact_arc \
   execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners \
   execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement \
   execution_word::region_set::storage::tests::b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement \

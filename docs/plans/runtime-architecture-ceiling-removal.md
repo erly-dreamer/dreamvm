@@ -290,12 +290,16 @@ RegionSet convergence uses these review boundaries:
   has no `ProcessHeap` consumer, attachment arm, public facade, B4 peer,
   quarantine, or leak terminal.
 - [x] Expand the private B5 record and relocation table through exact typed
-  big-int, float, ref, port, pid, flat-map, and native-record descriptors. The
-  locator codes match `owner-descriptor-v1`; identity values retain their exact
+  big-int, float, ref, port, resource, pid, flat-map, and native-record
+  descriptors. The private `0x87` resource record owns one exact `ResourceRef`
+  Arc identity, contains hostile final Drop before and after publication, and
+  never invokes explicit close during movement or retirement. It adds no
+  Fragment carrier, 5c path, public term conversion, or production consumer.
+  The locator codes match `owner-descriptor-v1`; identity values retain their exact
   leases, and resident containers expose every child. The table exhaustively
   classifies `MigrationTermFamily::ALL` and returns exact dependency rejections
-  for fun, magic-ref, resource, HAMT, binary, bit-binary, and match-context
-  families. Checked nonrecursive relocation preserves mixed cycles, DAG
+  for fun, magic-ref, and complete HAMT semantic closure. Checked nonrecursive
+  relocation preserves mixed cycles, DAG
   aliases, source authority, original roots, and exact record-drop prefixes.
   This closes only the expanded typed subset, not the production holder or
   unrestricted family cut.
@@ -396,7 +400,7 @@ RegionSet convergence uses these review boundaries:
   allocation, or aggregate unsafe implementation.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
   collector integration, the callable-generation and code lease for funs,
-  concrete magic and resource manifest carriers, and the full map semantic
+  the concrete magic and resource Fragment manifest carriers, and the full map semantic
   adapters. Close the binary family with cross-owner destination-lease
   minting, Fragment and message transfer, alias-sensitive introspection, and
   authoritative B5-to-`ProcessHeap` usage accounting for all five policy

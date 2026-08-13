@@ -177,7 +177,9 @@ precursor for checked fresh-owner layout and construction, initialized-prefix
 rollback, provenance-derived direct and qualified cold-record projection,
 stopped relocation, typed family and immutable binary-owner leases, retained
 deallocation layout, and exactly-once terminal teardown. Canonical shared
-Fragment roots and
+resource identity now has one private `0x87` descriptor whose contained
+prepublication and terminal paths preserve the exact `ResourceRef` Arc without
+invoking explicit close. Canonical shared Fragment roots and
 the closed admitted-universe `PersistentMapStore` are also implemented. The
 inactive private heap-copy transaction consumes a validated Fragment for the
 portable-immediate, tuple, cons, finite-float, canonical-bignum, VM-local
@@ -195,8 +197,9 @@ zero-lease scanning. Full-family adapters and semantic HAMT admission remain
 open. These precursors remain unreachable from `ProcessHeap` and grant no
 production constructor.
 
-The next C1 train closes unrestricted valid graphs, the remaining deferred
-families, full map semantics, cross-owner binary transfer, collection, five
+The next C1 train closes unrestricted valid graphs, the remaining fun,
+magic-ref, resource Fragment-carrier, and full-HAMT semantic families,
+cross-owner binary transfer, production collection, five
 binary-vheap policy words, and current-main density before the direct 5b switch.
 Slice 5b is heap-only and carries no dormant attachment arm. Slice 5c may
 separately open a heap-or-attached schema only after tracing,
