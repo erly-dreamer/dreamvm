@@ -62,6 +62,36 @@ pub enum ModuleGeneration {
     Old,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateGenerationCursor {
+    Next(NonZeroU64),
+    Exhausted,
+}
+
+impl CandidateGenerationCursor {
+    const fn new() -> Self {
+        Self::Next(NonZeroU64::MIN)
+    }
+
+    #[cfg(test)]
+    const fn starting_at(next: NonZeroU64) -> Self {
+        Self::Next(next)
+    }
+
+    fn issue(&mut self) -> Option<NonZeroU64> {
+        let Self::Next(current) = *self else {
+            return None;
+        };
+        *self = current
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .map(Self::Next)
+            .unwrap_or(Self::Exhausted);
+        Some(current)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // LoadedFilename
 // ---------------------------------------------------------------------------
@@ -124,7 +154,7 @@ pub struct PendingModule {
     /// been loaded is VM-local generation state and therefore travels with the
     /// candidate through commit or abort.
     nif: Option<ModuleNifBinding>,
-    generation: u64,
+    generation: NonZeroU64,
 }
 
 impl PendingModule {
@@ -156,7 +186,7 @@ impl PendingModule {
 pub struct StagedModuleToken {
     module: Atom,
     code_server_id: u64,
-    generation: u64,
+    generation: NonZeroU64,
 }
 
 impl StagedModuleToken {
@@ -645,7 +675,7 @@ impl ModuleNifBinding {
 }
 
 enum ModuleNifLoadTarget {
-    Pending { generation: u64 },
+    Pending { generation: NonZeroU64 },
     Current { module: Arc<DreamModule> },
 }
 
@@ -735,6 +765,12 @@ pub enum StageModuleError {
     #[error("module {module} already has a pending candidate")]
     PendingCandidate {
         /// Module whose pending slot is occupied.
+        module: Atom,
+    },
+    /// This code server has issued every candidate generation.
+    #[error("staged-candidate generation space is exhausted for module {module}")]
+    GenerationExhausted {
+        /// Module that could otherwise have staged a candidate.
         module: Atom,
     },
 }
@@ -1044,8 +1080,8 @@ pub struct CodeServer {
     /// finalizing this server's candidate.
     code_server_id: u64,
 
-    /// Monotonic candidate generation within this code server.
-    next_pending_generation: u64,
+    /// Nonwrapping candidate generation within this code server.
+    candidate_generation: CandidateGenerationCursor,
 
     /// Monotonic identity for callbacks that temporarily release this lock.
     next_module_nif_attempt: u64,
@@ -1131,7 +1167,7 @@ impl CodeServer {
             modules: HashMap::new(),
             native_resource_domain: Arc::new(dreamvm_resources::NativeResourceDomain::new()),
             code_server_id: NEXT_CODE_SERVER_ID.fetch_add(1, Ordering::Relaxed),
-            next_pending_generation: 1,
+            candidate_generation: CandidateGenerationCursor::new(),
             next_module_nif_attempt: 1,
             native_generation_authority,
             next_native_generation: 1,
@@ -1633,13 +1669,10 @@ impl CodeServer {
     /// Returns [`StageModuleError`] when the module is loaded and sticky
     /// (`StickyDirectory`), already has a candidate awaiting an `on_load`
     /// decision (`PendingCandidate`), or has both callable slots occupied so
-    /// the old generation must be purged first (`NotPurged`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `next_pending_generation`, a `u64` counter incremented once
-    /// per successful staging, overflows -- i.e. this code server has staged
-    /// more than `u64::MAX` module generations over its lifetime.
+    /// the old generation must be purged first (`NotPurged`). Once this code
+    /// server has issued every candidate generation, an otherwise admissible
+    /// stage returns `GenerationExhausted`. Rejection leaves the clock and all
+    /// module entries unchanged.
     pub fn stage_module(
         &mut self,
         module: Arc<DreamModule>,
@@ -1660,11 +1693,11 @@ impl CodeServer {
                 return Err(StageModuleError::NotPurged { module: name });
             }
         }
-        let generation = self.next_pending_generation;
-        self.next_pending_generation = self
-            .next_pending_generation
-            .checked_add(1)
-            .expect("staged-module generation space exhausted");
+        let generation = self.candidate_generation.issue().ok_or_else(|| {
+            StageModuleError::GenerationExhausted {
+                module: name.clone(),
+            }
+        })?;
         let entry = self
             .modules
             .entry(name.clone())
@@ -1681,6 +1714,39 @@ impl CodeServer {
             code_server_id: self.code_server_id,
             generation,
         })
+    }
+
+    /// Stage a complete all-or-none candidate batch.
+    ///
+    /// Every candidate uses the same validation and nonwrapping generation
+    /// clock as [`Self::stage_module`]. If one candidate fails, this method
+    /// aborts every earlier candidate staged by this call before returning the
+    /// exact error. Issued generations remain burned, so a rollback cannot
+    /// resurrect a stale token.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`StageModuleError`] in input order after removing
+    /// every pending candidate created by this batch.
+    #[doc(hidden)]
+    pub fn stage_modules_atomically(
+        &mut self,
+        candidates: Vec<(Arc<DreamModule>, LoadedModuleInfo, Option<LoadedFilename>)>,
+    ) -> Result<Vec<StagedModuleToken>, StageModuleError> {
+        let mut staged = Vec::with_capacity(candidates.len());
+        for (module, info, source_path) in candidates {
+            match self.stage_module(module, info, source_path) {
+                Ok(token) => staged.push(token),
+                Err(error) => {
+                    for token in staged {
+                        self.abort_staged_module(token)
+                            .expect("an atomic stage prefix retains its exact candidates");
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(staged)
     }
 
     /// Return the candidate awaiting an `on_load` decision for `name`.
@@ -1777,6 +1843,8 @@ impl CodeServer {
     ///   Returns `Upgraded`.
     /// - Both `curr` and `old`, or `pending`, are occupied: finalize or purge
     ///   first. Returns `NotPurged`.
+    /// - Candidate generation is exhausted: preserve every module entry and
+    ///   return the compatibility surface's collapsed `NotPurged` result.
     ///
     /// This mirrors OTP's `code_server` prepare-old path and its `not_purged`
     /// return when the old slot is occupied.
@@ -3802,6 +3870,371 @@ mod tests {
             cs.pending_module(&name).unwrap().module(),
             &first_ptr
         ));
+    }
+
+    #[test]
+    fn final_candidate_generation_commits_once_then_exhausts_without_reuse() {
+        let mut server = CodeServer::new();
+        server.candidate_generation = CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
+        let (final_module, final_info) = make_module_with_md5("final_candidate_commit", 7);
+        let final_ptr = Arc::clone(&final_module);
+        let final_token = server
+            .stage_module(final_module, final_info.clone(), None)
+            .expect("the final candidate generation remains issuable");
+        assert_eq!(final_token.generation, NonZeroU64::MAX);
+        assert_eq!(
+            server.candidate_generation,
+            CandidateGenerationCursor::Exhausted,
+            "issuing the final token latches exhaustion before publication",
+        );
+        assert_eq!(
+            server.commit_staged_module(final_token),
+            Ok(LoadResult::Loaded)
+        );
+
+        let (rejected, rejected_info) = make_module("after_final_candidate_commit");
+        assert_eq!(
+            server
+                .stage_module(rejected, rejected_info.clone(), None)
+                .expect_err("the candidate generation cannot wrap"),
+            StageModuleError::GenerationExhausted {
+                module: rejected_info.name.clone(),
+            }
+        );
+        assert!(!server.is_registered(&rejected_info.name));
+        assert!(Arc::ptr_eq(
+            &server
+                .lookup_current(&final_info.name)
+                .expect("the final committed generation remains current"),
+            &final_ptr,
+        ));
+        assert!(server.pending_module(&final_info.name).is_none());
+
+        let (compatibility, compatibility_info) = make_module("compatibility_exhausted");
+        assert_eq!(
+            server.load_module(compatibility, compatibility_info.clone()),
+            LoadResult::NotPurged,
+            "the immediate compatibility path keeps its collapsed result surface",
+        );
+        assert!(!server.is_registered(&compatibility_info.name));
+    }
+
+    #[test]
+    fn aborting_final_candidate_burns_id_and_preserves_all_existing_slots() {
+        let mut server = CodeServer::new();
+        let name = make_atom("stable_candidate_state");
+        let old_path = LoadedFilename::Path(PathBuf::from("/old/stable.beam"));
+        let current_path = LoadedFilename::Atom("cover_compiled".to_owned());
+        let (old, old_info) = make_module_with_md5("stable_candidate_state", 1);
+        let old_ptr = Arc::clone(&old);
+        server.load_module(old, old_info.clone());
+        server.set_loaded_filename(&name, old_path.clone());
+        let (current, current_info) = make_module_with_md5("stable_candidate_state", 2);
+        let current_ptr = Arc::clone(&current);
+        server.load_module(current, current_info.clone());
+        server.set_loaded_filename(&name, current_path.clone());
+
+        server.candidate_generation = CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
+        let (aborted, aborted_info) = make_module("final_candidate_abort");
+        let final_token = server
+            .stage_module(aborted, aborted_info.clone(), None)
+            .expect("the final candidate generation stages");
+        let stale_final = StagedModuleToken {
+            module: final_token.module.clone(),
+            code_server_id: final_token.code_server_id,
+            generation: final_token.generation,
+        };
+
+        let (blocked_pending, blocked_pending_info) = make_module("final_candidate_abort");
+        assert_eq!(
+            server
+                .stage_module(blocked_pending, blocked_pending_info, None)
+                .expect_err("pending state precedes clock exhaustion"),
+            StageModuleError::PendingCandidate {
+                module: aborted_info.name.clone(),
+            }
+        );
+        let (rejected, rejected_info) = make_module("after_final_candidate_abort");
+        assert_eq!(
+            server
+                .stage_module(rejected, rejected_info.clone(), None)
+                .expect_err("a later batch member observes terminal exhaustion"),
+            StageModuleError::GenerationExhausted {
+                module: rejected_info.name.clone(),
+            }
+        );
+        assert!(!server.is_registered(&rejected_info.name));
+        server
+            .abort_staged_module(final_token)
+            .expect("batch rollback aborts the earlier final candidate");
+        assert!(!server.is_registered(&aborted_info.name));
+        assert_eq!(
+            server.commit_staged_module(stale_final),
+            Err(PendingModuleError::NoCandidate {
+                module: aborted_info.name.clone(),
+            }),
+            "a retained test duplicate cannot resurrect the exhausted ID",
+        );
+
+        let entry = server
+            .entry(&name)
+            .expect("existing slots remain registered");
+        assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &current_ptr));
+        assert!(Arc::ptr_eq(entry.old.as_ref().unwrap(), &old_ptr));
+        assert_eq!(entry.info.as_ref(), Some(&current_info));
+        assert_eq!(entry.info_old.as_ref(), Some(&old_info));
+        assert_eq!(entry.source_path.as_ref(), Some(&current_path));
+        assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
+        assert!(entry.pending.is_none());
+        assert!(entry.nif.is_none());
+        assert!(entry.nif_old.is_none());
+        assert!(entry.native_generation.is_none());
+        assert!(entry.native_generation_old.is_none());
+        assert!(entry.native_generation_record.is_none());
+        assert!(entry.native_generation_record_old.is_none());
+
+        let (not_purged, not_purged_info) = make_module("stable_candidate_state");
+        assert_eq!(
+            server
+                .stage_module(not_purged, not_purged_info, None)
+                .expect_err("occupied callable slots precede exhaustion"),
+            StageModuleError::NotPurged {
+                module: name.clone(),
+            }
+        );
+        server.stick_module(name.clone());
+        let (sticky, sticky_info) = make_module("stable_candidate_state");
+        assert_eq!(
+            server
+                .stage_module(sticky, sticky_info, None)
+                .expect_err("sticky state precedes exhaustion"),
+            StageModuleError::StickyDirectory { module: name }
+        );
+    }
+
+    #[test]
+    fn exhausted_stage_preserves_deleted_old_generation_exactly() {
+        let mut server = CodeServer::new();
+        let name = make_atom("exhausted_deleted_old");
+        let path = LoadedFilename::Path(PathBuf::from("/old/deleted.beam"));
+        let (old, old_info) = make_module_with_md5("exhausted_deleted_old", 3);
+        let old_ptr = Arc::clone(&old);
+        server.load_module(old, old_info.clone());
+        server.set_loaded_filename(&name, path.clone());
+        assert_eq!(server.delete_current(&name), DeleteResult::Deleted);
+        server.candidate_generation = CandidateGenerationCursor::Exhausted;
+
+        let (candidate, candidate_info) = make_module("exhausted_deleted_old");
+        assert_eq!(
+            server
+                .stage_module(candidate, candidate_info, None)
+                .expect_err("old-only shape is admissible until clock exhaustion"),
+            StageModuleError::GenerationExhausted {
+                module: name.clone(),
+            }
+        );
+        let entry = server.entry(&name).expect("old-only entry remains exact");
+        assert!(entry.curr.is_none());
+        assert!(Arc::ptr_eq(entry.old.as_ref().unwrap(), &old_ptr));
+        assert_eq!(entry.info_old.as_ref(), Some(&old_info));
+        assert_eq!(entry.source_path_old.as_ref(), Some(&path));
+        assert!(entry.pending.is_none());
+        assert!(entry.nif.is_none());
+        assert!(entry.nif_old.is_none());
+        assert!(entry.native_generation.is_none());
+        assert!(entry.native_generation_old.is_none());
+        assert!(entry.native_generation_record.is_none());
+        assert!(entry.native_generation_record_old.is_none());
+    }
+
+    #[test]
+    fn semantic_stage_rejections_do_not_burn_the_final_generation() {
+        let mut sticky_server = CodeServer::new();
+        let sticky_name = make_atom("final_generation_sticky");
+        let (sticky_current, sticky_current_info) = make_module("final_generation_sticky");
+        let sticky_current_ptr = Arc::clone(&sticky_current);
+        sticky_server.load_module(sticky_current, sticky_current_info);
+        sticky_server.stick_module(sticky_name.clone());
+        sticky_server.candidate_generation =
+            CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
+        let (sticky_candidate, sticky_info) = make_module("final_generation_sticky");
+        assert_eq!(
+            sticky_server
+                .stage_module(sticky_candidate, sticky_info, None)
+                .expect_err("sticky rejection precedes generation issue"),
+            StageModuleError::StickyDirectory {
+                module: sticky_name.clone(),
+            }
+        );
+        assert_eq!(
+            sticky_server.candidate_generation,
+            CandidateGenerationCursor::Next(NonZeroU64::MAX),
+        );
+        assert!(Arc::ptr_eq(
+            &sticky_server.lookup_current(&sticky_name).unwrap(),
+            &sticky_current_ptr,
+        ));
+        sticky_server.unstick_module(&sticky_name);
+        let (sticky_retry, sticky_retry_info) = make_module("final_generation_sticky");
+        let sticky_token = sticky_server
+            .stage_module(sticky_retry, sticky_retry_info, None)
+            .expect("the sticky rejection did not burn the final ID");
+        assert_eq!(sticky_token.generation, NonZeroU64::MAX);
+        sticky_server.abort_staged_module(sticky_token).unwrap();
+
+        let mut pending_server = CodeServer::new();
+        let pending_name = make_atom("final_generation_pending");
+        let (pending_current, pending_current_info) = make_module("final_generation_pending");
+        let pending_current_ptr = Arc::clone(&pending_current);
+        pending_server.load_module(pending_current, pending_current_info);
+        let (pending, pending_info) = make_module_with_md5("final_generation_pending", 1);
+        let pending_ptr = Arc::clone(&pending);
+        let pending_token = pending_server
+            .stage_module(pending, pending_info, None)
+            .expect("setup candidate stages");
+        pending_server.candidate_generation =
+            CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
+        let (pending_blocked, pending_blocked_info) = make_module("final_generation_pending");
+        assert_eq!(
+            pending_server
+                .stage_module(pending_blocked, pending_blocked_info, None)
+                .expect_err("pending rejection precedes generation issue"),
+            StageModuleError::PendingCandidate {
+                module: pending_name.clone(),
+            }
+        );
+        assert_eq!(
+            pending_server.candidate_generation,
+            CandidateGenerationCursor::Next(NonZeroU64::MAX),
+        );
+        assert!(Arc::ptr_eq(
+            &pending_server.lookup_current(&pending_name).unwrap(),
+            &pending_current_ptr,
+        ));
+        assert!(Arc::ptr_eq(
+            pending_server
+                .pending_module(&pending_name)
+                .unwrap()
+                .module(),
+            &pending_ptr,
+        ));
+        pending_server.abort_staged_module(pending_token).unwrap();
+        let (pending_retry, pending_retry_info) = make_module("final_generation_pending");
+        let pending_retry_token = pending_server
+            .stage_module(pending_retry, pending_retry_info, None)
+            .expect("the pending rejection did not burn the final ID");
+        assert_eq!(pending_retry_token.generation, NonZeroU64::MAX);
+        pending_server
+            .abort_staged_module(pending_retry_token)
+            .unwrap();
+
+        let mut occupied_server = CodeServer::new();
+        let occupied_name = make_atom("final_generation_not_purged");
+        let (occupied_old, occupied_old_info) = make_module("final_generation_not_purged");
+        let occupied_old_ptr = Arc::clone(&occupied_old);
+        occupied_server.load_module(occupied_old, occupied_old_info);
+        let (occupied_current, occupied_current_info) =
+            make_module_with_md5("final_generation_not_purged", 2);
+        let occupied_current_ptr = Arc::clone(&occupied_current);
+        occupied_server.load_module(occupied_current, occupied_current_info);
+        occupied_server.candidate_generation =
+            CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
+        let (occupied_candidate, occupied_info) = make_module("final_generation_not_purged");
+        assert_eq!(
+            occupied_server
+                .stage_module(occupied_candidate, occupied_info, None)
+                .expect_err("occupied slots precede generation issue"),
+            StageModuleError::NotPurged {
+                module: occupied_name.clone(),
+            }
+        );
+        assert_eq!(
+            occupied_server.candidate_generation,
+            CandidateGenerationCursor::Next(NonZeroU64::MAX),
+        );
+        let occupied_entry = occupied_server.entry(&occupied_name).unwrap();
+        assert!(Arc::ptr_eq(
+            occupied_entry.curr.as_ref().unwrap(),
+            &occupied_current_ptr,
+        ));
+        assert!(Arc::ptr_eq(
+            occupied_entry.old.as_ref().unwrap(),
+            &occupied_old_ptr,
+        ));
+        occupied_server.remove_old(&occupied_name);
+        let (occupied_retry, occupied_retry_info) = make_module("final_generation_not_purged");
+        let occupied_token = occupied_server
+            .stage_module(occupied_retry, occupied_retry_info, None)
+            .expect("the occupied-slot rejection did not burn the final ID");
+        assert_eq!(occupied_token.generation, NonZeroU64::MAX);
+        occupied_server.abort_staged_module(occupied_token).unwrap();
+    }
+
+    #[test]
+    fn atomic_stage_exhaustion_aborts_every_issued_prefix() {
+        let mut first_server = CodeServer::new();
+        first_server.candidate_generation = CandidateGenerationCursor::Exhausted;
+        let (first, first_info) = make_module("atomic_exhausted_first");
+        let first_owner = Arc::downgrade(&first);
+        let (second, second_info) = make_module("atomic_exhausted_later");
+        let second_owner = Arc::downgrade(&second);
+        assert_eq!(
+            first_server
+                .stage_modules_atomically(vec![
+                    (first, first_info.clone(), None),
+                    (second, second_info.clone(), None),
+                ])
+                .expect_err("first batch member observes terminal exhaustion"),
+            StageModuleError::GenerationExhausted {
+                module: first_info.name.clone(),
+            }
+        );
+        assert!(!first_server.is_registered(&first_info.name));
+        assert!(!first_server.is_registered(&second_info.name));
+        assert!(first_owner.upgrade().is_none());
+        assert!(second_owner.upgrade().is_none());
+
+        let mut prefix_server = CodeServer::new();
+        let (unrelated, unrelated_info) = make_module("atomic_unrelated_pending");
+        let unrelated_owner = Arc::clone(&unrelated);
+        let unrelated_token = prefix_server
+            .stage_module(unrelated, unrelated_info.clone(), None)
+            .expect("unrelated candidate stages before the batch");
+        prefix_server.candidate_generation =
+            CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
+        let (prefix, prefix_info) = make_module("atomic_exhausted_prefix");
+        let prefix_owner = Arc::downgrade(&prefix);
+        let (failing, failing_info) = make_module("atomic_exhausted_second");
+        let failing_owner = Arc::downgrade(&failing);
+        assert_eq!(
+            prefix_server
+                .stage_modules_atomically(vec![
+                    (prefix, prefix_info.clone(), None),
+                    (failing, failing_info.clone(), None),
+                ])
+                .expect_err("second batch member observes terminal exhaustion"),
+            StageModuleError::GenerationExhausted {
+                module: failing_info.name.clone(),
+            }
+        );
+        assert_eq!(
+            prefix_server.candidate_generation,
+            CandidateGenerationCursor::Exhausted,
+        );
+        assert!(!prefix_server.is_registered(&prefix_info.name));
+        assert!(!prefix_server.is_registered(&failing_info.name));
+        assert!(Arc::ptr_eq(
+            prefix_server
+                .pending_module(&unrelated_info.name)
+                .expect("batch rollback preserves unrelated pending state")
+                .module(),
+            &unrelated_owner,
+        ));
+        assert!(prefix_owner.upgrade().is_none());
+        assert!(failing_owner.upgrade().is_none());
+        prefix_server
+            .abort_staged_module(unrelated_token)
+            .expect("unrelated candidate retains its exact token");
     }
 
     #[test]

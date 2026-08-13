@@ -568,7 +568,8 @@ operation finalizes at a time across siblings. The queued request stays with
 its submitting scheduler, and an internal `on_load` runner is migration-pinned
 while its transaction state is scheduler-local. Worker replies use detached
 terms, and their measured record/file work is charged to the caller when its
-trap resumes.
+trap resumes. Candidate-generation exhaustion returns BEAM `system_limit`;
+atomic load and `finish_loading` abort every staged prefix before answering.
 
 Release-registry checks share this lane because parsing `releases/RELEASES` is
 also blocking filesystem work. The worker returns a tagged decision plus the

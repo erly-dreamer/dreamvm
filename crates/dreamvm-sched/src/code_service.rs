@@ -478,6 +478,42 @@ fn code_error(reason: &str) -> Term {
     tuple(vec![atom("error"), atom(reason)])
 }
 
+fn stage_module_error_reason(error: &StageModuleError) -> &'static str {
+    match error {
+        StageModuleError::StickyDirectory { .. } => "sticky_directory",
+        StageModuleError::NotPurged { .. } => "not_purged",
+        StageModuleError::PendingCandidate { .. } => "pending_on_load",
+        StageModuleError::GenerationExhausted { .. } => "system_limit",
+    }
+}
+
+fn stage_module_error_module(error: &StageModuleError) -> &Atom {
+    match error {
+        StageModuleError::StickyDirectory { module }
+        | StageModuleError::NotPurged { module }
+        | StageModuleError::PendingCandidate { module }
+        | StageModuleError::GenerationExhausted { module } => module,
+    }
+}
+
+fn atomic_stage_error(error: &StageModuleError) -> Term {
+    error_list(vec![(
+        stage_module_error_module(error).clone(),
+        stage_module_error_reason(error),
+    )])
+}
+
+fn finish_loading_stage_error(error: &StageModuleError) -> Result<Term, Exception> {
+    if matches!(error, StageModuleError::GenerationExhausted { .. }) {
+        Err(Exception::system_limit_no_interner())
+    } else {
+        Ok(module_exception(
+            stage_module_error_reason(error),
+            [stage_module_error_module(error).clone()],
+        ))
+    }
+}
+
 fn code_service_exception(reason: &str) -> Exception {
     Exception::error(tuple(vec![atom("code_service"), atom(reason)]))
 }
@@ -1670,11 +1706,7 @@ impl Scheduler {
         let token = match staged {
             Ok(token) => token,
             Err(error) => {
-                let reason = match error {
-                    StageModuleError::StickyDirectory { .. } => "sticky_directory",
-                    StageModuleError::NotPurged { .. } => "not_purged",
-                    StageModuleError::PendingCandidate { .. } => "pending_on_load",
-                };
+                let reason = stage_module_error_reason(&error);
                 self.finish_code_operation(code_reply(Ok(code_error(reason)), reductions));
                 return;
             }
@@ -1777,14 +1809,8 @@ impl Scheduler {
                 Some(candidate.source),
             ) {
                 Ok(token) => staged.push((token, candidate.module, candidate.candidate)),
-                Err(StageModuleError::StickyDirectory { .. }) => {
-                    errors.push((module, "sticky_directory"));
-                }
-                Err(StageModuleError::NotPurged { .. }) => {
-                    errors.push((module, "not_purged"));
-                }
-                Err(StageModuleError::PendingCandidate { .. }) => {
-                    errors.push((module, "pending_on_load"));
+                Err(error) => {
+                    errors.push((module, stage_module_error_reason(&error)));
                 }
             }
         }
@@ -1895,11 +1921,7 @@ impl Scheduler {
                     return;
                 }
                 Err(error) => {
-                    let reason = match error {
-                        StageModuleError::StickyDirectory { .. } => "sticky_directory",
-                        StageModuleError::NotPurged { .. } => "not_purged",
-                        StageModuleError::PendingCandidate { .. } => "pending_on_load",
-                    };
+                    let reason = stage_module_error_reason(&error);
                     errors.push((module, reason));
                 }
             }
@@ -1966,20 +1988,25 @@ impl Scheduler {
             self.finish_code_operation(code_reply(Ok(error_list(final_errors)), reductions));
             return;
         }
-        let mut staged = Vec::with_capacity(candidates.len());
-        for candidate in &candidates {
-            staged.push(
-                server
-                    .stage_module(
+        let staged = match server.stage_modules_atomically(
+            candidates
+                .iter()
+                .map(|candidate| {
+                    (
                         Arc::clone(&candidate.candidate),
                         candidate.info.clone(),
                         Some(candidate.source.clone()),
                     )
-                    .expect(
-                        "atomic load changed after final can_load preflight while holding code-server lock",
-                    ),
-            );
-        }
+                })
+                .collect(),
+        ) {
+            Ok(staged) => staged,
+            Err(error) => {
+                drop(server);
+                self.finish_code_operation(code_reply(Ok(atomic_stage_error(&error)), reductions));
+                return;
+            }
+        };
         let (_, generation_receipt) = server
             .commit_staged_modules_for_publication(staged)
             .expect("an atomic batch's staged candidates remain exact under the code-server lock");
@@ -2071,20 +2098,28 @@ impl Scheduler {
             return;
         }
 
-        let mut staged = Vec::with_capacity(candidates.len());
-        for candidate in &candidates {
-            staged.push(
-                server
-                    .stage_module(
+        let staged = match server.stage_modules_atomically(
+            candidates
+                .iter()
+                .map(|candidate| {
+                    (
                         Arc::clone(&candidate.candidate),
                         candidate.info.clone(),
                         Some(candidate.source.clone()),
                     )
-                    .expect(
-                        "finish_loading changed after final can_load preflight while holding code-server lock",
-                    ),
-            );
-        }
+                })
+                .collect(),
+        ) {
+            Ok(staged) => staged,
+            Err(error) => {
+                drop(server);
+                self.finish_code_operation(code_reply(
+                    finish_loading_stage_error(&error),
+                    reductions,
+                ));
+                return;
+            }
+        };
         let (_, generation_receipt) = server
             .commit_staged_modules_for_publication(staged)
             .expect("finish_loading's staged candidates remain exact under the code-server lock");
@@ -2405,6 +2440,56 @@ mod tests {
     use std::task::Poll;
 
     use super::*;
+
+    #[test]
+    fn staged_generation_exhaustion_maps_to_system_limit() {
+        let module = Atom::from_utf8(b"generation_exhaustion").expect("test atom");
+        let error = StageModuleError::GenerationExhausted {
+            module: module.clone(),
+        };
+        assert_eq!(
+            stage_module_error_reason(&error),
+            "system_limit",
+        );
+        assert_eq!(
+            atomic_stage_error(&error),
+            error_list(vec![(module, "system_limit")]),
+        );
+        assert_eq!(
+            finish_loading_stage_error(&error),
+            Err(Exception::system_limit_no_interner()),
+        );
+    }
+
+    #[test]
+    fn live_batch_routes_use_atomic_code_server_staging() {
+        let source = include_str!("code_service.rs");
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .expect("code service keeps one test-module boundary")
+            .0;
+        let atomic = production
+            .split_once("    fn install_atomic(")
+            .expect("atomic route remains present")
+            .1
+            .split_once("    fn install_finish_loading(")
+            .expect("finish-loading route follows atomic route")
+            .0;
+        let finish_loading = production
+            .split_once("    fn install_finish_loading(")
+            .expect("finish-loading route remains present")
+            .1
+            .split_once("    fn native_import_error_term(")
+            .expect("native-import mapper follows finish-loading route")
+            .0;
+
+        assert_eq!(production.matches(".stage_modules_atomically(").count(), 2);
+        assert_eq!(atomic.matches(".stage_modules_atomically(").count(), 1);
+        assert_eq!(
+            finish_loading.matches(".stage_modules_atomically(").count(),
+            1,
+        );
+    }
 
     #[cfg(feature = "test-observability")]
     #[test]

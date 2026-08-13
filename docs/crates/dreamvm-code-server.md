@@ -67,9 +67,19 @@ Staging returns an opaque, non-cloneable `StagedModuleToken`. The token is bound
 to both the `CodeServer` instance and a monotonically increasing candidate
 generation. Commit and abort consume and verify it, which prevents a delayed
 result for candidate A from finalizing candidate B after A was aborted.
+The candidate-generation clock is nonwrapping. It issues the final generation
+once and then latches exhaustion, so commit and abort both burn that identity.
+An otherwise admissible later stage returns the typed
+`StageModuleError::GenerationExhausted` without changing current, old, or
+pending state. Scheduler code operations classify this finite DREAM resource
+limit as BEAM `system_limit`. Atomic staging owns every prefix token and aborts
+that prefix on the first typed failure, so exhaustion cannot strand a pending
+candidate or publish part of a batch.
 `load_module` remains the immediate compatibility path: it stages and commits
 in one call and preserves the existing `Loaded`, `Upgraded`, and `NotPurged`
-result contract.
+result contract. Candidate-generation exhaustion therefore collapses to
+`NotPurged` only on this older compatibility surface; hook-aware staged callers
+retain the precise error.
 
 The candidate generation is staging authority, not the durable committed
 generation selected by ADR 0042. Raw BEAM identity is source provenance and
