@@ -22,10 +22,16 @@
 //! program` side table because it is leak-free (the program frees with the last
 //! magic ref that carries it) and needs no foundation-tier global mutable state.
 //! Most compiled-program payloads therefore become ordinary, payloadless
-//! references after an ETF or textual round trip. Rustler resource payloads are
-//! the deliberate exception: their owning VM supplies a weak recovery service,
-//! so a live same-VM allocation may be recovered without serialized bytes or
-//! text becoming an owner.
+//! references after an ETF, textual, or cross-VM transfer boundary. Same-VM
+//! transfer preserves the exact payload. Foreign transfer publishes the
+//! payload's optional weak source-recovery association only after the complete
+//! destination candidate validates, then sends an ordinary reference. Sending
+//! that reference back through ETF may recover the payload while the original
+//! source allocation remains live. Direct inbound transfer deliberately keeps
+//! an already External reference External and does not perform recovery.
+//! Rustler resource payloads are the deliberate recoverable exception: their
+//! owning VM supplies the weak service, so encoded bytes and foreign terms
+//! never become owners.
 
 use std::any::Any;
 use std::fmt;
@@ -113,6 +119,19 @@ impl MagicPayload {
             Some(save) => save(&self.opaque, reference),
             None => Ok(()),
         }
+    }
+
+    /// Whether two payload shells retain the exact same program and save hook.
+    ///
+    /// Transfer uses this only as a release-build invariant that its borrowed
+    /// preparation census and consuming traversal paired the same magic locus.
+    pub(crate) fn same_shell(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.opaque, &other.opaque)
+            && match (self.save_hook, other.save_hook) {
+                (None, None) => true,
+                (Some(left), Some(right)) => std::ptr::fn_addr_eq(left, right),
+                _ => false,
+            }
     }
 
     /// Borrow the program as `&T`, or `None` if it is not a `T`.

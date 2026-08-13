@@ -1000,6 +1000,25 @@ weak set of recovery services and consults them only for exact three-word
 local magic identities; ordinary, pid, foreign, and expired references remain
 ordinary terms. The term layer defines this dependency-inversion seam but
 knows nothing about Rustler allocations or resource registries.
+
+Destination-aware transfer preserves a same-VM magic reference and its exact
+payload. When an Internal magic reference crosses to another VM, DREAM matches
+OTP distribution: it publishes the optional weak source-recovery association
+only after the complete destination candidate validates, strips the payload,
+and transfers an ordinary External reference. A payload-bearing External shell
+is likewise stripped without invoking a save hook, while retaining its exact
+External provenance. Direct inbound transfer does not internalize or recover
+that provenance. Returning the ordinary reference through ETF may recover the
+payload at its exact source while the original allocation remains live.
+
+Save hooks run in deterministic term traversal order after all other transfer
+validation. If a later hook rejects, no destination term is returned, but
+earlier successful publications may remain. Those entries are idempotent,
+weak, and non-owning for the current native-resource recovery service, and they
+expire with the source allocation. The exact
+magic preparation census has a typed storage error before any payload clone.
+This does not broaden the existing allocator contract: general transfer work,
+value, map, and fun scratch remains the process allocator-abort boundary.
 Legacy `ResourceRef` values keep a separate representation because they have
 DREAM-native explicit-close and tombstone semantics, but their BEAM-visible
 type still mirrors OTP NIF resources: `Term::is_reference()` remains true
