@@ -2145,7 +2145,7 @@ fn lower_instruction_into(
         //
         // Operands: [Lambda, Dst, List(env_operands)].
         //   - Lambda: resolved from FunT; carries module/function/arity/
-        //     label/index/num_free/old_uniq.
+        //     label/index/old_index/num_free/old_uniq.
         //   - Dst: destination register for the closure.
         //   - EnvList: List of env operands (length == Lambda.num_free).
         //
@@ -2165,6 +2165,13 @@ fn lower_instruction_into(
                     ));
                 }
             };
+            let old_index = i32::try_from(lambda.old_index).map_err(|_| {
+                mismatch(
+                    op,
+                    "old_index",
+                    "FunT table position exceeds the signed legacy field",
+                )
+            })?;
             // Arg 1: destination register.
             let dst = require_dst_reg(op, args, 1, "dst")?;
             // Arg 2: List of environment operands (num_free items).
@@ -2202,6 +2209,7 @@ fn lower_instruction_into(
                 dst,
                 env,
                 index: lambda.index,
+                old_index,
                 old_uniq: lambda.old_uniq,
             })));
         }
@@ -3580,6 +3588,13 @@ fn lower_operand_val(
             // free variables). The callable arity (arguments passed by the
             // caller) is `total_arity - num_free`. Store the callable arity so
             // CallFun/CallFun2 comparisons work correctly.
+            let old_index = i32::try_from(lambda.old_index).map_err(|_| {
+                mismatch(
+                    op,
+                    "old_index",
+                    "FunT table position exceeds the signed legacy field",
+                )
+            })?;
             let module = atom_table.try_lower_atom(&lambda.module)?;
             let function = atom_table.try_lower_atom(&lambda.function)?;
             let callable_arity = lambda.arity.saturating_sub(lambda.num_free);
@@ -3590,6 +3605,7 @@ fn lower_operand_val(
                 fun_label: lambda.label,
                 env: Vec::new(),
                 index: lambda.index,
+                old_index,
                 old_uniq: lambda.old_uniq,
                 // new_uniq (module MD5) is not available at IR-literal time;
                 // it is stamped into make_fun3-created closures at runtime
@@ -4210,6 +4226,7 @@ fn convert_etf_to_term(
                 fun_label: u32::MAX,
                 env: Vec::new(),
                 index: 0,
+                old_index: 0,
                 old_uniq: 0,
                 // External funs return `undefined` for new_uniq (no module checksum).
                 new_uniq: None,
@@ -4250,6 +4267,7 @@ fn convert_etf_to_term(
                 fun_label: u32::MAX,
                 env: env?,
                 index: new_fun.index,
+                old_index: new_fun.old_index,
                 old_uniq: u32::try_from(new_fun.old_uniq).unwrap_or(0),
                 // NEW_FUN_EXT carries a `uniq` field (16-byte MD5) on the wire.
                 // Use it directly so a re-encode round-trips faithfully, and so
@@ -4323,6 +4341,111 @@ fn mismatch(op: Opcode, name: &'static str, reason: &str) -> IrError {
     IrError::OperandMismatch {
         opcode: op,
         reason: format!("operand {name}: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod fun_old_index_failure_order_tests {
+    use std::cell::Cell;
+
+    use erly_beam_disasm::{Instruction as DisasmInstruction, Lambda};
+
+    use super::*;
+
+    struct CountingLowerer(Cell<usize>);
+
+    impl AtomLowerer for CountingLowerer {
+        fn lower_atom(&self, _atom: &erly_symbols::Atom) -> AtomIndex {
+            panic!("fallible lowering must use try_lower_atom")
+        }
+
+        fn try_lower_atom(&self, atom: &erly_symbols::Atom) -> Result<AtomIndex, IrError> {
+            self.0.set(self.0.get() + 1);
+            Ok(AtomIndex::pack(atom.clone(), 0, 0))
+        }
+    }
+
+    struct NoBifs;
+
+    impl BifResolver for NoBifs {
+        fn resolve_bif(
+            &self,
+            _module: &erly_symbols::Atom,
+            _function: &erly_symbols::Atom,
+            _arity: u32,
+        ) -> Option<dreamvm_term::BifRef> {
+            None
+        }
+    }
+
+    fn oversized_lambda() -> Lambda {
+        Lambda {
+            module: erly_symbols::Atom::known("old_index_failure_order"),
+            function: erly_symbols::Atom::known("-probe/0-fun-0-"),
+            arity: 0,
+            label: 1,
+            index: 37,
+            old_index: i32::MAX as u32 + 1,
+            num_free: 0,
+            old_uniq: 9,
+        }
+    }
+
+    #[test]
+    fn oversized_old_index_rejects_before_atoms_or_instruction_output() {
+        let lowerer = CountingLowerer(Cell::new(0));
+        let op = Opcode {
+            num: 171,
+            name: "make_fun3",
+            arity: 3,
+            deprecated: false,
+        };
+        let instruction = DisasmInstruction {
+            op,
+            args: vec![
+                DisasmOperand::Lambda(oversized_lambda()),
+                DisasmOperand::XReg(0),
+                DisasmOperand::List(Vec::new()),
+            ],
+            location: None,
+        };
+        let mut output = Vec::new();
+        let mut facts = OperandTypeFacts::default();
+
+        let error =
+            lower_instruction_into(&instruction, &lowerer, &NoBifs, &mut output, &mut facts)
+                .expect_err("oversized FunT table position must be rejected");
+        assert!(matches!(error, IrError::OperandMismatch { .. }));
+        assert_eq!(
+            lowerer.0.get(),
+            0,
+            "old_index rejects before atom admission"
+        );
+        assert!(output.is_empty(), "old_index rejects before IR publication");
+    }
+
+    #[test]
+    fn oversized_literal_old_index_rejects_before_atom_admission() {
+        let lowerer = CountingLowerer(Cell::new(0));
+        let op = Opcode {
+            num: 64,
+            name: "move",
+            arity: 2,
+            deprecated: false,
+        };
+        let error = lower_operand_val(
+            op,
+            &DisasmOperand::Lambda(oversized_lambda()),
+            "source",
+            &lowerer,
+        )
+        .expect_err("oversized literal FunT table position must be rejected");
+        assert!(matches!(error, IrError::OperandMismatch { .. }));
+        assert_eq!(
+            lowerer.0.get(),
+            0,
+            "old_index rejects before atom admission"
+        );
     }
 }
 

@@ -328,6 +328,7 @@ fn etf_to_dream_with(
                     fun_label: u32::MAX,
                     env: Vec::new(),
                     index: 0,
+                    old_index: 0,
                     old_uniq: 0,
                     new_uniq: None,
                     kind: FunKind::External,
@@ -436,6 +437,7 @@ fn etf_to_dream_with(
                     fun_label: u32::MAX,
                     env,
                     index: fun.index,
+                    old_index: fun.old_index,
                     old_uniq: fun.old_uniq as u32,
                     new_uniq: Some(Box::new(fun.uniq)),
                     kind: FunKind::Local,
@@ -579,7 +581,7 @@ fn new_fun_header(fun: &FunClosure) -> Result<DreamNewFunHeader, &'static str> {
         uniq,
         index: fun.index,
         module: fun.module.atom().clone(),
-        old_index: i32::try_from(fun.index).unwrap_or(0),
+        old_index: fun.old_index,
         old_uniq: fun.old_uniq as i32,
         pid: creator.init_process().to_erly(),
     })
@@ -667,7 +669,7 @@ fn dream_to_etf_leaf(term: &Term, policy: DreamToEtfPolicy) -> Result<Option<Etf
                             uniq,
                             index: fun.index,
                             module: fun.module.atom().clone(),
-                            old_index: i32::try_from(fun.index).unwrap_or(0),
+                            old_index: fun.old_index,
                             old_uniq: fun.old_uniq as i32,
                             pid: creator.init_process().to_erly(),
                         }
@@ -1694,6 +1696,7 @@ mod tests {
             fun_label: u32::MAX,
             env: Vec::new(),
             index: 0,
+            old_index: 0,
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::External,
@@ -1734,6 +1737,7 @@ mod tests {
             fun_label: u32::MAX,
             env: vec![Term::from(42i64)],
             index: 3,
+            old_index: -17,
             old_uniq: 99,
             new_uniq: Some(Box::new([0xABu8; 16])),
             kind: FunKind::Local,
@@ -1744,6 +1748,8 @@ mod tests {
         let EtfTerm::NewFun(ref wire_fun) = etf else {
             panic!("got {etf:?}");
         };
+        assert_eq!(wire_fun.index, 3);
+        assert_eq!(wire_fun.old_index, -17);
         assert_eq!(wire_fun.pid.id(), 0);
         assert_eq!(wire_fun.pid.serial(), 0);
         let dream_out = etf_to_dream(&etf, &at).unwrap();
@@ -1753,6 +1759,7 @@ mod tests {
         assert_eq!(c.module.atom().as_str(), "mymod");
         assert_eq!(c.arity, 0);
         assert_eq!(c.index, 3);
+        assert_eq!(c.old_index, -17);
         assert_eq!(c.kind, FunKind::Local);
         assert_eq!(c.new_uniq.as_deref(), Some(&[0xABu8; 16]));
         assert_eq!(c.env, vec![Term::from(42i64)]);
@@ -1772,6 +1779,7 @@ mod tests {
             fun_label: u32::MAX,
             env: Vec::new(),
             index: 0,
+            old_index: 0,
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::Local,

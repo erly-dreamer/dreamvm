@@ -486,7 +486,7 @@ source code-server admission and the CLI's deterministic build-time OTP image
 producer. No executable carries the payload yet. These functions are
 intentionally not a public boot-image promise or multi-module envelope.
 
-Schema version 6 uses a fixed magic, little-endian fixed-width scalar fields,
+Schema version 7 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
 `Operand`, register, binary command, binary segment, type fact, and optional
 value. Both instruction matches are compile-time exhaustive, so adding an IR
@@ -495,9 +495,12 @@ use deterministic, version-prefixed ETF. Atom fields use indices into a
 canonical UTF-8 name table, while direct BIF operands use stable MFAs and are
 resolved against the destination registry.
 
-Schema 6 adds the `BreakpointLineTable` beside the line map, as
+Schema 7 carries a signed legacy FunT table position separately from the
+compiler-assigned fun index in `MakeFun3`. This preserves `OldIndex` for ETF
+and observation while keeping the modern index as the loaded-lambda resolver
+key. Schema 6 added the `BreakpointLineTable` beside the line map, as
 `(function index, line)` pairs validated against the decoded function list.
-Schema 6 retains allocation liveness operands on `put_record`,
+Schema 7 retains allocation liveness operands on `put_record`,
 `put_map_assoc`, and `put_map_exact`. It also persists the exact lowered offsets
 paired by an atomic source `call_last` or `call_ext_last`, so decoding cannot
 mistake an arbitrary adjacent `Deallocate` and tail call for one source opcode.
@@ -512,7 +515,7 @@ binding reconstruct OTP export-entry visibility even when an import is never
 reached by a lowered instruction. Schema 3 added this field and rejects older
 payloads before atom admission.
 
-The schema-2 `NifStart` rule remains in schema 6: `NifStart` at a function body
+The schema-2 `NifStart` rule remains in schema 7: `NifStart` at a function body
 head and the live `NifStartBifIntercept` form
 share one canonical wire marker. The payload carries neither producer-side
 native coverage nor a numeric BIF handle. Binding resolves the containing MFA

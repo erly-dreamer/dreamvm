@@ -641,12 +641,13 @@ pub enum FunKind {
 /// 3. Bind captured free variables (`env`) into the callee's X-register file
 ///    above the call arguments at the time of the call.
 ///
-/// The identity fields (`module`, `function`, `index`, `old_uniq`) are carried
-/// for `erlang:fun_info/1-2` introspection and ETF serialisation; they do not
-/// affect execution.
+/// The legacy `old_index` field is observation and wire metadata only. The
+/// remaining fields retain the loaded or decoded closure state used by
+/// introspection, serialization, identity, and call resolution as documented
+/// on each field below.
 ///
 /// OTP source: OTP's `ErlFunThing` / `ErlFunEntry` structures.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct FunClosure {
     /// Module that defines this fun.
     pub module: AtomIndex,
@@ -671,27 +672,15 @@ pub struct FunClosure {
     /// `for i in 0..num_free: reg[i + arity] = funp->env[i]`.
     pub env: Vec<Term>,
     /// Per-module index in the lambda table (`FunT` chunk): the `fun_index`
-    /// word of the entry, stored as `ErlFunEntry.index`. Carried for `fun_info`
-    /// introspection and for `Display`; not used for execution.
-    ///
-    /// ## `index` vs OTP's `old_index` (Display divergence)
-    ///
-    /// OTP's `#Fun<module.OldIndex.OldUniq>` Display prints
-    /// `ErlFunEntry.old_index`, NOT `ErlFunEntry.index`. In OTP the loader
-    /// sets `old_index` to the position `i` of the entry in the `FunT` table
-    /// (the 3rd `erts_fun_entry_put` argument is the loop counter `i`), while
-    /// `index` is the chunk's `fun_index` word.
-    ///
-    /// DREAM does not carry the table position separately: `FunClosure` keeps
-    /// only the chunk `fun_index` here. For funs emitted by the modern
-    /// compiler these coincide (the compiler writes entries in index order, so
-    /// `fun_index == i`), and `Display` prints `index` in the `old_index`
-    /// slot. If a hand-rolled `.beam` ever sets a `fun_index` that differs
-    /// from the table position, DREAM's `#Fun<>` would print `fun_index` where
-    /// OTP prints the position. We accept that divergence rather than thread
-    /// the table position through the IR for a print-only field; it is
-    /// documented here and at the `Display` fun arm.
+    /// word of the entry, stored as `ErlFunEntry.index`. Used for loaded-lambda
+    /// resolution and exposed as `new_index` by `erlang:fun_info/2`.
     pub index: u32,
+    /// Legacy `OldIndex` metadata exposed by ETF, `fun_info(index)`, and fun
+    /// display. For loaded code this is the zero-based position of the entry
+    /// in the `FunT` table. ETF may carry any signed legacy value DREAM's
+    /// decoder already accepts. It does not participate in fun identity,
+    /// ordering, hashing, portable hashing, or dispatch.
+    pub old_index: i32,
     /// Compiler-assigned uniqueness tag (`OldUniq`), the `old_uniq` word of
     /// the `FunT` entry. Carried for `fun_info` and `Display`.
     ///
@@ -730,6 +719,21 @@ pub struct FunClosure {
     /// hand-constructed local closures. A local fun without this VM identity
     /// cannot be ETF-encoded.
     pub creator: Option<Pid>,
+}
+
+impl PartialEq for FunClosure {
+    fn eq(&self, other: &Self) -> bool {
+        self.module == other.module
+            && self.function == other.function
+            && self.arity == other.arity
+            && self.fun_label == other.fun_label
+            && self.env == other.env
+            && self.index == other.index
+            && self.old_uniq == other.old_uniq
+            && self.new_uniq == other.new_uniq
+            && self.kind == other.kind
+            && self.creator == other.creator
+    }
 }
 
 impl FunClosure {
@@ -3379,11 +3383,6 @@ impl std::fmt::Display for Term {
     /// OTP source: `erts/emulator/beam/erl_printf_term.c` FUN_DEF case
     /// (line ~682): `#Fun<module_atom.old_index.old_uniq>`.
     ///
-    /// DREAM prints `FunClosure.index` (the chunk `fun_index`) in the
-    /// `OldIndex` slot. OTP's `old_index` is the entry's position in the
-    /// `FunT` table; for compiler-emitted funs the two coincide. See the
-    /// `FunClosure.index` doc for the full divergence note.
-    ///
     /// ## Map format
     ///
     /// `#{key => value, ...}` with pairs in sorted key order
@@ -3609,7 +3608,7 @@ fn display_term_iterative(root: &Term, f: &mut std::fmt::Formatter<'_>) -> std::
                     FunKind::Local => {
                         f.write_str("#Fun<")?;
                         display_atom(closure.module.atom().as_str(), f)?;
-                        write!(f, ".{}.{}>", closure.index, closure.old_uniq)?;
+                        write!(f, ".{}.{}>", closure.old_index, closure.old_uniq)?;
                     }
                     FunKind::External => {
                         f.write_str("fun ")?;
@@ -4982,14 +4981,19 @@ mod display_tests {
             fun_label: 0,
             env: vec![],
             index: 3,
+            old_index: -7,
             old_uniq: 99,
             new_uniq: None,
             kind: crate::FunKind::Local,
             creator: None,
         };
+        assert_eq!(std::mem::size_of::<FunClosure>(), 128);
+        let mut same_identity = c.clone();
+        same_identity.old_index = 42;
+        assert_eq!(c, same_identity, "old_index is not Rust closure identity");
         let t = Term::fun(c);
-        // Expected: #Fun<mymod.3.99>
-        assert_eq!(display(&t), "#Fun<mymod.3.99>");
+        // Display uses the legacy table position, not the chunk index.
+        assert_eq!(display(&t), "#Fun<mymod.-7.99>");
     }
 
     /// External `fun M:F/A` reference Display: OTP prints `fun module:function/arity`.
@@ -5004,6 +5008,7 @@ mod display_tests {
             fun_label: u32::MAX,
             env: vec![],
             index: 0,
+            old_index: 0,
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::External,
@@ -5024,6 +5029,7 @@ mod display_tests {
             fun_label: 0,
             env: vec![],
             index: 0,
+            old_index: 0,
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::Local,
@@ -5036,6 +5042,7 @@ mod display_tests {
             fun_label: u32::MAX,
             env: vec![],
             index: 0,
+            old_index: 0,
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::External,
@@ -5071,6 +5078,7 @@ mod display_tests {
             fun_label: 0,
             env: vec![Term::int(7)],
             index: 5,
+            old_index: -8,
             old_uniq: 99,
             new_uniq: None,
             kind: FunKind::Local,
@@ -5084,6 +5092,7 @@ mod display_tests {
             fun_label: u32::MAX,
             env: vec![Term::int(7)],
             index: 5,
+            old_index: 42,
             old_uniq: 99,
             new_uniq: None,
             kind: FunKind::Local,
@@ -5111,6 +5120,7 @@ mod display_tests {
             fun_label: 0,
             env: vec![Term::int(1)],
             index: 3,
+            old_index: -8,
             old_uniq: 4,
             new_uniq: None,
             kind: FunKind::External,
@@ -5124,6 +5134,7 @@ mod display_tests {
             fun_label: u32::MAX,
             env: vec![],
             index: 99,
+            old_index: 42,
             old_uniq: 100,
             new_uniq: None,
             kind: FunKind::External,
@@ -5182,6 +5193,7 @@ mod display_tests {
             fun_label: 0,
             env: vec![],
             index: 1,
+            old_index: 42,
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::Local,
@@ -5195,6 +5207,7 @@ mod display_tests {
             fun_label: 0,
             env: vec![],
             index: 2,
+            old_index: -8,
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::Local,
@@ -5214,6 +5227,7 @@ mod display_tests {
             fun_label: 0,
             env: vec![],
             index: 5,
+            old_index: 42,
             old_uniq: 1,
             new_uniq: None,
             kind: FunKind::Local,
@@ -5226,6 +5240,7 @@ mod display_tests {
             fun_label: 0,
             env: vec![],
             index: 5,
+            old_index: -8,
             old_uniq: 2,
             new_uniq: None,
             kind: FunKind::Local,
@@ -5245,6 +5260,7 @@ mod display_tests {
             fun_label: 0,
             env: vec![],
             index: 3,
+            old_index: -8,
             old_uniq: 7,
             new_uniq: None,
             kind: FunKind::Local,
@@ -5257,6 +5273,7 @@ mod display_tests {
             fun_label: 0,
             env: vec![],
             index: 3,
+            old_index: 42,
             old_uniq: 7,
             new_uniq: None,
             kind: FunKind::Local,
@@ -6066,6 +6083,7 @@ mod deep_comparison_tests {
             fun_label: 0,
             env: vec![value],
             index: 7,
+            old_index: 7,
             old_uniq: 11,
             new_uniq: None,
             kind: FunKind::Local,

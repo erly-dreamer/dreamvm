@@ -856,6 +856,7 @@ fn fun_term(table: &AtomTable, arity: u32) -> Term {
         fun_label: 0,
         env: vec![],
         index: 0,
+        old_index: 0,
         old_uniq: 0,
         new_uniq: None,
         kind: FunKind::Local,

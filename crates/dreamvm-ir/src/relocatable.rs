@@ -21,7 +21,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 6;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 7;
 
 /// Atoms in first lowering-admission-attempt order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -702,6 +702,10 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
     }
 
     fn u32(&mut self, value: u32) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn i32(&mut self, value: i32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
@@ -1439,6 +1443,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 self.register(args.dst);
                 self.operands(&args.env)?;
                 self.u32(args.index);
+                self.i32(args.old_index);
                 self.u32(args.old_uniq);
             }
             Instruction::CallFun { arity } => {
@@ -2098,6 +2103,12 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
 
     fn u32(&mut self) -> Result<u32, RelocatableCodecError> {
         Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("four bytes"),
+        ))
+    }
+
+    fn i32(&mut self) -> Result<i32, RelocatableCodecError> {
+        Ok(i32::from_le_bytes(
             self.take(4)?.try_into().expect("four bytes"),
         ))
     }
@@ -2956,6 +2967,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 dst: self.register()?,
                 env: self.operands()?,
                 index: self.u32()?,
+                old_index: self.i32()?,
                 old_uniq: self.u32()?,
             })),
             75 => Instruction::CallFun { arity: self.u32()? },
@@ -4085,7 +4097,7 @@ mod tests {
     #[test]
     fn prior_relocatable_schema_is_rejected_before_live_admission() {
         let (mut bytes, _) = encoded_simple();
-        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&6_u32.to_le_bytes());
         let lowerer = CountingLowerer::default();
 
         assert!(matches!(
@@ -4097,7 +4109,7 @@ mod tests {
                 true,
                 RelocatableDecodeLimits::default(),
             ),
-            Err(RelocatableCodecError::UnsupportedVersion(1))
+            Err(RelocatableCodecError::UnsupportedVersion(6))
         ));
         assert_eq!(lowerer.attempts(), 0);
     }

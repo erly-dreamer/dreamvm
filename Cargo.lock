@@ -2006,6 +2006,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
+ "dreamvm-test-toolchain",
  "dreamvm-trace",
  "erly-beam-format",
  "erly-erl-term",

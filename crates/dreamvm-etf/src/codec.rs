@@ -1535,6 +1535,7 @@ mod tests {
             fun_label: 0,
             env: vec![Term::pid(DreamPid::external(exact.clone()))],
             index: 2,
+            old_index: 2,
             old_uniq: 3,
             new_uniq: Some(Box::new([9; 16])),
             kind: FunKind::Local,
@@ -2444,6 +2445,7 @@ mod tests {
             fun_label: u32::MAX,
             env: Vec::new(),
             index: 0,
+            old_index: 0,
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::External,
@@ -2482,6 +2484,7 @@ mod tests {
             fun_label: u32::MAX,
             env: vec![Term::from(7i64)],
             index: 2,
+            old_index: -1,
             // Low 32 bits of an OTP-accepted signed/wide small must survive
             // NEW_FUN_EXT re-encoding rather than collapsing to zero.
             old_uniq: u32::MAX,
@@ -2492,11 +2495,40 @@ mod tests {
         let bytes = term_to_binary(&term).unwrap();
         assert_eq!(bytes[0], 131, "missing ETF version prefix");
         assert_eq!(bytes[1], 112, "expected NEW_FUN_EXT tag 112");
-        assert_eq!(
-            binary_to_term(&bytes).unwrap(),
-            term,
-            "local fun round-trip"
+        let decoded = binary_to_term(&bytes).unwrap();
+        assert_eq!(decoded, term, "local fun round-trip");
+        let ReprView::Fun(decoded) = decoded.view() else {
+            panic!("expected decoded fun");
+        };
+        assert_eq!(decoded.index, 2, "chunk index remains distinct");
+        assert_eq!(decoded.old_index, -1, "signed OldIndex round-trips");
+
+        // The direct decoder historically accepts a wider SMALL_BIG_EXT in
+        // this slot and retains its low signed 32 bits. Preserve that behavior
+        // while retaining OldIndex instead of discarding it.
+        let old_index_offset = bytes
+            .windows(5)
+            .position(|window| window == [98, 0xff, 0xff, 0xff, 0xff])
+            .expect("encoded -1 OldIndex INTEGER_EXT");
+        let mut wide = bytes.clone();
+        wide.splice(
+            old_index_offset..old_index_offset + 5,
+            [110, 5, 0, 5, 0, 0, 0, 1],
         );
+        let body_size = u32::from_be_bytes(wide[2..6].try_into().unwrap());
+        wide[2..6].copy_from_slice(&(body_size + 3).to_be_bytes());
+        let wide_decoded = binary_to_term(&wide).expect("wide accepted OldIndex");
+        let ReprView::Fun(wide_closure) = wide_decoded.view() else {
+            panic!("expected decoded wide-old-index fun");
+        };
+        assert_eq!(wide_closure.index, 2);
+        assert_eq!(wide_closure.old_index, 5, "low signed 32 bits survive");
+        let canonical = term_to_binary(&wide_decoded).expect("re-encode retained OldIndex");
+        let canonical = binary_to_term(&canonical).expect("decode canonical OldIndex");
+        let ReprView::Fun(canonical) = canonical.view() else {
+            panic!("expected canonical decoded fun");
+        };
+        assert_eq!(canonical.old_index, 5);
     }
 
     #[test]
@@ -2516,6 +2548,7 @@ mod tests {
             fun_label: u32::MAX,
             env: Vec::new(),
             index: 2,
+            old_index: 2,
             old_uniq: 11,
             new_uniq: Some(Box::new([0x5Au8; 16])),
             kind: FunKind::Local,
@@ -2560,6 +2593,7 @@ mod tests {
             fun_label: u32::MAX,
             env: Vec::new(),
             index: 0,
+            old_index: 0,
             old_uniq: 0,
             new_uniq: Some(Box::new([0u8; 16])),
             kind: FunKind::Local,
@@ -2602,6 +2636,7 @@ mod tests {
             fun_label: u32::MAX,
             env: Vec::new(),
             index: 2,
+            old_index: 2,
             old_uniq: 11,
             new_uniq: Some(Box::new([0x5Au8; 16])),
             kind: FunKind::Local,

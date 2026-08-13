@@ -632,7 +632,6 @@ impl Encoder<'_> {
                     .ok_or(EtfError::UnsupportedTermShape {
                         reason: "local fun cannot be ETF-encoded without its creator pid",
                     })?;
-                let old_index = i32::try_from(closure.index).unwrap_or(0);
                 let old_uniq = closure.old_uniq as i32;
                 // OTP's `decoded_size` rejects `num_free > MAX_ARG` (255,
                 // `erl_vm.h`), and DREAM's own decoder enforces the same cap.
@@ -657,7 +656,7 @@ impl Encoder<'_> {
                 self.push_u32_be(closure.index);
                 self.push_u32_be(num_free);
                 self.write_atom(closure.module.atom());
-                self.write_integer_field(old_index);
+                self.write_integer_field(closure.old_index);
                 self.write_integer_field(old_uniq);
                 self.write_pid(&creator.init_process())?;
                 pending.push(EncodeFrame::FinishNewFun { body_start });
@@ -782,6 +781,7 @@ mod tests {
             fun_label: 0,
             env,
             index: 3,
+            old_index: 3,
             old_uniq: 4,
             new_uniq: Some(Box::new([0x5a; 16])),
             kind: FunKind::Local,

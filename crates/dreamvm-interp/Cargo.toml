@@ -177,6 +177,9 @@ tempfile = { workspace = true }
 dreamvm = { path = "../dreamvm" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+# Dev-only pinned C BEAM discovery for ADR 0008 differential tests. This adds
+# no interpreter production dependency or runtime toolchain lookup.
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 serde = { workspace = true }
 stats_alloc = "0.1"
 toml = { workspace = true }

@@ -128,9 +128,11 @@ malformed-but-accepted OTP edge must use the direct codec.
 `NEW_FUN_EXT` similarly decodes its legacy OldIndex and OldUniq slots as full
 terms before requiring OTP-small integers, so trusted decoding preserves any
 ordered atom/export side effects inside a malformed slot. DREAM retains the
-low 32 bits of OldUniq. It does not retain OldIndex separately from the modern
-fun index, so re-encoding a deliberately mismatched or wide legacy OldIndex is
-a precise malformed-edge limitation rather than a normal compiler contract.
+low 32 bits of both legacy fields. OldIndex remains a signed `i32` distinct
+from the modern unsigned fun index through the direct codec and the generic
+`erly-etf` bridge. The direct decoder therefore preserves the low signed 32
+bits of a wider accepted small integer without narrowing its existing
+malformed-edge behavior.
 
 `DecodeLimits::max_size_bytes` bounds the version-prefixed term a call decodes
 and a compressed term's declared inflated size. Trailing bytes past that term

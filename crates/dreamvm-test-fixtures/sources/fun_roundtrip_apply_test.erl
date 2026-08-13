@@ -11,17 +11,30 @@
 %% `erts_fun_entry_get_or_make_stub` resolves the decoded fun against the
 %% loaded `ErlFunEntry` table at call time.
 %%
-%% OTP 29.0.1 oracle (verified live):
+%% OTP 29.0.5 oracle (verified live):
+%%   observe_first_closure/0 -> observation tuple for the first FunT entry
 %%   roundtrip_closure/0     -> 43        (the captured X = 42, body X + 1)
 %%   roundtrip_zero_arity/0  -> wire_fun_ran
 %%   roundtrip_call_arg/0    -> 49        (a 1-arg closure applied to 7)
 %%   roundtrip_external/0    -> 30        (external `fun M:F/A`, here add/2)
 -module(fun_roundtrip_apply_test).
--export([roundtrip_closure/0, roundtrip_zero_arity/0, roundtrip_call_arg/0,
+-export([observe_first_closure/0, roundtrip_closure/0,
+         roundtrip_zero_arity/0, roundtrip_call_arg/0,
          roundtrip_external/0, add/2]).
 
 %% Helper exported so an external `fun ?MODULE:add/2` has a real target.
 add(A, B) -> A + B.
+
+%% Keep this as the first closure expression in the module. A differential
+%% test patches the first FunT entry's compiler Index while its table position
+%% remains zero, then observes both values through the ordinary VM surfaces.
+observe_first_closure() ->
+    F = fun() -> observed_fun_ran end,
+    Wire = term_to_binary(F),
+    G = binary_to_term(Wire),
+    {index, OldIndex} = erlang:fun_info(G, index),
+    {new_index, NewIndex} = erlang:fun_info(G, new_index),
+    {G(), OldIndex, NewIndex, erlang:fun_to_list(G), term_to_binary(G)}.
 
 %% Round-trip a 0-arity closure that captures a variable, then apply it.
 %% Encodes as NEW_FUN_EXT (a local closure with one free var).

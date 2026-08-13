@@ -40,6 +40,7 @@ fn external_fun() -> Term {
         fun_label: u32::MAX,
         env: Vec::new(),
         index: 0,
+        old_index: 0,
         old_uniq: 0,
         new_uniq: None,
         kind: FunKind::External,
@@ -47,7 +48,7 @@ fn external_fun() -> Term {
     })
 }
 
-fn local_fun() -> Term {
+fn local_fun(old_index: i32) -> Term {
     let creator = DreamPid::external(Pid::new(atom("nonode@nohost"), 0, 0, 0));
     Term::fun(FunClosure {
         module: indexed_atom("adapter_fun", 12),
@@ -56,11 +57,26 @@ fn local_fun() -> Term {
         fun_label: 1,
         env: vec![Term::int(7), Term::atom(atom("captured"))],
         index: 2,
+        old_index,
         old_uniq: 3,
         new_uniq: Some(Box::new([4; 16])),
         kind: FunKind::Local,
         creator: Some(creator),
     })
+}
+
+#[test]
+fn local_fun_old_index_is_not_portable_hash_identity() {
+    let low = local_fun(-17);
+    let high = local_fun(42);
+    assert_eq!(
+        portable_hash::make_hash2(&low),
+        portable_hash::make_hash2(&high)
+    );
+    assert_eq!(
+        portable_hash::make_hash(&low),
+        portable_hash::make_hash(&high)
+    );
 }
 
 fn record(fields: Vec<(AtomIndex, Term)>) -> Term {
@@ -144,7 +160,7 @@ fn every_portable_dream_representation_matches_the_canonical_etf_adapter() {
         ("port", port),
         ("reference", reference),
         ("external fun", external_fun()),
-        ("local fun with environment", local_fun()),
+        ("local fun with environment", local_fun(-17)),
         ("empty native record", record(Vec::new())),
         (
             "single-field native record",

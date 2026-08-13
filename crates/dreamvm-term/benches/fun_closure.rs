@@ -53,6 +53,7 @@ fn make(envv: Vec<Term>) -> Term {
         fun_label: 42,
         env: envv,
         index: 0,
+        old_index: 0,
         old_uniq: 12345,
         new_uniq: None,
         kind: FunKind::Local,

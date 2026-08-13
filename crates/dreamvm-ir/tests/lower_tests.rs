@@ -119,6 +119,53 @@ fn instr(op: Opcode, args: Vec<DisasmOperand>) -> DisasmInstruction {
     }
 }
 
+fn with_first_funt_index(base: &[u8], index: u32) -> Vec<u8> {
+    let mut bytes = base.to_vec();
+    let mut position = 12usize;
+    loop {
+        assert!(position + 8 <= bytes.len(), "FunT chunk must exist");
+        let size =
+            u32::from_be_bytes(bytes[position + 4..position + 8].try_into().unwrap()) as usize;
+        if &bytes[position..position + 4] == b"FunT" {
+            let payload = position + 8;
+            assert!(size >= 28, "first FunT entry must be complete");
+            assert!(
+                payload + size <= bytes.len(),
+                "FunT payload must be bounded"
+            );
+            assert!(
+                u32::from_be_bytes(bytes[payload..payload + 4].try_into().unwrap()) > 0,
+                "fixture must contain a lambda"
+            );
+            bytes[payload + 16..payload + 20].copy_from_slice(&index.to_be_bytes());
+            return bytes;
+        }
+        position += 8 + size + (4 - size % 4) % 4;
+    }
+}
+
+#[test]
+fn lowering_keeps_funt_table_position_distinct_from_entry_index() {
+    let patched = with_first_funt_index(
+        dreamvm_test_fixtures::fixture_bytes("fun_roundtrip_apply_test"),
+        37,
+    );
+    let representation = parse_beam(&patched).expect("patched FunT fixture must parse");
+    let table = make_table();
+    let module = lower(&representation, &make_lowerer(&table), &make_bif_table())
+        .expect("patched FunT fixture must lower");
+    let args = module
+        .instructions
+        .iter()
+        .find_map(|instruction| match instruction {
+            Instruction::MakeFun3(args) if args.index == 37 => Some(args),
+            _ => None,
+        })
+        .expect("patched first FunT entry must reach MakeFun3");
+    assert_eq!(args.old_index, 0);
+    assert_eq!(args.index, 37);
+}
+
 // ---------------------------------------------------------------------------
 // Operand lowering: XReg -> Register::X
 // ---------------------------------------------------------------------------

@@ -121,6 +121,7 @@ fn identity_matrix() -> Term {
             external_ref(FOREIGN_NODE, 304, FOREIGN_CREATION),
         ],
         index: 1,
+        old_index: 1,
         old_uniq: 2,
         new_uniq: Some(Box::new([3; 16])),
         kind: FunKind::Local,

@@ -374,6 +374,7 @@ fn raise_3_accepts_fun_args_entry() {
         fun_label: 0,
         env: vec![],
         index: 0,
+        old_index: 0,
         old_uniq: 0,
         new_uniq: None,
         kind: dreamvm_term::FunKind::Local,
@@ -402,6 +403,7 @@ fn local_fun(env: Vec<Term>) -> Term {
         fun_label: 7,
         env,
         index: 3,
+        old_index: -17,
         old_uniq: 99,
         new_uniq: None,
         kind: dreamvm_term::FunKind::Local,
@@ -421,6 +423,7 @@ fn external_fun_of_arity(arity: u32) -> Term {
         fun_label: u32::MAX,
         env: vec![],
         index: 0,
+        old_index: 0,
         old_uniq: 0,
         new_uniq: None,
         kind: dreamvm_term::FunKind::External,
@@ -469,7 +472,7 @@ fn fun_info_type_local_vs_external() {
 #[test]
 fn fun_info_local_index_uniq_arity() {
     let f = local_fun(vec![]);
-    assert_eq!(fun_info(&f, "index"), int(3));
+    assert_eq!(fun_info(&f, "index"), int(-17));
     assert_eq!(fun_info(&f, "uniq"), int(99));
     assert_eq!(fun_info(&f, "new_index"), int(3));
     assert_eq!(fun_info(&f, "arity"), int(2));

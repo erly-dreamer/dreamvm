@@ -2276,6 +2276,7 @@ pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term,
         fun_label: u32::MAX,
         env: Vec::new(),
         index: 0,
+        old_index: 0,
         old_uniq: 0,
         // External funs have no module MD5 checksum; new_uniq is undefined.
         new_uniq: None,
@@ -2319,7 +2320,7 @@ pub fn bif_fun_to_list_1(fun_term: Term) -> Result<Term, Exception> {
             format!(
                 "#Fun<{}.{}.{}>",
                 closure.module.atom().as_str(),
-                closure.index,
+                closure.old_index,
                 closure.old_uniq,
             )
         }
@@ -3106,7 +3107,7 @@ fn fun_info_value(
         }
         "index" => {
             if is_local {
-                Term::int(i64::from(closure.index))
+                Term::int(i64::from(closure.old_index))
             } else {
                 undefined()
             }

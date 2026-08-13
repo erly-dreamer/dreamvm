@@ -947,6 +947,13 @@ any canonical projection. Wire, display, and observability boundaries project
 back to `erly_symbols`. `NodeName` is re-exported directly.
 
 A local `FunClosure` keeps an init-pid identity only as a VM provenance anchor.
+It also retains signed legacy `old_index` metadata, which is the FunT table
+position for loaded code, separately from the compiler-assigned index used to
+resolve loaded lambdas. ETF-decoded local funs retain the sender's accepted
+signed value, which need not identify a local table position.
+Display, `fun_info(index)`, and ETF use `old_index`; equality, ordering,
+hashing, portable hashing, and dispatch continue to use the established
+identity fields and ignore it.
 OTP does not expose or serialize the process that formed the closure:
 `NEW_FUN_EXT` always carries that VM's reserved pid `(0, 0)`, and decode
 validates then discards the supplied creator numbers. DREAM preserves the

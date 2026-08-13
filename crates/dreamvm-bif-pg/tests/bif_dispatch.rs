@@ -1092,6 +1092,7 @@ fn local_closure(
         fun_label: 0,
         env: vec![],
         index: 0,
+        old_index: 0,
         old_uniq: 0,
         new_uniq,
         kind: dreamvm_term::FunKind::Local,

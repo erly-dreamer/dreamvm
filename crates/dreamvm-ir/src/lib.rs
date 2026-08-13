@@ -508,6 +508,8 @@ pub struct MakeFun3Args {
     pub env: Vec<Operand>,
     /// FunT index (mirrors `ErlFunEntry.index`).
     pub index: u32,
+    /// Zero-based FunT table position (mirrors `ErlFunEntry.old_index`).
+    pub old_index: i32,
     /// Compiler uniqueness tag (`OldUniq`).
     pub old_uniq: u32,
 }
@@ -4705,12 +4707,16 @@ mod instruction_size {
     /// enum: box the cold giant rather than taxing every instruction.
     #[test]
     fn instruction_stays_dense() {
+        assert_eq!(
+            std::mem::size_of::<MakeFun3Args>(),
+            104,
+            "MakeFun3 must retain old_index without widening the instruction"
+        );
         let size = std::mem::size_of::<Instruction>();
-        assert!(
-            size <= 72,
-            "size_of::<Instruction>() = {size} > 72: a variant re-inflated the \
-             per-opcode dispatch footprint. Box the cold giant (cf. MakeFun3) \
-             rather than widening every instruction in the stream."
+        assert_eq!(
+            size, 72,
+            "size_of::<Instruction>() = {size}, expected 72: box the cold giant \
+             (cf. MakeFun3) rather than widening every instruction"
         );
     }
 }

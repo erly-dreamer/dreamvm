@@ -294,11 +294,11 @@ pub(crate) enum Boxed {
     /// drops `Boxed` to the `Ref`-bound floor (48 bytes). `Ref` itself stays
     /// inline -- it is hot (every monitor / spawn / `make_ref`).
     MagicRef(Box<(Ref, crate::MagicPayload)>),
-    /// A closure (fun term). BOXED: `FunClosure` is ~136 bytes (env `Vec` +
+    /// A closure (fun term). BOXED: `FunClosure` is 128 bytes (env `Vec` +
     /// lambda metadata) -- by far the largest payload, and a COLD one (closures
     /// are rare next to tuple/map/binary construction). Inlining it forced every
     /// boxed term -- atom, float, small tuple -- to allocate the full
-    /// `size_of::<Boxed>()`. Boxing the giant shrinks `Boxed` from 136 to ~64
+    /// `size_of::<Boxed>()`. Boxing the giant shrinks `Boxed` from 128 to ~64
     /// bytes, so the common shapes allocate roughly half as much (metered by
     /// `benches/term_alloc.rs`).
     Fun(Box<FunClosure>),
@@ -1784,6 +1784,7 @@ fn finish_compound(source: u64, kind: CopyKind, first_result: usize, results: &m
                 fun_label: source_fun.fun_label,
                 env,
                 index: source_fun.index,
+                old_index: source_fun.old_index,
                 old_uniq: source_fun.old_uniq,
                 new_uniq: source_fun.new_uniq.clone(),
                 kind: source_fun.kind,
@@ -2671,6 +2672,7 @@ mod tests {
             fun_label: 0,
             env: vec![value],
             index: 0,
+            old_index: 0,
             old_uniq: 0,
             new_uniq: None,
             kind: crate::FunKind::Local,
@@ -3179,7 +3181,7 @@ mod tests {
     /// term -- atom, float, small tuple, map node, binary -- so its size is the
     /// per-term malloc cost (metered by `benches/term_alloc.rs`). Its size is
     /// the max over all variants, so a
-    /// single fat COLD variant taxes every common term. `Fun` (~136 B) and the
+    /// single fat COLD variant taxes every common term. `Fun` (128 B) and the
     /// magic-ref payload (~64 B) are boxed away to keep `Boxed` at the `Ref`
     /// floor (48 B including the enum discriminant). This guard fails loudly if a new
     /// or grown variant re-inflates it: box the giant, do not let `Boxed` creep.
@@ -3568,6 +3570,7 @@ mod tests {
                 fun_label: 0,
                 env: vec![],
                 index: 0,
+                old_index: 0,
                 old_uniq: 0,
                 new_uniq: None,
                 kind: FunKind::Local,

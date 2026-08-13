@@ -92,6 +92,7 @@ fn make_fun_term(
         fun_label: 0,
         env,
         index,
+        old_index: index as i32,
         old_uniq,
         // Property test funs have no module MD5 (hand-constructed).
         new_uniq: None,

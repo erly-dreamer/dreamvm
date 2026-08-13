@@ -677,6 +677,7 @@ mod tests {
             fun_label: 0,
             env: vec![],
             index: code,
+            old_index: i32::try_from(code).expect("small synthetic fun index"),
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::Local,

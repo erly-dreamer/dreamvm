@@ -19,8 +19,12 @@
 //!   roundtrip_call_arg/0   -> 49            (1-arg closure applied to 7)
 //!   roundtrip_external/0   -> 30            (external `fun M:F/A`, add/2)
 
-use dreamvm_term::Term;
+use std::process::Command;
+
+use dreamvm::Vm;
+use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::Harness;
+use dreamvm_test_toolchain::OtpInstallation;
 
 const FIXTURE: &str = "fun_roundtrip_apply_test";
 
@@ -37,6 +41,143 @@ fn run(function: &str) -> Term {
 
 fn atom(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+}
+
+fn with_first_funt_index(base: &[u8], index: u32) -> Vec<u8> {
+    let mut bytes = base.to_vec();
+    let mut position = 12usize;
+    loop {
+        assert!(position + 8 <= bytes.len(), "FunT chunk must exist");
+        let size =
+            u32::from_be_bytes(bytes[position + 4..position + 8].try_into().unwrap()) as usize;
+        if &bytes[position..position + 4] == b"FunT" {
+            let payload = position + 8;
+            assert!(size >= 28, "first FunT entry must be complete");
+            assert!(
+                payload + size <= bytes.len(),
+                "FunT payload must be bounded"
+            );
+            assert!(
+                u32::from_be_bytes(bytes[payload..payload + 4].try_into().unwrap()) > 0,
+                "fixture must contain a lambda"
+            );
+            bytes[payload + 16..payload + 20].copy_from_slice(&index.to_be_bytes());
+            return bytes;
+        }
+        position += 8 + size + (4 - size % 4) % 4;
+    }
+}
+
+fn charlist(term: &Term) -> String {
+    let mut bytes = Vec::new();
+    let mut cursor = term.clone();
+    loop {
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                let ReprView::Int(byte) = head.view() else {
+                    panic!("fun_to_list must return a byte list: {term:?}");
+                };
+                bytes.push(u8::try_from(byte).expect("fun display byte"));
+                cursor = tail.clone();
+            }
+            _ => panic!("fun_to_list must return a proper list: {term:?}"),
+        }
+    }
+    String::from_utf8(bytes).expect("fun display is ASCII")
+}
+
+#[test]
+fn patched_funt_index_preserves_old_index_across_execution_and_etf() {
+    let patched = with_first_funt_index(dreamvm_test_fixtures::fixture_bytes(FIXTURE), 37);
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(error) if error.is_absent() => {
+            eprintln!("skipping pinned OTP differential: {error}");
+            return;
+        }
+        Err(error) => panic!("pinned OTP discovery failed: {error}"),
+    };
+    otp.require_pinned_version()
+        .expect("OTP version must match the workspace pin");
+    otp.require_canonical_beam().expect("oracle must be C BEAM");
+    let directory = tempfile::tempdir().expect("temporary patched fixture directory");
+    let beam_path = directory.path().join("fun_roundtrip_apply_test.beam");
+    std::fs::write(&beam_path, &patched).expect("write exact patched fixture");
+    let eval = concat!(
+        "[Path]=init:get_plain_arguments(),",
+        "{ok,B}=file:read_file(Path),",
+        "{module,fun_roundtrip_apply_test}=",
+        "code:load_binary(fun_roundtrip_apply_test,Path,B),",
+        "{Ran,Old,New,Display,Wire}=",
+        "fun_roundtrip_apply_test:observe_first_closure(),",
+        "<<131,112,_Size:32,_Arity:8,_Uniq:16/binary,WireIndex:32,_/binary>>=Wire,",
+        "G=binary_to_term(Wire),",
+        "{index,GOld}=erlang:fun_info(G,index),",
+        "{new_index,GNew}=erlang:fun_info(G,new_index),",
+        "io:format(\"~0p\",[{Ran,Old,New,Display,WireIndex,G(),GOld,GNew}]),",
+        "halt(0)."
+    );
+    let otp_output = Command::new(otp.executable("erl").expect("pinned erl"))
+        .args([
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-eval",
+            eval,
+            "-extra",
+        ])
+        .arg(&beam_path)
+        .output()
+        .expect("run pinned OTP oracle");
+    assert!(
+        otp_output.status.success(),
+        "pinned OTP rejected the exact patched fixture: {}",
+        String::from_utf8_lossy(&otp_output.stderr)
+    );
+    let otp_observation = String::from_utf8(otp_output.stdout).expect("OTP observation is UTF-8");
+
+    let mut vm = Vm::new();
+    vm.load_bytes(&patched).expect("patched fixture must load");
+    let observation = vm
+        .run_scheduled(FIXTURE, "observe_first_closure", &[])
+        .expect("patched first closure must execute and expose metadata");
+    let ReprView::Tuple(fields) = observation.view() else {
+        panic!("observation must be a tuple: {observation:?}");
+    };
+    assert_eq!(fields.len(), 5);
+    assert_eq!(fields[0], atom("observed_fun_ran"));
+    assert_eq!(fields[1], Term::int(0), "fun_info(index) uses OldIndex");
+    assert_eq!(fields[2], Term::int(37), "fun_info(new_index) uses Index");
+    let display = charlist(&fields[3]);
+    assert!(
+        display.starts_with("#Fun<fun_roundtrip_apply_test.0."),
+        "fun_to_list must use OldIndex: {display}"
+    );
+    let wire = fields[4]
+        .as_binary()
+        .expect("term_to_binary returns a binary");
+    let decoded_term = dreamvm_etf::binary_to_term(wire).expect("NEW_FUN_EXT must decode");
+    let ReprView::Fun(decoded) = decoded_term.view() else {
+        panic!("wire payload must decode to a fun");
+    };
+    assert_eq!(decoded.old_index, 0);
+    assert_eq!(decoded.index, 37);
+    let reencoded =
+        dreamvm_etf::term_to_binary(&decoded_term).expect("decoded patched fun must re-encode");
+    let decoded_again =
+        dreamvm_etf::binary_to_term(&reencoded).expect("re-encoded patched fun must decode");
+    let ReprView::Fun(decoded_again) = decoded_again.view() else {
+        panic!("re-encoded payload must remain a fun");
+    };
+    assert_eq!(decoded_again.old_index, 0);
+    assert_eq!(decoded_again.index, 37);
+    let dream_observation =
+        format!("{{observed_fun_ran,0,37,\"{display}\",37,observed_fun_ran,0,37}}");
+    assert_eq!(
+        dream_observation, otp_observation,
+        "DREAM must match pinned OTP on the exact patched BEAM"
+    );
 }
 
 #[test]

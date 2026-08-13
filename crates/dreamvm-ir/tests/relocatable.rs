@@ -421,6 +421,7 @@ fn every_instruction_variant() -> Vec<Instruction> {
             dst: x0,
             env: vec![reg(), lit()],
             index: 2,
+            old_index: -17,
             old_uniq: 3,
         })),
         Instruction::CallFun { arity: 1 },
@@ -904,6 +905,17 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
         arity: 0,
     };
     assert_eq!(decoded.module.instructions, rebound_instructions);
+    let decoded_make_fun = decoded
+        .module
+        .instructions
+        .iter()
+        .find_map(|instruction| match instruction {
+            Instruction::MakeFun3(args) => Some(args),
+            _ => None,
+        })
+        .expect("schema corpus contains MakeFun3");
+    assert_eq!(decoded_make_fun.index, 2);
+    assert_eq!(decoded_make_fun.old_index, -17);
     assert_eq!(decoded.module.functions, module.functions);
     assert_eq!(decoded.module.line_map, module.line_map);
     assert_eq!(decoded.module.metadata.exports, module.metadata.exports);

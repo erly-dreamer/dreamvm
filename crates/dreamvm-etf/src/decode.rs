@@ -283,6 +283,7 @@ enum BuildFrame {
         uniq: [u8; 16],
         index: u32,
         num_free: usize,
+        old_index: Option<i32>,
         old_uniq: Option<u32>,
         creator: Option<DreamPid>,
         env: Vec<Term>,
@@ -904,6 +905,7 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                         fun_label: u32::MAX,
                         env: Vec::new(),
                         index: 0,
+                        old_index: 0,
                         old_uniq: 0,
                         new_uniq: None,
                         kind: FunKind::External,
@@ -919,6 +921,7 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                 uniq,
                 index,
                 num_free,
+                mut old_index,
                 mut old_uniq,
                 mut creator,
                 mut env,
@@ -927,7 +930,7 @@ impl<'input> Decoder<'input, '_, '_, '_> {
             } => {
                 let next_stage = match stage {
                     NewFunStage::OldIndex => {
-                        validate_new_fun_word(&value.term)?;
+                        old_index = Some(validate_new_fun_word(&value.term)? as i32);
                         NewFunStage::OldUniq
                     }
                     NewFunStage::OldUniq => {
@@ -951,10 +954,13 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                             return Ok(FrameStep::Value(DecodedValue {
                                 term: build_new_fun(
                                     module,
-                                    arity,
-                                    uniq,
-                                    index,
-                                    old_uniq.expect("OldUniq stage completed"),
+                                    NewFunMetadata {
+                                        arity,
+                                        uniq,
+                                        index,
+                                        old_index: old_index.expect("OldIndex stage completed"),
+                                        old_uniq: old_uniq.expect("OldUniq stage completed"),
+                                    },
                                     creator.expect("creator stage completed"),
                                     env,
                                 ),
@@ -969,10 +975,13 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                             return Ok(FrameStep::Value(DecodedValue {
                                 term: build_new_fun(
                                     module,
-                                    arity,
-                                    uniq,
-                                    index,
-                                    old_uniq.expect("OldUniq stage completed"),
+                                    NewFunMetadata {
+                                        arity,
+                                        uniq,
+                                        index,
+                                        old_index: old_index.expect("OldIndex stage completed"),
+                                        old_uniq: old_uniq.expect("OldUniq stage completed"),
+                                    },
                                     creator.expect("creator stage completed"),
                                     env,
                                 ),
@@ -990,6 +999,7 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                         uniq,
                         index,
                         num_free,
+                        old_index,
                         old_uniq,
                         creator,
                         env,
@@ -1118,6 +1128,7 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                 uniq,
                 index,
                 num_free: num_free as usize,
+                old_index: None,
                 old_uniq: None,
                 creator: None,
                 env: Vec::with_capacity(num_free as usize),
@@ -1379,24 +1390,30 @@ fn validate_new_fun_word(term: &Term) -> Result<u32, EtfError> {
     Ok(value as u32)
 }
 
-fn build_new_fun(
-    module: AtomIndex,
+struct NewFunMetadata {
     arity: u8,
     uniq: [u8; 16],
     index: u32,
+    old_index: i32,
     old_uniq: u32,
+}
+
+fn build_new_fun(
+    module: AtomIndex,
+    metadata: NewFunMetadata,
     creator: DreamPid,
     env: Vec<Term>,
 ) -> Term {
     Term::fun(FunClosure {
         module: module.clone(),
         function: module,
-        arity: u32::from(arity),
+        arity: u32::from(metadata.arity),
         fun_label: u32::MAX,
         env,
-        index,
-        old_uniq,
-        new_uniq: Some(Box::new(uniq)),
+        index: metadata.index,
+        old_index: metadata.old_index,
+        old_uniq: metadata.old_uniq,
+        new_uniq: Some(Box::new(metadata.uniq)),
         kind: FunKind::Local,
         creator: Some(creator),
     })

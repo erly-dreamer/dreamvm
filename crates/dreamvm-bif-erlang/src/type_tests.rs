@@ -404,6 +404,7 @@ mod tests {
             fun_label: 0,
             env: Vec::new(),
             index: 0,
+            old_index: 0,
             old_uniq: 0,
             new_uniq: None,
             kind: FunKind::Local,
