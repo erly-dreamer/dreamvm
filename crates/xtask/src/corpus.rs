@@ -2096,9 +2096,7 @@ fn exunit_reported_zero_tests(text: &str) -> bool {
     text.lines().any(|line| {
         let plain: String = strip_ansi(line);
         let plain = plain.trim();
-        plain == "Result: 0 tests"
-            || plain.starts_with("0 tests,")
-            || plain.contains(" 0 tests, ")
+        plain == "Result: 0 tests" || plain.starts_with("0 tests,") || plain.contains(" 0 tests, ")
     })
 }
 

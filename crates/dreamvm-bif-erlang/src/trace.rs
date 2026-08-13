@@ -7707,8 +7707,7 @@ mod tests {
 
     /// Set an event pattern through the real BIF body, answering the count.
     fn set_event_pattern(event: &str, match_spec: Term) -> Result<i64, Exception> {
-        let count =
-            apply_trace_pattern_body(&atom(event), &match_spec, &nil(), SESSION_DEFAULT)?;
+        let count = apply_trace_pattern_body(&atom(event), &match_spec, &nil(), SESSION_DEFAULT)?;
         match count.view() {
             ReprView::Int(n) => Ok(n),
             _ => panic!("trace_pattern({event}, _, []) must answer an integer, got {count:?}"),
@@ -7744,7 +7743,10 @@ mod tests {
         let _g = VmGuard::new();
         let count =
             set_event_pattern("receive", atom("false")).expect("receive pattern must not error");
-        assert_eq!(count, 1, "trace_pattern('receive', false, []) must answer 1");
+        assert_eq!(
+            count, 1,
+            "trace_pattern('receive', false, []) must answer 1"
+        );
         assert_event_match_spec_atom("receive", "false");
         assert_event_match_spec_atom("send", "true");
     }

@@ -197,9 +197,7 @@ drain_tags() ->
 "#;
 
 fn write_probe_escript() -> TempFile {
-    let src = format!(
-        "#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->{PROBE_BODY}\n"
-    );
+    let src = format!("#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->{PROBE_BODY}\n");
     executable_tempfile("trace-event-pattern", ".escript", src)
 }
 
