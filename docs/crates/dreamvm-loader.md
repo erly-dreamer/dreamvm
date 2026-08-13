@@ -22,7 +22,8 @@ crates behind one small DREAM-facing API.
 `ModuleRepr` contains:
 
 - the module name and atom table;
-- export, import, and local-function tables;
+- export, import, and local-function tables, plus the complete ordered `FunT`
+  declarations including unused rows;
 - decoded functions and their source locations;
 - literals, attributes, compile information, and line information;
 - the `Type` chunk version used by IR lowering's trust decision;
@@ -35,6 +36,11 @@ Lowering carries the complete ordered import table into the top-level
 currently reaches. Relocatable artifacts preserve that field so runtime
 linkage and ETF export-entry visibility do not depend on reflection metadata or
 on scanning lowered call sites.
+
+The complete `FunT` table crosses this boundary once from
+`erly-beam-disasm`. `dreamvm-ir` validates every row and builds the installed
+canonical projection; the loader does not decode the chunk again or own a
+runtime resolver.
 
 Atom operands use one-based wire indices while the public atom vector is
 zero-based. `ModuleRepr::atom_at` is the safe bridge between those conventions:

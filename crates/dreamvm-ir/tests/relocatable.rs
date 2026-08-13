@@ -11,6 +11,7 @@ use dreamvm_ir::{
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, BifRef, BifResolver, BifSymbolizer, OffHeapTerm, Term};
+use erly_beam_disasm::{Function as DisasmFunction, Instruction as DisasmInstruction, Lambda};
 use erly_symbols::{Atom, Mfa};
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -49,6 +50,57 @@ fn indexed(name: &str, index: u32) -> AtomIndex {
 
 fn off(term: Term) -> OffHeapTerm {
     OffHeapTerm::detach(&term)
+}
+
+fn schema_local_fun_declarations() -> dreamvm_ir::LocalFunDeclarations {
+    let module = atom("sample");
+    let function = atom("run");
+    let label = DisasmInstruction {
+        op: erly_beam_disasm::Opcode {
+            num: 1,
+            name: "label",
+            arity: 1,
+            deprecated: false,
+        },
+        args: vec![erly_beam_disasm::Operand::U(1)],
+        location: None,
+    };
+    let repr = dreamvm_loader::ModuleRepr {
+        source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
+        name: module.clone(),
+        atoms: vec![module.clone(), function.clone()],
+        exports: Vec::new(),
+        imports: Vec::new(),
+        locals: Vec::new(),
+        functions: vec![DisasmFunction {
+            name: function.clone(),
+            arity: 0,
+            entry: 1,
+            instructions: vec![label],
+        }],
+        lambdas: vec![Lambda {
+            module,
+            function,
+            arity: 1,
+            label: 1,
+            index: 2,
+            old_index: 0,
+            num_free: 1,
+            old_uniq: 3,
+        }],
+        type_chunk_version: None,
+        literals: Vec::new(),
+        line_table: None,
+        attributes: None,
+        compile_info: None,
+        md5: [0; 16],
+        records: Vec::new(),
+    };
+    let atoms = AtomTable::default();
+    lower(&repr, &TableLowerer(&atoms), &BifTable::new())
+        .expect("lower the private schema declaration fixture")
+        .metadata
+        .local_funs
 }
 
 /// One deliberately audited instance of every schema-bearing wire shape.
@@ -419,9 +471,9 @@ fn every_instruction_variant() -> Vec<Instruction> {
             fun_label: 1,
             num_free: 1,
             dst: x0,
-            env: vec![reg(), lit()],
+            env: vec![reg()],
             index: 2,
-            old_index: -17,
+            old_index: 0,
             old_uniq: 3,
         })),
         Instruction::CallFun { arity: 1 },
@@ -806,6 +858,14 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
         129,
         "audit every current persistent Instruction shape"
     );
+    assert_eq!(
+        instructions
+            .iter()
+            .filter(|instruction| matches!(instruction, Instruction::MakeFun3(_)))
+            .count(),
+        1,
+        "schema tag 74 stays represented exactly once"
+    );
     let mut labels = LabelOffsets::new();
     labels.insert(Label(1), 0);
     let mut module = DreamModule::with_defaults(
@@ -824,6 +884,7 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
     module.metadata.attributes = Some(off(Term::atom_indexed(literal_atom.clone())));
     module.metadata.compile = Some(off(Term::from(29_i64)));
     module.metadata.md5 = [0x5a; 16];
+    module.metadata.local_funs = schema_local_fun_declarations();
     module.line_map.push(2, "sample.erl", 11);
     let facts = [
         (
@@ -886,6 +947,14 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
     ])
     .unwrap();
 
+    let mut inconsistent = module.clone();
+    inconsistent.metadata.local_funs = dreamvm_ir::LocalFunDeclarations::default();
+    assert!(matches!(
+        encode_relocatable_module(&inconsistent, &plan, &CorpusBifs),
+        Err(dreamvm_ir::RelocatableCodecError::InvalidModule(message))
+            if message == "make_fun3 key is absent from local-fun declarations"
+    ));
+
     let bytes = encode_relocatable_module(&module, &plan, &CorpusBifs).unwrap();
     let target = AtomTable::default();
     target.intern("shift_indices").unwrap();
@@ -905,17 +974,6 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
         arity: 0,
     };
     assert_eq!(decoded.module.instructions, rebound_instructions);
-    let decoded_make_fun = decoded
-        .module
-        .instructions
-        .iter()
-        .find_map(|instruction| match instruction {
-            Instruction::MakeFun3(args) => Some(args),
-            _ => None,
-        })
-        .expect("schema corpus contains MakeFun3");
-    assert_eq!(decoded_make_fun.index, 2);
-    assert_eq!(decoded_make_fun.old_index, -17);
     assert_eq!(decoded.module.functions, module.functions);
     assert_eq!(decoded.module.line_map, module.line_map);
     assert_eq!(decoded.module.metadata.exports, module.metadata.exports);

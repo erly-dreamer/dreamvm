@@ -101,8 +101,19 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
         .nth(1)
         .and_then(|tail| tail.split("/// Validate and prepare").next())
         .expect("wire-decoded local-fun resolver");
-    assert!(resolver.contains("resolve_lambda(closure.index, closure.arity)"));
-    assert!(!resolver.contains("old_index"));
+    assert!(resolver.contains("resolve_wire_lambda(closure.index, closure.arity, *uniq)"));
+    let query = resolver
+        .split("let Some(resolution)")
+        .nth(1)
+        .and_then(|tail| tail.split("Cow::Owned").next())
+        .expect("wire resolver query");
+    assert!(!query.contains("closure.old_index"));
+    assert!(!query.contains("closure.old_uniq"));
+    assert_eq!(
+        resolver.matches("old_index: resolution.old_index").count(),
+        1
+    );
+    assert_eq!(resolver.matches("old_uniq: resolution.old_uniq").count(), 1);
 
     let expected_receivers: &[(&str, &[&str])] = &[
         (
@@ -112,14 +123,7 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
                 "Term::int(i64::from(closure.old_index))",
             ],
         ),
-        (
-            "crates/dreamvm-etf/src/codec.rs",
-            &[
-                "assert_eq!(decoded.old_index, -1, \"signed OldIndex round-trips\");",
-                "assert_eq!(wide_closure.old_index, 5, \"low signed 32 bits survive\");",
-                "assert_eq!(canonical.old_index, 5);",
-            ],
-        ),
+        ("crates/dreamvm-etf/src/codec.rs", &[]),
         (
             "crates/dreamvm-etf/src/conv.rs",
             &[
@@ -127,8 +131,6 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
                 "old_index: self.old_index,",
                 "old_index: fun.old_index,",
                 "old_index: fun.old_index,",
-                "assert_eq!(wire_fun.old_index, -17);",
-                "assert_eq!(c.old_index, -17);",
             ],
         ),
         (
@@ -141,19 +143,34 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
         ),
         (
             "crates/dreamvm-interp/src/lib.rs",
-            &["&args.old_index,", "assert_eq!(resolved.old_index, -17);"],
+            &["old_index: resolution.old_index,", "&args.old_index,"],
+        ),
+        (
+            "crates/dreamvm-ir/src/lib.rs",
+            &["old_index: first.old_index,"],
         ),
         (
             "crates/dreamvm-ir/src/lower.rs",
             &[
-                "let old_index = i32::try_from(lambda.old_index).map_err(|_| {",
-                "let old_index = i32::try_from(lambda.old_index).map_err(|_| {",
+                "i32::try_from(lambda.old_index)",
+                "if lambda.old_index != ordinal_u32 {",
+                "old_index: i32::try_from(lambda.old_index)",
+                "let source_ordinal = usize::try_from(lambda.old_index)",
+                "old_index: first.old_index,",
+                "let ordinal = usize::try_from(lambda.old_index)",
+                "old_index: first.old_index,",
                 "old_index: new_fun.old_index,",
             ],
         ),
         (
             "crates/dreamvm-ir/src/relocatable.rs",
-            &["self.i32(args.old_index);"],
+            &[
+                "if row.old_index",
+                "|| args.old_index != first.old_index",
+                "self.i32(row.old_index);",
+                "self.i32(args.old_index);",
+                "|| args.old_index != first.old_index",
+            ],
         ),
         (
             "crates/dreamvm-term/src/tagged.rs",
@@ -161,10 +178,7 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
         ),
         (
             "crates/dreamvm-term/src/term.rs",
-            &[
-                "write!(f, \".{}.{}>\", closure.old_index, closure.old_uniq)?;",
-                "same_identity.old_index = 42;",
-            ],
+            &["write!(f, \".{}.{}>\", closure.old_index, closure.old_uniq)?;"],
         ),
     ];
     let mut sources = Vec::new();
@@ -174,13 +188,102 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
             rust_sources(&source_root, &mut sources);
         }
     }
+    assert_eq!(
+        resolver.matches(".resolve_wire_lambda(").count(),
+        1,
+        "wire normalization remains the sole interpreter resolver consumer"
+    );
+    for crate_name in [
+        "dreamvm",
+        "dreamvm-code-server",
+        "dreamvm-code-server-cluster",
+        "dreamvm-host-runtime",
+        "dreamvm-jit-cranelift",
+        "dreamvm-native",
+        "dreamvm-native-statepoint",
+        "dreamvm-node",
+        "dreamvm-node-substrate",
+        "dreamvm-process",
+        "dreamvm-rust-process",
+        "dreamvm-sched",
+    ] {
+        let source_root = workspace.join("crates").join(crate_name).join("src");
+        assert!(
+            source_root.is_dir(),
+            "missing authority source root {crate_name}"
+        );
+        let mut authority_sources = Vec::new();
+        rust_sources(&source_root, &mut authority_sources);
+        for source_path in authority_sources {
+            let source = fs::read_to_string(&source_path).expect("authority source");
+            assert!(
+                !source.contains(".resolve_wire_lambda("),
+                "local-fun resolver escaped into {}",
+                source_path.display()
+            );
+        }
+    }
     for source_path in &sources {
         let source = fs::read_to_string(source_path).expect("Rust source");
-        let receivers = receiver_lines(&source);
+        let production = production_prefix(&source);
+        assert!(
+            !production.contains("resolve_lambda(") && !production.contains("lambda_index"),
+            "removed MakeFun scan resolver returned at {}",
+            source_path.display()
+        );
+    }
+    let resolver_consumers = sources
+        .iter()
+        .filter_map(|source_path| {
+            let source = fs::read_to_string(source_path).expect("Rust source");
+            let count = if source_path == &interp_path {
+                resolver.matches(".resolve_wire_lambda(").count()
+            } else {
+                production_prefix(&source)
+                    .matches(".resolve_wire_lambda(")
+                    .count()
+            };
+            (count != 0).then(|| {
+                (
+                    source_path
+                        .strip_prefix(workspace)
+                        .expect("workspace-relative resolver source")
+                        .to_string_lossy()
+                        .into_owned(),
+                    count,
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        resolver_consumers,
+        vec![("crates/dreamvm-interp/src/lib.rs".to_owned(), 1)],
+        "wire resolver must have one production consumer"
+    );
+    for crate_name in ["dreamvm-code-server", "dreamvm-sched"] {
+        let source_root = workspace.join("crates").join(crate_name).join("src");
+        let mut authority_sources = Vec::new();
+        rust_sources(&source_root, &mut authority_sources);
+        for source_path in authority_sources {
+            let source = fs::read_to_string(&source_path).expect("authority source");
+            assert!(
+                !production_prefix(&source).contains(".local_funs"),
+                "complete FunT metadata escaped into authority at {}",
+                source_path.display()
+            );
+        }
+    }
+    for source_path in &sources {
+        let source = fs::read_to_string(source_path).expect("Rust source");
         let relative = source_path
             .strip_prefix(workspace)
             .expect("workspace-relative source")
             .to_string_lossy();
+        let receivers = if relative == "crates/dreamvm-interp/src/lib.rs" {
+            receiver_lines(&source)
+        } else {
+            receiver_lines(production_prefix(&source))
+        };
         let expected = expected_receivers
             .iter()
             .find_map(|(path, lines)| (*path == relative).then_some(*lines))

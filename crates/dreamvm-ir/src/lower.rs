@@ -6,15 +6,170 @@
 
 use dreamvm_loader::ModuleRepr;
 use dreamvm_term::{AtomIndex, BifRef, BifResolver, OffHeapTerm, Term};
-use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
+use erly_beam_disasm::{Lambda, Opcode, Operand as DisasmOperand};
 use erly_symbols::Atom;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     AtomLowerer, BreakpointLineTable, BsConstructSegment, BsFieldFlags, BsMatchCommand,
-    BsStartMode, DreamModule, ExtFunc, FReg, FunctionIr, Instruction, IrError, Label, LabelOffsets,
-    LineMap, LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole,
+    BsStartMode, CanonicalLocalFunProjection, DreamModule, ExtFunc, FReg, FunctionIr, Instruction,
+    IrError, Label, LabelOffsets, LineMap, LocalFunDeclaration, LocalFunDeclarationError,
+    LocalFunDeclarations, LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole,
     OperandTypeFacts, RecordDef, RecordFieldDef, Register, project_fact, term_nil,
 };
+
+#[derive(Debug)]
+struct ValidatedLocalFunPlan<'a> {
+    source: &'a [Lambda],
+    target_functions: Vec<usize>,
+    canonical: Vec<CanonicalLocalFunProjection>,
+    rows: Vec<LocalFunDeclaration>,
+}
+
+struct LocalFunLoweringContext<'a> {
+    source: &'a [Lambda],
+    declarations: &'a LocalFunDeclarations,
+    new_uniq: Option<[u8; 16]>,
+}
+
+impl<'a> ValidatedLocalFunPlan<'a> {
+    fn validate(module: &'a ModuleRepr) -> Result<Self, IrError> {
+        let mut canonical_lookup: FxHashMap<(u32, u32), usize> = FxHashMap::default();
+        canonical_lookup
+            .try_reserve(module.lambdas.len())
+            .map_err(|_| IrError::LocalFunDeclarationStorage)?;
+        let mut canonical: Vec<CanonicalLocalFunProjection> = Vec::new();
+        canonical
+            .try_reserve_exact(module.lambdas.len())
+            .map_err(|_| IrError::LocalFunDeclarationStorage)?;
+        let mut target_functions = Vec::new();
+        target_functions
+            .try_reserve_exact(module.lambdas.len())
+            .map_err(|_| IrError::LocalFunDeclarationStorage)?;
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(module.lambdas.len())
+            .map_err(|_| IrError::LocalFunDeclarationStorage)?;
+
+        if module.lambdas.is_empty() {
+            return Ok(Self {
+                source: &module.lambdas,
+                target_functions,
+                canonical,
+                rows,
+            });
+        }
+
+        let mut requested_labels = FxHashSet::default();
+        requested_labels
+            .try_reserve(module.lambdas.len())
+            .map_err(|_| IrError::LocalFunDeclarationStorage)?;
+        requested_labels.extend(module.lambdas.iter().map(|lambda| lambda.label));
+        let mut label_owners = FxHashMap::default();
+        label_owners
+            .try_reserve(requested_labels.len())
+            .map_err(|_| IrError::LocalFunDeclarationStorage)?;
+        for (function_index, function) in module.functions.iter().enumerate() {
+            for instruction in &function.instructions {
+                let [DisasmOperand::U(raw_label)] = instruction.args.as_slice() else {
+                    continue;
+                };
+                if instruction.op.name != "label" {
+                    continue;
+                }
+                let label = u32::try_from(*raw_label)
+                    .map_err(|_| IrError::LabelNumberOutOfRange { label: *raw_label })?;
+                if !requested_labels.contains(&label) {
+                    continue;
+                }
+                if label_owners.insert(label, function_index).is_some() {
+                    return Err(IrError::AmbiguousLabelOwner { label });
+                }
+            }
+        }
+        let mut target_labels = FxHashSet::default();
+        target_labels
+            .try_reserve(module.lambdas.len())
+            .map_err(|_| IrError::LocalFunDeclarationStorage)?;
+
+        for (ordinal, lambda) in module.lambdas.iter().enumerate() {
+            let invalid = |reason| IrError::InvalidLocalFunDeclaration {
+                row: ordinal,
+                reason,
+            };
+            if lambda.module != module.name {
+                return Err(invalid(LocalFunDeclarationError::ModuleMismatch));
+            }
+            i32::try_from(lambda.old_index)
+                .map_err(|_| invalid(LocalFunDeclarationError::LegacyIndexOverflow))?;
+            let ordinal_u32 = u32::try_from(ordinal)
+                .map_err(|_| invalid(LocalFunDeclarationError::LegacyIndexOverflow))?;
+            if lambda.old_index != ordinal_u32 {
+                return Err(invalid(LocalFunDeclarationError::TablePositionMismatch));
+            }
+            let callable_arity = lambda
+                .arity
+                .checked_sub(lambda.num_free)
+                .ok_or_else(|| invalid(LocalFunDeclarationError::FreeArityExceedsTotal))?;
+            u8::try_from(callable_arity)
+                .map_err(|_| invalid(LocalFunDeclarationError::CallableArityOverflow))?;
+            let target_function = label_owners
+                .get(&lambda.label)
+                .copied()
+                .ok_or_else(|| invalid(LocalFunDeclarationError::MissingTarget))?;
+            if !target_labels.insert(lambda.label) {
+                return Err(invalid(LocalFunDeclarationError::DuplicateTarget));
+            }
+            target_functions.push(target_function);
+
+            if let Some(&projection_index) = canonical_lookup.get(&(lambda.index, callable_arity)) {
+                canonical[projection_index].last_ordinal = ordinal;
+            } else {
+                canonical_lookup.insert((lambda.index, callable_arity), canonical.len());
+                canonical.push(CanonicalLocalFunProjection {
+                    key: (lambda.index, callable_arity),
+                    first_ordinal: ordinal,
+                    last_ordinal: ordinal,
+                });
+            }
+        }
+
+        canonical.sort_unstable_by_key(|projection| projection.key);
+
+        Ok(Self {
+            source: &module.lambdas,
+            target_functions,
+            canonical,
+            rows,
+        })
+    }
+
+    fn lower(
+        self,
+        functions: &[erly_beam_disasm::Function],
+        atom_table: &impl AtomLowerer,
+    ) -> Result<LocalFunDeclarations, IrError> {
+        let mut rows = self.rows;
+        for (ordinal, lambda) in self.source.iter().enumerate() {
+            let target = &functions[self.target_functions[ordinal]];
+            rows.push(LocalFunDeclaration {
+                declared_function: atom_table.try_lower_atom(&lambda.function)?,
+                function: atom_table.try_lower_atom(&target.name)?,
+                total_arity: lambda.arity,
+                callable_arity: lambda.arity - lambda.num_free,
+                fun_label: lambda.label,
+                index: lambda.index,
+                old_index: i32::try_from(lambda.old_index)
+                    .expect("complete FunT validation proves signed old_index"),
+                num_free: lambda.num_free,
+                old_uniq: lambda.old_uniq,
+            });
+        }
+        Ok(LocalFunDeclarations {
+            rows,
+            canonical: self.canonical,
+        })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -49,6 +204,9 @@ pub fn lower(
     atom_table: &impl AtomLowerer,
     bif_resolver: &impl BifResolver,
 ) -> Result<DreamModule, IrError> {
+    // Validate and allocate the complete declaration projection before the
+    // first atom-table mutation or executable-instruction publication.
+    let local_fun_plan = ValidatedLocalFunPlan::validate(module)?;
     // A module's literal cons chains are owned by the `DreamModule`, which no
     // process collector traces, so they must use the off-heap RAII form rather
     // than a process's collectable young region. Lowering can run inside a
@@ -62,6 +220,16 @@ pub fn lower(
     let _off_heap = dreamvm_term::OffHeapScope::enter();
 
     let name: AtomIndex = atom_table.try_lower_atom(&module.name)?;
+    let local_funs = local_fun_plan.lower(&module.functions, atom_table)?;
+    let local_fun_new_uniq = match module.source_identity {
+        dreamvm_loader::BeamSourceIdentity::RawBeam(_) => Some(module.md5),
+        dreamvm_loader::BeamSourceIdentity::Synthetic => None,
+    };
+    let local_fun_context = LocalFunLoweringContext {
+        source: &module.lambdas,
+        declarations: &local_funs,
+        new_uniq: local_fun_new_uniq,
+    };
 
     let mut instructions: Vec<Instruction> = Vec::new();
     let mut label_offsets = LabelOffsets::new();
@@ -139,6 +307,7 @@ pub fn lower(
                 instr,
                 atom_table,
                 bif_resolver,
+                &local_fun_context,
                 &mut instructions,
                 &mut operand_type_facts,
             )?;
@@ -338,6 +507,7 @@ pub fn lower(
         attributes,
         compile,
         md5: module.md5,
+        local_funs,
     };
 
     // Native-record definitions ("Recs" chunk). Defaults are converted here
@@ -378,7 +548,6 @@ pub fn lower(
         operand_type_facts,
         lowering_provenance,
         function_index: std::sync::OnceLock::new(),
-        lambda_index: std::sync::OnceLock::new(),
         exported_function_index: std::sync::OnceLock::new(),
         entry_ip_index: std::sync::OnceLock::new(),
         export_call_cache: std::sync::OnceLock::new(),
@@ -676,6 +845,7 @@ fn lower_instruction_into(
     instr: &erly_beam_disasm::Instruction,
     atom_table: &impl AtomLowerer,
     bif_resolver: &impl BifResolver,
+    local_funs: &LocalFunLoweringContext<'_>,
     out: &mut Vec<Instruction>,
     facts: &mut OperandTypeFacts,
 ) -> Result<(), IrError> {
@@ -774,7 +944,17 @@ fn lower_instruction_into(
         // ------------------------------------------------------------------
         "move" => {
             expect_arg_count(op, args, 2)?;
-            let src = lower_operand(op, args, 0, "src", atom_table)?;
+            let src = match get_arg(op, args, 0, "src")? {
+                DisasmOperand::Lambda(lambda) => lower_lambda_literal(
+                    op,
+                    lambda,
+                    local_funs.source,
+                    local_funs.declarations,
+                    atom_table,
+                    local_funs.new_uniq,
+                )?,
+                _ => lower_operand(op, args, 0, "src", atom_table)?,
+            };
             let dst = require_dst_reg(op, args, 1, "dst")?;
             let ip = out.len();
             record_operand_fact(facts, ip, OperandRole::Src, args, 0);
@@ -2165,13 +2345,24 @@ fn lower_instruction_into(
                     ));
                 }
             };
-            let old_index = i32::try_from(lambda.old_index).map_err(|_| {
-                mismatch(
+            let source_ordinal = usize::try_from(lambda.old_index)
+                .map_err(|_| mismatch(op, "old_index", "FunT table position does not fit usize"))?;
+            let source = local_funs
+                .source
+                .get(source_ordinal)
+                .ok_or_else(|| mismatch(op, "lambda", "FunT table position is out of range"))?;
+            if source != &lambda {
+                return Err(mismatch(
                     op,
-                    "old_index",
-                    "FunT table position exceeds the signed legacy field",
-                )
-            })?;
+                    "lambda",
+                    "instruction lambda does not equal its complete FunT row",
+                ));
+            }
+            let source_row = &local_funs.declarations.rows()[source_ordinal];
+            let (first, last) = local_funs
+                .declarations
+                .canonical_projection(source_row.index, source_row.callable_arity)
+                .expect("validated FunT row has one canonical projection");
             // Arg 1: destination register.
             let dst = require_dst_reg(op, args, 1, "dst")?;
             // Arg 2: List of environment operands (num_free items).
@@ -2188,29 +2379,28 @@ fn lower_instruction_into(
                     ));
                 }
             };
+            if env_list.len() != source_row.num_free as usize {
+                return Err(mismatch(
+                    op,
+                    "env",
+                    "environment length does not equal the FunT row num_free",
+                ));
+            }
             let mut env = Vec::with_capacity(env_list.len());
             for item in &env_list {
                 env.push(lower_operand_val(op, item, "env_item", atom_table)?);
             }
-            let module_idx = atom_table.try_lower_atom(&lambda.module)?;
-            let function_idx = atom_table.try_lower_atom(&lambda.function)?;
-            // `lambda.arity` from FunT is the TOTAL arity including free vars.
-            // The IR MakeFun3.arity field documents the callable arity (args
-            // visible to the caller, not counting env). Adjust here so the IR
-            // is internally consistent and the interpreter does not need to
-            // re-subtract num_free when creating the FunClosure.
-            let callable_arity = lambda.arity.saturating_sub(lambda.num_free);
             out.push(Instruction::MakeFun3(Box::new(MakeFun3Args {
-                module: module_idx,
-                function: function_idx,
-                arity: callable_arity,
-                fun_label: lambda.label,
-                num_free: lambda.num_free,
+                module: atom_table.try_lower_atom(&lambda.module)?,
+                function: last.function.clone(),
+                arity: source_row.callable_arity,
+                fun_label: last.fun_label,
+                num_free: source_row.num_free,
                 dst,
                 env,
-                index: lambda.index,
-                old_index,
-                old_uniq: lambda.old_uniq,
+                index: source_row.index,
+                old_index: first.old_index,
+                old_uniq: first.old_uniq,
             })));
         }
 
@@ -3510,6 +3700,49 @@ fn owned_literal(term: Term) -> Operand {
     Operand::Literal(OffHeapTerm::detach(&term))
 }
 
+fn lower_lambda_literal(
+    op: Opcode,
+    lambda: &Lambda,
+    source_lambdas: &[Lambda],
+    local_funs: &LocalFunDeclarations,
+    atom_table: &impl AtomLowerer,
+    new_uniq: Option<[u8; 16]>,
+) -> Result<Operand, IrError> {
+    let ordinal = usize::try_from(lambda.old_index)
+        .map_err(|_| mismatch(op, "old_index", "FunT table position does not fit usize"))?;
+    if source_lambdas.get(ordinal) != Some(lambda) {
+        return Err(mismatch(
+            op,
+            "lambda",
+            "operand lambda does not equal its complete FunT row",
+        ));
+    }
+    let source = &local_funs.rows()[ordinal];
+    if source.num_free != 0 {
+        return Err(mismatch(
+            op,
+            "lambda",
+            "literal lambda carries free variables without an environment",
+        ));
+    }
+    let (first, last) = local_funs
+        .canonical_projection(source.index, source.callable_arity)
+        .expect("validated FunT row has one canonical projection");
+    Ok(owned_literal(Term::fun(dreamvm_term::FunClosure {
+        module: atom_table.try_lower_atom(&lambda.module)?,
+        function: last.function.clone(),
+        arity: source.callable_arity,
+        fun_label: last.fun_label,
+        env: Vec::new(),
+        index: source.index,
+        old_index: first.old_index,
+        old_uniq: first.old_uniq,
+        new_uniq: new_uniq.map(Box::new),
+        kind: dreamvm_term::FunKind::Local,
+        creator: None,
+    })))
+}
+
 /// Lower one disasm operand at position `pos` into a DREAM `Operand`.
 ///
 /// Handles `XReg`, `YReg`, `Atom`, `Integer`, `Literal`, `Nil`, `Char`,
@@ -3579,44 +3812,11 @@ fn lower_operand_val(
             // Represented as a Binary term.
             Ok(owned_literal(Term::binary(bytes.clone())))
         }
-        DisasmOperand::Lambda(lambda) => {
-            // Fun/lambda reference. Lowered to a FunClosure literal so it
-            // can be stored in registers and passed around; actual apply goes
-            // through Apply/CallFun dispatch which already handles Fun terms.
-            //
-            // `lambda.arity` is the TOTAL arity from the FunT chunk (includes
-            // free variables). The callable arity (arguments passed by the
-            // caller) is `total_arity - num_free`. Store the callable arity so
-            // CallFun/CallFun2 comparisons work correctly.
-            let old_index = i32::try_from(lambda.old_index).map_err(|_| {
-                mismatch(
-                    op,
-                    "old_index",
-                    "FunT table position exceeds the signed legacy field",
-                )
-            })?;
-            let module = atom_table.try_lower_atom(&lambda.module)?;
-            let function = atom_table.try_lower_atom(&lambda.function)?;
-            let callable_arity = lambda.arity.saturating_sub(lambda.num_free);
-            Ok(owned_literal(Term::fun(dreamvm_term::FunClosure {
-                module,
-                function,
-                arity: callable_arity,
-                fun_label: lambda.label,
-                env: Vec::new(),
-                index: lambda.index,
-                old_index,
-                old_uniq: lambda.old_uniq,
-                // new_uniq (module MD5) is not available at IR-literal time;
-                // it is stamped into make_fun3-created closures at runtime
-                // by the interpreter using DreamModule::metadata.md5.
-                new_uniq: None,
-                // A FunT lambda reference is a local closure (NEW_FUN_EXT).
-                kind: dreamvm_term::FunKind::Local,
-                // Creator pid is stamped at make_fun runtime, not here.
-                creator: None,
-            })))
-        }
+        DisasmOperand::Lambda(_) => Err(mismatch(
+            op,
+            name,
+            "Lambda bypassed complete FunT canonicalization",
+        )),
         other => Err(mismatch(
             op,
             name,
@@ -4348,7 +4548,7 @@ fn mismatch(op: Opcode, name: &'static str, reason: &str) -> IrError {
 mod fun_old_index_failure_order_tests {
     use std::cell::Cell;
 
-    use erly_beam_disasm::{Instruction as DisasmInstruction, Lambda};
+    use erly_beam_disasm::{Function, Instruction as DisasmInstruction, Lambda};
 
     use super::*;
 
@@ -4378,73 +4578,190 @@ mod fun_old_index_failure_order_tests {
         }
     }
 
-    fn oversized_lambda() -> Lambda {
+    fn base_lambda() -> Lambda {
         Lambda {
             module: erly_symbols::Atom::known("old_index_failure_order"),
             function: erly_symbols::Atom::known("-probe/0-fun-0-"),
             arity: 0,
-            label: 1,
+            label: 2,
             index: 37,
-            old_index: i32::MAX as u32 + 1,
+            old_index: 0,
             num_free: 0,
             old_uniq: 9,
         }
     }
 
-    #[test]
-    fn oversized_old_index_rejects_before_atoms_or_instruction_output() {
-        let lowerer = CountingLowerer(Cell::new(0));
-        let op = Opcode {
-            num: 171,
-            name: "make_fun3",
-            arity: 3,
-            deprecated: false,
-        };
-        let instruction = DisasmInstruction {
-            op,
-            args: vec![
-                DisasmOperand::Lambda(oversized_lambda()),
-                DisasmOperand::XReg(0),
-                DisasmOperand::List(Vec::new()),
-            ],
+    fn module_with(lambda: Lambda) -> ModuleRepr {
+        let module = erly_symbols::Atom::known("old_index_failure_order");
+        let function = erly_symbols::Atom::known("-probe/0-fun-0-");
+        let instruction = |name, num, args: Vec<DisasmOperand>| DisasmInstruction {
+            op: Opcode {
+                num,
+                name,
+                arity: u8::try_from(args.len()).unwrap(),
+                deprecated: false,
+            },
+            args,
             location: None,
         };
-        let mut output = Vec::new();
-        let mut facts = OperandTypeFacts::default();
+        ModuleRepr {
+            source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
+            name: module.clone(),
+            atoms: vec![module.clone(), function.clone()],
+            exports: Vec::new(),
+            imports: Vec::new(),
+            locals: Vec::new(),
+            functions: vec![Function {
+                name: function.clone(),
+                arity: 0,
+                entry: 2,
+                instructions: vec![
+                    instruction("label", 1, vec![DisasmOperand::U(1)]),
+                    instruction(
+                        "func_info",
+                        2,
+                        vec![
+                            DisasmOperand::Atom(Some(module)),
+                            DisasmOperand::Atom(Some(function)),
+                            DisasmOperand::U(0),
+                        ],
+                    ),
+                    instruction("label", 1, vec![DisasmOperand::U(2)]),
+                    instruction("return", 19, Vec::new()),
+                ],
+            }],
+            lambdas: vec![lambda],
+            type_chunk_version: None,
+            literals: Vec::new(),
+            line_table: None,
+            attributes: None,
+            compile_info: None,
+            md5: [0; 16],
+            records: Vec::new(),
+        }
+    }
 
-        let error =
-            lower_instruction_into(&instruction, &lowerer, &NoBifs, &mut output, &mut facts)
-                .expect_err("oversized FunT table position must be rejected");
-        assert!(matches!(error, IrError::OperandMismatch { .. }));
-        assert_eq!(
-            lowerer.0.get(),
-            0,
-            "old_index rejects before atom admission"
-        );
-        assert!(output.is_empty(), "old_index rejects before IR publication");
+    fn rejects_before_atoms(module: &ModuleRepr, expected: impl FnOnce(&IrError) -> bool) {
+        let lowerer = CountingLowerer(Cell::new(0));
+        let error = lower(module, &lowerer, &NoBifs).unwrap_err();
+        assert!(expected(&error), "unexpected error: {error:?}");
+        assert_eq!(lowerer.0.get(), 0, "validation precedes atom admission");
     }
 
     #[test]
-    fn oversized_literal_old_index_rejects_before_atom_admission() {
+    fn complete_funt_validation_rejects_every_new_row_error_before_atoms() {
+        let cases = [
+            (
+                {
+                    let mut row = base_lambda();
+                    row.module = erly_symbols::Atom::known("foreign");
+                    row
+                },
+                LocalFunDeclarationError::ModuleMismatch,
+            ),
+            (
+                {
+                    let mut row = base_lambda();
+                    row.old_index = i32::MAX as u32 + 1;
+                    row
+                },
+                LocalFunDeclarationError::LegacyIndexOverflow,
+            ),
+            (
+                {
+                    let mut row = base_lambda();
+                    row.old_index = 1;
+                    row
+                },
+                LocalFunDeclarationError::TablePositionMismatch,
+            ),
+            (
+                {
+                    let mut row = base_lambda();
+                    row.num_free = 1;
+                    row
+                },
+                LocalFunDeclarationError::FreeArityExceedsTotal,
+            ),
+            (
+                {
+                    let mut row = base_lambda();
+                    row.arity = 256;
+                    row
+                },
+                LocalFunDeclarationError::CallableArityOverflow,
+            ),
+            (
+                {
+                    let mut row = base_lambda();
+                    row.label = 99;
+                    row
+                },
+                LocalFunDeclarationError::MissingTarget,
+            ),
+        ];
+        for (row, reason) in cases {
+            rejects_before_atoms(&module_with(row), |error| {
+                matches!(
+                    error,
+                    IrError::InvalidLocalFunDeclaration { row: 0, reason: actual }
+                        if *actual == reason
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn ambiguous_requested_label_rejects_before_atoms() {
+        let mut module = module_with(base_lambda());
+        module.functions.push(Function {
+            name: erly_symbols::Atom::known("other"),
+            arity: 0,
+            entry: 2,
+            instructions: vec![DisasmInstruction {
+                op: Opcode {
+                    num: 1,
+                    name: "label",
+                    arity: 1,
+                    deprecated: false,
+                },
+                args: vec![DisasmOperand::U(2)],
+                location: None,
+            }],
+        });
+        rejects_before_atoms(&module, |error| {
+            matches!(error, IrError::AmbiguousLabelOwner { label: 2 })
+        });
+    }
+
+    #[test]
+    fn duplicate_funt_target_rejects_the_second_row_before_atoms() {
+        let mut module = module_with(base_lambda());
+        let mut duplicate = base_lambda();
+        duplicate.index = 91;
+        duplicate.old_index = 1;
+        module.lambdas.push(duplicate);
+        rejects_before_atoms(&module, |error| {
+            matches!(
+                error,
+                IrError::InvalidLocalFunDeclaration {
+                    row: 1,
+                    reason: LocalFunDeclarationError::DuplicateTarget,
+                }
+            )
+        });
+    }
+
+    #[test]
+    fn valid_complete_funt_reaches_atom_admission_and_publication() {
         let lowerer = CountingLowerer(Cell::new(0));
-        let op = Opcode {
-            num: 64,
-            name: "move",
-            arity: 2,
-            deprecated: false,
-        };
-        let error = lower_operand_val(
-            op,
-            &DisasmOperand::Lambda(oversized_lambda()),
-            "source",
-            &lowerer,
-        )
-        .expect_err("oversized literal FunT table position must be rejected");
-        assert!(matches!(error, IrError::OperandMismatch { .. }));
+        let module = lower(&module_with(base_lambda()), &lowerer, &NoBifs).unwrap();
+        assert!(lowerer.0.get() > 0);
+        assert_eq!(module.metadata.local_funs.rows().len(), 1);
         assert_eq!(
-            lowerer.0.get(),
+            module.metadata.local_funs.rows()[0].old_index,
             0,
-            "old_index rejects before atom admission"
+            "the validated ordinal is retained"
         );
     }
 }

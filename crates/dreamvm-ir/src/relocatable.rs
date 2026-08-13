@@ -14,14 +14,15 @@ use erly_symbols::{Atom, Mfa};
 
 use crate::{
     AtomLowerer, BreakpointLineTable, BsConstructSegment, BsFieldFlags, BsMatchCommand,
-    BsStartMode, DreamModule, ExtFunc, FReg, FactBound, FunctionIr, Instruction, Label,
-    LabelOffsets, LineMap, LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole,
-    OperandTypeFact, OperandTypeFacts, RecordDef, RecordFieldDef, Register, TypeFactKind,
+    BsStartMode, CanonicalLocalFunProjection, DreamModule, ExtFunc, FReg, FactBound, FunctionIr,
+    Instruction, Label, LabelOffsets, LineMap, LocalFunDeclaration, LocalFunDeclarations,
+    LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFact,
+    OperandTypeFacts, RecordDef, RecordFieldDef, Register, TypeFactKind,
 };
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 7;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 8;
 
 /// Atoms in first lowering-admission-attempt order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -178,6 +179,7 @@ pub struct PreparedRelocatableModule<'a> {
     source_identity: BeamSourceIdentity,
     keep_type_facts: bool,
     limits: RelocatableDecodeLimits,
+    local_fun_storage: LocalFunDecodeStorage,
 }
 
 impl PreparedRelocatableModule<'_> {
@@ -203,15 +205,23 @@ impl PreparedRelocatableModule<'_> {
     /// Returns [`RelocatableCodecError::AtomBinding`] when the live atom owner
     /// rejects a plan entry, typically because the atom table is at its cap,
     /// and [`RelocatableCodecError::BifBinding`] when a canonical MFA the
-    /// payload needs is not registered in this VM. The payload's own shape was
-    /// already validated by [`prepare_relocatable_module`], so a failure here
-    /// is about the target VM rather than the artifact.
+    /// payload needs is not registered in this VM. The payload's own shape and
+    /// local-fun storage were already validated and reserved by
+    /// [`prepare_relocatable_module`], so a failure here is about the target
+    /// VM rather than the artifact.
     pub fn bind(
         self,
         atoms: &impl AtomLowerer,
         bifs: &impl BifResolver,
     ) -> Result<DecodedRelocatableModule, RelocatableCodecError> {
-        let mut dec = Decoder::new_at(self.bytes, self.module_offset, atoms, bifs, self.limits);
+        let mut dec = Decoder::new_at_with_local_fun_storage(
+            self.bytes,
+            self.module_offset,
+            atoms,
+            bifs,
+            self.limits,
+            self.local_fun_storage,
+        );
         dec.bind_plan(&self.atom_plan)?;
         let module = dec.module(self.source_identity, self.keep_type_facts)?;
         debug_assert_eq!(dec.remaining(), 0);
@@ -253,6 +263,9 @@ pub enum RelocatableCodecError {
     /// A wire `u64` could not fit the host's address space.
     #[error("{0} does not fit this host's address space")]
     HostSize(&'static str),
+    /// Exact-capacity storage for a validated schema structure was unavailable.
+    #[error("could not reserve relocatable IR storage for {0}")]
+    Storage(&'static str),
     /// A tag was not defined by this schema.
     #[error("unknown {kind} tag {tag}")]
     UnknownTag {
@@ -327,6 +340,7 @@ pub fn encode_relocatable_module(
     atom_plan: &AtomAdmissionPlan,
     bifs: &impl BifSymbolizer,
 ) -> Result<Vec<u8>, RelocatableCodecError> {
+    validate_local_fun_module(module)?;
     let mut enc = Encoder::new(atom_plan, bifs)?;
     enc.bytes.extend_from_slice(MAGIC);
     enc.u32(RELOCATABLE_IR_SCHEMA_VERSION);
@@ -334,6 +348,101 @@ pub fn encode_relocatable_module(
     enc.atom_plan(atom_plan)?;
     enc.module(module)?;
     Ok(enc.bytes)
+}
+
+fn validate_local_fun_module(module: &DreamModule) -> Result<(), RelocatableCodecError> {
+    let rows = module.metadata.local_funs.rows();
+    let mut local_fun_shapes = Vec::new();
+    local_fun_shapes
+        .try_reserve_exact(rows.len())
+        .map_err(|_| RelocatableCodecError::Storage("local-fun validation shapes"))?;
+    local_fun_shapes.extend(rows.iter().map(|row| (row.fun_label, 0, 0)));
+    local_fun_shapes.sort_unstable();
+    if local_fun_shapes
+        .windows(2)
+        .any(|rows| rows[0].0 == rows[1].0)
+    {
+        return Err(RelocatableCodecError::InvalidModule(
+            "multiple local-fun declarations name one target label".to_owned(),
+        ));
+    }
+    if !rows.is_empty() {
+        let mut owner_starts = Vec::new();
+        owner_starts
+            .try_reserve_exact(module.functions.len())
+            .map_err(|_| RelocatableCodecError::Storage("local-fun function-owner ranges"))?;
+        function_owner_starts(
+            &module.name,
+            &module.functions,
+            &module.instructions,
+            &module.label_offsets,
+            &mut owner_starts,
+        )?;
+        for (ordinal, row) in rows.iter().enumerate() {
+            if row.old_index
+                != i32::try_from(ordinal)
+                    .map_err(|_| RelocatableCodecError::HostSize("local-fun declaration ordinal"))?
+                || row.total_arity.checked_sub(row.num_free) != Some(row.callable_arity)
+                || u8::try_from(row.callable_arity).is_err()
+            {
+                return Err(RelocatableCodecError::InvalidModule(
+                    "local-fun declaration is not canonical".to_owned(),
+                ));
+            }
+            let owner = function_owner_for_label(
+                &owner_starts,
+                module.instructions.len(),
+                &module.label_offsets,
+                row.fun_label,
+            )
+            .ok_or_else(|| {
+                RelocatableCodecError::InvalidModule(
+                    "local-fun target label has no function owner".to_owned(),
+                )
+            })?;
+            if module.functions[owner].name != row.function {
+                return Err(RelocatableCodecError::InvalidModule(
+                    "local-fun target function does not own its label".to_owned(),
+                ));
+            }
+        }
+    }
+    local_fun_shapes.clear();
+    local_fun_shapes.extend(
+        rows.iter()
+            .map(|row| (row.index, row.callable_arity, row.num_free)),
+    );
+    local_fun_shapes.sort_unstable();
+    local_fun_shapes.dedup();
+    for instruction in &module.instructions {
+        let Instruction::MakeFun3(args) = instruction else {
+            continue;
+        };
+        let (first, last) = module
+            .metadata
+            .local_funs
+            .canonical_projection(args.index, args.arity)
+            .ok_or_else(|| {
+                RelocatableCodecError::InvalidModule(
+                    "make_fun3 key is absent from local-fun declarations".to_owned(),
+                )
+            })?;
+        if args.module != module.name
+            || args.function != last.function
+            || args.fun_label != last.fun_label
+            || args.old_index != first.old_index
+            || args.old_uniq != first.old_uniq
+            || args.env.len() != args.num_free as usize
+            || local_fun_shapes
+                .binary_search(&(args.index, args.arity, args.num_free))
+                .is_err()
+        {
+            return Err(RelocatableCodecError::InvalidModule(
+                "make_fun3 does not match its canonical local-fun declaration".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validate one relocatable module without touching the live atom owner.
@@ -350,10 +459,12 @@ pub fn encode_relocatable_module(
 /// and [`RelocatableCodecError::Truncated`] for a malformed one,
 /// [`RelocatableCodecError::TrailingBytes`] when bytes follow the one declared
 /// module, [`RelocatableCodecError::BifBinding`] when a required MFA is absent
-/// from this VM, and [`RelocatableCodecError::InvalidModule`] when the decoded
-/// module fails structural validation. Every failure here happens before any
-/// live owner is touched, so it is an artifact-retry signal rather than a
-/// module-load failure.
+/// from this VM, [`RelocatableCodecError::Storage`] when valid schema proof
+/// storage is unavailable, and [`RelocatableCodecError::InvalidModule`] when
+/// the decoded module fails structural validation. Every failure here happens
+/// before any live owner is touched. Structural failures are artifact-retry
+/// signals; storage failure is a host-resource fallback, not payload
+/// corruption.
 pub fn prepare_relocatable_module<'a>(
     bytes: &'a [u8],
     bifs: &impl BifResolver,
@@ -384,6 +495,20 @@ pub fn prepare_relocatable_module<'a>(
         return Err(RelocatableCodecError::TrailingBytes(validation.remaining()));
     }
     let loaded = symbolic_loaded_info(&symbolic_module);
+    let (mut local_fun_rows, mut local_fun_canonical) =
+        symbolic_module.metadata.local_funs.into_storage();
+    let mut local_fun_capture_shapes = std::mem::take(&mut validation.local_fun_capture_shapes);
+    let mut local_fun_owner_starts = std::mem::take(&mut validation.local_fun_owner_starts);
+    let local_fun_count = local_fun_rows.len();
+    if local_fun_capture_shapes.capacity() < local_fun_count {
+        local_fun_capture_shapes
+            .try_reserve_exact(local_fun_count - local_fun_capture_shapes.len())
+            .map_err(|_| RelocatableCodecError::Storage("local-fun capture shapes"))?;
+    }
+    local_fun_rows.clear();
+    local_fun_canonical.clear();
+    local_fun_capture_shapes.clear();
+    local_fun_owner_starts.clear();
 
     Ok(PreparedRelocatableModule {
         bytes,
@@ -393,6 +518,12 @@ pub fn prepare_relocatable_module<'a>(
         source_identity,
         keep_type_facts,
         limits,
+        local_fun_storage: (
+            local_fun_rows,
+            local_fun_canonical,
+            local_fun_capture_shapes,
+            local_fun_owner_starts,
+        ),
     })
 }
 
@@ -461,6 +592,85 @@ fn function_entry_offsets(
         entries.push(entry);
     }
     Ok(entries)
+}
+
+fn function_owner_starts(
+    module: &AtomIndex,
+    functions: &[FunctionIr],
+    instructions: &[Instruction],
+    label_offsets: &LabelOffsets,
+    starts: &mut Vec<usize>,
+) -> Result<(), RelocatableCodecError> {
+    starts.clear();
+    assert!(
+        starts.capacity() >= functions.len(),
+        "local-fun function-owner storage must be pre-reserved"
+    );
+    let mut latest_label = None;
+    let mut prior_entry = None;
+    let mut next_function = 0usize;
+    for (ip, instruction) in instructions.iter().enumerate() {
+        match instruction {
+            Instruction::Label { .. } => latest_label = Some(ip),
+            Instruction::FuncInfo {
+                module: owner_module,
+                function,
+                arity,
+            } if functions.get(next_function).is_some_and(|expected| {
+                owner_module == module && function == &expected.name && arity == &expected.arity
+            }) =>
+            {
+                let expected = &functions[next_function];
+                let entry = *label_offsets.get(&expected.entry).ok_or_else(|| {
+                    RelocatableCodecError::InvalidModule(
+                        "local-fun function entry label is absent".to_owned(),
+                    )
+                })?;
+                let start = latest_label.ok_or_else(|| {
+                    RelocatableCodecError::InvalidModule(
+                        "local-fun function has no pre-FuncInfo label".to_owned(),
+                    )
+                })?;
+                if start >= ip || (entry < ip && entry != start) {
+                    return Err(RelocatableCodecError::InvalidModule(
+                        "local-fun function prelude is not in code order".to_owned(),
+                    ));
+                }
+                if starts.last().is_some_and(|prior| start <= *prior)
+                    || prior_entry.is_some_and(|prior| start <= prior)
+                {
+                    return Err(RelocatableCodecError::InvalidModule(
+                        "local-fun function preludes overlap or repeat".to_owned(),
+                    ));
+                }
+                starts.push(start);
+                prior_entry = Some(entry);
+                latest_label = None;
+                next_function += 1;
+            }
+            Instruction::Line { .. } => {}
+            _ => latest_label = None,
+        }
+    }
+    if starts.len() != functions.len() {
+        return Err(RelocatableCodecError::InvalidModule(
+            "local-fun function preludes are incomplete".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn function_owner_for_label(
+    starts: &[usize],
+    instruction_count: usize,
+    label_offsets: &LabelOffsets,
+    label: u32,
+) -> Option<usize> {
+    let target = *label_offsets.get(&Label(label))?;
+    let position = starts.partition_point(|start| *start <= target);
+    let owner = position.checked_sub(1)?;
+    let end = starts.get(owner + 1).copied().unwrap_or(instruction_count);
+    (target < end).then_some(owner)
 }
 
 fn first_body_instruction_index(
@@ -873,6 +1083,17 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
         self.optional_term(module.metadata.attributes.as_ref())?;
         self.optional_term(module.metadata.compile.as_ref())?;
         self.bytes.extend_from_slice(&module.metadata.md5);
+        self.count(module.metadata.local_funs.rows().len())?;
+        for row in module.metadata.local_funs.rows() {
+            self.atom(&row.declared_function)?;
+            self.u32(row.total_arity);
+            self.u32(row.callable_arity);
+            self.u32(row.fun_label);
+            self.u32(row.index);
+            self.i32(row.old_index);
+            self.u32(row.num_free);
+            self.u32(row.old_uniq);
+        }
 
         self.count(module.line_map.files.len())?;
         for file in &module.line_map.files {
@@ -2028,6 +2249,40 @@ struct Decoder<'a, A, B> {
     limits: RelocatableDecodeLimits,
     atoms: Vec<AtomIndex>,
     atoms_by_name: HashMap<Atom, AtomIndex>,
+    local_fun_rows: Vec<LocalFunDeclaration>,
+    local_fun_canonical: Vec<CanonicalLocalFunProjection>,
+    local_fun_capture_shapes: Vec<(u32, u32, u32)>,
+    local_fun_owner_starts: Vec<usize>,
+    local_fun_storage_prepared: bool,
+}
+
+type LocalFunDecodeStorage = (
+    Vec<LocalFunDeclaration>,
+    Vec<CanonicalLocalFunProjection>,
+    Vec<(u32, u32, u32)>,
+    Vec<usize>,
+);
+
+fn reserve_local_fun_storage(
+    count: usize,
+    function_count: usize,
+) -> Result<LocalFunDecodeStorage, RelocatableCodecError> {
+    let mut rows = Vec::new();
+    let mut canonical = Vec::new();
+    let mut capture_shapes = Vec::new();
+    let mut owner_starts = Vec::new();
+    rows.try_reserve_exact(count)
+        .map_err(|_| RelocatableCodecError::Storage("local-fun declarations"))?;
+    canonical
+        .try_reserve_exact(count)
+        .map_err(|_| RelocatableCodecError::Storage("local-fun canonical projection"))?;
+    capture_shapes
+        .try_reserve_exact(count)
+        .map_err(|_| RelocatableCodecError::Storage("local-fun capture shapes"))?;
+    owner_starts
+        .try_reserve_exact(function_count)
+        .map_err(|_| RelocatableCodecError::Storage("local-fun function-owner ranges"))?;
+    Ok((rows, canonical, capture_shapes, owner_starts))
 }
 
 impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
@@ -2045,16 +2300,24 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             limits,
             atoms: Vec::new(),
             atoms_by_name: HashMap::new(),
+            local_fun_rows: Vec::new(),
+            local_fun_canonical: Vec::new(),
+            local_fun_capture_shapes: Vec::new(),
+            local_fun_owner_starts: Vec::new(),
+            local_fun_storage_prepared: false,
         }
     }
 
-    fn new_at(
+    fn new_at_with_local_fun_storage(
         bytes: &'a [u8],
         pos: usize,
         atom_lowerer: &'a A,
         bifs: &'a B,
         limits: RelocatableDecodeLimits,
+        local_fun_storage: LocalFunDecodeStorage,
     ) -> Self {
+        let (local_fun_rows, local_fun_canonical, local_fun_capture_shapes, local_fun_owner_starts) =
+            local_fun_storage;
         Self {
             bytes,
             pos,
@@ -2063,6 +2326,11 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             limits,
             atoms: Vec::new(),
             atoms_by_name: HashMap::new(),
+            local_fun_rows,
+            local_fun_canonical,
+            local_fun_capture_shapes,
+            local_fun_owner_starts,
+            local_fun_storage_prepared: true,
         }
     }
 
@@ -2351,6 +2619,82 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
         let compile = self.optional_term()?;
         let mut md5 = [0; 16];
         md5.copy_from_slice(self.take(16)?);
+        let local_fun_count = self.bounded_count(
+            "local-fun declaration count",
+            self.limits.max_collection_entries,
+        )?;
+        if self.local_fun_storage_prepared {
+            assert!(
+                self.local_fun_rows.capacity() >= local_fun_count
+                    && self.local_fun_canonical.capacity() >= local_fun_count
+                    && self.local_fun_capture_shapes.capacity() >= local_fun_count
+                    && (local_fun_count == 0
+                        || self.local_fun_owner_starts.capacity() >= functions.len()),
+                "prepared local-fun storage must match the symbolically validated payload"
+            );
+        } else if self.local_fun_rows.capacity() < local_fun_count
+            || self.local_fun_canonical.capacity() < local_fun_count
+            || self.local_fun_capture_shapes.capacity() < local_fun_count
+            || (local_fun_count != 0 && self.local_fun_owner_starts.capacity() < functions.len())
+        {
+            let (rows, canonical, capture_shapes, owner_starts) =
+                reserve_local_fun_storage(local_fun_count, functions.len())?;
+            self.local_fun_rows = rows;
+            self.local_fun_canonical = canonical;
+            self.local_fun_capture_shapes = capture_shapes;
+            self.local_fun_owner_starts = owner_starts;
+        }
+        let mut local_fun_rows = std::mem::take(&mut self.local_fun_rows);
+        for ordinal in 0..local_fun_count {
+            let declared_function = self.atom()?;
+            let total_arity = self.u32()?;
+            let callable_arity = self.u32()?;
+            let fun_label = self.u32()?;
+            let index = self.u32()?;
+            let old_index = self.i32()?;
+            let num_free = self.u32()?;
+            let old_uniq = self.u32()?;
+            if old_index
+                != i32::try_from(ordinal)
+                    .map_err(|_| RelocatableCodecError::HostSize("local-fun declaration ordinal"))?
+            {
+                return Err(RelocatableCodecError::InvalidModule(
+                    "local-fun old_index does not equal source order".to_owned(),
+                ));
+            }
+            if total_arity.checked_sub(num_free) != Some(callable_arity)
+                || u8::try_from(callable_arity).is_err()
+            {
+                return Err(RelocatableCodecError::InvalidModule(
+                    "local-fun callable arity is not canonical".to_owned(),
+                ));
+            }
+            local_fun_rows.push(LocalFunDeclaration {
+                declared_function: declared_function.clone(),
+                function: declared_function.clone(),
+                total_arity,
+                callable_arity,
+                fun_label,
+                index,
+                old_index,
+                num_free,
+                old_uniq,
+            });
+        }
+        self.local_fun_capture_shapes.clear();
+        self.local_fun_capture_shapes
+            .extend(local_fun_rows.iter().map(|row| (row.fun_label, 0, 0)));
+        self.local_fun_capture_shapes.sort_unstable();
+        if self
+            .local_fun_capture_shapes
+            .windows(2)
+            .any(|rows| rows[0].0 == rows[1].0)
+        {
+            return Err(RelocatableCodecError::InvalidModule(
+                "multiple local-fun declarations name one target label".to_owned(),
+            ));
+        }
+        self.local_fun_capture_shapes.clear();
 
         let file_count =
             self.bounded_count("line file count", self.limits.max_collection_entries)?;
@@ -2530,6 +2874,76 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 label_offsets.insert(Label(*n), ip);
             }
         }
+        if !local_fun_rows.is_empty() {
+            function_owner_starts(
+                &name,
+                &functions,
+                &instructions,
+                &label_offsets,
+                &mut self.local_fun_owner_starts,
+            )?;
+            for row in &mut local_fun_rows {
+                if !seen_labels.contains(&row.fun_label) {
+                    return Err(RelocatableCodecError::InvalidModule(format!(
+                        "local-fun target label {} is absent",
+                        row.fun_label
+                    )));
+                }
+                let owner = function_owner_for_label(
+                    &self.local_fun_owner_starts,
+                    instructions.len(),
+                    &label_offsets,
+                    row.fun_label,
+                )
+                .ok_or_else(|| {
+                    RelocatableCodecError::InvalidModule(
+                        "local-fun target label has no function owner".to_owned(),
+                    )
+                })?;
+                row.function = functions[owner].name.clone();
+            }
+        }
+        let canonical_storage = std::mem::take(&mut self.local_fun_canonical);
+        let local_funs = LocalFunDeclarations::from_validated_rows_with_storage(
+            local_fun_rows,
+            canonical_storage,
+        );
+        let mut local_fun_capture_shapes = std::mem::take(&mut self.local_fun_capture_shapes);
+        local_fun_capture_shapes.extend(
+            local_funs
+                .rows()
+                .iter()
+                .map(|row| (row.index, row.callable_arity, row.num_free)),
+        );
+        local_fun_capture_shapes.sort_unstable();
+        local_fun_capture_shapes.dedup();
+        for instruction in &instructions {
+            let Instruction::MakeFun3(args) = instruction else {
+                continue;
+            };
+            let (first, last) = local_funs
+                .canonical_projection(args.index, args.arity)
+                .ok_or_else(|| {
+                    RelocatableCodecError::InvalidModule(
+                        "make_fun3 key is absent from local-fun declarations".to_owned(),
+                    )
+                })?;
+            if args.module != name
+                || args.function != last.function
+                || args.fun_label != last.fun_label
+                || args.old_index != first.old_index
+                || args.old_uniq != first.old_uniq
+                || args.env.len() != args.num_free as usize
+                || local_fun_capture_shapes
+                    .binary_search(&(args.index, args.arity, args.num_free))
+                    .is_err()
+            {
+                return Err(RelocatableCodecError::InvalidModule(
+                    "make_fun3 does not match its canonical local-fun declaration".to_owned(),
+                ));
+            }
+        }
+        self.local_fun_capture_shapes = local_fun_capture_shapes;
         let function_entries = function_entry_offsets(&functions, &label_offsets)?;
         for (index, function) in functions.iter().enumerate() {
             let start = function_entries[index];
@@ -2574,13 +2988,13 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 attributes,
                 compile,
                 md5,
+                local_funs,
             },
             line_map,
             breakpoint_lines,
             operand_type_facts,
             lowering_provenance,
             function_index: std::sync::OnceLock::new(),
-            lambda_index: std::sync::OnceLock::new(),
             select_val_index_slots,
             select_val_indices,
             exported_function_index: std::sync::OnceLock::new(),
@@ -3485,6 +3899,12 @@ mod tests {
     }
 
     impl CountingLowerer {
+        fn with_start(start: u32) -> Self {
+            Self {
+                attempts: AtomicU32::new(start),
+            }
+        }
+
         fn attempts(&self) -> u32 {
             self.attempts.load(Ordering::SeqCst)
         }
@@ -3527,7 +3947,6 @@ mod tests {
             operand_type_facts: OperandTypeFacts::default(),
             lowering_provenance: LoweringProvenance::default(),
             function_index: std::sync::OnceLock::new(),
-            lambda_index: std::sync::OnceLock::new(),
             select_val_index_slots,
             select_val_indices,
             exported_function_index: std::sync::OnceLock::new(),
@@ -3542,6 +3961,73 @@ mod tests {
         let plan = AtomAdmissionPlan::new(vec![atom("sample"), atom("run")]).unwrap();
         let bytes = encode_relocatable_module(&simple_module(), &plan, &NoBifs).unwrap();
         (bytes, plan)
+    }
+
+    fn one_local_fun_module() -> DreamModule {
+        let mut module = simple_module();
+        module.functions[0].entry = Label(2);
+        module.instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: indexed("sample", 0),
+                function: indexed("run", 1),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ];
+        module.label_offsets = [(Label(1), 0), (Label(2), 2)].into_iter().collect();
+        let rows = vec![LocalFunDeclaration {
+            declared_function: indexed("declared", 2),
+            function: indexed("run", 1),
+            total_arity: 1,
+            callable_arity: 0,
+            fun_label: 2,
+            index: 37,
+            old_index: 0,
+            num_free: 1,
+            old_uniq: 11,
+        }];
+        let (_, canonical, _, _) = reserve_local_fun_storage(1, 1).unwrap();
+        module.metadata.local_funs =
+            LocalFunDeclarations::from_validated_rows_with_storage(rows, canonical);
+        module
+    }
+
+    fn two_local_fun_module() -> DreamModule {
+        let mut module = one_local_fun_module();
+        module.instructions.insert(3, Instruction::Label { n: 3 });
+        module.label_offsets = [(Label(1), 0), (Label(2), 2), (Label(3), 3)]
+            .into_iter()
+            .collect();
+        let rows = vec![
+            LocalFunDeclaration {
+                declared_function: indexed("declared", 2),
+                function: indexed("run", 1),
+                total_arity: 1,
+                callable_arity: 0,
+                fun_label: 2,
+                index: 37,
+                old_index: 0,
+                num_free: 1,
+                old_uniq: 11,
+            },
+            LocalFunDeclaration {
+                declared_function: indexed("declared", 2),
+                function: indexed("run", 1),
+                total_arity: 1,
+                callable_arity: 0,
+                fun_label: 3,
+                index: 91,
+                old_index: 1,
+                num_free: 1,
+                old_uniq: 12,
+            },
+        ];
+        let (_, canonical, _, _) = reserve_local_fun_storage(2, 1).unwrap();
+        module.metadata.local_funs =
+            LocalFunDeclarations::from_validated_rows_with_storage(rows, canonical);
+        module
     }
 
     fn module_offset(bytes: &[u8]) -> usize {
@@ -3567,6 +4053,185 @@ mod tests {
         assert_eq!(lowerer.attempts(), plan.len() as u32);
         assert_eq!(decoded.atom_plan, plan);
         assert_eq!(decoded.module.instructions, simple_module().instructions);
+    }
+
+    #[test]
+    fn prepared_local_fun_storage_rebinds_one_live_row_without_symbolic_aliases() {
+        let module = one_local_fun_module();
+        assert!(
+            module.resolve_wire_lambda(37, 0, [0; 16]).is_none(),
+            "synthetic provenance must not wire-resolve an identical zero digest"
+        );
+        let plan =
+            AtomAdmissionPlan::new(vec![atom("sample"), atom("run"), atom("declared")]).unwrap();
+        let bytes = encode_relocatable_module(&module, &plan, &NoBifs).unwrap();
+        let lowerer = CountingLowerer::with_start(41);
+        let decoded = prepare_relocatable_module(
+            &bytes,
+            &NoBifs,
+            BeamSourceIdentity::RawBeam(dreamvm_loader::RawBeamSha256::new([7; 32])),
+            true,
+            RelocatableDecodeLimits::default(),
+        )
+        .unwrap()
+        .bind(&lowerer, &NoBifs)
+        .unwrap();
+
+        assert_eq!(decoded.module.metadata.local_funs.rows().len(), 1);
+        let resolution = decoded.module.resolve_wire_lambda(37, 0, [0; 16]).unwrap();
+        assert_eq!(resolution.function.atom().as_str(), "run");
+        assert_eq!(resolution.function.index(), 42);
+        assert_eq!(resolution.fun_label, 2);
+        assert_eq!(resolution.old_index, 0);
+        assert_eq!(resolution.old_uniq, 11);
+        assert!(decoded.module.resolve_wire_lambda(37, 0, [1; 16]).is_none());
+        assert!(decoded.module.resolve_wire_lambda(38, 0, [0; 16]).is_none());
+        assert!(decoded.module.resolve_wire_lambda(37, 1, [0; 16]).is_none());
+    }
+
+    #[test]
+    fn local_fun_capacity_overflow_is_storage_not_artifact_corruption() {
+        assert!(matches!(
+            reserve_local_fun_storage(usize::MAX, 0),
+            Err(RelocatableCodecError::Storage("local-fun declarations"))
+        ));
+    }
+
+    #[test]
+    fn duplicate_local_fun_target_is_rejected_by_encoder_and_symbolic_prepare() {
+        let plan =
+            AtomAdmissionPlan::new(vec![atom("sample"), atom("run"), atom("declared")]).unwrap();
+        let mut duplicate = two_local_fun_module();
+        duplicate.metadata.local_funs.rows[1].fun_label = 2;
+        assert!(matches!(
+            encode_relocatable_module(&duplicate, &plan, &NoBifs),
+            Err(RelocatableCodecError::InvalidModule(message))
+                if message == "multiple local-fun declarations name one target label"
+        ));
+
+        let mut bytes = encode_relocatable_module(&two_local_fun_module(), &plan, &NoBifs).unwrap();
+        let row = [2_u32, 1, 0, 3, 91, 1, 1, 12]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let matches = bytes
+            .windows(row.len())
+            .enumerate()
+            .filter_map(|(offset, window)| (window == row).then_some(offset))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matches.len(),
+            1,
+            "second declaration encoding must be unique"
+        );
+        let fun_label = matches[0] + 12;
+        bytes[fun_label..fun_label + 4].copy_from_slice(&2_u32.to_le_bytes());
+        let lowerer = CountingLowerer::default();
+        assert!(matches!(
+            decode_relocatable_module(
+                &bytes,
+                &lowerer,
+                &NoBifs,
+                BeamSourceIdentity::Synthetic,
+                true,
+                RelocatableDecodeLimits::default(),
+            ),
+            Err(RelocatableCodecError::InvalidModule(message))
+                if message == "multiple local-fun declarations name one target label"
+        ));
+        assert_eq!(lowerer.attempts(), 0);
+    }
+
+    #[test]
+    fn function_owner_ranges_include_pre_func_info_labels_and_reject_stale_preludes() {
+        let module = indexed("sample", 0);
+        let function = indexed("run", 1);
+        let functions = vec![FunctionIr {
+            name: function.clone(),
+            arity: 0,
+            entry: Label(26),
+        }];
+        let instructions = vec![
+            Instruction::Label { n: 25 },
+            Instruction::Line { index: 0 },
+            Instruction::FuncInfo {
+                module: module.clone(),
+                function: function.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 26 },
+            Instruction::Return,
+        ];
+        let labels = [(Label(25), 0), (Label(26), 3)].into_iter().collect();
+        let mut starts = Vec::new();
+        starts.try_reserve_exact(1).unwrap();
+        function_owner_starts(&module, &functions, &instructions, &labels, &mut starts).unwrap();
+        assert_eq!(starts, vec![0]);
+        assert_eq!(
+            function_owner_for_label(&starts, instructions.len(), &labels, 25),
+            Some(0)
+        );
+
+        let stale_functions = vec![
+            functions[0].clone(),
+            FunctionIr {
+                name: indexed("next", 2),
+                arity: 0,
+                entry: Label(27),
+            },
+        ];
+        let stale_instructions = vec![
+            Instruction::Label { n: 25 },
+            Instruction::FuncInfo {
+                module: module.clone(),
+                function,
+                arity: 0,
+            },
+            Instruction::Label { n: 26 },
+            Instruction::Return,
+            Instruction::FuncInfo {
+                module: module.clone(),
+                function: indexed("next", 2),
+                arity: 0,
+            },
+            Instruction::Label { n: 27 },
+            Instruction::Return,
+        ];
+        let stale_labels = [(Label(25), 0), (Label(26), 2), (Label(27), 5)]
+            .into_iter()
+            .collect();
+        let mut stale_starts = Vec::new();
+        stale_starts.try_reserve_exact(2).unwrap();
+        let stale_error = function_owner_starts(
+            &module,
+            &stale_functions,
+            &stale_instructions,
+            &stale_labels,
+            &mut stale_starts,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            stale_error,
+            RelocatableCodecError::InvalidModule(message)
+                if message == "local-fun function has no pre-FuncInfo label"
+        ));
+    }
+
+    #[test]
+    fn empty_local_fun_table_reserves_no_owner_scratch() {
+        let (bytes, _) = encoded_simple();
+        let prepared = prepare_relocatable_module(
+            &bytes,
+            &NoBifs,
+            BeamSourceIdentity::Synthetic,
+            true,
+            RelocatableDecodeLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(prepared.local_fun_storage.0.capacity(), 0);
+        assert_eq!(prepared.local_fun_storage.1.capacity(), 0);
+        assert_eq!(prepared.local_fun_storage.2.capacity(), 0);
+        assert_eq!(prepared.local_fun_storage.3.capacity(), 0);
     }
 
     #[test]

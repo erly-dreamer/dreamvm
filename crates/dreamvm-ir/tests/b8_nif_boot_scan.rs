@@ -148,6 +148,7 @@ fn nif_plus_fillers(n_fillers: usize) -> dreamvm_loader::ModuleRepr {
         imports: vec![],
         locals: vec![],
         functions,
+        lambdas: vec![],
         type_chunk_version: None,
         literals: vec![],
         line_table: None,

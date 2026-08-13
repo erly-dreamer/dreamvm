@@ -2,9 +2,10 @@
 //!
 //! Ordinary code-path resolution remains authoritative: this module only sees
 //! an image candidate after [`crate::CodePath`] has selected and read one exact
-//! raw source. Every rejection before live atom binding falls back to those
-//! same bytes. A failure once binding starts is terminal because atom admission
-//! may already have mutated VM-owned state.
+//! raw source. Every failure before live atom binding falls back to those same
+//! bytes, including a target storage shortage while preparing a valid payload.
+//! A failure once binding starts is terminal because atom admission may already
+//! have mutated VM-owned state.
 
 use dreamvm_boot_image::{
     FormatError, ModuleApplicability, ModuleRejection, SourceModuleExpectation,
@@ -38,8 +39,8 @@ pub enum BootImageFallback {
     /// The valid image did not exactly describe the selected source/module.
     #[error("boot-image candidate rejected: {0}")]
     Rejected(#[source] ModuleRejection),
-    /// The opaque relocatable payload failed isolated symbolic validation.
-    #[error("boot-image relocatable payload rejected: {0}")]
+    /// The opaque relocatable payload could not complete isolated preparation.
+    #[error("boot-image relocatable payload unavailable: {0}")]
     Relocatable(#[source] RelocatableCodecError),
     /// Directory metadata and the validated payload disagree on atom replay.
     #[error("boot-image directory atom plan does not match its payload")]

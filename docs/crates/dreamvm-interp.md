@@ -184,9 +184,11 @@ name strings.
 the process executing the instruction. OTP uses `erts_init_process_id` for
 every local fun in both `NEW_FUN_EXT` and `fun_info(Fun, pid)`. The ETF layer
 normalizes the numeric fields and validates then discards an inbound wire
-creator. It also carries the FunT table position through the boxed `MakeFun3`
-payload into `FunClosure.old_index`; the compiler-assigned index remains the
-loaded-lambda resolution key.
+creator. It also carries the canonical FunT projection through the boxed
+`MakeFun3` payload. The first duplicate row supplies `FunClosure.old_index`
+and `old_uniq`; the final row supplies the function and label. A wire-decoded
+fun is normalized through the same projection only when its index, callable
+arity, and exact module digest match a raw loaded module.
 
 `AllocateHeap` and `TestHeap` are GC handoff points. Their handlers record the
 live X-register extent and ask `dreamvm-gc` whether the requested heap words fit
@@ -729,8 +731,8 @@ cargo test -p dreamvm-interp --features test-observability
 The most useful focused coverage includes:
 
 - `oracle` and `string_differential_oracle` for BEAM-visible results;
-- `fun_roundtrip_apply` for the pinned C BEAM differential over a patched
-  FunT index, local-fun ETF recovery, and callability;
+- `fun_roundtrip_apply` for the pinned C BEAM differential over duplicate and
+  unused FunT declarations, local-fun ETF recovery, and callability;
 - `apply_intercept_dispatch`, `call_cross_module_closure`, and
   `parallel_pool_apply` for call precedence and module transitions;
 - `bs_match_fail_restore`, `bs_u64_fastpath`, and `ssh_kexinit_decode` for

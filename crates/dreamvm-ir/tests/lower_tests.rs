@@ -88,6 +88,7 @@ fn one_function_module(
             entry,
             instructions,
         }],
+        lambdas: vec![],
         type_chunk_version: None,
         literals: vec![],
         line_table: None,
@@ -164,6 +165,119 @@ fn lowering_keeps_funt_table_position_distinct_from_entry_index() {
         .expect("patched first FunT entry must reach MakeFun3");
     assert_eq!(args.old_index, 0);
     assert_eq!(args.index, 37);
+}
+
+#[test]
+fn complete_funt_duplicates_use_first_metadata_and_last_label_target() {
+    use erly_beam_disasm::{Function, Lambda};
+    use std::str::FromStr;
+
+    let module_atom = Atom::from_str("canonical_fun_table").unwrap();
+    let first_name = Atom::from_str("-first/0-fun-0-").unwrap();
+    let last_name = Atom::from_str("-last/0-fun-0-").unwrap();
+    let first = Lambda {
+        module: module_atom.clone(),
+        function: last_name.clone(),
+        arity: 0,
+        label: 2,
+        index: 37,
+        old_index: 0,
+        num_free: 0,
+        old_uniq: 11,
+    };
+    let last = Lambda {
+        module: module_atom.clone(),
+        function: first_name.clone(),
+        arity: 0,
+        label: 4,
+        index: 37,
+        old_index: 1,
+        num_free: 0,
+        old_uniq: 99,
+    };
+    let unused = Lambda {
+        module: module_atom.clone(),
+        function: first_name.clone(),
+        arity: 1,
+        label: 3,
+        index: 91,
+        old_index: 2,
+        num_free: 1,
+        old_uniq: 123,
+    };
+    let make = |lambda: Lambda, dst| {
+        instr(
+            opcode("make_fun3", 171, 3),
+            vec![
+                DisasmOperand::Lambda(lambda),
+                DisasmOperand::XReg(dst),
+                DisasmOperand::List(Vec::new()),
+            ],
+        )
+    };
+    let functions = vec![
+        Function {
+            name: first_name.clone(),
+            arity: 0,
+            entry: 2,
+            instructions: vec![
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+                instr(
+                    opcode("func_info", 2, 3),
+                    vec![
+                        DisasmOperand::Atom(Some(module_atom.clone())),
+                        DisasmOperand::Atom(Some(first_name.clone())),
+                        DisasmOperand::U(0),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+                make(first.clone(), 0),
+                instr(opcode("return", 19, 0), vec![]),
+            ],
+        },
+        Function {
+            name: last_name.clone(),
+            arity: 0,
+            entry: 4,
+            instructions: vec![
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(3)]),
+                instr(
+                    opcode("func_info", 2, 3),
+                    vec![
+                        DisasmOperand::Atom(Some(module_atom.clone())),
+                        DisasmOperand::Atom(Some(last_name.clone())),
+                        DisasmOperand::U(0),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+                make(last.clone(), 1),
+                instr(opcode("return", 19, 0), vec![]),
+            ],
+        },
+    ];
+    let mut module = one_function_module("canonical_fun_table", "unused", 0, 9, Vec::new());
+    module.atoms = vec![module_atom, first_name, last_name];
+    module.functions = functions;
+    module.lambdas = vec![first, last, unused];
+
+    let table = make_table();
+    let lowered = lower(&module, &make_lowerer(&table), &make_bif_table()).unwrap();
+    let projections: Vec<_> = lowered
+        .instructions
+        .iter()
+        .filter_map(|instruction| match instruction {
+            Instruction::MakeFun3(args) => Some(args.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(projections.len(), 2);
+    for args in projections {
+        assert_eq!(args.index, 37);
+        assert_eq!(args.old_index, 0);
+        assert_eq!(args.old_uniq, 11);
+        assert_eq!(args.fun_label, 4);
+        assert_eq!(args.function.atom().as_str(), "-last/0-fun-0-");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2032,13 +2146,11 @@ fn lower_populates_metadata_from_real_beam_fixture() {
         dreamvm_loader::BeamSourceIdentity::RawBeam(_)
     ));
 
-    // md5: lifted from `ParsedBeam::module_md5()`. A real `.beam` file
-    // always produces a non-zero hash -- the all-zeros sentinel means
-    // "not preserved" per `ModuleMetadata::md5`'s contract.
+    // This pinned fixture happens to have a non-zero digest. Raw BEAM input
+    // may legitimately have an all-zero digest, which lowering preserves.
     assert_ne!(
         dm.metadata.md5, [0u8; 16],
-        "real .beam fixtures must produce a non-zero md5; got the \
-         'not preserved' sentinel which means the loader dropped it"
+        "the pinned factorial fixture has a non-zero digest"
     );
     assert_eq!(
         dm.metadata.md5, module.md5,

@@ -565,8 +565,10 @@ transactional store, not an executor or worker pool.
   callback `false`, or callback panic rolls back the attempt without publishing
   a partial resource set.
 - Bundle constructors validate required archives before exposing installable
-  handles. Malformed or contradictory required content fails closed; malformed
-  optional image bytes remain an inspectable raw-fallback reason.
+  handles. Malformed or contradictory required content fails closed. An
+  optional image that cannot complete isolated relocatable preparation,
+  including a pre-live storage shortage for an otherwise valid payload,
+  remains an inspectable raw-fallback reason.
 - Unknown boot instructions and malformed release artifacts are typed parse
   errors from the erly readers; DREAM does not guess at an interpretation.
 - NIF registration collisions are startup errors. Wrapper-version drift is a

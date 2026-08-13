@@ -12156,12 +12156,13 @@ enum Apply2Setup {
 /// `(module, index, arity, md5_uniq)` (`erts/emulator/beam/erl_fun.c`
 /// `fun_cmp`). DREAM does the same here: it looks the defining module up among
 /// the already-loaded modules (the caller's home module, then the module
-/// table) and recovers the lambda's real `(function, fun_label)` from the
-/// loaded `MakeFun3` instructions ([`DreamModule::resolve_lambda`]). The
-/// resolved closure carries the captured `env` unchanged and a real label, so
-/// the existing regular-closure dispatch runs it. The ordinary path returns a
-/// borrowed closure; allocation and the `env` clone happen only when a
-/// wire-decoded local fun actually needs its function and label repaired.
+/// table) and recovers the lambda's canonical function, label, and legacy
+/// metadata from the module's complete ordered `FunT` declarations. The
+/// exact module digest is part of that query. The resolved closure carries
+/// the captured `env` unchanged and a real label, so the existing
+/// regular-closure dispatch runs it. The ordinary path returns a borrowed
+/// closure; allocation and the `env` clone happen only when a wire-decoded
+/// local fun needs normalization.
 ///
 /// Returns the input closure UNCHANGED when:
 /// - it is not a wire-decoded local fun (already has a real label, or is an
@@ -12169,8 +12170,9 @@ enum Apply2Setup {
 /// - the defining module is not currently loaded (OTP raises here too; the
 ///   downstream path autoloads then raises `badfun`/`undef` -- the
 ///   module-not-loaded error, distinct from this resolve bug);
-/// - the loaded module has no lambda with the fun's `(index, arity)` (a stale
-///   or alien fun -- the downstream path raises `badfun`, matching OTP).
+/// - the loaded module has no declaration with the fun's exact
+///   `(index, arity, md5_uniq)` key (a stale or alien fun, so the downstream
+///   path raises `badfun`, matching OTP).
 ///
 /// Exposed for the scheduler's native-callback-into-BEAM fun-apply path
 /// (`HostOp::ApplyFunNative`): a native site hands a wire-decoded closure (a TLS
@@ -12201,14 +12203,21 @@ pub fn resolve_wire_decoded_local_fun<'a>(
         return Cow::Borrowed(closure);
     };
 
-    // Recover the lambda's real function atom + entry label by FunT index.
-    let Some((function, fun_label)) = module.resolve_lambda(closure.index, closure.arity) else {
+    // Recover the canonical target and legacy metadata from the complete FunT
+    // table using the exact entry index, callable arity, and module digest.
+    let Some(resolution) = closure
+        .new_uniq
+        .as_deref()
+        .and_then(|uniq| module.resolve_wire_lambda(closure.index, closure.arity, *uniq))
+    else {
         return Cow::Borrowed(closure);
     };
 
     Cow::Owned(FunClosure {
-        function,
-        fun_label,
+        function: resolution.function,
+        fun_label: resolution.fun_label,
+        old_index: resolution.old_index,
+        old_uniq: resolution.old_uniq,
         ..closure.clone()
     })
 }
@@ -29432,15 +29441,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // passes `stp->beam.checksum` (the module MD5) to `erts_fun_entry_put`,
         // which stores it in `ErlFunEntry.uniq`. `fun_info(Fun, new_uniq)`
         // then returns it as a 16-byte binary (`erl_bif_info.c:3958-3961`).
-        // A zero md5 means "not preserved" (hand-synthesised module); map
-        // that to None so fun_info returns `undefined` rather than <<0,0,...>>.
-        let new_uniq = {
-            let md5 = module.metadata.md5;
-            if md5 == [0u8; 16] {
-                None
-            } else {
-                Some(Box::new(md5))
-            }
+        // Raw provenance preserves the exact digest, including all-zero
+        // bytes. Synthetic modules have no wire identity.
+        let new_uniq = match module.metadata.source_identity {
+            dreamvm_loader::BeamSourceIdentity::RawBeam(_) => Some(Box::new(module.metadata.md5)),
+            dreamvm_loader::BeamSourceIdentity::Synthetic => None,
         };
         let closure = FunClosure {
             module: mod_idx.clone(),
@@ -39487,6 +39492,7 @@ mod tests {
             attributes,
             compile: None,
             md5: [0xAB; 16],
+            local_funs: dreamvm_ir::LocalFunDeclarations::default(),
         };
 
         let mut module = DreamModule::with_defaults(
@@ -39973,7 +39979,7 @@ mod tests {
     }
 
     #[test]
-    fn closure_resolution_owns_only_a_repaired_wire_fun() {
+    fn closure_resolution_does_not_grant_synthetic_modules_wire_authority() {
         let atom_table = make_atom_table();
         let module_atom = atom_table.intern("wire_fun_owner").unwrap();
         let placeholder = atom_table.intern("wire_fun_placeholder").unwrap();
@@ -40011,12 +40017,10 @@ mod tests {
 
         let resolved = resolve_wire_decoded_local_fun(&closure, Some(&module), None);
 
-        let Cow::Owned(resolved) = resolved else {
-            panic!("a loaded wire-decoded local fun must be repaired");
-        };
-        assert_eq!(resolved.function, function);
-        assert_eq!(resolved.fun_label, 17);
-        assert_eq!(resolved.old_index, -17);
+        assert!(
+            matches!(resolved, Cow::Borrowed(_)),
+            "a synthetic module has no raw MD5 identity and cannot repair wire metadata"
+        );
     }
 
     #[test]

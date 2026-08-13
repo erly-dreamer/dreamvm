@@ -107,7 +107,7 @@ use std::sync::{Arc, OnceLock};
 
 use dreamvm_term::{AtomIndex, BifRef, OffHeapTerm, Term};
 use erly_symbols::Atom;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashSet};
 
 /// Whether live policy permits compiler type facts from this source `Type`
 /// chunk version.
@@ -3109,9 +3109,9 @@ impl Default for SyntheticModuleGeneration {
 /// Carries the data that `erlang:get_module_info(M, Key)` returns and that
 /// nothing on the hot dispatch path touches. It travels with the module
 /// wherever the loader places it, providing one source of truth for
-/// reflection. Default values mean "not preserved": the module was built
-/// without a loader pass, while real `.beam` loads populate every field via
-/// [`lower`].
+/// reflection. Lowering preserves every source value exactly, including a
+/// valid empty `FunT` table and an all-zero MD5. Synthetic modules use the
+/// defaults for reflection fields they do not supply.
 #[derive(Debug, Clone)]
 pub struct ModuleMetadata {
     /// Identity of the exact raw `.beam` input, or `Synthetic` for modules
@@ -3140,10 +3140,17 @@ pub struct ModuleMetadata {
     /// as `attributes`. `None` when the source `.beam` had no `CInf`
     /// chunk (rare; OTP-compiled modules always carry one).
     pub compile: Option<OffHeapTerm>,
-    /// Module identity digest per `beam_lib:md5/1`. Zero array means
-    /// "not preserved" -- distinct from the all-zero hash a 0-byte
-    /// chunk would emit (which never happens for a real `.beam`).
+    /// Module identity digest per `beam_lib:md5/1`.
+    ///
+    /// These bytes are exact, including an all-zero digest. Use
+    /// [`Self::source_identity`], never a digest sentinel, to distinguish raw
+    /// and synthetic modules.
     pub md5: [u8; 16],
+    /// Complete validated local-fun declaration table in source `FunT` order.
+    ///
+    /// This is cold declaration and wire-resolution metadata. It does not own
+    /// callable generations or participate in local-fun value identity.
+    pub local_funs: LocalFunDeclarations,
 }
 
 impl Default for ModuleMetadata {
@@ -3155,7 +3162,124 @@ impl Default for ModuleMetadata {
             attributes: None,
             compile: None,
             md5: [0; 16],
+            local_funs: LocalFunDeclarations::default(),
         }
+    }
+}
+
+/// One validated row from a module's complete ordered `FunT` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalFunDeclaration {
+    /// Compiler-generated function atom carried by this source row.
+    pub(crate) declared_function: AtomIndex,
+    /// Actual decoded function that owns this row's entry label.
+    pub(crate) function: AtomIndex,
+    /// Total target arity, including captured environment values.
+    pub(crate) total_arity: u32,
+    /// Callable arity, excluding captured environment values.
+    pub(crate) callable_arity: u32,
+    /// Entry label named by this source row.
+    pub(crate) fun_label: u32,
+    /// Compiler-assigned canonical entry index.
+    pub(crate) index: u32,
+    /// Source table ordinal retained in the signed legacy field.
+    pub(crate) old_index: i32,
+    /// Number of captured environment values for this source row.
+    pub(crate) num_free: u32,
+    /// Compiler-assigned legacy uniqueness word.
+    pub(crate) old_uniq: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CanonicalLocalFunProjection {
+    key: (u32, u32),
+    first_ordinal: usize,
+    last_ordinal: usize,
+}
+
+/// Complete local-fun declarations plus their eager canonical projection.
+///
+/// Rows remain in exact source order, including unused and duplicate rows.
+/// Duplicate `(index, callable_arity)` rows share the first row's legacy
+/// metadata and the last row's function and label, matching OTP's fun-entry
+/// upsert followed by ordered code-address installation.
+#[derive(Debug, Clone, Default)]
+pub struct LocalFunDeclarations {
+    rows: Vec<LocalFunDeclaration>,
+    canonical: Vec<CanonicalLocalFunProjection>,
+}
+
+/// One complete canonical resolution for a loaded local-fun entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFunResolution {
+    /// Function that owns the final installed target label.
+    pub function: AtomIndex,
+    /// Final target label installed by source-order duplicate folding.
+    pub fun_label: u32,
+    /// First declaration's signed legacy table ordinal.
+    pub old_index: i32,
+    /// First declaration's legacy uniqueness word.
+    pub old_uniq: u32,
+}
+
+impl LocalFunDeclarations {
+    /// Return every declaration in exact source `FunT` order.
+    pub(crate) fn rows(&self) -> &[LocalFunDeclaration] {
+        &self.rows
+    }
+
+    pub(crate) fn canonical_projection(
+        &self,
+        index: u32,
+        callable_arity: u32,
+    ) -> Option<(&LocalFunDeclaration, &LocalFunDeclaration)> {
+        let key = (index, callable_arity);
+        let projection = self
+            .canonical
+            .binary_search_by_key(&key, |projection| projection.key)
+            .ok()
+            .map(|position| &self.canonical[position])?;
+        Some((
+            &self.rows[projection.first_ordinal],
+            &self.rows[projection.last_ordinal],
+        ))
+    }
+
+    pub(crate) fn from_validated_rows_with_storage(
+        rows: Vec<LocalFunDeclaration>,
+        mut canonical: Vec<CanonicalLocalFunProjection>,
+    ) -> Self {
+        canonical.clear();
+        assert!(
+            canonical.capacity() >= rows.len(),
+            "validated local-fun canonical storage must be pre-reserved"
+        );
+        for (ordinal, row) in rows.iter().enumerate() {
+            canonical.push(CanonicalLocalFunProjection {
+                key: (row.index, row.callable_arity),
+                first_ordinal: ordinal,
+                last_ordinal: ordinal,
+            });
+        }
+        canonical.sort_unstable_by_key(|projection| (projection.key, projection.first_ordinal));
+        let mut write = 0usize;
+        for read in 0..canonical.len() {
+            let projection = canonical[read];
+            if write > 0 && canonical[write - 1].key == projection.key {
+                canonical[write - 1].last_ordinal = projection.last_ordinal;
+            } else {
+                canonical[write] = projection;
+                write += 1;
+            }
+        }
+        canonical.truncate(write);
+        Self { rows, canonical }
+    }
+
+    pub(crate) fn into_storage(
+        self,
+    ) -> (Vec<LocalFunDeclaration>, Vec<CanonicalLocalFunProjection>) {
+        (self.rows, self.canonical)
     }
 }
 
@@ -3321,26 +3445,6 @@ pub struct DreamModule {
     /// the first call into a module pays the build, every subsequent call
     /// is a single hash probe.
     function_index: OnceLock<FunctionIndex>,
-    /// Lazily-built `(fun_index, arity) -> (function, fun_label)` resolution
-    /// map for this module's local closures (`FunT` lambdas).
-    ///
-    /// A closure decoded off the wire (`NEW_FUN_EXT`) carries the defining
-    /// `module`, the `FunT` `index`, the `arity`, and the MD5 `uniq`, but NOT
-    /// the compiler-generated function-name atom or the entry label -- those
-    /// were dropped from the lowered IR (only `MakeFun3` instructions keep
-    /// them). OTP resolves such a fun to its loaded `ErlFunEntry` at call time
-    /// via `erts_fun_entry_get_or_make_stub`, keying on
-    /// `(module, index, arity, md5_uniq)` (`erl_fun.c` `fun_cmp`). DREAM does
-    /// the same here: this map recovers the real `(function, fun_label)` so a
-    /// wire-decoded local fun can be applied against the loaded module's code.
-    ///
-    /// Built by scanning this module's `MakeFun3` instructions (each carries
-    /// the full lambda tuple). The module MD5 is constant across all of a
-    /// module's funs (`metadata.md5`), so `(index, arity)` uniquely identifies
-    /// a lambda within a single loaded module version -- matching OTP's
-    /// per-module FunT keying without threading the MD5 through every entry.
-    /// See [`DreamModule::resolve_lambda`].
-    lambda_index: OnceLock<FxHashMap<(u32, u32), (AtomIndex, u32)>>,
     /// Per-instruction slots for large `select_val` indexes.
     ///
     /// Small `select_val` tables stay linear because the branch and indexed
@@ -3549,7 +3653,6 @@ impl DreamModule {
             operand_type_facts: OperandTypeFacts::default(),
             lowering_provenance: LoweringProvenance::default(),
             function_index: OnceLock::new(),
-            lambda_index: OnceLock::new(),
             exported_function_index: OnceLock::new(),
             entry_ip_index: OnceLock::new(),
             export_call_cache: OnceLock::new(),
@@ -3843,39 +3946,41 @@ impl DreamModule {
     /// Resolve a wire-decoded local closure to its loaded `(function, fun_label)`.
     ///
     /// A `NEW_FUN_EXT` closure decoded off the wire (or via
-    /// `binary_to_term`) carries the defining module, the `FunT` `index`, and
-    /// the callable `arity`, but its `function` atom is a placeholder and its
-    /// `fun_label` is the `u32::MAX` "resolve at call time" sentinel: the
-    /// lowered IR drops the lambda's function-name atom and entry label
-    /// everywhere except the `MakeFun3` instructions that mint the closure
-    /// locally. This recovers the real pair so the interpreter can apply the
-    /// fun against this module's loaded code, the way OTP's
-    /// `erts_fun_entry_get_or_make_stub` resolves a decoded fun against the
-    /// loaded module's `ErlFunEntry` table. OTP's `fun_cmp` keys on
-    /// `(module, index, arity, md5_uniq)`; the MD5 is constant per loaded
-    /// module, so `(index, arity)` is the per-module discriminator.
+    /// `binary_to_term`) carries the defining module, `FunT` `index`, callable
+    /// `arity`, and module digest, but its function atom is a placeholder and
+    /// its label is the `u32::MAX` "resolve at call time" sentinel. The
+    /// complete ordered `FunT` table retained by this module supplies the
+    /// first declaration's legacy metadata and the final duplicate row's
+    /// target. The exact digest gates the lookup before that projection is
+    /// returned.
     ///
-    /// O(1) after the first call: the first invocation scans this module's
-    /// `MakeFun3` instructions once (O(n)), every later one is a single hash
-    /// probe. Returns `None` when no lambda with that `(index, arity)` exists
-    /// in this module (a stale or alien fun; the caller raises `badfun`,
-    /// matching OTP).
-    pub fn resolve_lambda(&self, index: u32, arity: u32) -> Option<(AtomIndex, u32)> {
-        let table = self.lambda_index.get_or_init(|| {
-            let mut map: FxHashMap<(u32, u32), (AtomIndex, u32)> = FxHashMap::default();
-            for instr in &self.instructions {
-                if let Instruction::MakeFun3(args) = instr {
-                    // First-wins: a module never emits two `MakeFun3` for the
-                    // same `(index, arity)` lambda, so insertion order is
-                    // immaterial; `or_insert` keeps the map build allocation-
-                    // free of overwrites.
-                    map.entry((args.index, args.arity))
-                        .or_insert_with(|| (args.function.clone(), args.fun_label));
-                }
-            }
-            map
-        });
-        table.get(&(index, arity)).cloned()
+    /// Resolution is available only for raw `.beam` provenance and requires
+    /// the exact 16-byte module digest carried by `NEW_FUN_EXT`. Synthetic
+    /// modules never acquire wire authority, including when their digest bytes
+    /// happen to be all zero.
+    pub fn resolve_wire_lambda(
+        &self,
+        index: u32,
+        arity: u32,
+        new_uniq: [u8; 16],
+    ) -> Option<LocalFunResolution> {
+        if !matches!(
+            self.metadata.source_identity,
+            BeamSourceIdentity::RawBeam(_)
+        ) || new_uniq != self.metadata.md5
+        {
+            return None;
+        }
+        let (first, last) = self
+            .metadata
+            .local_funs
+            .canonical_projection(index, arity)?;
+        Some(LocalFunResolution {
+            function: last.function.clone(),
+            fun_label: last.fun_label,
+            old_index: first.old_index,
+            old_uniq: first.old_uniq,
+        })
     }
 
     /// Return the `FunctionIr` whose body contains instruction offset `ip`.
@@ -4206,6 +4311,33 @@ pub enum IrError {
     #[error("unsupported opcode: {0:?}")]
     UnsupportedOpcode(erly_beam_disasm::Opcode),
 
+    /// A complete `FunT` declaration row violates the loader contract.
+    #[error("invalid FunT declaration at row {row}: {reason}")]
+    InvalidLocalFunDeclaration {
+        /// Zero-based source `FunT` row.
+        row: usize,
+        /// Exact violated declaration law.
+        reason: LocalFunDeclarationError,
+    },
+
+    /// Exact-capacity storage for the validated declaration projection failed.
+    #[error("could not allocate local-fun declaration storage")]
+    LocalFunDeclarationStorage,
+
+    /// The decoded module defines one label in more than one function range.
+    #[error("decoded label {label} has more than one function owner")]
+    AmbiguousLabelOwner {
+        /// Duplicate decoded label.
+        label: u32,
+    },
+
+    /// A decoded label operand cannot fit DREAM's label representation.
+    #[error("decoded label {label} exceeds u32")]
+    LabelNumberOutOfRange {
+        /// Raw decoded label operand.
+        label: u64,
+    },
+
     /// An operand had the wrong shape for its opcode.
     #[error("operand shape mismatch for opcode {opcode:?}: {reason}")]
     OperandMismatch {
@@ -4267,6 +4399,32 @@ pub enum IrError {
         /// Human-readable description of what was wrong.
         reason: String,
     },
+}
+
+/// Exact structural failures admitted by complete `FunT` validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LocalFunDeclarationError {
+    /// A row names a module other than its containing module.
+    #[error("row module does not match the containing module")]
+    ModuleMismatch,
+    /// The decoded table ordinal disagrees with the row's retained ordinal.
+    #[error("old_index does not equal the source table position")]
+    TablePositionMismatch,
+    /// The table position cannot enter NEW_FUN_EXT's signed legacy field.
+    #[error("old_index exceeds the signed legacy field")]
+    LegacyIndexOverflow,
+    /// Free variables outnumber the total function arity.
+    #[error("num_free exceeds total arity")]
+    FreeArityExceedsTotal,
+    /// Callable arity cannot fit the runtime fun representation.
+    #[error("callable arity exceeds 255")]
+    CallableArityOverflow,
+    /// No decoded function owns the row's entry label.
+    #[error("entry label does not name a decoded target")]
+    MissingTarget,
+    /// Another source row already names this exact target label.
+    #[error("entry label is already named by an earlier FunT row")]
+    DuplicateTarget,
 }
 
 // ---------------------------------------------------------------------------
@@ -4717,6 +4875,34 @@ mod instruction_size {
             size, 72,
             "size_of::<Instruction>() = {size}, expected 72: box the cold giant \
              (cf. MakeFun3) rather than widening every instruction"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn local_fun_declarations_add_only_the_bounded_cold_header_delta() {
+        type RemovedLambdaIndex =
+            std::sync::OnceLock<rustc_hash::FxHashMap<(u32, u32), (AtomIndex, u32)>>;
+        assert_eq!(
+            std::mem::size_of::<RemovedLambdaIndex>(),
+            40,
+            "the base module's removed lazy resolver footprint is explicit"
+        );
+        assert_eq!(
+            std::mem::size_of::<LocalFunDeclarations>(),
+            48,
+            "installed declarations retain only ordered rows and the canonical projection"
+        );
+        assert_eq!(
+            std::mem::size_of::<ModuleMetadata>(),
+            168,
+            "capture-shape validation storage must not remain installed"
+        );
+        assert_eq!(
+            std::mem::size_of::<DreamModule>(),
+            648,
+            "the 640-byte base module pays 8 bytes to replace a 40-byte lazy resolver with a \
+             48-byte table, without retaining capture-shape storage"
         );
     }
 }

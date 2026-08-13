@@ -65,7 +65,7 @@ pub use records::{RawRecordDef, RawRecordField, RecordChunkError};
 use std::fmt;
 use std::path::Path;
 
-use erly_beam_disasm::{Disassembly, Function};
+use erly_beam_disasm::{Disassembly, Function, Lambda};
 use erly_beam_format::{AtomEncoding, Export, Import, LineTable, Local, ParsedBeam};
 use erly_etf::Term;
 use erly_symbols::{Atom, Mfa};
@@ -186,6 +186,12 @@ pub struct ModuleRepr {
     /// instruction list. IR lowering is `dreamvm-ir`'s job; this crate
     /// exposes the decoded instructions verbatim from `erly-beam-disasm`.
     pub functions: Vec<Function>,
+    /// Complete ordered `FunT` declaration table.
+    ///
+    /// Unreferenced and duplicate rows remain present in source order. IR
+    /// lowering validates and canonicalizes the table before publishing any
+    /// executable instruction.
+    pub lambdas: Vec<Lambda>,
     /// The `Type` chunk's format version, or `None` when the module carries no
     /// `Type` chunk. Passed verbatim from `erly-beam-disasm`; `dreamvm-ir`
     /// uses it when deciding whether compiler-proven operand types are safe to
@@ -402,6 +408,7 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
     let disasm: Disassembly = erly_beam_disasm::disassemble(beam)?;
     let type_chunk_version = disasm.type_chunk_version;
     let functions: Vec<Function> = disasm.functions;
+    let lambdas: Vec<Lambda> = disasm.lambdas;
 
     // Native-record definitions ("Recs" chunk, OTP 29). Absent for any module
     // that defines no native records -- the common case.
@@ -426,6 +433,7 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
         imports,
         locals,
         functions,
+        lambdas,
         type_chunk_version,
         literals,
         line_table,
