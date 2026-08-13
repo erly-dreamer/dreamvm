@@ -105,7 +105,9 @@ The physical B5 family table also admits one private cold `0x84` MagicRef
 descriptor. It retains the complete constructible `Ref` provenance and
 `MagicPayload`, including an optional save hook, while invoking neither save
 nor recovery. The private MagicRef Fragment carrier and copy join preserve the
-same shell and locus law. This record has no production consumer.
+same shell and locus law. A central `MagicPayload` terminal firewall protects
+the final opaque-program owner edge; B5 and Fragment add no separate
+Magic-specific incident attribution. This record has no production consumer.
 The inactive Binary/Resource/MagicRef Fragment copy builds a complete
 replacement B5 allocation and rewrites only the explicitly supplied
 destination and exported roots. That proves full-locus alias preservation,

@@ -66,6 +66,13 @@ binaries, bitstrings, binary match contexts, and OTP native records. It also
 has an internal non-value sentinel used to return exceptions from generated BIF
 wrappers. That sentinel is not a valid mailbox or ETF value.
 
+`MagicPayload` centrally contains an unwind from the destructor reached when
+it releases the last owning `Arc` edge. This applies through ordinary `Term`,
+`OffHeapTerm`, transfer, Fragment, and B5 ownership. It forgets the caught
+panic payload and makes no destructor retry or completion promise. An
+independently returned `downcast_arc` remains ordinary Rust ownership, so its
+final drop may unwind. Weak observers do not retain the opaque program.
+
 ## Representation
 
 `Term` is `#[repr(transparent)]` over one `u64`. This eight-byte layout is part
@@ -365,8 +372,9 @@ commit needs no second allocation. On the supported 64-bit target, a shared
 owner is 8 bytes, one shared root capability is 32 bytes, and its move-only
 batch is 24 bytes. Focused final-drop evidence releases the last root while the
 Fragment admission mutex is held. Retirement does not reacquire that lock. The
-empty-manifest test path has no carrier to release; Binary, Resource, and
-MagicRef carriers use a contained non-unwinding owner shell. This closes
+empty-manifest test path has no carrier to release. Binary and Resource
+carriers use a contained non-unwinding owner shell, while a MagicRef carrier's
+opaque program uses the central `MagicPayload` terminal firewall. This closes
 private Fragment shared ownership only. Production graph building,
 transfer consumers, durable holders, and the remaining term families stay open
 for the direct 5b cutover.
@@ -425,9 +433,11 @@ incarnation lease and provenance, even when their node and creation equal the
 current VM. The descriptor accepts every one-to-five-word shell admitted by
 the public MagicRef constructor, not only OTP's canonical three-word magic
 shape. Growth, collection, rollback, and terminal retirement preserve the
-shell and payload without invoking save or recovery. The private Fragment
-manifest and heap-copy transaction are the sole additional consumer. This
-opens no PersistentMap, new transfer, 5c, runtime, or public constructor
+shell and payload without invoking save or recovery. Central `MagicPayload`
+retirement contains a hostile final opaque-program destructor, so B5's generic
+incident channels stay reserved for failures outside that payload. The private
+Fragment manifest and heap-copy transaction are the sole additional consumer.
+This opens no PersistentMap, new transfer, 5c, runtime, or public constructor
 authority.
 
 The NativeRecord Fragment shape stores the exact payload
@@ -1178,13 +1188,13 @@ object, vtable, boxed callback, or type-erased release operation.
 Fragment-manifest carrier destructors must not unwind. Binary carrier release
 is contained per frozen owner. Resource carrier release is contained per exact
 one-owner box without invoking `ResourceRef::close`. MagicRef carrier release
-is contained per exact one-owner box without invoking save or recovery, while
-empty manifests have no carrier to drop.
+uses the central `MagicPayload` terminal firewall and invokes neither save nor
+recovery, while empty manifests have no carrier to drop.
 Surrounding Fragment construction and transfer may unwind safely because every
-partial batch remains a typed owner. B5 descriptor payloads have a different
-terminal law: central
-retirement contains each destructor independently, forgets a panicking payload,
-continues through later descriptors and the header, and deallocates once.
+partial batch remains a typed owner. A Magic destructor is already contained
+per `MagicPayload`. B5's separate generic descriptor and header retirement
+contains non-Magic and injected incidents, continues through later records,
+and deallocates once.
 
 The manifest protocol is below the higher Fragment lifecycle state machine.
 Its `Standalone` and `Attached` locations describe only where carrier
@@ -1655,7 +1665,9 @@ those defaults disabled for this composition.
 
 The selected RegionSet evidence Miri lane is pinned to
 `nightly-2026-01-19`; changing that pin is an explicit CI and documentation
-update. Every lifecycle group retains Miri leak checking.
+update. Its MagicRef grow-and-collect row exercises central `MagicPayload`
+clone and final retirement through the selected physical owner. Every
+lifecycle group retains Miri leak checking.
 
 The ordering differential lives in `tests/term_ordering_differential.rs`; the
 representation oracle lives in `tests/golden_vectors.rs`; property tests cover

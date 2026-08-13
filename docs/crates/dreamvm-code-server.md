@@ -602,6 +602,10 @@ transactional store, not an executor or worker pool.
   separate from the module-load correctness boundary.
 - The registry is not a hostile-code isolation boundary. Separate-process and
   OS sandboxing require a higher-level design, as described by the trust model.
+- Synthetic and loaded module metadata may contain MagicRef terms. The term
+  layer contains a hostile final opaque-program destructor when an unadmitted
+  module, an aborted candidate, or an old generation retires. This changes no
+  staging, publication, purge, or callable-generation authority.
 - Crashdump module sizes are estimates derived from IR instruction counts; the
   raw loaded code size is not retained here.
 

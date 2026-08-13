@@ -81,45 +81,12 @@ enum Work {
     },
 }
 
-/// Payload scheduled for stripping at a VM boundary.
-///
-/// A hostile payload destructor must not unwind out of transfer after the
-/// ordinary reference identity was already rebuilt. Forgetting a caught panic
-/// payload follows the same non-unwinding terminal law used by detached owner
-/// retirement.
-struct ContainedMagicPayload(Option<MagicPayload>);
-
-impl ContainedMagicPayload {
-    fn new(payload: MagicPayload) -> Self {
-        Self(Some(payload))
-    }
-
-    fn get(&self) -> &MagicPayload {
-        self.0
-            .as_ref()
-            .expect("a live magic payload remains present")
-    }
-}
-
-impl Drop for ContainedMagicPayload {
-    fn drop(&mut self) {
-        let Some(payload) = self.0.take() else {
-            return;
-        };
-        if let Err(panic_payload) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-        {
-            core::mem::forget(panic_payload);
-        }
-    }
-}
-
 /// An owned transfer root whose terminal destruction cannot unwind.
 ///
 /// The guard covers the input while borrowed validation runs and the complete
-/// rebuilt candidate while deferred magic-reference saves publish. The magic
-/// census separately keeps every magic payload nonfinal until this guard has
-/// retired the term graph.
+/// rebuilt candidate while deferred magic-reference saves publish. Each
+/// `MagicPayload` contains its own final opaque-program edge; the graph guard
+/// remains responsible for other hostile owners.
 struct ContainedTransferTerm(Option<Term>);
 
 impl ContainedTransferTerm {
@@ -145,13 +112,6 @@ impl Drop for ContainedTransferTerm {
         };
         let mut work = vec![term];
         while let Some(term) = work.pop() {
-            if let Some(payload) = term.magic_payload().cloned() {
-                let payload = ContainedMagicPayload::new(payload);
-                let owned = term.into_repr_owned();
-                drop_contained(owned);
-                drop(payload);
-                continue;
-            }
             let compound = matches!(
                 term.view(),
                 ReprView::Tuple(_)
@@ -258,7 +218,7 @@ enum PreparedMagicDisposition {
 
 struct PreparedMagic {
     reference: Ref,
-    payload: ContainedMagicPayload,
+    payload: MagicPayload,
     disposition: PreparedMagicDisposition,
 }
 
@@ -455,7 +415,7 @@ impl TransferContext<'_> {
         );
         self.magic.push(PreparedMagic {
             reference: reference.clone(),
-            payload: ContainedMagicPayload::new(payload.clone()),
+            payload: payload.clone(),
             disposition,
         });
     }
@@ -470,7 +430,7 @@ impl TransferContext<'_> {
             .magic_payload()
             .expect("a prepared magic locus retains its payload");
         assert!(
-            source_payload.same_shell(prepared.payload.get()),
+            source_payload.same_shell(&prepared.payload),
             "consuming traversal must retain exact magic-payload locus order"
         );
         let ReprOwned::Ref(reference) = term.into_repr_owned() else {
@@ -481,10 +441,9 @@ impl TransferContext<'_> {
             "consuming traversal must retain exact magic-reference locus order"
         );
         match prepared.disposition {
-            PreparedMagicDisposition::Preserve => Ok(Term::magic_reference(
-                reference,
-                prepared.payload.get().clone(),
-            )),
+            PreparedMagicDisposition::Preserve => {
+                Ok(Term::magic_reference(reference, prepared.payload.clone()))
+            }
             PreparedMagicDisposition::StripForeignInternal
             | PreparedMagicDisposition::StripExternal => {
                 self.reference(reference).map(Term::reference)
@@ -497,7 +456,6 @@ impl TransferContext<'_> {
             if prepared.disposition == PreparedMagicDisposition::StripForeignInternal {
                 prepared
                     .payload
-                    .get()
                     .save_reference(&prepared.reference)
                     .map_err(TermTransferError::MagicReferenceSave)?;
             }

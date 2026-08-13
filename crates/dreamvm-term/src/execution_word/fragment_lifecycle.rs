@@ -380,20 +380,6 @@ impl ContainedFragmentMagicOwner {
     }
 }
 
-#[cfg(test)]
-impl Drop for ContainedFragmentMagicOwner {
-    fn drop(&mut self) {
-        let Some(owner) = self.0.take() else {
-            return;
-        };
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(owner);
-        })) {
-            core::mem::forget(payload);
-        }
-    }
-}
-
 struct FragmentLeaseCarrier {
     owner: ContainedFragmentLeaseOwner,
     owner_generation: ExternalOwnerGeneration,

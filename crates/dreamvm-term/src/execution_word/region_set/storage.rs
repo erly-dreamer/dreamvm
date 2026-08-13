@@ -266,12 +266,10 @@ impl ResidentMagicRefDescriptor {
     }
 }
 
-/// Prepublication terminal guard for one magic-reference descriptor.
+/// Move-only prepublication owner for one magic-reference descriptor.
 ///
-/// A public opaque payload may have a hostile final destructor. Until the
-/// complete descriptor is written into `B5Draft`, this guard contains that
-/// destructor so every typed prepublication error remains primary. Field
-/// order drops the identity lease before a hostile payload can unwind.
+/// `MagicPayload` contains its own final opaque-program edge. Field order
+/// still retires the identity lease before the payload.
 struct ContainedMagicRefDescriptor(Option<ResidentMagicRefDescriptor>);
 
 impl ContainedMagicRefDescriptor {
@@ -289,23 +287,6 @@ impl ContainedMagicRefDescriptor {
         self.0
             .take()
             .expect("one checked magic-reference input retains its descriptor")
-    }
-}
-
-impl Drop for ContainedMagicRefDescriptor {
-    fn drop(&mut self) {
-        let Some(descriptor) = self.0.take() else {
-            return;
-        };
-        if let Err(payload) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(descriptor)))
-        {
-            #[cfg(test)]
-            update_test_lifecycle(|snapshot| {
-                snapshot.contained_magic_ref_retirement_incidents += 1;
-            });
-            core::mem::forget(payload);
-        }
     }
 }
 
@@ -3188,7 +3169,6 @@ struct TestLifecycleSnapshot {
     relocation_commits: usize,
     fragment_copy_attempts: usize,
     fragment_copy_commits: usize,
-    contained_magic_ref_retirement_incidents: usize,
     contained_resource_retirement_incidents: usize,
     draft_descriptor_retirement_incidents: usize,
     draft_header_retirement_incidents: usize,
@@ -3211,7 +3191,6 @@ thread_local! {
             relocation_commits: 0,
             fragment_copy_attempts: 0,
             fragment_copy_commits: 0,
-            contained_magic_ref_retirement_incidents: 0,
             contained_resource_retirement_incidents: 0,
             draft_descriptor_retirement_incidents: 0,
             draft_header_retirement_incidents: 0,
@@ -10904,8 +10883,8 @@ mod tests {
         assert_eq!(after.deallocations, before.deallocations + 1);
         assert_eq!(
             after.initialized_records_dropped,
-            before.initialized_records_dropped + 1,
-            "the later Resource record retires after the hostile MagicRef"
+            before.initialized_records_dropped + 2,
+            "the hostile MagicRef and later Resource records both retire"
         );
         assert_eq!(
             after.close_terminalizations,
@@ -16050,15 +16029,11 @@ mod tests {
             });
             assert_eq!(lifecycle.allocations, usize::from(allocated));
             assert_eq!(lifecycle.deallocations, usize::from(allocated));
+            assert_eq!(lifecycle.draft_descriptor_retirement_incidents, 0);
             assert_eq!(
-                lifecycle.contained_magic_ref_retirement_incidents,
-                usize::from(!published_record)
-            );
-            assert_eq!(
-                lifecycle.draft_descriptor_retirement_incidents,
+                lifecycle.initialized_records_dropped,
                 usize::from(published_record)
             );
-            assert_eq!(lifecycle.initialized_records_dropped, 0);
             assert_eq!(saves.load(Ordering::SeqCst), 0);
             assert_eq!(drops.load(Ordering::SeqCst), 1);
             assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
@@ -16080,7 +16055,7 @@ mod tests {
             B5BuildRejection::TermDomain(TermDomainClockRejection::Closing)
         ));
         assert_eq!(test_lifecycle().allocation_attempts, 0);
-        assert_eq!(test_lifecycle().contained_magic_ref_retirement_incidents, 1);
+        assert_eq!(test_lifecycle().draft_descriptor_retirement_incidents, 0);
         assert_eq!(saves.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
@@ -16249,16 +16224,13 @@ mod tests {
             .collect_stopped(vec![external_word(2)].into_boxed_slice())
             .ok()
             .expect("a hostile unreachable MagicRef cannot prevent collection");
-        assert_eq!(
-            success.retirement_incident,
-            Some(B5RetirementIncident::Descriptor(0))
-        );
+        assert_eq!(success.retirement_incident, None);
         assert_eq!(success.roots.as_ref(), [external_word(1)]);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
         assert_eq!(saves.load(Ordering::SeqCst), 0);
         assert_eq!(test_lifecycle().deallocations, 1);
-        assert_eq!(test_lifecycle().initialized_records_dropped, 1);
+        assert_eq!(test_lifecycle().initialized_records_dropped, 2);
         assert!(success.owner.owner_identity().is_ok());
         success.owner.close();
 
@@ -16283,7 +16255,7 @@ mod tests {
             }
             let lifecycle = test_lifecycle();
             assert_eq!(lifecycle.deallocations, 1);
-            assert_eq!(lifecycle.initialized_records_dropped, 0);
+            assert_eq!(lifecycle.initialized_records_dropped, 1);
             assert_eq!(
                 (
                     lifecycle.close_terminalizations,

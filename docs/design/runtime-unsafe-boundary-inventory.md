@@ -348,9 +348,10 @@ Flags: `GATED`, `PLANNED`.
   nonwrapping clocks. The private `0x87` resource record holds one exact
   `ResourceRef` Arc identity. Contained prepublication and terminal guards
   prevent a hostile final Drop from skipping typed rollback or deallocation,
-  and relocation never invokes explicit close. The corresponding contained
-  MagicRef input and terminal plan preserve hostile opaque-payload Drop under
-  the same typed rollback law. The safe private owner covers
+  and relocation never invokes explicit close. MagicRef relies on the safe
+  central `MagicPayload` firewall for a hostile final opaque-program
+  destructor. Its move-only input and terminal plan add no second
+  Magic-specific unwind or incident channel. The safe private owner covers
   Ordinary, NativeResource,
   frozen Writable, and Repacked storage without adding raw authority. No
   raw pointer, address integer, layout handle, draft, projection, or access

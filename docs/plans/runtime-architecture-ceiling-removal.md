@@ -298,7 +298,9 @@ RegionSet convergence uses these review boundaries:
   The private `0x84` MagicRef record and its private Fragment carrier preserve
   any constructible Internal or External `Ref` shell and its complete payload
   without invoking the optional save or recovery hook. The Fragment copy joins
-  each exact locus into one fresh cold descriptor. The locator codes match
+  each exact locus into one fresh cold descriptor. Central `MagicPayload`
+  retirement contains a hostile final opaque-program destructor without a
+  second B5 or Fragment incident channel. The locator codes match
   `owner-descriptor-v1`;
   identity values retain their exact leases, and resident containers expose
   every child. The table exhaustively classifies `MigrationTermFamily::ALL`

@@ -183,9 +183,11 @@ invoking explicit close. MagicRef now has one private cold `0x84` descriptor.
 It preserves every constructible Internal or External `Ref` shell and its
 complete opaque payload, including the optional save hook, but never invokes
 save or recovery. Its private Fragment carrier and heap-copy join preserve one
-exact shell per structural locus. Production holders remain open. Canonical
-shared Fragment roots and the closed admitted-universe `PersistentMapStore`
-are also implemented. The
+exact shell per structural locus. `MagicPayload` now centrally contains a
+hostile final opaque-program destructor through ordinary terms, module
+metadata, Fragment, and B5 retirement. Production holders remain open.
+Canonical shared Fragment roots and the closed admitted-universe
+`PersistentMapStore` are also implemented. The
 inactive private heap-copy transaction consumes a validated Fragment for the
 portable-immediate, tuple, cons, finite-float, canonical-bignum, VM-local
 `Ref`/`Port`/`Pid`, self-describing NativeRecord, and Binary/BitBinary,

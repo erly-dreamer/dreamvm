@@ -2845,12 +2845,14 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Label};
     use dreamvm_loader::ModuleRepr;
     use dreamvm_process::{ProcessTable, SpawnOpts};
+    use dreamvm_term::{MagicPayload, OffHeapTerm, Term, VmIdentityDomain};
     use erly_symbols::Atom;
 
     struct NoopNativeCodeFactory;
@@ -2972,6 +2974,142 @@ mod tests {
 
     fn make_module(name: &str) -> (Arc<DreamModule>, LoadedModuleInfo) {
         make_module_with_md5(name, 0)
+    }
+
+    struct HostileModuleMetadata {
+        drops: Arc<AtomicUsize>,
+        panic_payload_drops: Arc<AtomicUsize>,
+    }
+
+    struct HostileModulePanicPayload(Arc<AtomicUsize>);
+
+    impl Drop for HostileModulePanicPayload {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for HostileModuleMetadata {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            std::panic::panic_any(HostileModulePanicPayload(Arc::clone(
+                &self.panic_payload_drops,
+            )));
+        }
+    }
+
+    struct HostileModuleFixture {
+        module: Arc<DreamModule>,
+        info: LoadedModuleInfo,
+        weak: [Weak<HostileModuleMetadata>; 2],
+        drops: Arc<AtomicUsize>,
+        panic_payload_drops: Arc<AtomicUsize>,
+    }
+
+    fn make_hostile_module(name: &str) -> HostileModuleFixture {
+        let (module, info) = make_module(name);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let first = Arc::new(HostileModuleMetadata {
+            drops: Arc::clone(&drops),
+            panic_payload_drops: Arc::clone(&panic_payload_drops),
+        });
+        let second = Arc::new(HostileModuleMetadata {
+            drops: Arc::clone(&drops),
+            panic_payload_drops: Arc::clone(&panic_payload_drops),
+        });
+        let weak = [Arc::downgrade(&first), Arc::downgrade(&second)];
+        let vm = VmIdentityDomain::new();
+        let attributes = OffHeapTerm::detach(&Term::tuple(vec![
+            Term::magic_reference(vm.mint_ref_words(&[91]).unwrap(), MagicPayload::new(first)),
+            Term::magic_reference(vm.mint_ref_words(&[92]).unwrap(), MagicPayload::new(second)),
+        ]));
+        let mut module = Arc::try_unwrap(module).expect("the synthetic module is unaliased");
+        module.metadata.attributes = Some(attributes);
+        HostileModuleFixture {
+            module: Arc::new(module),
+            info,
+            weak,
+            drops,
+            panic_payload_drops,
+        }
+    }
+
+    #[test]
+    fn unadmitted_synthetic_module_contains_hostile_magic_metadata() {
+        let HostileModuleFixture {
+            module,
+            info: _,
+            weak,
+            drops,
+            panic_payload_drops,
+        } = make_hostile_module("unadmitted_hostile_metadata");
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(module))).is_ok());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert!(weak.iter().all(|program| program.upgrade().is_none()));
+    }
+
+    #[test]
+    fn staged_abort_contains_hostile_magic_metadata_and_removes_candidate() {
+        let mut server = CodeServer::new();
+        let HostileModuleFixture {
+            module,
+            info,
+            weak,
+            drops,
+            panic_payload_drops,
+        } = make_hostile_module("aborted_hostile_metadata");
+        let name = info.name.clone();
+        let token = server
+            .stage_module(module, info, None)
+            .expect("the synthetic hostile module stages");
+        assert!(server.pending_module(&name).is_some());
+        server
+            .abort_staged_module(token)
+            .expect("the exact staged candidate aborts");
+        assert!(server.pending_module(&name).is_none());
+        assert!(!server.is_registered(&name));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert!(weak.iter().all(|program| program.upgrade().is_none()));
+    }
+
+    #[test]
+    fn old_retirement_contains_hostile_magic_metadata_and_preserves_current() {
+        let mut server = CodeServer::new();
+        let HostileModuleFixture {
+            module: hostile,
+            info: hostile_info,
+            weak,
+            drops,
+            panic_payload_drops,
+        } = make_hostile_module("retired_hostile_metadata");
+        let name = hostile_info.name.clone();
+        assert_eq!(
+            server.load_module(hostile, hostile_info),
+            LoadResult::Loaded
+        );
+        let (replacement, replacement_info) = make_module("retired_hostile_metadata");
+        let replacement_alias = Arc::clone(&replacement);
+        assert_eq!(
+            server.load_module(replacement, replacement_info),
+            LoadResult::Upgraded
+        );
+        assert!(server.has_old_code(&name));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        server.remove_old(&name);
+        assert!(!server.has_old_code(&name));
+        assert!(Arc::ptr_eq(
+            &server
+                .lookup_current(&name)
+                .expect("the replacement current survives old retirement"),
+            &replacement_alias
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert!(weak.iter().all(|program| program.upgrade().is_none()));
     }
 
     #[test]
