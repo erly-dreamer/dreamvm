@@ -364,6 +364,23 @@ impl PersistentRoot {
         }
     }
 
+    pub(super) fn same_storage(&self, other: &Self) -> bool {
+        match (&self.repr, &other.repr) {
+            (PersistentRootRepr::Inline(left), PersistentRootRepr::Inline(right)) => left == right,
+            (PersistentRootRepr::Fragment(left), PersistentRootRepr::Fragment(right)) => {
+                left.same_storage(right)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn fragment_storage_identity(&self) -> Option<super::UniqueFragmentIdentity> {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => None,
+            PersistentRootRepr::Fragment(root) => Some(root.fragment_identity()),
+        }
+    }
+
     #[allow(
         dead_code,
         reason = "the representation-neutral semantic kernel consumes typed projection later"

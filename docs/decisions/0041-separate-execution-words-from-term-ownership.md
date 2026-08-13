@@ -481,7 +481,7 @@ HAMT maps use a separate detached-only descriptor. `HamtDescriptor` owns
 `Arc<PersistentMapStore>` and has no mutable process word slots. The store
 presents an immutable HAMT interface under a `PersistentMapScope`; its node
 layout, fanout, routing-hash width and seed, and allocation strategy remain
-private and reversible. Each `PersistentKey` and `PersistentValue` contains one
+private and reversible. Each direct HAMT key and value entry contains one
 closed `PersistentRoot`:
 
 ```text
@@ -531,18 +531,20 @@ a routing hash is never returned as either public hash.
 Point lookup, membership, removal, and existing-key probing project a borrowed
 scoped key directly and allocate no Fragment. Pointer or root identity may be a
 fast path but never decides semantics. A put first probes by exact map-key
-equality. If the key exists, the new store retains the stored key root and
-converts only the replacement value. If it is absent, key and value conversion,
-lease acquisition, routing hash, and candidate path construction all complete
-before publication. Compound key and value graphs receive independently
-retireable Fragment backings; publication does not join their lifetimes.
+equality. A changed existing-key put installs the whole incoming key and value
+pair. An exact same-storage value reuses the exact HAMT root and returns the
+incoming pair unused. If the key is absent, key and value conversion, lease
+acquisition, routing hash, and candidate path construction all complete before
+publication. Compound key and value graphs receive independently retireable
+Fragment backings; publication does not join their lifetimes.
 `update_existing` raises the OTP `badkey` exception without publishing any
 change when the key is absent. Returning a compound key or value attaches it
 through the caller's `TermBuilder`.
 
-Construction entry points make duplicate policy explicit. Source maps and
-`from_list` retain the last exact-key occurrence; merge retains the right-hand
-value; ETF decoding rejects exact duplicate keys; and `update_existing`
+Construction entry points make duplicate policy explicit. Bulk source
+construction keeps the first strict-key position and rightmost value. Merge
+retains the right-hand value; ETF decoding rejects exact duplicate keys; and
+`update_existing`
 requires a prior exact key. Default `keys`, `values`, `to_list`, and default
 iterator order remains unspecified. The default iterator is a bounded HAMT
 path cursor, not an O(n) snapshot. Ordered or custom iteration and deterministic
@@ -550,6 +552,14 @@ ETF may materialize an order at the caller, while any retained schedule or
 cache stores only roots or positions. A store retains an ordered schedule only
 when every key's ordering is stable for that owner lifetime; lifecycle-sensitive
 identity keys evaluate current order through the scope.
+
+Bulk pair-comparison workspace admits selected keys only and returns typed
+`SemanticWorkspaceLimit` before candidate owner cloning when its known payload
+would exceed 64 MiB. One selected key needs no pair workspace. For two or more,
+the bound covers the maximum product of object counts at distinct selected
+positions and one plus that product times the lesser maximum object arity.
+Hash-table buckets and control bytes, allocator headers, and RSS remain
+unavailable and excluded from that ceiling.
 
 Same-domain movement may retain a persistent root. Cross-VM movement rebuilds
 every root through the destination factory, reacquires identity and external

@@ -660,16 +660,16 @@ Fragment-backed `PersistentRoot` can be minted only by consuming one complete
 `SharedFragmentRootGroup` and selecting one semantic root. Store admission
 binds roots to one exact `VmIdentityDomain`, requires sole Fragment-backing
 ownership, and rejects one backing shared by independently replaceable key and
-value units before publication. Immutable 32-way bitmap nodes path-copy across
-versions. Entries share the retained key allocation across replacement while
-old and new values retire independently; removal and final handle drop release
-each cohort once. The owning cursor retains at most fourteen 16-byte frames
-and no O(n) entry snapshot.
+value units before publication. The shared private 16-way OTP-shaped HAMT
+kernel path-copies immutable nodes. Changed-value replacement installs the
+whole incoming key and value pair, while old and new values retire
+independently. Removal and final handle drop release each cohort once. The
+owning cursor uses a fixed 17-frame stack and no O(n) entry snapshot.
 
 The 64-bit layouts are 24 bytes for `PortableImmediate`, 32 bytes for the
-Fragment capability, 32 bytes for `PersistentRoot`, 40 bytes for a key, 40
-bytes for an entry, 32 bytes for a node, 40 bytes for the store, and 40 bytes
-for a cursor. Store observations separate HAMT `Arc` edges, the VM-domain
+Fragment capability, 32 bytes for `PersistentRoot`, 72 bytes for a direct-root
+entry, 16 bytes for a child, 24 bytes for the store, and 584 bytes for the
+owning cursor. Store observations separate HAMT `Arc` edges, the VM-domain
 edge, Fragment-backing edges, portable-atom edges, child and collision slices,
 and Fragment requested storage. Semantic observations record visits, mixer
 work, stack and hash-table peak lengths and capacities, and the known payload
@@ -686,7 +686,7 @@ epoch, slot generation, kind, record locus, and VM. Stopped relocation clones
 each descriptor edge, so repeated slots over one store preserve their alias
 identity while candidate rollback restores the source strong count. Raw B5
 requested bytes exclude the detached store allocation; descriptor observation
-reports the one known 40-byte store payload and one `Arc` edge separately while
+reports the one known 24-byte store payload and one `Arc` edge separately while
 leaving the `Arc` header, allocator header, and RSS typed unavailable.
 
 The current closed root universe contains portable immediates and tuple, cons,
@@ -723,20 +723,34 @@ floats and canonical bignums, including numeric descendants anywhere in the
 selected Fragment DAG, without allocating or creating a second owner. The
 bignum view revalidates one sign and a little-endian `u64` limb stream across
 both Fragment and `NumBigInt` sources before equality or routing. A test-only
-current-`Term` adapter and an independent typed adapter prove the walker is
-representation-neutral over the implemented scalar and compound families. The
+current-`Term` adapter and an independent typed oracle prove the production
+workspace is representation-neutral over the implemented scalar and compound
+families. The
 production current-`Term` and scoped-execution adapters, identities, nested
 maps, observable ordering, public hashes, and cross-VM rebuilding remain open.
 Routing hash seeds and node layout are store-private and rebuildable. Every
 hash collision exact-compares keys.
 
-Point operations probe a borrowed scoped key without Fragment allocation. An
-existing-key put retains its stored key root and converts only the new value;
-an absent-key put converts key and value into independently retireable
-backings and acquires leases before atomic publication. Source and `from_list`
-construction make the last exact duplicate win, merge makes the right-hand
-value win, ETF rejects exact duplicates, and `update_existing` raises the OTP
-`badkey` exception without publication when absent. Cross-VM transfer
+Bulk construction caps the known payload of its prepared pair-comparison
+workspace at 64 MiB and returns a typed `SemanticWorkspaceLimit` before
+candidate owner allocation. Fewer than two selected keys require no pair
+workspace. Otherwise, for distinct selected keys i and j with object counts
+Ni and Nj and maximum object arities Ai and Aj, preparation bounds pair visits
+by the maximum Ni times Nj and task slots by one plus the maximum Ni times Nj
+times min(Ai, Aj). Values and duplicate losers do not enter that comparison
+census. Hash-table buckets, control bytes, allocator
+headers, and allocator spare capacity are unavailable and excluded, so this is
+not an RSS or total-allocation cap.
+
+Point operations probe a borrowed scoped key without Fragment allocation. A
+changed existing-key put installs the whole incoming key and value pair. An
+exact same-storage value reuses the exact HAMT root and returns the incoming
+pair unused. An absent-key put converts key and value into independently
+retireable backings and acquires leases before atomic publication. Bulk source
+construction keeps the first strict-key position and rightmost value, merge
+makes the right-hand value win, ETF rejects exact duplicates, and
+`update_existing` raises the OTP `badkey` exception without publication when
+absent. Cross-VM transfer
 reclassifies identities, reacquires leases, recomputes hashes and ordering,
 and rejects exact-key collapse before publishing the rebuilt store.
 
@@ -1531,9 +1545,9 @@ equality, ordering, and hashing consume those stale slots, so rebuilding its
 enumeration can produce a map that is neither `=:=` nor `==` to the retained
 map.
 This paragraph describes the current owning-`Term` representation only. The
-selected `PersistentMapStore` deletes its O(n) default-iteration snapshot in
-favor of a bounded path cursor and permits caller-owned ordered
-materialization whose retained state contains only roots or positions.
+selected `PersistentMapStore` uses the shared private 16-way HAMT kernel. Its
+owning fixed-depth cursor reserves no heap storage and permits caller-owned
+ordered materialization whose retained state contains only roots or positions.
 For OTP 29 native records, the definition's exported flag participates in
 exact equality, ordering, and hashing alongside module, name, and fields, as
 it does in OTP's record comparison and external form. Regression tests pin

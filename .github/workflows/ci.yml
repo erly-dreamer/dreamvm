@@ -239,6 +239,9 @@ jobs:
             --test b5_magic_ref_owner_source_guard
           cargo +stable test -p dreamvm-term --no-default-features \
             --features term-heap-kernel-migration \
+            --test persistent_map_store_source_guard
+          cargo +stable test -p dreamvm-term --no-default-features \
+            --features term-heap-kernel-migration \
             --test native_resource_binary_allocations
         working-directory: ${{ github.workspace }}
 

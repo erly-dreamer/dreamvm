@@ -347,10 +347,10 @@ RegionSet convergence uses these review boundaries:
   match-context transfer, mutable alias-cohort pinning, `ProcessHeap`, and
   production consumers remain open.
 - [x] Implement the closed admitted-universe `PersistentMapStore` prerequisite.
-  One exact VM owns immutable 32-way path-copy nodes, independently retireable
-  key and value cohorts, exact collision checks, atomic last-wins and
-  duplicate-rejecting construction, replacement, removal, and a bounded owning
-  cursor.
+  One exact VM owns the shared private 16-way OTP-shaped HAMT kernel with a
+  fixed DREAM-local semantic hash stream, independently retireable direct-root
+  key and value cohorts, exact collision checks, atomic bulk construction,
+  replacement, removal, and a fixed-depth owning cursor with no heap reserve.
   One indexed-field semantic-source seam serves the production
   `PersistentRoot` adapter and test-only current-`Term` and independent
   adapters for small, canonical boxed-bignum, exact finite-float, atom, nil,

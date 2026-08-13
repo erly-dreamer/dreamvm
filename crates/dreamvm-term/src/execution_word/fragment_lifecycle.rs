@@ -916,6 +916,14 @@ pub struct RootId {
     ordinal: NonZeroU32,
 }
 
+impl RootId {
+    pub(super) fn same_identity(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.domain, &other.domain)
+            && self.generation == other.generation
+            && self.ordinal == other.ordinal
+    }
+}
+
 impl fmt::Debug for RootId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("RootId(..)")
@@ -1064,7 +1072,7 @@ impl fmt::Debug for FragmentAttachmentDestinationClaim {
 
 /// Stable identity fields carried beside one unique Fragment transfer.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UniqueFragmentIdentity {
     fragment_generation: FragmentOwnerGeneration,
     manifest_generation: ManifestGeneration,
@@ -2720,6 +2728,10 @@ impl SharedFragmentRoot {
 
     pub(super) fn shares_backing_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.fragment.backing, &other.fragment.backing)
+    }
+
+    pub(super) fn same_storage(&self, other: &Self) -> bool {
+        self.shares_backing_with(other) && self.root.same_identity(&other.root)
     }
 
     #[allow(

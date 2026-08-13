@@ -7,10 +7,12 @@
 //! versions while each semantic key and value remains one independently
 //! retireable Fragment cohort.
 
+use core::cmp::Ordering;
+use core::convert::Infallible;
 use core::fmt;
-use core::hash::{BuildHasher, Hash, Hasher};
+use core::hash::BuildHasherDefault;
+use core::hash::{Hash, Hasher};
 use core::mem::{align_of, size_of};
-use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -21,6 +23,11 @@ use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
 
 use crate::VmIdentityDomain;
 use crate::atom_registry;
+use crate::otp_hamt::{
+    BulkKeySemantics, Entry as OtpHamtEntry, InsertPolicy, KeySemantics, MapKeyHash64,
+    MapKeyHasher64, OtpHamtCursor, OtpHamtError, OtpHamtMap, OtpHamtPhysicalEvent, PreplannedRow,
+    ValueIdentity,
+};
 
 use super::fragment_lifecycle::RootResolutionRejection;
 use super::persistent_map::{PersistentRoot, PersistentRootProjection, PortableImmediate};
@@ -32,11 +39,14 @@ use super::{
     DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWordError, SMALL_MAX, SMALL_MIN,
 };
 
-const HAMT_BITS: u32 = 5;
-const HAMT_FANOUT: usize = 1 << HAMT_BITS;
-const HAMT_MASK: u64 = (HAMT_FANOUT as u64) - 1;
-const HAMT_LEVELS: usize = 13;
-const MAX_CURSOR_FRAMES: usize = HAMT_LEVELS + 1;
+#[derive(Clone, Copy, Default)]
+struct FixedMapKeyState;
+
+impl FixedMapKeyState {
+    fn build_hasher(self) -> MapKeyHasher64 {
+        MapKeyHasher64::new()
+    }
+}
 
 /// Closed family inventory used by persistent-map admission.
 ///
@@ -183,6 +193,21 @@ pub(super) enum PersistentMapRejection {
     DuplicateKey,
     MissingKey,
     CursorDepthExceeded,
+    Storage {
+        stage: &'static str,
+    },
+    SemanticWorkspaceLimit {
+        required_pair_visits: usize,
+        required_task_slots: usize,
+        required_known_payload_bytes: usize,
+        configured_known_payload_bytes: usize,
+    },
+    SemanticContract {
+        message: &'static str,
+    },
+    InvalidHamtInvariant {
+        message: &'static str,
+    },
     CounterOverflow,
     #[cfg(test)]
     FaultInjected(PersistentMapFault),
@@ -231,6 +256,29 @@ impl fmt::Display for PersistentMapRejection {
             Self::CursorDepthExceeded => {
                 formatter.write_str("persistent map cursor exceeded its closed depth bound")
             }
+            Self::Storage { stage } => {
+                write!(formatter, "persistent map storage exhausted at {stage}")
+            }
+            Self::SemanticWorkspaceLimit {
+                required_pair_visits,
+                required_task_slots,
+                required_known_payload_bytes,
+                configured_known_payload_bytes,
+            } => write!(
+                formatter,
+                "persistent map semantic workspace requires {required_pair_visits} pair visits, \
+                 {required_task_slots} task slots, and {required_known_payload_bytes} known payload \
+                 bytes, above the {configured_known_payload_bytes}-byte limit"
+            ),
+            Self::SemanticContract { message } => {
+                write!(
+                    formatter,
+                    "persistent map semantic contract failed: {message}"
+                )
+            }
+            Self::InvalidHamtInvariant { message } => {
+                write!(formatter, "persistent map HAMT invariant failed: {message}")
+            }
             Self::CounterOverflow => {
                 formatter.write_str("persistent map observation counter overflow")
             }
@@ -263,15 +311,73 @@ impl From<FragmentStorageWordError> for PersistentMapRejection {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PersistentMapFault {
-    AfterSemanticValidation,
-    AfterEntryConstruction,
-    RebuildLevel(usize),
-    BeforePublication,
+    BeforeKernelMutation,
 }
 
 #[cfg(test)]
 std::thread_local! {
     static ARMED_FAULT: Cell<Option<PersistentMapFault>> = const { Cell::new(None) };
+    static SEMANTIC_RESERVE_FAULT: Cell<(Option<usize>, usize)> = const {
+        Cell::new((None, 0))
+    };
+    static FORCE_BULK_SEMANTIC_CONTRACT: Cell<bool> = const { Cell::new(false) };
+    static PAIR_LATCH_RESERVE_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn arm_bulk_semantic_contract_fault() {
+    FORCE_BULK_SEMANTIC_CONTRACT.with(|armed| {
+        assert!(!armed.replace(true));
+    });
+}
+
+#[cfg(test)]
+fn arm_semantic_reserve_fault(ordinal: usize) {
+    SEMANTIC_RESERVE_FAULT.with(|control| {
+        assert!(control.replace((Some(ordinal), 0)).0.is_none());
+    });
+}
+
+#[cfg(test)]
+fn clear_semantic_reserve_fault() -> (bool, usize) {
+    SEMANTIC_RESERVE_FAULT.with(|control| {
+        let (armed, attempts) = control.replace((None, 0));
+        (armed.is_some(), attempts)
+    })
+}
+
+#[cfg(test)]
+fn record_pair_latch_reserve_attempt() {
+    PAIR_LATCH_RESERVE_ATTEMPTS.with(|attempts| {
+        attempts.set(attempts.get().saturating_add(1));
+    });
+}
+
+#[cfg(test)]
+fn clear_pair_latch_reserve_attempts() -> usize {
+    PAIR_LATCH_RESERVE_ATTEMPTS.with(|attempts| attempts.replace(0))
+}
+
+#[cfg(test)]
+fn semantic_reserve_attempt(stage: &'static str) -> Result<(), PersistentMapRejection> {
+    SEMANTIC_RESERVE_FAULT.with(|control| {
+        let (armed, ordinal) = control.get();
+        let next = ordinal
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if armed == Some(ordinal) {
+            control.set((None, next));
+            Err(PersistentMapRejection::Storage { stage })
+        } else {
+            control.set((armed, next));
+            Ok(())
+        }
+    })
+}
+
+#[cfg(not(test))]
+fn semantic_reserve_attempt(_stage: &'static str) -> Result<(), PersistentMapRejection> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -569,9 +675,9 @@ enum SemanticValue<'source, Object> {
 /// Store nodes never retain this interface. Adapters project one borrowed
 /// root into typed scalars and immutable tuple or cons objects. Boxed numeric
 /// roots and descendants become scalars before entering the object walk. The
-/// routing hash and equality walkers below are shared by every adapter, so
-/// adding the legacy `Term` and scoped execution projections cannot fork
-/// semantics.
+/// Production storage uses the reusable fallible workspace below. Test-only
+/// adapters feed the same typed projection into an independent oracle so
+/// current `Term` behavior cannot silently broaden this closed universe.
 trait ExactMapKeySemanticSource {
     type Object: Copy + Eq + Hash;
 
@@ -757,7 +863,7 @@ fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
 }
 
 fn hash_scalar(
-    routing: &RandomState,
+    routing: &FixedMapKeyState,
     scalar: &SemanticScalar<'_>,
     work: &mut SemanticWork,
 ) -> Result<u64, PersistentMapRejection> {
@@ -807,6 +913,7 @@ enum HashTask<Object> {
     },
 }
 
+#[cfg(test)]
 fn record_hash_scratch<Object>(
     work: &mut SemanticWork,
     tasks: &Vec<HashTask<Object>>,
@@ -834,6 +941,7 @@ fn record_hash_scratch<Object>(
     Ok(())
 }
 
+#[cfg(test)]
 enum EqualityTask<'left, 'right, LeftObject, RightObject> {
     Values(
         SemanticValue<'left, LeftObject>,
@@ -848,6 +956,7 @@ enum EqualityVisit {
     Done,
 }
 
+#[cfg(test)]
 fn record_equality_scratch<LeftObject, RightObject>(
     work: &mut SemanticWork,
     stack: &Vec<EqualityTask<'_, '_, LeftObject, RightObject>>,
@@ -873,8 +982,9 @@ fn record_equality_scratch<LeftObject, RightObject>(
     Ok(())
 }
 
+#[cfg(test)]
 fn exact_semantic_hash<Source>(
-    routing: &RandomState,
+    routing: &FixedMapKeyState,
     source: &Source,
 ) -> Result<(u64, SemanticWork), PersistentMapRejection>
 where
@@ -1000,13 +1110,15 @@ where
     Ok((digests[0], work))
 }
 
+#[cfg(test)]
 fn semantic_hash(
-    routing: &RandomState,
+    routing: &FixedMapKeyState,
     root: &PersistentRoot,
 ) -> Result<(u64, SemanticWork), PersistentMapRejection> {
     exact_semantic_hash(routing, &PersistentRootSemanticSource::new(root)?)
 }
 
+#[cfg(test)]
 fn exact_semantic_equal<Left, Right>(
     left_source: &Left,
     right_source: &Right,
@@ -1101,6 +1213,7 @@ where
     Ok((equal, work))
 }
 
+#[cfg(test)]
 fn semantic_equal(
     left: &PersistentRoot,
     right: &PersistentRoot,
@@ -1111,328 +1224,908 @@ fn semantic_equal(
     )
 }
 
-struct PersistentKey {
-    root: PersistentRoot,
-    hash: u64,
-}
-
-struct PersistentEntry {
-    key: Arc<PersistentKey>,
-    value: PersistentRoot,
-}
-
-struct BranchNode {
-    bitmap: u32,
-    children: Box<[Arc<PersistentNode>]>,
-}
-
-struct CollisionNode {
-    hash: u64,
-    entries: Box<[Arc<PersistentEntry>]>,
-}
-
-enum PersistentNode {
-    Leaf(Arc<PersistentEntry>),
-    Branch(BranchNode),
-    Collision(CollisionNode),
-}
-
-const _: () = {
-    assert!(size_of::<Arc<PersistentNode>>() == 8);
-    assert!(align_of::<Arc<PersistentNode>>() == 8);
-    assert!(size_of::<PersistentKey>() == 40);
-    assert!(align_of::<PersistentKey>() == 8);
-    assert!(size_of::<PersistentEntry>() == 40);
-    assert!(align_of::<PersistentEntry>() == 8);
-    assert!(size_of::<BranchNode>() == 24);
-    assert!(align_of::<BranchNode>() == 8);
-    assert!(size_of::<CollisionNode>() == 24);
-    assert!(align_of::<CollisionNode>() == 8);
-};
-
-fn hash_chunk(hash: u64, depth: usize) -> u32 {
-    debug_assert!(depth < HAMT_LEVELS);
-    let shift = u32::try_from(depth).expect("HAMT depth fits u32") * HAMT_BITS;
-    ((hash >> shift) & HAMT_MASK) as u32
-}
-
-fn chunk_bit(hash: u64, depth: usize) -> u32 {
-    1_u32 << hash_chunk(hash, depth)
-}
-
-fn bitmap_index(bitmap: u32, bit: u32) -> usize {
-    (bitmap & bit.wrapping_sub(1)).count_ones() as usize
-}
-
-fn merge_terminals(
-    left: Arc<PersistentNode>,
-    left_hash: u64,
-    right: Arc<PersistentNode>,
-    right_hash: u64,
-    depth: usize,
-) -> Result<Arc<PersistentNode>, PersistentMapRejection> {
-    debug_assert_ne!(left_hash, right_hash);
-    let mut shared_chunks = Vec::new();
-    let mut level = depth;
-    while level < HAMT_LEVELS {
-        let left_bit = chunk_bit(left_hash, level);
-        let right_bit = chunk_bit(right_hash, level);
-        if left_bit != right_bit {
-            let (bitmap, children): (u32, Box<[Arc<PersistentNode>]>) = if left_bit < right_bit {
-                (left_bit | right_bit, vec![left, right].into_boxed_slice())
-            } else {
-                (left_bit | right_bit, vec![right, left].into_boxed_slice())
-            };
-            let mut merged = Arc::new(PersistentNode::Branch(BranchNode { bitmap, children }));
-            for bit in shared_chunks.into_iter().rev() {
-                merged = Arc::new(PersistentNode::Branch(BranchNode {
-                    bitmap: bit,
-                    children: vec![merged].into_boxed_slice(),
-                }));
-            }
-            return Ok(merged);
-        }
-        shared_chunks.push(left_bit);
-        level += 1;
-    }
-    Err(PersistentMapRejection::InvalidFragmentProjection)
-}
-
-struct PathFrame {
-    branch: Arc<PersistentNode>,
-    bit: u32,
-    index: usize,
-}
-
-enum ProbeTerminal {
-    MissingBranch {
-        branch: Arc<PersistentNode>,
-        bit: u32,
-        index: usize,
-    },
-    Leaf {
-        entry: Arc<PersistentEntry>,
-        matched: bool,
-    },
-    Collision {
-        node: Arc<PersistentNode>,
-        match_index: Option<usize>,
-    },
-    Empty,
-}
-
-struct Probe {
-    path: Vec<PathFrame>,
-    terminal: ProbeTerminal,
-    work: SemanticWork,
-}
-
-fn probe(
-    root: Option<&Arc<PersistentNode>>,
-    key: &PersistentRoot,
-    hash: u64,
-) -> Result<Probe, PersistentMapRejection> {
-    let Some(mut node) = root.cloned() else {
-        return Ok(Probe {
-            path: Vec::new(),
-            terminal: ProbeTerminal::Empty,
-            work: SemanticWork::default(),
-        });
-    };
-    let mut path = Vec::with_capacity(HAMT_LEVELS);
-    let mut depth = 0;
-    let mut work = SemanticWork::default();
-
+fn compare_reverse_limbs<L, R>(left: L, right: R) -> Ordering
+where
+    L: DoubleEndedIterator<Item = u64>,
+    R: DoubleEndedIterator<Item = u64>,
+{
+    let mut left = left.rev();
+    let mut right = right.rev();
     loop {
-        match node.as_ref() {
-            PersistentNode::Leaf(entry) => {
-                if entry.key.hash == hash {
-                    let (equal, equality_work) = semantic_equal(&entry.key.root, key)?;
-                    work = work.checked_add(equality_work)?;
-                    if equal {
-                        return Ok(Probe {
-                            path,
-                            terminal: ProbeTerminal::Leaf {
-                                entry: entry.clone(),
-                                matched: true,
-                            },
-                            work,
-                        });
+        match (left.next(), right.next()) {
+            (Some(left), Some(right)) if left != right => return left.cmp(&right),
+            (Some(_), Some(_)) => {}
+            (None, None) => return Ordering::Equal,
+            _ => unreachable!("validated equal-length bignum limbs"),
+        }
+    }
+}
+
+fn compare_num_fragment_limbs(
+    mut number: impl DoubleEndedIterator<Item = u64>,
+    fragment: FragmentBigIntLimbs<'_>,
+) -> Ordering {
+    let mut index = fragment.len();
+    while index != 0 {
+        index -= 1;
+        let left = number
+            .next_back()
+            .expect("validated equal-length bignum limbs");
+        let right = fragment
+            .get(index)
+            .expect("validated Fragment bignum limb index");
+        if left != right {
+            return left.cmp(&right);
+        }
+    }
+    Ordering::Equal
+}
+
+fn compare_fragment_limbs(
+    left: FragmentBigIntLimbs<'_>,
+    right: FragmentBigIntLimbs<'_>,
+) -> Ordering {
+    let mut index = left.len();
+    while index != 0 {
+        index -= 1;
+        let left = left.get(index).expect("validated Fragment bignum limb");
+        let right = right.get(index).expect("validated Fragment bignum limb");
+        if left != right {
+            return left.cmp(&right);
+        }
+    }
+    Ordering::Equal
+}
+
+fn compare_bigints(left: CanonicalBigInt<'_>, right: CanonicalBigInt<'_>) -> Ordering {
+    match (left.negative(), right.negative()) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (negative, _) => {
+            let magnitude =
+                left.limb_count()
+                    .cmp(&right.limb_count())
+                    .then_with(|| match (left, right) {
+                        (CanonicalBigInt::NumBigInt(left), CanonicalBigInt::NumBigInt(right)) => {
+                            compare_reverse_limbs(left.iter_u64_digits(), right.iter_u64_digits())
+                        }
+                        (
+                            CanonicalBigInt::NumBigInt(left),
+                            CanonicalBigInt::Fragment { limbs, .. },
+                        ) => compare_num_fragment_limbs(left.iter_u64_digits(), limbs),
+                        (
+                            CanonicalBigInt::Fragment { limbs, .. },
+                            CanonicalBigInt::NumBigInt(right),
+                        ) => compare_num_fragment_limbs(right.iter_u64_digits(), limbs).reverse(),
+                        (
+                            CanonicalBigInt::Fragment { limbs: left, .. },
+                            CanonicalBigInt::Fragment { limbs: right, .. },
+                        ) => compare_fragment_limbs(left, right),
+                    });
+            if negative {
+                magnitude.reverse()
+            } else {
+                magnitude
+            }
+        }
+    }
+}
+
+fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
+    match value {
+        SemanticScalar::Small(_) | SemanticScalar::BigInt(_) => 0,
+        SemanticScalar::Float(_) => 1,
+        SemanticScalar::Atom(_) => 2,
+        SemanticScalar::Nil => 4,
+    }
+}
+
+fn compare_scalars(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> Ordering {
+    let rank = scalar_rank(left).cmp(&scalar_rank(right));
+    if rank != Ordering::Equal {
+        return rank;
+    }
+    match (left, right) {
+        (SemanticScalar::Small(left), SemanticScalar::Small(right)) => left.0.cmp(&right.0),
+        (SemanticScalar::BigInt(left), SemanticScalar::BigInt(right)) => {
+            compare_bigints(*left, *right)
+        }
+        (SemanticScalar::Small(_), SemanticScalar::BigInt(right)) => {
+            if right.negative() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (SemanticScalar::BigInt(left), SemanticScalar::Small(_)) => {
+            if left.negative() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (SemanticScalar::Float(left), SemanticScalar::Float(right)) => {
+            f64::from_bits(left.0).total_cmp(&f64::from_bits(right.0))
+        }
+        (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => left.cmp(right),
+        (SemanticScalar::Nil, SemanticScalar::Nil) => Ordering::Equal,
+        _ => Ordering::Equal,
+    }
+}
+
+fn semantic_value_rank<Object: Copy>(
+    source: &impl ExactMapKeySemanticSource<Object = Object>,
+    value: &SemanticValue<'_, Object>,
+) -> Result<u8, PersistentMapRejection> {
+    match value {
+        SemanticValue::Scalar(scalar) => Ok(scalar_rank(scalar)),
+        SemanticValue::Object(object) => match source.object_shape(*object)? {
+            FragmentObjectShape::Tuple => Ok(3),
+            FragmentObjectShape::Cons => Ok(5),
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        },
+    }
+}
+
+#[cfg(test)]
+fn exact_semantic_compare<Left, Right>(
+    left_source: &Left,
+    right_source: &Right,
+) -> Result<(Ordering, SemanticWork), PersistentMapRejection>
+where
+    Left: ExactMapKeySemanticSource,
+    Right: ExactMapKeySemanticSource,
+{
+    enum CompareTask<'left, 'right, LeftObject, RightObject> {
+        Values(
+            SemanticValue<'left, LeftObject>,
+            SemanticValue<'right, RightObject>,
+        ),
+        Finish(LeftObject, RightObject),
+    }
+    let mut work = SemanticWork::default();
+    let mut stack = vec![CompareTask::Values(
+        left_source.root_value()?,
+        right_source.root_value()?,
+    )];
+    let mut seen = HashMap::<(Left::Object, Right::Object), EqualityVisit>::new();
+    while let Some(task) = stack.pop() {
+        let CompareTask::Values(left, right) = task else {
+            let CompareTask::Finish(left, right) = task else {
+                unreachable!()
+            };
+            seen.insert((left, right), EqualityVisit::Done);
+            continue;
+        };
+        work.exact_comparisons = work
+            .exact_comparisons
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let rank = semantic_value_rank(left_source, &left)?
+            .cmp(&semantic_value_rank(right_source, &right)?);
+        if rank != Ordering::Equal {
+            return Ok((rank, work));
+        }
+        match (left, right) {
+            (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
+                let order = compare_scalars(&left, &right);
+                if order != Ordering::Equal {
+                    return Ok((order, work));
+                }
+            }
+            (SemanticValue::Object(left), SemanticValue::Object(right)) => {
+                match seen.get(&(left, right)) {
+                    Some(EqualityVisit::Visiting) => {
+                        return Err(PersistentMapRejection::CyclicFragmentGraph);
+                    }
+                    Some(EqualityVisit::Done) => continue,
+                    None => {
+                        seen.insert((left, right), EqualityVisit::Visiting);
                     }
                 }
-                return Ok(Probe {
-                    path,
-                    terminal: ProbeTerminal::Leaf {
-                        entry: entry.clone(),
-                        matched: false,
-                    },
-                    work,
-                });
+                let left_arity = left_source.object_arity(left)?;
+                let right_arity = right_source.object_arity(right)?;
+                let arity_order = left_arity.cmp(&right_arity);
+                if arity_order != Ordering::Equal {
+                    return Ok((arity_order, work));
+                }
+                stack.push(CompareTask::Finish(left, right));
+                for index in (0..left_arity).rev() {
+                    stack.push(CompareTask::Values(
+                        left_source.object_field_value(left, index)?,
+                        right_source.object_field_value(right, index)?,
+                    ));
+                }
             }
-            PersistentNode::Collision(collision) => {
-                let mut match_index = None;
-                if collision.hash == hash {
-                    for (index, entry) in collision.entries.iter().enumerate() {
-                        let (equal, equality_work) = semantic_equal(&entry.key.root, key)?;
-                        work = work.checked_add(equality_work)?;
-                        if equal {
-                            match_index = Some(index);
-                            break;
+            _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
+    Ok((Ordering::Equal, work))
+}
+
+#[cfg(test)]
+fn semantic_compare(
+    left: &PersistentRoot,
+    right: &PersistentRoot,
+) -> Result<(Ordering, SemanticWork), PersistentMapRejection> {
+    exact_semantic_compare(
+        &PersistentRootSemanticSource::new(left)?,
+        &PersistentRootSemanticSource::new(right)?,
+    )
+}
+
+type SemanticTable<K, V> = HashMap<K, V, BuildHasherDefault<MapKeyHasher64>>;
+
+const MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum PersistentValueLocation {
+    Root,
+    Field {
+        object: ResolvedFragmentRoot,
+        index: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PersistentPairTask {
+    Values(PersistentValueLocation, PersistentValueLocation),
+    Finish(ResolvedFragmentRoot, ResolvedFragmentRoot),
+}
+
+struct PersistentSemanticWorkspace {
+    hash_tasks: Vec<HashTask<ResolvedFragmentRoot>>,
+    hash_digests: Vec<u64>,
+    hash_memo: SemanticTable<ResolvedFragmentRoot, HashMemo>,
+    pair_tasks: Vec<PersistentPairTask>,
+    pair_seen: SemanticTable<(ResolvedFragmentRoot, ResolvedFragmentRoot), EqualityVisit>,
+    accumulated: SemanticWork,
+    allow_growth: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SemanticRootSignature {
+    object_count: usize,
+    max_object_arity: usize,
+}
+
+impl Default for PersistentSemanticWorkspace {
+    fn default() -> Self {
+        Self {
+            hash_tasks: Vec::new(),
+            hash_digests: Vec::new(),
+            hash_memo: SemanticTable::default(),
+            pair_tasks: Vec::new(),
+            pair_seen: SemanticTable::default(),
+            accumulated: SemanticWork::default(),
+            allow_growth: true,
+        }
+    }
+}
+
+impl PersistentSemanticWorkspace {
+    fn reserve_vec<T>(
+        values: &mut Vec<T>,
+        additional: usize,
+        allow_growth: bool,
+        stage: &'static str,
+    ) -> Result<(), PersistentMapRejection> {
+        let required = values
+            .len()
+            .checked_add(additional)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if required <= values.capacity() {
+            return Ok(());
+        }
+        if !allow_growth {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "bulk semantic vector workspace was underprepared",
+            });
+        }
+        semantic_reserve_attempt(stage)?;
+        values
+            .try_reserve_exact(required - values.len())
+            .map_err(|_| PersistentMapRejection::Storage { stage })
+    }
+
+    fn reserve_table<K: Eq + Hash, V>(
+        table: &mut SemanticTable<K, V>,
+        additional: usize,
+        allow_growth: bool,
+        stage: &'static str,
+    ) -> Result<(), PersistentMapRejection> {
+        let required = table
+            .len()
+            .checked_add(additional)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if required <= table.capacity() {
+            return Ok(());
+        }
+        if !allow_growth {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "bulk semantic table workspace was underprepared",
+            });
+        }
+        semantic_reserve_attempt(stage)?;
+        table
+            .try_reserve(required - table.len())
+            .map_err(|_| PersistentMapRejection::Storage { stage })
+    }
+
+    fn record(&mut self, work: SemanticWork) -> Result<(), PersistentMapRejection> {
+        self.accumulated = self.accumulated.checked_add(work)?;
+        Ok(())
+    }
+
+    fn work(&self) -> SemanticWork {
+        self.accumulated
+    }
+
+    fn finish_bulk_preparation(
+        &mut self,
+        pair_seen_bound: usize,
+        pair_task_bound: usize,
+        configured_known_payload_bytes: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        if !self.hash_tasks.is_empty()
+            || !self.hash_digests.is_empty()
+            || !self.hash_memo.is_empty()
+            || !self.pair_tasks.is_empty()
+            || !self.pair_seen.is_empty()
+        {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "bulk semantic workspace was not reset before latching",
+            });
+        }
+        self.hash_tasks.clear();
+        self.hash_digests.clear();
+        self.hash_memo.clear();
+        self.pair_tasks.clear();
+        self.pair_seen.clear();
+        let required_known_payload_bytes = pair_seen_bound
+            .checked_mul(size_of::<(
+                (ResolvedFragmentRoot, ResolvedFragmentRoot),
+                EqualityVisit,
+            )>())
+            .and_then(|bytes| {
+                pair_task_bound
+                    .checked_mul(size_of::<PersistentPairTask>())
+                    .and_then(|tasks| bytes.checked_add(tasks))
+            })
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if required_known_payload_bytes > configured_known_payload_bytes {
+            return Err(PersistentMapRejection::SemanticWorkspaceLimit {
+                required_pair_visits: pair_seen_bound,
+                required_task_slots: pair_task_bound,
+                required_known_payload_bytes,
+                configured_known_payload_bytes,
+            });
+        }
+        #[cfg(test)]
+        if pair_task_bound > self.pair_tasks.capacity() {
+            record_pair_latch_reserve_attempt();
+        }
+        Self::reserve_vec(
+            &mut self.pair_tasks,
+            pair_task_bound,
+            true,
+            "persistent bulk semantic pair tasks",
+        )?;
+        #[cfg(test)]
+        if pair_seen_bound > self.pair_seen.capacity() {
+            record_pair_latch_reserve_attempt();
+        }
+        Self::reserve_table(
+            &mut self.pair_seen,
+            pair_seen_bound,
+            true,
+            "persistent bulk semantic pair visits",
+        )?;
+        self.allow_growth = false;
+        Ok(())
+    }
+
+    fn value_at<'root>(
+        source: &'root PersistentRootSemanticSource<'root>,
+        location: PersistentValueLocation,
+    ) -> Result<SemanticValue<'root, ResolvedFragmentRoot>, PersistentMapRejection> {
+        match location {
+            PersistentValueLocation::Root => source.root_value(),
+            PersistentValueLocation::Field { object, index } => {
+                source.object_field_value(object, index)
+            }
+        }
+    }
+
+    fn hash_root(
+        &mut self,
+        routing: &FixedMapKeyState,
+        root: &PersistentRoot,
+    ) -> Result<u64, PersistentMapRejection> {
+        self.hash_root_with_signature(routing, root)
+            .map(|(hash, _)| hash)
+    }
+
+    fn hash_root_with_signature(
+        &mut self,
+        routing: &FixedMapKeyState,
+        root: &PersistentRoot,
+    ) -> Result<(u64, SemanticRootSignature), PersistentMapRejection> {
+        let result = self.hash_root_inner(routing, root);
+        self.hash_tasks.clear();
+        self.hash_digests.clear();
+        self.hash_memo.clear();
+        result
+    }
+
+    fn hash_root_inner(
+        &mut self,
+        routing: &FixedMapKeyState,
+        root: &PersistentRoot,
+    ) -> Result<(u64, SemanticRootSignature), PersistentMapRejection> {
+        self.hash_tasks.clear();
+        self.hash_digests.clear();
+        self.hash_memo.clear();
+        let source = PersistentRootSemanticSource::new(root)?;
+        self.hash_source_inner(routing, &source)
+    }
+
+    fn hash_source_inner(
+        &mut self,
+        routing: &FixedMapKeyState,
+        source: &PersistentRootSemanticSource<'_>,
+    ) -> Result<(u64, SemanticRootSignature), PersistentMapRejection> {
+        let root_value = source.root_value()?;
+        let SemanticValue::Object(root_object) = root_value else {
+            let SemanticValue::Scalar(scalar) = root_value else {
+                unreachable!()
+            };
+            let mut work = SemanticWork::default();
+            let hash = hash_scalar(routing, &scalar, &mut work)?;
+            return self.finish_hash(work, 0, 0, 0, 0, hash);
+        };
+        Self::reserve_vec(
+            &mut self.hash_tasks,
+            1,
+            self.allow_growth,
+            "persistent semantic hash tasks",
+        )?;
+        self.hash_tasks.push(HashTask::Object(root_object));
+        let mut work = SemanticWork::default();
+        let mut task_peak_len = 1;
+        let mut digest_peak_len = 0;
+        let mut memo_peak_len = 0;
+        let mut maximum_arity = 0;
+
+        while let Some(task) = self.hash_tasks.pop() {
+            match task {
+                HashTask::Object(object) => {
+                    match self.hash_memo.get(&object).copied() {
+                        Some(HashMemo::Visiting) => {
+                            return Err(PersistentMapRejection::CyclicFragmentGraph);
+                        }
+                        Some(HashMemo::Done(digest)) => {
+                            Self::reserve_vec(
+                                &mut self.hash_digests,
+                                1,
+                                self.allow_growth,
+                                "persistent semantic hash digests",
+                            )?;
+                            self.hash_digests.push(digest);
+                            continue;
+                        }
+                        None => {}
+                    }
+                    Self::reserve_table(
+                        &mut self.hash_memo,
+                        1,
+                        self.allow_growth,
+                        "persistent semantic hash memo",
+                    )?;
+                    self.hash_memo.insert(object, HashMemo::Visiting);
+                    let shape = source.object_shape(object)?;
+                    let arity = source.object_arity(object)?;
+                    maximum_arity = maximum_arity.max(arity);
+                    let task_count = arity
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    Self::reserve_vec(
+                        &mut self.hash_tasks,
+                        task_count,
+                        self.allow_growth,
+                        "persistent semantic hash tasks",
+                    )?;
+                    self.hash_tasks.push(HashTask::Finish {
+                        object,
+                        shape,
+                        arity,
+                    });
+                    for index in (0..arity).rev() {
+                        self.hash_tasks.push(HashTask::Field { object, index });
+                    }
+                    work.object_visits = work
+                        .object_visits
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    work.field_visits = work
+                        .field_visits
+                        .checked_add(usize_u64(arity)?)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                }
+                HashTask::Field { object, index } => {
+                    match source.object_field_value(object, index)? {
+                        SemanticValue::Scalar(scalar) => {
+                            let digest = hash_scalar(routing, &scalar, &mut work)?;
+                            Self::reserve_vec(
+                                &mut self.hash_digests,
+                                1,
+                                self.allow_growth,
+                                "persistent semantic hash digests",
+                            )?;
+                            self.hash_digests.push(digest);
+                        }
+                        SemanticValue::Object(object) => {
+                            Self::reserve_vec(
+                                &mut self.hash_tasks,
+                                1,
+                                self.allow_growth,
+                                "persistent semantic hash tasks",
+                            )?;
+                            self.hash_tasks.push(HashTask::Object(object));
                         }
                     }
                 }
-                return Ok(Probe {
-                    path,
-                    terminal: ProbeTerminal::Collision {
-                        node: node.clone(),
-                        match_index,
-                    },
-                    work,
-                });
-            }
-            PersistentNode::Branch(branch) => {
-                if depth >= HAMT_LEVELS {
-                    return Err(PersistentMapRejection::CursorDepthExceeded);
+                HashTask::Finish {
+                    object,
+                    shape,
+                    arity,
+                } => {
+                    let first = self
+                        .hash_digests
+                        .len()
+                        .checked_sub(arity)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let mut hasher = routing.build_hasher();
+                    match shape {
+                        FragmentObjectShape::Tuple => 5_u8.hash(&mut hasher),
+                        FragmentObjectShape::Cons => 6_u8.hash(&mut hasher),
+                        _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+                    }
+                    arity.hash(&mut hasher);
+                    for digest in &self.hash_digests[first..] {
+                        digest.hash(&mut hasher);
+                    }
+                    let digest = hasher.finish();
+                    self.hash_digests.truncate(first);
+                    Self::reserve_vec(
+                        &mut self.hash_digests,
+                        1,
+                        self.allow_growth,
+                        "persistent semantic hash digests",
+                    )?;
+                    self.hash_digests.push(digest);
+                    self.hash_memo.insert(object, HashMemo::Done(digest));
+                    work.mixer_finishes = work
+                        .mixer_finishes
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
                 }
-                let bit = chunk_bit(hash, depth);
-                let index = bitmap_index(branch.bitmap, bit);
-                if branch.bitmap & bit == 0 {
-                    return Ok(Probe {
-                        path,
-                        terminal: ProbeTerminal::MissingBranch {
-                            branch: node.clone(),
-                            bit,
-                            index,
-                        },
-                        work,
-                    });
-                }
-                let child = branch
-                    .children
-                    .get(index)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                    .clone();
-                path.push(PathFrame {
-                    branch: node,
-                    bit,
-                    index,
-                });
-                node = child;
-                depth += 1;
             }
+            task_peak_len = task_peak_len.max(self.hash_tasks.len());
+            digest_peak_len = digest_peak_len.max(self.hash_digests.len());
+            memo_peak_len = memo_peak_len.max(self.hash_memo.len());
         }
-    }
-}
-
-fn replace_branch_child(
-    frame: &PathFrame,
-    child: Arc<PersistentNode>,
-) -> Result<Arc<PersistentNode>, PersistentMapRejection> {
-    let PersistentNode::Branch(branch) = frame.branch.as_ref() else {
-        return Err(PersistentMapRejection::InvalidFragmentProjection);
-    };
-    if branch.bitmap & frame.bit == 0 || frame.index >= branch.children.len() {
-        return Err(PersistentMapRejection::InvalidFragmentProjection);
-    }
-    let mut children = branch.children.to_vec();
-    children[frame.index] = child;
-    Ok(Arc::new(PersistentNode::Branch(BranchNode {
-        bitmap: branch.bitmap,
-        children: children.into_boxed_slice(),
-    })))
-}
-
-fn insert_branch_child(
-    branch_node: &Arc<PersistentNode>,
-    bit: u32,
-    index: usize,
-    child: Arc<PersistentNode>,
-) -> Result<Arc<PersistentNode>, PersistentMapRejection> {
-    let PersistentNode::Branch(branch) = branch_node.as_ref() else {
-        return Err(PersistentMapRejection::InvalidFragmentProjection);
-    };
-    if branch.bitmap & bit != 0 || index > branch.children.len() {
-        return Err(PersistentMapRejection::InvalidFragmentProjection);
-    }
-    let mut children = Vec::with_capacity(branch.children.len() + 1);
-    children.extend_from_slice(&branch.children[..index]);
-    children.push(child);
-    children.extend_from_slice(&branch.children[index..]);
-    Ok(Arc::new(PersistentNode::Branch(BranchNode {
-        bitmap: branch.bitmap | bit,
-        children: children.into_boxed_slice(),
-    })))
-}
-
-#[allow(
-    clippy::explicit_counter_loop,
-    reason = "the counter exists only in test builds for deterministic rebuild faults"
-)]
-fn rebuild_path(
-    path: &[PathFrame],
-    mut child: Arc<PersistentNode>,
-) -> Result<Arc<PersistentNode>, PersistentMapRejection> {
-    #[cfg(test)]
-    let mut rebuilt = 0;
-    for frame in path.iter().rev() {
-        #[cfg(test)]
-        {
-            inject_fault(PersistentMapFault::RebuildLevel(rebuilt))?;
-            rebuilt += 1;
-        }
-        child = replace_branch_child(frame, child)?;
-    }
-    Ok(child)
-}
-
-fn collapse_allowed(node: &PersistentNode) -> bool {
-    matches!(node, PersistentNode::Leaf(_) | PersistentNode::Collision(_))
-}
-
-#[allow(
-    clippy::explicit_counter_loop,
-    reason = "the counter exists only in test builds for deterministic rebuild faults"
-)]
-fn rebuild_removal(
-    path: &[PathFrame],
-    mut child: Option<Arc<PersistentNode>>,
-) -> Result<Option<Arc<PersistentNode>>, PersistentMapRejection> {
-    #[cfg(test)]
-    let mut rebuilt = 0;
-    for frame in path.iter().rev() {
-        #[cfg(test)]
-        {
-            inject_fault(PersistentMapFault::RebuildLevel(rebuilt))?;
-            rebuilt += 1;
-        }
-        let PersistentNode::Branch(branch) = frame.branch.as_ref() else {
+        if self.hash_digests.len() != 1 {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
-        };
-        let mut children = branch.children.to_vec();
-        let bitmap;
-        if let Some(replacement) = child {
-            if frame.index >= children.len() {
-                return Err(PersistentMapRejection::InvalidFragmentProjection);
-            }
-            children[frame.index] = replacement;
-            bitmap = branch.bitmap;
-        } else {
-            if frame.index >= children.len() || branch.bitmap & frame.bit == 0 {
-                return Err(PersistentMapRejection::InvalidFragmentProjection);
-            }
-            children.remove(frame.index);
-            bitmap = branch.bitmap & !frame.bit;
         }
-        child = match children.len() {
-            0 => None,
-            1 if collapse_allowed(children[0].as_ref()) => Some(children.remove(0)),
-            _ => Some(Arc::new(PersistentNode::Branch(BranchNode {
-                bitmap,
-                children: children.into_boxed_slice(),
-            }))),
-        };
+        let hash = self.hash_digests[0];
+        self.finish_hash(
+            work,
+            task_peak_len,
+            digest_peak_len,
+            memo_peak_len,
+            maximum_arity,
+            hash,
+        )
     }
-    Ok(child)
+
+    #[cfg(test)]
+    fn hash_source_for_test(
+        &mut self,
+        routing: &FixedMapKeyState,
+        source: &PersistentRootSemanticSource<'_>,
+    ) -> Result<u64, PersistentMapRejection> {
+        let result = self.hash_source_inner(routing, source);
+        self.hash_tasks.clear();
+        self.hash_digests.clear();
+        self.hash_memo.clear();
+        result.map(|(hash, _)| hash)
+    }
+
+    fn finish_hash(
+        &mut self,
+        mut work: SemanticWork,
+        task_peak_len: usize,
+        digest_peak_len: usize,
+        memo_peak_len: usize,
+        maximum_arity: usize,
+        hash: u64,
+    ) -> Result<(u64, SemanticRootSignature), PersistentMapRejection> {
+        work.task_peak_len = usize_u64(task_peak_len)?;
+        work.task_capacity = usize_u64(self.hash_tasks.capacity())?;
+        work.digest_peak_len = usize_u64(digest_peak_len)?;
+        work.digest_capacity = usize_u64(self.hash_digests.capacity())?;
+        work.memo_peak_len = usize_u64(memo_peak_len)?;
+        work.memo_capacity = usize_u64(self.hash_memo.capacity())?;
+        work.scratch_peak_known_payload_bytes = payload_bytes(
+            self.hash_tasks.capacity(),
+            size_of::<HashTask<ResolvedFragmentRoot>>(),
+        )?
+        .checked_add(payload_bytes(
+            self.hash_digests.capacity(),
+            size_of::<u64>(),
+        )?)
+        .and_then(|bytes| {
+            bytes.checked_add(
+                payload_bytes(
+                    self.hash_memo.capacity(),
+                    size_of::<(ResolvedFragmentRoot, HashMemo)>(),
+                )
+                .ok()?,
+            )
+        })
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+        work.hash_table_bucket_layout_unavailable = true;
+        work.allocator_header_bytes_unavailable = true;
+        self.record(work)?;
+        Ok((
+            hash,
+            SemanticRootSignature {
+                object_count: memo_peak_len,
+                max_object_arity: maximum_arity,
+            },
+        ))
+    }
+
+    fn compare_roots(
+        &mut self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+    ) -> Result<Ordering, PersistentMapRejection> {
+        let result = self.compare_roots_inner(left, right);
+        self.pair_tasks.clear();
+        self.pair_seen.clear();
+        result
+    }
+
+    fn compare_roots_inner(
+        &mut self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+    ) -> Result<Ordering, PersistentMapRejection> {
+        self.pair_tasks.clear();
+        self.pair_seen.clear();
+        let left_source = PersistentRootSemanticSource::new(left)?;
+        let right_source = PersistentRootSemanticSource::new(right)?;
+        Self::reserve_vec(
+            &mut self.pair_tasks,
+            1,
+            self.allow_growth,
+            "persistent semantic compare tasks",
+        )?;
+        self.pair_tasks.push(PersistentPairTask::Values(
+            PersistentValueLocation::Root,
+            PersistentValueLocation::Root,
+        ));
+        let mut work = SemanticWork::default();
+        let mut task_peak_len = 1;
+        let mut seen_peak_len = 0;
+        while let Some(task) = self.pair_tasks.pop() {
+            let PersistentPairTask::Values(left_location, right_location) = task else {
+                let PersistentPairTask::Finish(left, right) = task else {
+                    unreachable!()
+                };
+                self.pair_seen.insert((left, right), EqualityVisit::Done);
+                continue;
+            };
+            let left_value = Self::value_at(&left_source, left_location)?;
+            let right_value = Self::value_at(&right_source, right_location)?;
+            work.exact_comparisons = work
+                .exact_comparisons
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let rank = semantic_value_rank(&left_source, &left_value)?
+                .cmp(&semantic_value_rank(&right_source, &right_value)?);
+            if rank != Ordering::Equal {
+                return self.finish_compare(work, task_peak_len, seen_peak_len, rank);
+            }
+            match (left_value, right_value) {
+                (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
+                    let order = compare_scalars(&left, &right);
+                    if order != Ordering::Equal {
+                        return self.finish_compare(work, task_peak_len, seen_peak_len, order);
+                    }
+                }
+                (SemanticValue::Object(left), SemanticValue::Object(right)) => {
+                    let pair = (left, right);
+                    match self.pair_seen.get(&pair).copied() {
+                        Some(EqualityVisit::Visiting) => {
+                            return Err(PersistentMapRejection::CyclicFragmentGraph);
+                        }
+                        Some(EqualityVisit::Done) => continue,
+                        None => {
+                            Self::reserve_table(
+                                &mut self.pair_seen,
+                                1,
+                                self.allow_growth,
+                                "persistent semantic compare visits",
+                            )?;
+                            self.pair_seen.insert(pair, EqualityVisit::Visiting);
+                        }
+                    }
+                    let left_arity = left_source.object_arity(left)?;
+                    let right_arity = right_source.object_arity(right)?;
+                    let arity_order = left_arity.cmp(&right_arity);
+                    if arity_order != Ordering::Equal {
+                        return self.finish_compare(
+                            work,
+                            task_peak_len,
+                            seen_peak_len,
+                            arity_order,
+                        );
+                    }
+                    let task_count = left_arity
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    Self::reserve_vec(
+                        &mut self.pair_tasks,
+                        task_count,
+                        self.allow_growth,
+                        "persistent semantic compare tasks",
+                    )?;
+                    self.pair_tasks
+                        .push(PersistentPairTask::Finish(left, right));
+                    for index in (0..left_arity).rev() {
+                        self.pair_tasks.push(PersistentPairTask::Values(
+                            PersistentValueLocation::Field {
+                                object: left,
+                                index,
+                            },
+                            PersistentValueLocation::Field {
+                                object: right,
+                                index,
+                            },
+                        ));
+                    }
+                    work.object_visits = work
+                        .object_visits
+                        .checked_add(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    work.field_visits = work
+                        .field_visits
+                        .checked_add(
+                            usize_u64(left_arity)?
+                                .checked_mul(2)
+                                .ok_or(PersistentMapRejection::CounterOverflow)?,
+                        )
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                }
+                _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+            }
+            task_peak_len = task_peak_len.max(self.pair_tasks.len());
+            seen_peak_len = seen_peak_len.max(self.pair_seen.len());
+        }
+        self.finish_compare(work, task_peak_len, seen_peak_len, Ordering::Equal)
+    }
+
+    fn finish_compare(
+        &mut self,
+        mut work: SemanticWork,
+        task_peak_len: usize,
+        seen_peak_len: usize,
+        order: Ordering,
+    ) -> Result<Ordering, PersistentMapRejection> {
+        work.equality_stack_peak_len = usize_u64(task_peak_len)?;
+        work.equality_stack_capacity = usize_u64(self.pair_tasks.capacity())?;
+        work.equality_seen_peak_len = usize_u64(seen_peak_len)?;
+        work.equality_seen_capacity = usize_u64(self.pair_seen.capacity())?;
+        work.scratch_peak_known_payload_bytes =
+            payload_bytes(self.pair_tasks.capacity(), size_of::<PersistentPairTask>())?
+                .checked_add(payload_bytes(
+                    self.pair_seen.capacity(),
+                    size_of::<((ResolvedFragmentRoot, ResolvedFragmentRoot), EqualityVisit)>(),
+                )?)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+        work.hash_table_bucket_layout_unavailable = true;
+        work.allocator_header_bytes_unavailable = true;
+        self.record(work)?;
+        Ok(order)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PersistentSemantics;
+
+impl KeySemantics<PersistentRoot> for PersistentSemantics {
+    type Error = PersistentMapRejection;
+    type Workspace = PersistentSemanticWorkspace;
+
+    fn strict_eq(
+        &self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+        workspace: &mut Self::Workspace,
+    ) -> Result<bool, Self::Error> {
+        #[cfg(test)]
+        FORCE_BULK_SEMANTIC_CONTRACT.with(|armed| {
+            armed.set(false);
+        });
+        workspace
+            .compare_roots(left, right)
+            .map(|order| order == Ordering::Equal)
+    }
+
+    fn compare(
+        &self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+        workspace: &mut Self::Workspace,
+    ) -> Result<Ordering, Self::Error> {
+        workspace.compare_roots(left, right)
+    }
+}
+
+impl BulkKeySemantics<PersistentRoot> for PersistentSemantics {
+    fn strict_total_compare(
+        &self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+        workspace: &mut Self::Workspace,
+    ) -> Result<Ordering, Self::Error> {
+        #[cfg(test)]
+        if FORCE_BULK_SEMANTIC_CONTRACT.with(Cell::get) {
+            return Ok(Ordering::Equal);
+        }
+        self.compare(left, right, workspace)
+    }
+}
+
+struct PersistentValueIdentity;
+
+impl ValueIdentity<PersistentRoot> for PersistentValueIdentity {
+    fn identical(&self, stored: &PersistentRoot, incoming: &PersistentRoot) -> bool {
+        stored.same_storage(incoming)
+    }
+}
+
+fn map_hamt_error(error: OtpHamtError<PersistentMapRejection>) -> PersistentMapRejection {
+    match error {
+        OtpHamtError::Semantic(error) => error,
+        OtpHamtError::SemanticContract(message) => {
+            PersistentMapRejection::SemanticContract { message }
+        }
+        OtpHamtError::Storage(stage) => PersistentMapRejection::Storage { stage },
+        OtpHamtError::DuplicateKey => PersistentMapRejection::DuplicateKey,
+        OtpHamtError::MissingKey => PersistentMapRejection::MissingKey,
+        OtpHamtError::Invariant(message) => {
+            PersistentMapRejection::InvalidHamtInvariant { message }
+        }
+    }
+}
+
+fn map_cursor_error(error: OtpHamtError<Infallible>) -> PersistentMapRejection {
+    match error {
+        OtpHamtError::Semantic(never) => match never {},
+        OtpHamtError::SemanticContract(message) => {
+            PersistentMapRejection::SemanticContract { message }
+        }
+        OtpHamtError::Storage(stage) => PersistentMapRejection::Storage { stage },
+        OtpHamtError::DuplicateKey => PersistentMapRejection::DuplicateKey,
+        OtpHamtError::MissingKey => PersistentMapRejection::MissingKey,
+        OtpHamtError::Invariant(message) => {
+            PersistentMapRejection::InvalidHamtInvariant { message }
+        }
+    }
 }
 
 fn ensure_vm_and_exclusive(
@@ -1442,6 +2135,15 @@ fn ensure_vm_and_exclusive(
     if !root.belongs_to_vm(vm) {
         return Err(PersistentMapRejection::ForeignFragmentRoot);
     }
+    if !root.has_exclusive_fragment_backing() {
+        return Err(PersistentMapRejection::SharedFragmentCohort {
+            strong_count: root.fragment_backing_strong_count().unwrap_or(0),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_exclusive(root: &PersistentRoot) -> Result<(), PersistentMapRejection> {
     if !root.has_exclusive_fragment_backing() {
         return Err(PersistentMapRejection::SharedFragmentCohort {
             strong_count: root.fragment_backing_strong_count().unwrap_or(0),
@@ -1469,21 +2171,327 @@ struct PersistentMapOperationReport {
 struct PersistentMapMutation {
     store: PersistentMapStore,
     report: PersistentMapOperationReport,
+    previous: Option<Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>>,
+    removed: Option<Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>>,
+    unused: Option<(PersistentRoot, PersistentRoot)>,
+}
+
+#[derive(Debug)]
+struct PersistentMapMutationError {
+    cause: PersistentMapRejection,
+    key: PersistentRoot,
+    value: PersistentRoot,
+}
+
+#[derive(Debug)]
+pub(super) struct PersistentMapBulkError {
+    cause: PersistentMapRejection,
+    pairs: Vec<(PersistentRoot, PersistentRoot)>,
+}
+
+impl PersistentMapBulkError {
+    fn cause(&self) -> &PersistentMapRejection {
+        &self.cause
+    }
+
+    fn into_parts(
+        self,
+    ) -> (
+        PersistentMapRejection,
+        Vec<(PersistentRoot, PersistentRoot)>,
+    ) {
+        (self.cause, self.pairs)
+    }
+}
+
+struct SourceBackedRows<'source> {
+    source: &'source [(PersistentRoot, PersistentRoot)],
+    rows: PersistentPreplannedRows,
+    loci: PersistentCandidateLoci,
+}
+
+type PersistentPreplannedRows = Vec<PreplannedRow<PersistentRoot, PersistentRoot>>;
+type PersistentCandidateLoci = Vec<(usize, usize)>;
+
+struct SourceBackedRowParts {
+    rows: PersistentPreplannedRows,
+    loci: PersistentCandidateLoci,
+}
+
+impl<'source> SourceBackedRows<'source> {
+    fn new(
+        source: &'source [(PersistentRoot, PersistentRoot)],
+        row_count: usize,
+    ) -> Result<Self, PersistentMapRejection> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(row_count)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "persistent bulk HAMT rows",
+            })?;
+        if rows.capacity() < row_count {
+            return Err(PersistentMapRejection::Storage {
+                stage: "persistent bulk HAMT row capacity",
+            });
+        }
+        let mut loci = Vec::new();
+        loci.try_reserve_exact(row_count)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "persistent bulk candidate loci",
+            })?;
+        if loci.capacity() < row_count {
+            return Err(PersistentMapRejection::Storage {
+                stage: "persistent bulk candidate locus capacity",
+            });
+        }
+        Ok(Self { source, rows, loci })
+    }
+
+    fn plan(&mut self, key_locus: usize, value_locus: usize) -> Result<(), PersistentMapRejection> {
+        self.source
+            .get(key_locus)
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "bulk key candidate locus is outside source",
+            })?;
+        self.source
+            .get(value_locus)
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "bulk value candidate locus is outside source",
+            })?;
+        self.loci.push((key_locus, value_locus));
+        Ok(())
+    }
+
+    fn commit(mut self, hashes: &[u64]) -> Self {
+        assert!(self.rows.is_empty(), "candidate rows start empty");
+        assert!(
+            self.rows.capacity() >= self.loci.len(),
+            "candidate row capacity covers the complete plan"
+        );
+        assert!(
+            self.loci.capacity() >= self.loci.len(),
+            "candidate locus capacity covers the complete plan"
+        );
+        for &(key_locus, value_locus) in &self.loci {
+            let (key, _) = &self.source[key_locus];
+            let (_, value) = &self.source[value_locus];
+            let row = PreplannedRow::new(
+                MapKeyHash64::from_raw(hashes[key_locus]),
+                key.clone(),
+                value.clone(),
+            );
+            debug_assert!(row.key().same_storage(key));
+            debug_assert!(row.value().same_storage(value));
+            self.rows.push(row);
+        }
+        self
+    }
+
+    fn into_parts(self) -> SourceBackedRowParts {
+        SourceBackedRowParts {
+            rows: self.rows,
+            loci: self.loci,
+        }
+    }
+
+    fn retire_returned(
+        source: &'source [(PersistentRoot, PersistentRoot)],
+        rows: Vec<PreplannedRow<PersistentRoot, PersistentRoot>>,
+        loci: Vec<(usize, usize)>,
+    ) -> Result<(), PersistentMapRejection> {
+        if rows.len() != loci.len() {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "bulk candidate rows and loci differ in length",
+            });
+        }
+        for (row, (key_locus, value_locus)) in rows.iter().zip(&loci) {
+            let (key, _) =
+                source
+                    .get(*key_locus)
+                    .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                        message: "returned bulk key locus is outside source",
+                    })?;
+            let (_, value) =
+                source
+                    .get(*value_locus)
+                    .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                        message: "returned bulk value locus is outside source",
+                    })?;
+            if !row.key().same_storage(key) || !row.value().same_storage(value) {
+                return Err(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "returned bulk candidate lost source storage identity",
+                });
+            }
+        }
+        drop(rows);
+        drop(loci);
+        Ok(())
+    }
+}
+
+impl PartialEq<PersistentMapRejection> for PersistentMapBulkError {
+    fn eq(&self, other: &PersistentMapRejection) -> bool {
+        self.cause == *other
+    }
+}
+
+fn stable_sort_indices(
+    indices: &mut [usize],
+    scratch: &mut [usize],
+    mut compare: impl FnMut(usize, usize) -> Result<Ordering, PersistentMapRejection>,
+) -> Result<(), PersistentMapRejection> {
+    let mut width = 1_usize;
+    while width < indices.len() {
+        let stride = width
+            .checked_mul(2)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let mut start = 0;
+        while start < indices.len() {
+            let middle = start.saturating_add(width).min(indices.len());
+            let end = start.saturating_add(stride).min(indices.len());
+            let mut left = start;
+            let mut right = middle;
+            let mut output = start;
+            while left < middle && right < end {
+                let take_left = compare(indices[left], indices[right])? != Ordering::Greater;
+                scratch[output] = if take_left {
+                    let value = indices[left];
+                    left += 1;
+                    value
+                } else {
+                    let value = indices[right];
+                    right += 1;
+                    value
+                };
+                output += 1;
+            }
+            while left < middle {
+                scratch[output] = indices[left];
+                left += 1;
+                output += 1;
+            }
+            while right < end {
+                scratch[output] = indices[right];
+                right += 1;
+                output += 1;
+            }
+            start = end;
+        }
+        indices.copy_from_slice(scratch);
+        width = stride;
+    }
+    Ok(())
+}
+
+fn prepare_semantic_pair_bounds(
+    selected: &[(usize, usize)],
+    signatures: &[SemanticRootSignature],
+    indices: &mut Vec<usize>,
+    scratch: &mut [usize],
+) -> Result<(usize, usize), PersistentMapRejection> {
+    if indices.capacity() < selected.len() || scratch.len() < selected.len() {
+        return Err(PersistentMapRejection::InvalidHamtInvariant {
+            message: "bulk semantic pair-bound scratch is incomplete",
+        });
+    }
+    indices.clear();
+    let mut largest_object_count = None::<usize>;
+    let mut second_largest_object_count = None::<usize>;
+    for &(key_locus, _) in selected {
+        let signature =
+            signatures
+                .get(key_locus)
+                .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "bulk selected signature locus is outside source",
+                })?;
+        indices.push(key_locus);
+        match largest_object_count {
+            None => largest_object_count = Some(signature.object_count),
+            Some(largest) if signature.object_count >= largest => {
+                second_largest_object_count = Some(largest);
+                largest_object_count = Some(signature.object_count);
+            }
+            Some(_) => {
+                second_largest_object_count = Some(
+                    second_largest_object_count.map_or(signature.object_count, |second| {
+                        second.max(signature.object_count)
+                    }),
+                );
+            }
+        }
+    }
+    if selected.len() < 2 {
+        return Ok((0, 0));
+    }
+
+    // Comparisons only occur between distinct selected rows. The pair-visit
+    // bound is the product of the two largest object counts at distinct row
+    // ordinals. For task expansion, order rows by descending maximum arity.
+    // At row i, every prior row has Aj >= Ai, so Ni * max_prior(Nj) * Ai is
+    // the maximum Ni * Nj * min(Ai, Aj) against that prefix. This reuses the
+    // already reserved policy-sort buffers and allocates nothing.
+    stable_sort_indices(indices, &mut scratch[..selected.len()], |left, right| {
+        Ok(signatures[right]
+            .max_object_arity
+            .cmp(&signatures[left].max_object_arity))
+    })?;
+    let mut maximum_task_expansion = 0_usize;
+    let mut maximum_prior_object_count = None::<usize>;
+    for &key_locus in indices.iter() {
+        let signature = &signatures[key_locus];
+        if let Some(prior_object_count) = maximum_prior_object_count {
+            let expansion = signature
+                .object_count
+                .checked_mul(prior_object_count)
+                .and_then(|product| product.checked_mul(signature.max_object_arity))
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            maximum_task_expansion = maximum_task_expansion.max(expansion);
+        }
+        maximum_prior_object_count = Some(
+            maximum_prior_object_count.map_or(signature.object_count, |prior| {
+                prior.max(signature.object_count)
+            }),
+        );
+    }
+    let maximum_pair_seen = largest_object_count
+        .expect("two selected rows have a largest object count")
+        .checked_mul(
+            second_largest_object_count
+                .expect("two selected rows have a second-largest object count"),
+        )
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    let pair_task_bound = maximum_task_expansion
+        .checked_add(1)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    Ok((maximum_pair_seen, pair_task_bound))
+}
+
+impl PartialEq<PersistentMapRejection> for PersistentMapMutationError {
+    fn eq(&self, other: &PersistentMapRejection) -> bool {
+        self.cause == *other
+    }
+}
+
+impl PersistentMapMutationError {
+    fn cause(&self) -> &PersistentMapRejection {
+        &self.cause
+    }
+
+    fn into_parts(self) -> (PersistentMapRejection, PersistentRoot, PersistentRoot) {
+        (self.cause, self.key, self.value)
+    }
 }
 
 /// One private immutable HAMT over closed portable roots.
 #[derive(Clone)]
 pub(super) struct PersistentMapStore {
     vm: VmIdentityDomain,
-    routing: RandomState,
-    root: Option<Arc<PersistentNode>>,
-    len: usize,
+    map: OtpHamtMap<PersistentRoot, PersistentRoot>,
 }
 
 const _: () = {
-    assert!(size_of::<PersistentNode>() == 32);
-    assert!(align_of::<PersistentNode>() == 8);
-    assert!(size_of::<PersistentMapStore>() == 40);
+    assert!(size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>() == 72);
+    assert!(align_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>() == 8);
+    assert!(size_of::<PersistentMapStore>() == 24);
     assert!(align_of::<PersistentMapStore>() == 8);
 };
 
@@ -1491,57 +2499,245 @@ impl PersistentMapStore {
     fn new(vm: VmIdentityDomain) -> Self {
         Self {
             vm,
-            routing: RandomState::new(),
-            root: None,
-            len: 0,
+            map: OtpHamtMap::new(),
         }
     }
 
-    pub(super) fn from_pairs_last_wins<I>(
+    pub(super) fn from_pairs_last_wins(
         vm: VmIdentityDomain,
-        pairs: I,
-    ) -> Result<Self, PersistentMapRejection>
-    where
-        I: IntoIterator<Item = (PersistentRoot, PersistentRoot)>,
-    {
-        Self::from_pairs(vm, pairs, PutPolicy::LastWins)
+        pairs: Vec<(PersistentRoot, PersistentRoot)>,
+    ) -> Result<Self, PersistentMapBulkError> {
+        Self::from_pair_vec(vm, pairs, PutPolicy::LastWins, None, None)
     }
 
-    fn from_pairs_reject_duplicates<I>(
+    fn from_pairs_reject_duplicates(
         vm: VmIdentityDomain,
-        pairs: I,
-    ) -> Result<Self, PersistentMapRejection>
-    where
-        I: IntoIterator<Item = (PersistentRoot, PersistentRoot)>,
-    {
-        Self::from_pairs(vm, pairs, PutPolicy::RejectDuplicate)
+        pairs: Vec<(PersistentRoot, PersistentRoot)>,
+    ) -> Result<Self, PersistentMapBulkError> {
+        Self::from_pair_vec(vm, pairs, PutPolicy::RejectDuplicate, None, None)
     }
 
-    fn from_pairs<I>(
+    fn from_pair_vec(
         vm: VmIdentityDomain,
-        pairs: I,
+        pairs: Vec<(PersistentRoot, PersistentRoot)>,
         policy: PutPolicy,
-    ) -> Result<Self, PersistentMapRejection>
-    where
-        I: IntoIterator<Item = (PersistentRoot, PersistentRoot)>,
-    {
-        let mut store = Self::new(vm.clone());
-        for (key, value) in pairs {
-            let mutation = {
-                let scope = store.scope(&vm)?;
-                scope.put_with_policy(key, value, policy)?
-            };
-            store = mutation.store;
+        kernel_reserve_fault: Option<usize>,
+        semantic_workspace_limit: Option<usize>,
+    ) -> Result<Self, PersistentMapBulkError> {
+        if pairs.is_empty() {
+            return Ok(Self::new(vm));
         }
-        Ok(store)
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let prepare = (|| {
+            let mut identities = HashSet::<
+                super::UniqueFragmentIdentity,
+                BuildHasherDefault<MapKeyHasher64>,
+            >::with_hasher(BuildHasherDefault::default());
+            let Some(identity_capacity) = pairs.len().checked_mul(2) else {
+                return Err(PersistentMapRejection::CounterOverflow);
+            };
+            identities.try_reserve(identity_capacity).map_err(|_| {
+                PersistentMapRejection::Storage {
+                    stage: "persistent bulk Fragment identity census",
+                }
+            })?;
+            for (key, value) in &pairs {
+                if !key.belongs_to_vm(&vm) || !value.belongs_to_vm(&vm) {
+                    return Err(PersistentMapRejection::ForeignFragmentRoot);
+                }
+                for root in [key, value] {
+                    if let Some(identity) = root.fragment_storage_identity()
+                        && !identities.insert(identity)
+                    {
+                        return Err(PersistentMapRejection::AliasedIndependentCohorts);
+                    }
+                }
+            }
+            let mut key_hashes = Vec::new();
+            key_hashes.try_reserve_exact(pairs.len()).map_err(|_| {
+                PersistentMapRejection::Storage {
+                    stage: "persistent bulk semantic hashes",
+                }
+            })?;
+            let mut key_signatures = Vec::new();
+            key_signatures.try_reserve_exact(pairs.len()).map_err(|_| {
+                PersistentMapRejection::Storage {
+                    stage: "persistent bulk semantic signatures",
+                }
+            })?;
+            for (key, value) in &pairs {
+                ensure_vm_and_exclusive(&vm, key)?;
+                ensure_vm_and_exclusive(&vm, value)?;
+                let (hash, signature) =
+                    workspace.hash_root_with_signature(&FixedMapKeyState, key)?;
+                key_hashes.push(hash);
+                key_signatures.push(signature);
+                workspace.hash_root(&FixedMapKeyState, value)?;
+            }
+
+            let mut strict = Vec::<usize>::new();
+            strict
+                .try_reserve_exact(pairs.len())
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "persistent bulk strict indices",
+                })?;
+            strict.extend(0..pairs.len());
+            let mut scratch = Vec::<usize>::new();
+            scratch.try_reserve_exact(pairs.len()).map_err(|_| {
+                PersistentMapRejection::Storage {
+                    stage: "persistent bulk sort scratch",
+                }
+            })?;
+            scratch.resize(pairs.len(), 0);
+            stable_sort_indices(&mut strict, &mut scratch, |left, right| {
+                workspace.compare_roots(&pairs[left].0, &pairs[right].0)
+            })?;
+            let mut selected = Vec::<(usize, usize)>::new();
+            selected.try_reserve_exact(pairs.len()).map_err(|_| {
+                PersistentMapRejection::Storage {
+                    stage: "persistent bulk selected rows",
+                }
+            })?;
+            let mut cursor = 0;
+            while cursor < strict.len() {
+                let first_sorted = cursor;
+                cursor += 1;
+                while cursor < strict.len()
+                    && workspace
+                        .compare_roots(&pairs[strict[first_sorted]].0, &pairs[strict[cursor]].0)?
+                        == Ordering::Equal
+                {
+                    cursor += 1;
+                }
+                if policy == PutPolicy::RejectDuplicate && cursor - first_sorted != 1 {
+                    return Err(PersistentMapRejection::DuplicateKey);
+                }
+                let cohort = &strict[first_sorted..cursor];
+                let first = *cohort.iter().min().expect("nonempty strict-key cohort");
+                let last = *cohort.iter().max().expect("nonempty strict-key cohort");
+                selected.push((first, last));
+            }
+
+            let semantic_pair_bounds = prepare_semantic_pair_bounds(
+                &selected,
+                &key_signatures,
+                &mut strict,
+                &mut scratch,
+            )?;
+            Ok((selected, key_hashes, semantic_pair_bounds, scratch))
+        })();
+        let (selected, key_hashes, semantic_pair_bounds, mut scratch) = match prepare {
+            Ok(prepared) => prepared,
+            Err(cause) => return Err(PersistentMapBulkError { cause, pairs }),
+        };
+        if let Err(cause) = workspace.finish_bulk_preparation(
+            semantic_pair_bounds.0,
+            semantic_pair_bounds.1,
+            semantic_workspace_limit.unwrap_or(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES),
+        ) {
+            return Err(PersistentMapBulkError { cause, pairs });
+        }
+        let route_indices = (|| {
+            let mut route_indices = Vec::new();
+            route_indices
+                .try_reserve_exact(selected.len())
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "persistent bulk route indices",
+                })?;
+            route_indices.extend(0..selected.len());
+            stable_sort_indices(
+                &mut route_indices,
+                &mut scratch[..selected.len()],
+                |left, right| {
+                    let left_hash = key_hashes[selected[left].0];
+                    let right_hash = key_hashes[selected[right].0];
+                    let hash_order = left_hash.cmp(&right_hash);
+                    if hash_order == Ordering::Equal {
+                        workspace
+                            .compare_roots(&pairs[selected[left].0].0, &pairs[selected[right].0].0)
+                    } else {
+                        Ok(hash_order)
+                    }
+                },
+            )?;
+            Ok::<_, PersistentMapRejection>(route_indices)
+        })();
+        let route_indices = match route_indices {
+            Ok(route_indices) => route_indices,
+            Err(cause) => return Err(PersistentMapBulkError { cause, pairs }),
+        };
+        let candidates = (|| {
+            let mut candidates = SourceBackedRows::new(&pairs, selected.len())?;
+            for order_index in route_indices {
+                let (first_index, selected_index) = selected[order_index];
+                candidates.plan(first_index, selected_index)?;
+            }
+            Ok::<_, PersistentMapRejection>(candidates)
+        })();
+        let candidates = match candidates {
+            Ok(candidates) => candidates,
+            Err(cause) => return Err(PersistentMapBulkError { cause, pairs }),
+        };
+        let SourceBackedRowParts { rows, loci } = candidates.commit(&key_hashes).into_parts();
+        let build = {
+            #[cfg(test)]
+            {
+                match kernel_reserve_fault {
+                    Some(ordinal) => OtpHamtMap::build_preplanned_with_reserve_fault(
+                        rows,
+                        &PersistentSemantics,
+                        &mut workspace,
+                        ordinal,
+                    ),
+                    None => {
+                        OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace)
+                    }
+                }
+            }
+            #[cfg(not(test))]
+            {
+                let _ = kernel_reserve_fault;
+                OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace)
+            }
+        };
+        let map = match build {
+            Ok(map) => map,
+            Err(error) => {
+                let (cause, rows) = error.into_parts();
+                let retire = SourceBackedRows::retire_returned(&pairs, rows, loci);
+                let cause = retire.err().unwrap_or_else(|| map_hamt_error(cause));
+                return Err(PersistentMapBulkError { cause, pairs });
+            }
+        };
+        drop(loci);
+        drop(pairs);
+        Ok(Self { vm, map })
+    }
+
+    #[cfg(test)]
+    fn from_pairs_with_kernel_reserve_fault(
+        vm: VmIdentityDomain,
+        pairs: Vec<(PersistentRoot, PersistentRoot)>,
+        reserve_ordinal: usize,
+    ) -> Result<Self, PersistentMapBulkError> {
+        Self::from_pair_vec(vm, pairs, PutPolicy::LastWins, Some(reserve_ordinal), None)
+    }
+
+    #[cfg(test)]
+    fn from_pairs_with_semantic_workspace_limit(
+        vm: VmIdentityDomain,
+        pairs: Vec<(PersistentRoot, PersistentRoot)>,
+        limit_bytes: usize,
+    ) -> Result<Self, PersistentMapBulkError> {
+        Self::from_pair_vec(vm, pairs, PutPolicy::LastWins, None, Some(limit_bytes))
     }
 
     fn len(&self) -> usize {
-        self.len
+        self.map.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.len == 0
+        self.map.is_empty()
     }
 
     fn scope<'store, 'vm>(
@@ -1555,7 +2751,9 @@ impl PersistentMapStore {
     }
 
     fn cursor(&self) -> Result<PersistentMapCursor, PersistentMapRejection> {
-        PersistentMapCursor::new(self.root.clone())
+        Ok(PersistentMapCursor {
+            inner: self.map.cursor().map_err(map_cursor_error)?,
+        })
     }
 
     pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
@@ -1589,16 +2787,16 @@ struct PersistentMapScope<'store, 'vm> {
 }
 
 struct PersistentMapLookup {
-    entry: Arc<PersistentEntry>,
+    entry: Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>,
 }
 
 impl PersistentMapLookup {
     fn key(&self) -> &PersistentRoot {
-        &self.entry.key.root
+        self.entry.key()
     }
 
     fn value(&self) -> &PersistentRoot {
-        &self.entry.value
+        self.entry.value()
     }
 }
 
@@ -1611,37 +2809,24 @@ impl PersistentMapScope<'_, '_> {
         if !key.belongs_to_vm(self.vm) {
             return Err(PersistentMapRejection::ForeignFragmentRoot);
         }
-        let (hash, hash_work) = semantic_hash(&self.store.routing, key)?;
-        let probe = probe(self.store.root.as_ref(), key, hash)?;
-        let found = match &probe.terminal {
-            ProbeTerminal::Leaf {
-                entry,
-                matched: true,
-            } => Some(PersistentMapLookup {
-                entry: entry.clone(),
-            }),
-            ProbeTerminal::Collision {
-                node,
-                match_index: Some(index),
-            } => {
-                let PersistentNode::Collision(collision) = node.as_ref() else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                Some(PersistentMapLookup {
-                    entry: collision
-                        .entries
-                        .get(*index)
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                        .clone(),
-                })
-            }
-            _ => None,
-        };
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let hash = workspace.hash_root(&FixedMapKeyState, key)?;
+        let lookup = self
+            .store
+            .map
+            .get(
+                MapKeyHash64::from_raw(hash),
+                key,
+                &PersistentSemantics,
+                &mut workspace,
+            )
+            .map_err(map_hamt_error)?;
+        let found = lookup.entry.map(|entry| PersistentMapLookup { entry });
         Ok((
             found,
             PersistentMapOperationReport {
-                semantic_work: hash_work.checked_add(probe.work)?,
-                path_depth: probe.path.len(),
+                semantic_work: workspace.work(),
+                path_depth: lookup.report.route_depth,
                 ..PersistentMapOperationReport::default()
             },
         ))
@@ -1651,7 +2836,7 @@ impl PersistentMapScope<'_, '_> {
         &self,
         key: PersistentRoot,
         value: PersistentRoot,
-    ) -> Result<PersistentMapMutation, PersistentMapRejection> {
+    ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
         self.put_with_policy(key, value, PutPolicy::LastWins)
     }
 
@@ -1659,7 +2844,7 @@ impl PersistentMapScope<'_, '_> {
         &self,
         key: PersistentRoot,
         value: PersistentRoot,
-    ) -> Result<PersistentMapMutation, PersistentMapRejection> {
+    ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
         self.put_with_policy(key, value, PutPolicy::RejectDuplicate)
     }
 
@@ -1667,7 +2852,7 @@ impl PersistentMapScope<'_, '_> {
         &self,
         key: PersistentRoot,
         value: PersistentRoot,
-    ) -> Result<PersistentMapMutation, PersistentMapRejection> {
+    ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
         self.put_with_policy(key, value, PutPolicy::UpdateExisting)
     }
 
@@ -1676,184 +2861,126 @@ impl PersistentMapScope<'_, '_> {
         key: PersistentRoot,
         value: PersistentRoot,
         policy: PutPolicy,
-    ) -> Result<PersistentMapMutation, PersistentMapRejection> {
-        if !key.belongs_to_vm(self.vm) || !value.belongs_to_vm(self.vm) {
-            return Err(PersistentMapRejection::ForeignFragmentRoot);
-        }
-        let (hash, key_hash_work) = semantic_hash(&self.store.routing, &key)?;
-        let (_, value_hash_work) = semantic_hash(&self.store.routing, &value)?;
-        let probe = probe(self.store.root.as_ref(), &key, hash)?;
-        let mut report = PersistentMapOperationReport {
-            semantic_work: key_hash_work
-                .checked_add(value_hash_work)?
-                .checked_add(probe.work)?,
-            path_depth: probe.path.len(),
-            ..PersistentMapOperationReport::default()
-        };
-
-        let existing = match &probe.terminal {
-            ProbeTerminal::Leaf {
-                entry,
-                matched: true,
-            } => Some((entry.clone(), None)),
-            ProbeTerminal::Collision {
-                node,
-                match_index: Some(index),
-            } => {
-                let PersistentNode::Collision(collision) = node.as_ref() else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                Some((
-                    collision
-                        .entries
-                        .get(*index)
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                        .clone(),
-                    Some(*index),
-                ))
+    ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let preflight = (|| {
+            if !key.belongs_to_vm(self.vm) || !value.belongs_to_vm(self.vm) {
+                return Err(PersistentMapRejection::ForeignFragmentRoot);
             }
-            _ => None,
-        };
-
-        if let Some((retained, collision_index)) = existing {
-            if policy == PutPolicy::RejectDuplicate {
-                return Err(PersistentMapRejection::DuplicateKey);
+            let hash = workspace.hash_root(&FixedMapKeyState, &key)?;
+            let lookup = self
+                .store
+                .map
+                .get(
+                    MapKeyHash64::from_raw(hash),
+                    &key,
+                    &PersistentSemantics,
+                    &mut workspace,
+                )
+                .map_err(map_hamt_error)?;
+            match (policy, lookup.entry.as_ref()) {
+                (PutPolicy::RejectDuplicate, Some(_)) => {
+                    return Err(PersistentMapRejection::DuplicateKey);
+                }
+                (PutPolicy::UpdateExisting, None) => {
+                    return Err(PersistentMapRejection::MissingKey);
+                }
+                _ => {}
             }
-            drop(key);
-            if retained.key.root.shares_fragment_backing_with(&value) {
+            if let Some(stored) = lookup.entry.as_ref()
+                && stored.value().same_storage(&value)
+            {
+                return Ok((
+                    hash,
+                    workspace.work(),
+                    lookup.report.route_depth,
+                    Some(self.store.map.clone()),
+                ));
+            }
+            if key.shares_fragment_backing_with(&value) {
                 return Err(PersistentMapRejection::AliasedIndependentCohorts);
             }
-            ensure_vm_and_exclusive(self.vm, &value)?;
-            #[cfg(test)]
-            inject_fault(PersistentMapFault::AfterSemanticValidation)?;
-            let replacement = Arc::new(PersistentEntry {
-                key: retained.key.clone(),
-                value,
-            });
-            #[cfg(test)]
-            inject_fault(PersistentMapFault::AfterEntryConstruction)?;
-            let terminal = if let Some(index) = collision_index {
-                let ProbeTerminal::Collision { node, .. } = &probe.terminal else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                let PersistentNode::Collision(collision) = node.as_ref() else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                let mut entries = collision.entries.to_vec();
-                entries[index] = replacement;
-                Arc::new(PersistentNode::Collision(CollisionNode {
-                    hash: collision.hash,
-                    entries: entries.into_boxed_slice(),
-                }))
-            } else {
-                Arc::new(PersistentNode::Leaf(replacement))
-            };
-            let root = rebuild_path(&probe.path, terminal)?;
-            #[cfg(test)]
-            inject_fault(PersistentMapFault::BeforePublication)?;
-            report.replaced = true;
+            match lookup.entry.as_ref() {
+                Some(stored) => {
+                    if !stored.key().same_storage(&key) {
+                        ensure_exclusive(&key)?;
+                    }
+                    ensure_exclusive(&value)?;
+                }
+                None => {
+                    ensure_exclusive(&key)?;
+                    ensure_exclusive(&value)?;
+                }
+            }
+            workspace.hash_root(&FixedMapKeyState, &value)?;
+            Ok((hash, workspace.work(), lookup.report.route_depth, None))
+        })();
+        let (hash, semantic_work, lookup_depth, no_op_map) = match preflight {
+            Ok(prepared) => prepared,
+            Err(cause) => return Err(PersistentMapMutationError { cause, key, value }),
+        };
+        if let Some(map) = no_op_map {
             return Ok(PersistentMapMutation {
                 store: PersistentMapStore {
                     vm: self.store.vm.clone(),
-                    routing: self.store.routing.clone(),
-                    root: Some(root),
-                    len: self.store.len,
+                    map,
                 },
-                report,
+                report: PersistentMapOperationReport {
+                    semantic_work,
+                    path_depth: lookup_depth,
+                    ..PersistentMapOperationReport::default()
+                },
+                previous: None,
+                removed: None,
+                unused: Some((key, value)),
             });
         }
-
-        if policy == PutPolicy::UpdateExisting {
-            return Err(PersistentMapRejection::MissingKey);
-        }
-        if key.shares_fragment_backing_with(&value) {
-            return Err(PersistentMapRejection::AliasedIndependentCohorts);
-        }
-        ensure_vm_and_exclusive(self.vm, &key)?;
-        ensure_vm_and_exclusive(self.vm, &value)?;
         #[cfg(test)]
-        inject_fault(PersistentMapFault::AfterSemanticValidation)?;
-        let entry = Arc::new(PersistentEntry {
-            key: Arc::new(PersistentKey { root: key, hash }),
-            value,
-        });
-        let leaf = Arc::new(PersistentNode::Leaf(entry));
-        #[cfg(test)]
-        inject_fault(PersistentMapFault::AfterEntryConstruction)?;
-
-        let terminal = match &probe.terminal {
-            ProbeTerminal::Empty => leaf,
-            ProbeTerminal::MissingBranch { branch, bit, index } => {
-                insert_branch_child(branch, *bit, *index, leaf)?
-            }
-            ProbeTerminal::Leaf {
-                entry: existing,
-                matched: false,
-            } => {
-                if existing.key.hash == hash {
-                    let PersistentNode::Leaf(new_entry) = leaf.as_ref() else {
-                        unreachable!("new entry is a leaf")
-                    };
-                    Arc::new(PersistentNode::Collision(CollisionNode {
-                        hash,
-                        entries: vec![existing.clone(), new_entry.clone()].into_boxed_slice(),
-                    }))
-                } else {
-                    let existing_node = Arc::new(PersistentNode::Leaf(existing.clone()));
-                    merge_terminals(
-                        existing_node,
-                        existing.key.hash,
-                        leaf,
-                        hash,
-                        probe.path.len(),
-                    )?
-                }
-            }
-            ProbeTerminal::Leaf { matched: true, .. } => {
-                return Err(PersistentMapRejection::InvalidFragmentProjection);
-            }
-            ProbeTerminal::Collision {
-                node,
-                match_index: None,
-            } => {
-                let PersistentNode::Collision(collision) = node.as_ref() else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                if collision.hash == hash {
-                    let mut entries = collision.entries.to_vec();
-                    let PersistentNode::Leaf(new_entry) = leaf.as_ref() else {
-                        unreachable!("new entry is a leaf")
-                    };
-                    entries.push(new_entry.clone());
-                    Arc::new(PersistentNode::Collision(CollisionNode {
-                        hash,
-                        entries: entries.into_boxed_slice(),
-                    }))
-                } else {
-                    merge_terminals(node.clone(), collision.hash, leaf, hash, probe.path.len())?
-                }
-            }
-            ProbeTerminal::Collision {
-                match_index: Some(_),
-                ..
-            } => return Err(PersistentMapRejection::InvalidFragmentProjection),
+        if let Err(cause) = inject_fault(PersistentMapFault::BeforeKernelMutation) {
+            return Err(PersistentMapMutationError { cause, key, value });
+        }
+        let insert_policy = match policy {
+            PutPolicy::LastWins => InsertPolicy::Put,
+            PutPolicy::RejectDuplicate => InsertPolicy::RejectExisting,
+            PutPolicy::UpdateExisting => InsertPolicy::UpdateExisting,
         };
-        let root = rebuild_path(&probe.path, terminal)?;
-        #[cfg(test)]
-        inject_fault(PersistentMapFault::BeforePublication)?;
-        report.inserted = true;
+        let mutation = self
+            .store
+            .map
+            .insert(
+                MapKeyHash64::from_raw(hash),
+                key,
+                value,
+                insert_policy,
+                &PersistentSemantics,
+                &mut workspace,
+                &PersistentValueIdentity,
+            )
+            .map_err(|error| {
+                let (cause, key, value) = error.into_parts();
+                PersistentMapMutationError {
+                    cause: map_hamt_error(cause),
+                    key,
+                    value,
+                }
+            })?;
+        let parts = mutation.into_parts();
+        let report = PersistentMapOperationReport {
+            semantic_work: workspace.work(),
+            path_depth: parts.report.route_depth,
+            inserted: parts.inserted,
+            replaced: parts.previous.is_some(),
+            ..PersistentMapOperationReport::default()
+        };
         Ok(PersistentMapMutation {
             store: PersistentMapStore {
                 vm: self.store.vm.clone(),
-                routing: self.store.routing.clone(),
-                root: Some(root),
-                len: self
-                    .store
-                    .len
-                    .checked_add(1)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+                map: parts.map,
             },
             report,
+            previous: parts.previous,
+            removed: None,
+            unused: parts.unused,
         })
     }
 
@@ -1864,174 +2991,66 @@ impl PersistentMapScope<'_, '_> {
         if !key.belongs_to_vm(self.vm) {
             return Err(PersistentMapRejection::ForeignFragmentRoot);
         }
-        let (hash, hash_work) = semantic_hash(&self.store.routing, key)?;
-        let probe = probe(self.store.root.as_ref(), key, hash)?;
-        let mut report = PersistentMapOperationReport {
-            semantic_work: hash_work.checked_add(probe.work)?,
-            path_depth: probe.path.len(),
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let hash = workspace.hash_root(&FixedMapKeyState, key)?;
+        #[cfg(test)]
+        inject_fault(PersistentMapFault::BeforeKernelMutation)?;
+        let removal = self
+            .store
+            .map
+            .remove(
+                MapKeyHash64::from_raw(hash),
+                key,
+                &PersistentSemantics,
+                &mut workspace,
+            )
+            .map_err(map_hamt_error)?;
+        let report = PersistentMapOperationReport {
+            semantic_work: workspace.work(),
+            path_depth: removal.report.route_depth,
+            removed: removal.removed.is_some(),
             ..PersistentMapOperationReport::default()
         };
-        let terminal = match &probe.terminal {
-            ProbeTerminal::Leaf { matched: true, .. } => Some(None),
-            ProbeTerminal::Collision {
-                node,
-                match_index: Some(index),
-            } => {
-                let PersistentNode::Collision(collision) = node.as_ref() else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                let mut entries = collision.entries.to_vec();
-                entries.remove(*index);
-                let replacement = match entries.len() {
-                    0 => None,
-                    1 => Some(Arc::new(PersistentNode::Leaf(entries.remove(0)))),
-                    _ => Some(Arc::new(PersistentNode::Collision(CollisionNode {
-                        hash: collision.hash,
-                        entries: entries.into_boxed_slice(),
-                    }))),
-                };
-                Some(replacement)
-            }
-            _ => None,
-        };
-        let Some(terminal) = terminal else {
-            return Ok(PersistentMapMutation {
-                store: self.store.clone(),
-                report,
-            });
-        };
-        let root = rebuild_removal(&probe.path, terminal)?;
-        #[cfg(test)]
-        inject_fault(PersistentMapFault::BeforePublication)?;
-        report.removed = true;
         Ok(PersistentMapMutation {
             store: PersistentMapStore {
                 vm: self.store.vm.clone(),
-                routing: self.store.routing.clone(),
-                root,
-                len: self
-                    .store
-                    .len
-                    .checked_sub(1)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+                map: removal.map,
             },
             report,
+            previous: None,
+            removed: removal.removed,
+            unused: None,
         })
     }
 }
 
-struct CursorFrame {
-    node: Arc<PersistentNode>,
-    next: usize,
-}
-
 /// Owning O(depth) traversal state over one immutable store version.
 struct PersistentMapCursor {
-    frames: Vec<CursorFrame>,
-    current: Option<Arc<PersistentEntry>>,
-    maximum_frames_seen: usize,
+    inner: OtpHamtCursor<PersistentRoot, PersistentRoot>,
 }
 
 const _: () = {
-    assert!(size_of::<CursorFrame>() == 16);
-    assert!(align_of::<CursorFrame>() == 8);
-    assert!(size_of::<PersistentMapCursor>() == 40);
+    assert!(size_of::<PersistentMapCursor>() == 584);
     assert!(align_of::<PersistentMapCursor>() == 8);
 };
 
 impl PersistentMapCursor {
-    fn new(root: Option<Arc<PersistentNode>>) -> Result<Self, PersistentMapRejection> {
-        let mut cursor = Self {
-            frames: Vec::with_capacity(MAX_CURSOR_FRAMES),
-            current: None,
-            maximum_frames_seen: 0,
-        };
-        if let Some(root) = root {
-            cursor.descend(root)?;
-        }
-        Ok(cursor)
-    }
-
-    fn push_frame(&mut self, frame: CursorFrame) -> Result<(), PersistentMapRejection> {
-        if self.frames.len() >= MAX_CURSOR_FRAMES {
-            return Err(PersistentMapRejection::CursorDepthExceeded);
-        }
-        self.frames.push(frame);
-        self.maximum_frames_seen = self.maximum_frames_seen.max(self.frames.len());
-        Ok(())
-    }
-
-    fn descend(&mut self, mut node: Arc<PersistentNode>) -> Result<(), PersistentMapRejection> {
-        loop {
-            match node.as_ref() {
-                PersistentNode::Leaf(entry) => {
-                    self.current = Some(entry.clone());
-                    return Ok(());
-                }
-                PersistentNode::Collision(collision) => {
-                    let first = collision
-                        .entries
-                        .first()
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                        .clone();
-                    self.push_frame(CursorFrame { node, next: 1 })?;
-                    self.current = Some(first);
-                    return Ok(());
-                }
-                PersistentNode::Branch(branch) => {
-                    if branch.children.is_empty() {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    }
-                    let first = branch.children[0].clone();
-                    self.push_frame(CursorFrame { node, next: 1 })?;
-                    node = first;
-                }
-            }
-        }
-    }
-
     fn current(&self) -> Option<(&PersistentRoot, &PersistentRoot)> {
-        self.current
-            .as_ref()
-            .map(|entry| (&entry.key.root, &entry.value))
+        self.inner
+            .current()
+            .map(|entry| (entry.key(), entry.value()))
     }
 
     fn advance(&mut self) -> Result<bool, PersistentMapRejection> {
-        self.current = None;
-        loop {
-            let Some(frame) = self.frames.pop() else {
-                return Ok(false);
-            };
-            match frame.node.as_ref() {
-                PersistentNode::Collision(collision) => {
-                    if let Some(entry) = collision.entries.get(frame.next).cloned() {
-                        self.push_frame(CursorFrame {
-                            node: frame.node.clone(),
-                            next: frame.next + 1,
-                        })?;
-                        self.current = Some(entry);
-                        return Ok(true);
-                    }
-                }
-                PersistentNode::Branch(branch) => {
-                    if let Some(child) = branch.children.get(frame.next).cloned() {
-                        self.push_frame(CursorFrame {
-                            node: frame.node.clone(),
-                            next: frame.next + 1,
-                        })?;
-                        self.descend(child)?;
-                        return Ok(true);
-                    }
-                }
-                PersistentNode::Leaf(_) => {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-            }
-        }
+        self.inner.advance().map_err(map_cursor_error)
     }
 
-    fn retained_capacity_bytes(&self) -> usize {
-        self.frames.capacity() * size_of::<CursorFrame>()
+    fn heap_reserved_bytes(&self) -> usize {
+        self.inner.heap_reserved_bytes()
+    }
+
+    fn inline_bytes(&self) -> usize {
+        size_of::<Self>()
     }
 }
 
@@ -2039,7 +3058,6 @@ impl PersistentMapCursor {
 pub(super) struct PersistentMapObservation {
     entries: usize,
     node_allocations: usize,
-    key_allocations: usize,
     entry_allocations: usize,
     child_slice_bytes: usize,
     collision_slice_bytes: usize,
@@ -2053,7 +3071,8 @@ pub(super) struct PersistentMapObservation {
     fragment_roots: usize,
     fragment_requested_bytes: u64,
     fragment_requested_allocations: u64,
-    cursor_reserved_bytes: usize,
+    cursor_heap_reserved_bytes: usize,
+    cursor_inline_bytes: usize,
 }
 
 /// Closed external-lease result for one immutable persistent store.
@@ -2068,109 +3087,95 @@ pub(super) struct PersistentMapExternalLeaseObservation {
 impl PersistentMapObservation {
     fn measure(store: &PersistentMapStore) -> Result<Self, PersistentMapRejection> {
         let mut report = Self {
-            entries: store.len,
+            entries: store.len(),
             vm_domain_arc_edges: 1,
-            cursor_reserved_bytes: MAX_CURSOR_FRAMES
-                .checked_mul(size_of::<CursorFrame>())
-                .ok_or(PersistentMapRejection::CounterOverflow)?,
+            cursor_heap_reserved_bytes: 0,
+            cursor_inline_bytes: size_of::<PersistentMapCursor>(),
             ..Self::default()
         };
-        let Some(root) = store.root.as_ref() else {
-            return Ok(report);
-        };
-        let mut nodes = vec![(root.clone(), 0_usize)];
-        let mut seen_nodes = HashSet::<*const PersistentNode>::new();
-        let mut seen_entries = HashSet::<*const PersistentEntry>::new();
-        let mut seen_keys = HashSet::<*const PersistentKey>::new();
-        report.hamt_arc_edges = 1;
-
-        while let Some((node, depth)) = nodes.pop() {
-            if !seen_nodes.insert(Arc::as_ptr(&node)) {
-                continue;
-            }
-            report.node_allocations = report
-                .node_allocations
-                .checked_add(1)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            report.maximum_path_depth = report.maximum_path_depth.max(depth);
-            match node.as_ref() {
-                PersistentNode::Leaf(entry) => {
+        let mut depth = 0_usize;
+        for event in store.map.physical_events() {
+            match event {
+                OtpHamtPhysicalEvent::Empty => {}
+                OtpHamtPhysicalEvent::HeadBitmapStart { child_bytes, .. }
+                | OtpHamtPhysicalEvent::HeadArray16Start { child_bytes } => {
+                    report.node_allocations = report
+                        .node_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
                     report.hamt_arc_edges = report
                         .hamt_arc_edges
                         .checked_add(1)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    report.measure_entry(entry, &mut seen_entries, &mut seen_keys)?;
-                }
-                PersistentNode::Branch(branch) => {
                     report.child_slice_bytes = report
                         .child_slice_bytes
-                        .checked_add(
-                            branch
-                                .children
-                                .len()
-                                .checked_mul(size_of::<Arc<PersistentNode>>())
-                                .ok_or(PersistentMapRejection::CounterOverflow)?,
-                        )
+                        .checked_add(child_bytes)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    depth = 1;
+                    report.maximum_path_depth = report.maximum_path_depth.max(depth);
+                }
+                OtpHamtPhysicalEvent::BitmapStart { child_bytes, .. } => {
+                    report.node_allocations = report
+                        .node_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    report.child_slice_bytes = report
+                        .child_slice_bytes
+                        .checked_add(child_bytes)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    depth = depth
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    report.maximum_path_depth = report.maximum_path_depth.max(depth);
                     report.hamt_arc_edges = report
                         .hamt_arc_edges
-                        .checked_add(branch.children.len())
+                        .checked_add(1)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    for child in branch.children.iter().rev() {
-                        nodes.push((child.clone(), depth + 1));
-                    }
                 }
-                PersistentNode::Collision(collision) => {
-                    report.maximum_collision_width =
-                        report.maximum_collision_width.max(collision.entries.len());
+                OtpHamtPhysicalEvent::CollisionStart { len, .. } => {
+                    report.node_allocations = report
+                        .node_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    report.maximum_collision_width = report.maximum_collision_width.max(len);
+                    report.hamt_arc_edges = report
+                        .hamt_arc_edges
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
                     report.collision_slice_bytes = report
                         .collision_slice_bytes
                         .checked_add(
-                            collision
-                                .entries
-                                .len()
-                                .checked_mul(size_of::<Arc<PersistentEntry>>())
-                                .ok_or(PersistentMapRejection::CounterOverflow)?,
+                            len.checked_mul(size_of::<
+                                Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>,
+                            >())
+                            .ok_or(PersistentMapRejection::CounterOverflow)?,
                         )
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                }
+                OtpHamtPhysicalEvent::Entry(entry) => {
+                    report.entry_allocations = report
+                        .entry_allocations
+                        .checked_add(1)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
                     report.hamt_arc_edges = report
                         .hamt_arc_edges
-                        .checked_add(collision.entries.len())
+                        .checked_add(1)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    for entry in &collision.entries {
-                        report.measure_entry(entry, &mut seen_entries, &mut seen_keys)?;
-                    }
+                    report.measure_root(entry.key())?;
+                    report.measure_root(entry.value())?;
                 }
+                OtpHamtPhysicalEvent::HeadEnd => depth = 0,
+                OtpHamtPhysicalEvent::BitmapEnd => {
+                    depth = depth.checked_sub(1).ok_or(
+                        PersistentMapRejection::InvalidHamtInvariant {
+                            message: "physical bitmap depth underflow",
+                        },
+                    )?;
+                }
+                OtpHamtPhysicalEvent::CollisionEnd => {}
             }
         }
         Ok(report)
-    }
-
-    fn measure_entry(
-        &mut self,
-        entry: &Arc<PersistentEntry>,
-        seen_entries: &mut HashSet<*const PersistentEntry>,
-        seen_keys: &mut HashSet<*const PersistentKey>,
-    ) -> Result<(), PersistentMapRejection> {
-        if seen_entries.insert(Arc::as_ptr(entry)) {
-            self.entry_allocations = self
-                .entry_allocations
-                .checked_add(1)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            self.hamt_arc_edges = self
-                .hamt_arc_edges
-                .checked_add(1)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            if seen_keys.insert(Arc::as_ptr(&entry.key)) {
-                self.key_allocations = self
-                    .key_allocations
-                    .checked_add(1)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-                self.measure_root(&entry.key.root)?;
-            }
-            self.measure_root(&entry.value)?;
-        }
-        Ok(())
     }
 
     fn measure_root(&mut self, root: &PersistentRoot) -> Result<(), PersistentMapRejection> {
@@ -2240,12 +3245,12 @@ mod tests {
         Cons([usize; 2]),
     }
 
-    /// Independent typed adapter for representation-neutral kernel evidence.
+    /// Independent typed oracle for representation-neutral evidence.
     ///
     /// This deliberately does not use Fragment words or PersistentRoot. It
-    /// exercises the one shared equality/hash walker through a second source
-    /// representation while the production legacy-Term and scoped-execution
-    /// adapters remain open integration work.
+    /// exercises a second source representation independently of the reusable
+    /// production workspace while the production legacy-Term and
+    /// scoped-execution adapters remain open integration work.
     struct IndependentSemanticSource {
         nodes: Vec<IndependentNode>,
         root: usize,
@@ -2883,13 +3888,16 @@ mod tests {
 
     #[test]
     fn layouts_pin_compact_nodes_entries_and_cursor_state() {
-        assert_eq!(size_of::<PersistentKey>(), 40);
-        assert_eq!(size_of::<PersistentEntry>(), 40);
-        assert_eq!(size_of::<PersistentNode>(), 32);
-        assert_eq!(align_of::<PersistentNode>(), 8);
-        assert_eq!(size_of::<CursorFrame>(), 16);
-        assert_eq!(size_of::<PersistentMapCursor>(), 40);
-        assert_eq!(size_of::<PersistentMapStore>(), 40);
+        assert_eq!(
+            size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
+            72
+        );
+        assert_eq!(
+            align_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
+            8
+        );
+        assert_eq!(size_of::<PersistentMapCursor>(), 584);
+        assert_eq!(size_of::<PersistentMapStore>(), 24);
     }
 
     #[test]
@@ -3004,11 +4012,451 @@ mod tests {
     }
 
     #[test]
+    fn lookup_precedence_and_same_storage_noop_preserve_exact_owners() {
+        let domains = TestDomains::new();
+        let (stored_key, stored_key_probe) = domains.tuple_of_smalls(&[1]);
+        let (stored_value, stored_value_probe) = domains.tuple_of_smalls(&[2]);
+        let store = PersistentMapStore::new(domains.vm.clone())
+            .scope(&domains.vm)
+            .unwrap()
+            .put(stored_key, stored_value)
+            .unwrap()
+            .store;
+        let stored = store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&domains.tuple_of_smalls(&[1]).0)
+            .unwrap()
+            .0
+            .unwrap();
+
+        let incoming_key = stored.key().clone();
+        let incoming_value = stored.value().clone();
+        let no_op = store
+            .scope(&domains.vm)
+            .unwrap()
+            .put(incoming_key, incoming_value)
+            .unwrap();
+        assert!(!no_op.report.inserted);
+        assert!(!no_op.report.replaced);
+        let unused = no_op.unused.as_ref().expect("same-storage pair is unused");
+        assert!(unused.0.same_storage(stored.key()));
+        assert!(unused.1.same_storage(stored.value()));
+        let after = no_op
+            .store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(stored.key())
+            .unwrap()
+            .0
+            .unwrap();
+        assert!(Arc::ptr_eq(&stored.entry, &after.entry));
+
+        let duplicate = store
+            .scope(&domains.vm)
+            .unwrap()
+            .put_reject_duplicate(stored.key().clone(), stored.value().clone())
+            .err()
+            .unwrap();
+        let (cause, duplicate_key, duplicate_value) = duplicate.into_parts();
+        assert_eq!(cause, PersistentMapRejection::DuplicateKey);
+        assert!(duplicate_key.same_storage(stored.key()));
+        assert!(duplicate_value.same_storage(stored.value()));
+
+        let missing = store
+            .scope(&domains.vm)
+            .unwrap()
+            .update_existing(small(99), stored.value().clone())
+            .err()
+            .unwrap();
+        let (cause, missing_key, missing_value) = missing.into_parts();
+        assert_eq!(cause, PersistentMapRejection::MissingKey);
+        assert!(missing_key.same_storage(&small(99)));
+        assert!(missing_value.same_storage(stored.value()));
+        assert!(stored_key_probe.upgrade().is_some());
+        assert!(stored_value_probe.upgrade().is_some());
+    }
+
+    #[test]
+    fn point_replacement_installs_incoming_pair_and_preserves_precedence() {
+        let domains = TestDomains::new();
+        let (stored_key, stored_key_probe) = domains.tuple_of_smalls(&[7]);
+        let (stored_value, stored_value_probe) = domains.tuple_of_smalls(&[70]);
+        let source = PersistentMapStore::new(domains.vm.clone())
+            .scope(&domains.vm)
+            .unwrap()
+            .put(stored_key, stored_value)
+            .unwrap()
+            .store;
+        let stored = source
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&domains.tuple_of_smalls(&[7]).0)
+            .unwrap()
+            .0
+            .unwrap();
+
+        let same_storage_key = stored.key().clone();
+        let (changed_value, changed_value_probe) = domains.tuple_of_smalls(&[71]);
+        let same_key_change = source
+            .scope(&domains.vm)
+            .unwrap()
+            .put(same_storage_key, changed_value)
+            .unwrap();
+        assert!(same_key_change.report.replaced);
+        assert!(same_key_change.unused.is_none());
+        assert!(same_key_change.previous.is_some());
+        assert!(changed_value_probe.upgrade().is_some());
+        drop(same_key_change);
+        assert!(changed_value_probe.upgrade().is_none());
+
+        let (incoming_key, incoming_key_probe) = domains.tuple_of_smalls(&[7]);
+        let incoming_key_identity = incoming_key.fragment_storage_identity().unwrap();
+        let (incoming_value, incoming_value_probe) = domains.tuple_of_smalls(&[72]);
+        let replaced = source
+            .scope(&domains.vm)
+            .unwrap()
+            .put(incoming_key, incoming_value)
+            .unwrap();
+        let replacement_entry = replaced
+            .store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&domains.tuple_of_smalls(&[7]).0)
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(
+            replacement_entry.key().fragment_storage_identity(),
+            Some(incoming_key_identity)
+        );
+        assert!(incoming_key_probe.upgrade().is_some());
+        assert!(incoming_value_probe.upgrade().is_some());
+        drop(source);
+        drop(stored);
+        assert!(stored_key_probe.upgrade().is_some());
+        assert!(stored_value_probe.upgrade().is_some());
+        drop(replaced.previous);
+        assert!(stored_key_probe.upgrade().is_none());
+        assert!(stored_value_probe.upgrade().is_none());
+        drop(replacement_entry);
+        drop(replaced.store);
+        assert!(incoming_key_probe.upgrade().is_none());
+        assert!(incoming_value_probe.upgrade().is_none());
+
+        let base = PersistentMapStore::new(domains.vm.clone())
+            .scope(&domains.vm)
+            .unwrap()
+            .put(domains.tuple_of_smalls(&[9]).0, small(90))
+            .unwrap()
+            .store;
+        let (duplicate_key, _) = domains.tuple_of_smalls(&[9]);
+        let duplicate_value = duplicate_key.clone();
+        assert_eq!(
+            base.scope(&domains.vm)
+                .unwrap()
+                .put_reject_duplicate(duplicate_key, duplicate_value)
+                .err()
+                .unwrap()
+                .cause(),
+            &PersistentMapRejection::DuplicateKey
+        );
+
+        let (missing_key, _) = domains.tuple_of_smalls(&[10]);
+        let missing_value = missing_key.clone();
+        assert_eq!(
+            base.scope(&domains.vm)
+                .unwrap()
+                .update_existing(missing_key, missing_value)
+                .err()
+                .unwrap()
+                .cause(),
+            &PersistentMapRejection::MissingKey
+        );
+
+        let (aliased_key, _) = domains.tuple_of_smalls(&[9]);
+        let aliased_value = aliased_key.clone();
+        assert_eq!(
+            base.scope(&domains.vm)
+                .unwrap()
+                .put(aliased_key, aliased_value)
+                .err()
+                .unwrap()
+                .cause(),
+            &PersistentMapRejection::AliasedIndependentCohorts
+        );
+
+        let (shared_equal_key, _) = domains.tuple_of_smalls(&[9]);
+        let retained_shared_key = shared_equal_key.clone();
+        let (exclusive_value, _) = domains.tuple_of_smalls(&[91]);
+        assert!(matches!(
+            base.scope(&domains.vm)
+                .unwrap()
+                .put(shared_equal_key, exclusive_value)
+                .err()
+                .unwrap()
+                .cause(),
+            PersistentMapRejection::SharedFragmentCohort { strong_count: 2 }
+        ));
+        drop(retained_shared_key);
+    }
+
+    #[test]
+    fn semantic_workspace_faults_return_exact_point_and_bulk_sources() {
+        let domains = TestDomains::new();
+        let mut point_finished = false;
+        for ordinal in 0..32 {
+            let store = PersistentMapStore::new(domains.vm.clone());
+            let (key, key_probe) = domains.tuple_of_smalls(&[1, 2, 3]);
+            let (value, value_probe) = domains.tuple_of_smalls(&[4, 5, 6]);
+            arm_semantic_reserve_fault(ordinal);
+            match store.scope(&domains.vm).unwrap().put(key, value) {
+                Err(error) => {
+                    let (cause, key, value) = error.into_parts();
+                    assert!(matches!(cause, PersistentMapRejection::Storage { .. }));
+                    assert!(key_probe.upgrade().is_some());
+                    assert!(value_probe.upgrade().is_some());
+                    assert!(store.is_empty());
+                    drop((key, value));
+                    assert!(key_probe.upgrade().is_none());
+                    assert!(value_probe.upgrade().is_none());
+                    assert!(!clear_semantic_reserve_fault().0);
+                }
+                Ok(mutation) => {
+                    let (armed, attempts) = clear_semantic_reserve_fault();
+                    assert!(armed);
+                    assert!(attempts <= ordinal);
+                    drop(mutation);
+                    point_finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(point_finished, "point workspace reserve census is bounded");
+
+        let mut bulk_finished = false;
+        for ordinal in 0..64 {
+            let (key1, key1_probe) = domains.tuple_of_smalls(&[10, 11]);
+            let (value1, value1_probe) = domains.tuple_of_smalls(&[12, 13]);
+            let (key2, key2_probe) = domains.tuple_of_smalls(&[20, 21]);
+            let (value2, value2_probe) = domains.tuple_of_smalls(&[22, 23]);
+            let pairs = vec![(key1, value1), (key2, value2)];
+            let source_ptr = pairs.as_ptr();
+            let source_capacity = pairs.capacity();
+            arm_semantic_reserve_fault(ordinal);
+            match PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), pairs) {
+                Err(error) => {
+                    let (cause, pairs) = error.into_parts();
+                    assert!(matches!(cause, PersistentMapRejection::Storage { .. }));
+                    assert_eq!(pairs.as_ptr(), source_ptr);
+                    assert_eq!(pairs.capacity(), source_capacity);
+                    for probe in [&key1_probe, &value1_probe, &key2_probe, &value2_probe] {
+                        assert!(probe.upgrade().is_some());
+                    }
+                    drop(pairs);
+                    for probe in [&key1_probe, &value1_probe, &key2_probe, &value2_probe] {
+                        assert!(probe.upgrade().is_none());
+                    }
+                    assert!(!clear_semantic_reserve_fault().0);
+                }
+                Ok(store) => {
+                    let (armed, attempts) = clear_semantic_reserve_fault();
+                    assert!(armed);
+                    assert!(attempts <= ordinal);
+                    assert_eq!(store.len(), 2);
+                    drop(store);
+                    bulk_finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(bulk_finished, "bulk workspace reserve census is bounded");
+    }
+
+    #[test]
+    fn empty_bulk_is_inert_and_leaves_fault_selectors_armed() {
+        let vm = VmIdentityDomain::new();
+
+        arm_semantic_reserve_fault(0);
+        let empty = PersistentMapStore::from_pairs_last_wins(vm.clone(), Vec::new()).unwrap();
+        assert!(empty.is_empty());
+        let error = PersistentMapStore::from_pairs_last_wins(
+            vm.clone(),
+            vec![(small(1), small(2)), (small(3), small(4))],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error.cause(),
+            PersistentMapRejection::Storage { .. }
+        ));
+        assert_eq!(clear_semantic_reserve_fault(), (false, 1));
+
+        arm_bulk_semantic_contract_fault();
+        let empty =
+            PersistentMapStore::from_pairs_reject_duplicates(vm.clone(), Vec::new()).unwrap();
+        assert!(empty.is_empty());
+        let error = PersistentMapStore::from_pairs_last_wins(
+            vm.clone(),
+            vec![(small(1), small(2)), (small(3), small(4))],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error.cause(),
+            PersistentMapRejection::SemanticContract { .. }
+        ));
+        assert_eq!(
+            PersistentMapStore::from_pairs_last_wins(
+                vm.clone(),
+                vec![(small(5), small(6)), (small(7), small(8))],
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+
+        let empty =
+            PersistentMapStore::from_pairs_with_kernel_reserve_fault(vm.clone(), Vec::new(), 0)
+                .unwrap();
+        assert!(empty.is_empty());
+        let error = PersistentMapStore::from_pairs_with_kernel_reserve_fault(
+            vm,
+            vec![(small(1), small(2)), (small(3), small(4))],
+            0,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error.cause(),
+            PersistentMapRejection::Storage { .. }
+        ));
+    }
+
+    #[test]
+    fn bulk_kernel_failures_return_the_exact_source_vec_and_owners() {
+        let domains = TestDomains::new();
+        let mut reached_success = false;
+        for ordinal in 0..64 {
+            let (key1, key1_probe) = domains.tuple_of_smalls(&[1]);
+            let (value1, value1_probe) = domains.tuple_of_smalls(&[11]);
+            let (key2, key2_probe) = domains.tuple_of_smalls(&[2]);
+            let (value2, value2_probe) = domains.tuple_of_smalls(&[22]);
+            let key1_identity = key1.fragment_storage_identity().unwrap();
+            let value1_identity = value1.fragment_storage_identity().unwrap();
+            let key2_identity = key2.fragment_storage_identity().unwrap();
+            let value2_identity = value2.fragment_storage_identity().unwrap();
+            let pairs = vec![(key1, value1), (key2, value2)];
+            let source_ptr = pairs.as_ptr();
+            let source_capacity = pairs.capacity();
+            match PersistentMapStore::from_pairs_with_kernel_reserve_fault(
+                domains.vm.clone(),
+                pairs,
+                ordinal,
+            ) {
+                Err(error) => {
+                    let (cause, pairs) = error.into_parts();
+                    assert!(matches!(cause, PersistentMapRejection::Storage { .. }));
+                    assert_eq!(pairs.as_ptr(), source_ptr);
+                    assert_eq!(pairs.capacity(), source_capacity);
+                    assert_eq!(pairs.len(), 2);
+                    assert_eq!(pairs[0].0.fragment_storage_identity(), Some(key1_identity));
+                    assert_eq!(
+                        pairs[0].1.fragment_storage_identity(),
+                        Some(value1_identity)
+                    );
+                    assert_eq!(pairs[1].0.fragment_storage_identity(), Some(key2_identity));
+                    assert_eq!(
+                        pairs[1].1.fragment_storage_identity(),
+                        Some(value2_identity)
+                    );
+                    for root in [&pairs[0].0, &pairs[0].1, &pairs[1].0, &pairs[1].1] {
+                        assert_eq!(root.fragment_backing_strong_count(), Some(1));
+                    }
+                    for probe in [&key1_probe, &value1_probe, &key2_probe, &value2_probe] {
+                        assert!(probe.upgrade().is_some());
+                    }
+                    drop(pairs);
+                    for probe in [&key1_probe, &value1_probe, &key2_probe, &value2_probe] {
+                        assert!(probe.upgrade().is_none());
+                    }
+                }
+                Ok(store) => {
+                    assert_eq!(store.len(), 2);
+                    drop(store);
+                    for probe in [&key1_probe, &value1_probe, &key2_probe, &value2_probe] {
+                        assert!(probe.upgrade().is_none());
+                    }
+                    reached_success = true;
+                    break;
+                }
+            }
+        }
+        assert!(reached_success, "kernel bulk reserve census is bounded");
+
+        let (key1, key1_probe) = domains.tuple_of_smalls(&[31]);
+        let (value1, value1_probe) = domains.tuple_of_smalls(&[41]);
+        let (key2, key2_probe) = domains.tuple_of_smalls(&[32]);
+        let (value2, value2_probe) = domains.tuple_of_smalls(&[42]);
+        let pairs = vec![(key1, value1), (key2, value2)];
+        let source_ptr = pairs.as_ptr();
+        let source_capacity = pairs.capacity();
+        arm_bulk_semantic_contract_fault();
+        let error = PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), pairs)
+            .err()
+            .unwrap();
+        let (cause, pairs) = error.into_parts();
+        assert!(matches!(
+            cause,
+            PersistentMapRejection::SemanticContract { .. }
+        ));
+        assert_eq!(pairs.as_ptr(), source_ptr);
+        assert_eq!(pairs.capacity(), source_capacity);
+        for root in [&pairs[0].0, &pairs[0].1, &pairs[1].0, &pairs[1].1] {
+            assert_eq!(root.fragment_backing_strong_count(), Some(1));
+        }
+        drop(pairs);
+        for probe in [&key1_probe, &value1_probe, &key2_probe, &value2_probe] {
+            assert!(probe.upgrade().is_none());
+        }
+        assert_eq!(
+            PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(small(51), small(61)), (small(52), small(62))],
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn bulk_planner_handles_one_hundred_thousand_reverse_unique_rows() {
+        let vm = VmIdentityDomain::new();
+        let pairs: Vec<_> = (0_i64..100_000)
+            .rev()
+            .map(|value| (small(value), small(value + 1)))
+            .collect();
+        let store = PersistentMapStore::from_pairs_last_wins(vm.clone(), pairs).unwrap();
+        assert_eq!(store.len(), 100_000);
+        for key in [0, 50_000, 99_999] {
+            let found = store
+                .scope(&vm)
+                .unwrap()
+                .get(&small(key))
+                .unwrap()
+                .0
+                .unwrap();
+            assert_small(found.value(), key + 1);
+        }
+    }
+
+    #[test]
     fn compound_semantics_ignore_fragment_identity_and_dag_topology() {
         let domains = TestDomains::new();
         let (shared, _) = domains.dag_tuple(true);
         let (duplicated, _) = domains.dag_tuple(false);
-        let routing = RandomState::new();
+        let routing = FixedMapKeyState;
         let (shared_hash, _) = semantic_hash(&routing, &shared).unwrap();
         let (duplicated_hash, _) = semantic_hash(&routing, &duplicated).unwrap();
         assert_eq!(shared_hash, duplicated_hash);
@@ -3030,14 +4478,347 @@ mod tests {
         assert_small(found.value(), 9);
     }
 
+    fn assert_production_workspace_matches_oracle(left: &PersistentRoot, right: &PersistentRoot) {
+        let routing = FixedMapKeyState;
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let production_left = workspace.hash_root(&routing, left).unwrap();
+        let production_right = workspace.hash_root(&routing, right).unwrap();
+        let production_order = workspace.compare_roots(left, right).unwrap();
+        assert_eq!(
+            production_left,
+            exact_semantic_hash(&routing, &PersistentRootSemanticSource::new(left).unwrap())
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            production_right,
+            exact_semantic_hash(&routing, &PersistentRootSemanticSource::new(right).unwrap())
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            production_order,
+            exact_semantic_compare(
+                &PersistentRootSemanticSource::new(left).unwrap(),
+                &PersistentRootSemanticSource::new(right).unwrap(),
+            )
+            .unwrap()
+            .0
+        );
+    }
+
     #[test]
-    fn shared_semantic_kernel_matches_independent_typed_adapter() {
+    fn production_workspace_matches_independent_oracle_across_admitted_axes() {
+        let domains = TestDomains::new();
+        let bigint = (NumBigInt::from(1_u8) << 130_u32) + NumBigInt::from(17_u8);
+        let roots = vec![
+            small(-9),
+            small(9),
+            domains.boxed_bigint(&bigint).0,
+            domains.boxed_float(-0.0).0,
+            domains.boxed_float(0.0).0,
+            atom("workspace_oracle_atom"),
+            nil(),
+            domains.tuple_of_smalls(&[1, 2, 3]).0,
+            domains.proper_list(&[1, 2, 3]).0,
+            domains.improper_list(1, 2).0,
+            domains.dag_tuple(true).0,
+            domains.dag_tuple(false).0,
+        ];
+        for root in &roots {
+            assert_production_workspace_matches_oracle(root, root);
+        }
+        for (left, right) in roots.iter().zip(roots.iter().skip(1)) {
+            assert_production_workspace_matches_oracle(left, right);
+            assert_production_workspace_matches_oracle(right, left);
+        }
+        assert_production_workspace_matches_oracle(&roots[10], &roots[11]);
+
+        let left = domains.tuple_of_smalls(&[1]).0;
+        let right = domains.tuple_of_smalls(&[1, 2]).0;
+        assert_production_workspace_matches_oracle(&left, &right);
+
+        let backing_probe = Arc::new(());
+        let (backing, resolved) = cyclic_tuple_fragment_test_projection(backing_probe);
+        let source = PersistentRootSemanticSource::fragment_projection(&backing, resolved);
+        let mut workspace = PersistentSemanticWorkspace::default();
+        assert_eq!(
+            workspace
+                .hash_source_for_test(&FixedMapKeyState, &source)
+                .unwrap_err(),
+            PersistentMapRejection::CyclicFragmentGraph
+        );
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &source).unwrap_err(),
+            PersistentMapRejection::CyclicFragmentGraph
+        );
+        assert_eq!(
+            workspace.hash_root(&FixedMapKeyState, &small(17)).unwrap(),
+            exact_semantic_hash(
+                &FixedMapKeyState,
+                &PersistentRootSemanticSource::new(&small(17)).unwrap(),
+            )
+            .unwrap()
+            .0
+        );
+        drop(backing);
+    }
+
+    #[test]
+    fn bulk_workspace_latch_covers_deep_wide_and_asymmetric_dag_without_growth() {
+        let domains = TestDomains::new();
+        // Exercise iterative workspace reuse under the distinct selected-pair
+        // bound, then pin a separate 2,048-cell single-key build below.
+        let deep_values: Vec<_> = (0_i64..257).collect();
+        let deep = domains.proper_list(&deep_values).0;
+        let mut deep_peer_values = deep_values.clone();
+        *deep_peer_values.last_mut().unwrap() = 258;
+        let deep_peer = domains.proper_list(&deep_peer_values).0;
+        let wide_values: Vec<_> = (0_i64..256).collect();
+        let wide_left = domains.tuple_of_smalls(&wide_values).0;
+        let mut wide_right_values = wide_values.clone();
+        *wide_right_values.last_mut().unwrap() = 257;
+        let wide_right = domains.tuple_of_smalls(&wide_right_values).0;
+        let shared = domains.dag_tuple(true).0;
+        let duplicated = domains.dag_tuple(false).0;
+
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let mut signatures = Vec::new();
+        for root in [&deep, &deep_peer, &shared, &duplicated] {
+            signatures.push(
+                workspace
+                    .hash_root_with_signature(&FixedMapKeyState, root)
+                    .unwrap()
+                    .1,
+            );
+        }
+        let mut bound_indices = Vec::with_capacity(4);
+        let mut bound_scratch = [0; 4];
+        let bounds = prepare_semantic_pair_bounds(
+            &[(0, 0), (1, 1), (2, 2), (3, 3)],
+            &signatures,
+            &mut bound_indices,
+            &mut bound_scratch,
+        )
+        .unwrap();
+        assert!(signatures[0].object_count >= 257);
+        assert!(signatures[0].max_object_arity >= 2);
+        workspace
+            .finish_bulk_preparation(
+                bounds.0,
+                bounds.1,
+                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+            )
+            .unwrap();
+        let _ = clear_semantic_reserve_fault();
+        assert_eq!(
+            workspace.compare_roots(&deep, &deep_peer).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            workspace.compare_roots(&shared, &duplicated).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(clear_semantic_reserve_fault(), (false, 0));
+
+        let mut wide_workspace = PersistentSemanticWorkspace::default();
+        let wide_signatures = [&wide_left, &wide_right].map(|root| {
+            wide_workspace
+                .hash_root_with_signature(&FixedMapKeyState, root)
+                .unwrap()
+                .1
+        });
+        let mut wide_bound_indices = Vec::with_capacity(2);
+        let mut wide_bound_scratch = [0; 2];
+        let wide_bounds = prepare_semantic_pair_bounds(
+            &[(0, 0), (1, 1)],
+            &wide_signatures,
+            &mut wide_bound_indices,
+            &mut wide_bound_scratch,
+        )
+        .unwrap();
+        assert_eq!(wide_signatures[0].object_count, 1);
+        assert_eq!(wide_signatures[0].max_object_arity, 256);
+        wide_workspace
+            .finish_bulk_preparation(
+                wide_bounds.0,
+                wide_bounds.1,
+                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+            )
+            .unwrap();
+        let _ = clear_semantic_reserve_fault();
+        assert_eq!(
+            wide_workspace
+                .compare_roots(&wide_left, &wide_right)
+                .unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(clear_semantic_reserve_fault(), (false, 0));
+
+        let mixed_deep_key = domains.proper_list(&deep_values).0;
+        let mixed_wide_value = domains.tuple_of_smalls(&wide_values).0;
+        let mixed_wide_key = domains.tuple_of_smalls(&wide_right_values).0;
+        let _ = clear_pair_latch_reserve_attempts();
+        let mixed = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![
+                (mixed_deep_key, mixed_wide_value),
+                (mixed_wide_key, small(99)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(clear_pair_latch_reserve_attempts(), 2);
+
+        let very_deep_values: Vec<_> = (0_i64..2_048).collect();
+        let very_deep_value = domains.proper_list(&very_deep_values).0;
+        let value_only_depth = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(501), very_deep_value), (small(502), small(503))],
+        )
+        .unwrap();
+        assert_eq!(value_only_depth.len(), 2);
+
+        let very_deep_key = domains.proper_list(&very_deep_values).0;
+        let _ = clear_pair_latch_reserve_attempts();
+        let single_deep_key = PersistentMapStore::from_pairs_with_semantic_workspace_limit(
+            domains.vm.clone(),
+            vec![(very_deep_key, small(504))],
+            0,
+        )
+        .unwrap();
+        assert_eq!(single_deep_key.len(), 1);
+        assert_eq!(clear_pair_latch_reserve_attempts(), 0);
+
+        let mut loser_bound_indices = Vec::with_capacity(1);
+        let mut loser_bound_scratch = [0; 1];
+        assert_eq!(
+            prepare_semantic_pair_bounds(
+                &[(0, 1)],
+                &[
+                    SemanticRootSignature {
+                        object_count: 1,
+                        max_object_arity: 2,
+                    },
+                    SemanticRootSignature {
+                        object_count: usize::MAX,
+                        max_object_arity: usize::MAX,
+                    },
+                ],
+                &mut loser_bound_indices,
+                &mut loser_bound_scratch,
+            )
+            .unwrap(),
+            (0, 0)
+        );
+        let mut overflow_bound_indices = Vec::with_capacity(2);
+        let mut overflow_bound_scratch = [0; 2];
+        assert_eq!(
+            prepare_semantic_pair_bounds(
+                &[(0, 0), (1, 1)],
+                &[
+                    SemanticRootSignature {
+                        object_count: usize::MAX,
+                        max_object_arity: 1,
+                    },
+                    SemanticRootSignature {
+                        object_count: 2,
+                        max_object_arity: 1,
+                    },
+                ],
+                &mut overflow_bound_indices,
+                &mut overflow_bound_scratch,
+            )
+            .unwrap_err(),
+            PersistentMapRejection::CounterOverflow
+        );
+    }
+
+    #[test]
+    fn semantic_workspace_limit_precedes_reserve_and_returns_exact_bulk_source() {
+        let domains = TestDomains::new();
+
+        let _ = clear_pair_latch_reserve_attempts();
+        let inline_pairs = vec![(small(1), small(2)), (small(3), small(4))];
+        let inline_ptr = inline_pairs.as_ptr();
+        let inline_capacity = inline_pairs.capacity();
+        let inline_error = PersistentMapStore::from_pairs_with_semantic_workspace_limit(
+            domains.vm.clone(),
+            inline_pairs,
+            0,
+        )
+        .err()
+        .unwrap();
+        let (inline_cause, inline_pairs) = inline_error.into_parts();
+        assert!(matches!(
+            inline_cause,
+            PersistentMapRejection::SemanticWorkspaceLimit {
+                required_pair_visits: 0,
+                required_task_slots: 1,
+                configured_known_payload_bytes: 0,
+                ..
+            }
+        ));
+        assert_eq!(inline_pairs.as_ptr(), inline_ptr);
+        assert_eq!(inline_pairs.capacity(), inline_capacity);
+        assert_eq!(clear_pair_latch_reserve_attempts(), 0);
+        drop(inline_pairs);
+
+        let (key, key_probe) = domains.tuple_of_smalls(&[1]);
+        let (value, value_probe) = domains.tuple_of_smalls(&[2]);
+        let (second_key, second_key_probe) = domains.tuple_of_smalls(&[3]);
+        let (second_value, second_value_probe) = domains.tuple_of_smalls(&[4]);
+        let pairs = vec![(key, value), (second_key, second_value)];
+        let source_ptr = pairs.as_ptr();
+        let source_capacity = pairs.capacity();
+        let error = PersistentMapStore::from_pairs_with_semantic_workspace_limit(
+            domains.vm.clone(),
+            pairs,
+            0,
+        )
+        .err()
+        .unwrap();
+        let (cause, pairs) = error.into_parts();
+        assert!(matches!(
+            cause,
+            PersistentMapRejection::SemanticWorkspaceLimit {
+                required_pair_visits: 1,
+                required_task_slots: 2,
+                required_known_payload_bytes,
+                configured_known_payload_bytes: 0,
+            } if required_known_payload_bytes > 0
+        ));
+        assert_eq!(pairs.as_ptr(), source_ptr);
+        assert_eq!(pairs.capacity(), source_capacity);
+        assert_eq!(pairs[0].0.fragment_backing_strong_count(), Some(1));
+        assert_eq!(pairs[0].1.fragment_backing_strong_count(), Some(1));
+        assert_eq!(pairs[1].0.fragment_backing_strong_count(), Some(1));
+        assert_eq!(pairs[1].1.fragment_backing_strong_count(), Some(1));
+        drop(pairs);
+        assert!(key_probe.upgrade().is_none());
+        assert!(value_probe.upgrade().is_none());
+        assert!(second_key_probe.upgrade().is_none());
+        assert!(second_value_probe.upgrade().is_none());
+
+        let normal = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), small(2)), (small(3), small(4))],
+        )
+        .unwrap();
+        assert_eq!(normal.len(), 2);
+        // The strict-order comparison prepared the one scalar pair-task slot,
+        // so latching the successful bound requires no additional reserve.
+        assert_eq!(clear_pair_latch_reserve_attempts(), 0);
+    }
+
+    #[test]
+    fn typed_oracle_matches_independent_semantic_adapter() {
         let domains = TestDomains::new();
         let (fragment, _) = domains.dag_tuple(true);
         let persistent = PersistentRootSemanticSource::new(&fragment).unwrap();
         let oracle_shared = IndependentSemanticSource::dag_tuple(true);
         let oracle_duplicated = IndependentSemanticSource::dag_tuple(false);
-        let routing = RandomState::new();
+        let routing = FixedMapKeyState;
 
         assert!(exact_semantic_equal(&persistent, &oracle_shared).unwrap().0);
         assert!(
@@ -3089,19 +4870,19 @@ mod tests {
     }
 
     #[test]
-    fn shared_semantic_kernel_matches_current_term_on_admitted_families() {
+    fn typed_oracle_matches_current_term_on_admitted_families() {
         // Term's exact equality and map-key behavior are independently pinned
         // to OTP 29.0.5 by term_ordering_differential.rs,
         // term_ordering_property.rs, and map_sort_invariant.rs. This adapter
-        // proves those admitted current-Term projections use the same kernel
-        // as PersistentRoot without putting Term in the store.
+        // proves those admitted current-Term projections agree with the typed
+        // oracle without putting Term in the store.
         let domains = TestDomains::new();
         let (fragment, _) = domains.dag_tuple(true);
         let persistent = PersistentRootSemanticSource::new(&fragment).unwrap();
         let list = || Term::cons(Term::int(7), Term::nil());
         let term = Term::tuple(vec![list(), list()]);
         let term_source = CurrentTermSemanticSource { root: &term };
-        let routing = RandomState::new();
+        let routing = FixedMapKeyState;
         assert!(exact_semantic_equal(&persistent, &term_source).unwrap().0);
         assert_eq!(
             exact_semantic_hash(&routing, &persistent).unwrap().0,
@@ -3134,7 +4915,7 @@ mod tests {
     #[test]
     fn fragment_numeric_admission_matches_pinned_otp_29_0_5_map_vector() {
         let domains = TestDomains::new();
-        let routing = RandomState::new();
+        let routing = FixedMapKeyState;
         for value in [
             NumBigInt::from(1_u8) << 100_u32,
             -((NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(1_u8)),
@@ -3294,7 +5075,7 @@ mod tests {
         let integer = -((NumBigInt::from(1_u8) << 130_u32) + NumBigInt::from(17_u8));
         let (shared, _) = domains.numeric_dag_tuple(&integer, -0.0, true);
         let (duplicated, _) = domains.numeric_dag_tuple(&integer, -0.0, false);
-        let routing = RandomState::new();
+        let routing = FixedMapKeyState;
         assert!(semantic_equal(&shared, &duplicated).unwrap().0);
         assert_eq!(
             semantic_hash(&routing, &shared).unwrap().0,
@@ -3348,7 +5129,7 @@ mod tests {
             root: 0,
         };
         assert_eq!(
-            exact_semantic_hash(&RandomState::new(), &malformed_small)
+            exact_semantic_hash(&FixedMapKeyState, &malformed_small)
                 .err()
                 .unwrap(),
             PersistentMapRejection::NonCanonicalSmallInteger
@@ -3369,7 +5150,7 @@ mod tests {
             root: 0,
         };
         assert_eq!(
-            exact_semantic_hash(&RandomState::new(), &malformed_bigint)
+            exact_semantic_hash(&FixedMapKeyState, &malformed_bigint)
                 .err()
                 .unwrap(),
             PersistentMapRejection::NonCanonicalBoxedInteger
@@ -3391,7 +5172,7 @@ mod tests {
                 root: 0,
             };
             assert_eq!(
-                exact_semantic_hash(&RandomState::new(), &independent)
+                exact_semantic_hash(&FixedMapKeyState, &independent)
                     .err()
                     .unwrap(),
                 PersistentMapRejection::NonFiniteFloat
@@ -3399,7 +5180,7 @@ mod tests {
             let current = Term::float(value);
             assert_eq!(
                 exact_semantic_hash(
-                    &RandomState::new(),
+                    &FixedMapKeyState,
                     &CurrentTermSemanticSource { root: &current },
                 )
                 .err()
@@ -3415,7 +5196,7 @@ mod tests {
         let name = Atom::known("persistent_map_atom");
         let (fragment, _) = domains.atom_tuple(&name);
         let (other_fragment, _) = domains.atom_tuple(&name);
-        let routing = RandomState::new();
+        let routing = FixedMapKeyState;
         assert_eq!(
             semantic_hash(&routing, &fragment).unwrap().0,
             semantic_hash(&routing, &other_fragment).unwrap().0
@@ -3495,8 +5276,9 @@ mod tests {
         // and exact EQ key checks in the flat-map and HAMT paths.
         // Exact duplicates are last-wins; {[7], [7]} is unchanged whether
         // its two list fields share one cons object internally; [1,2] and
-        // [1|2] remain distinct keys. Updating retains the original key and
-        // replacing or removing a value does not change unrelated entries.
+        // [1|2] remain distinct keys. Point replacement installs the whole
+        // incoming pair, while replacing or removing a value does not change
+        // unrelated entries.
         let domains = TestDomains::new();
         let (tuple_first, tuple_first_probe) = domains.tuple_of_smalls(&[1, 2]);
         let (tuple_duplicate, tuple_duplicate_probe) = domains.tuple_of_smalls(&[1, 2]);
@@ -3619,10 +5401,16 @@ mod tests {
 
         let (shared_key, _) = domains.tuple_of_smalls(&[2]);
         let retained = shared_key.clone();
-        assert!(matches!(
-            empty.scope(&domains.vm).unwrap().put(shared_key, small(1)),
-            Err(PersistentMapRejection::SharedFragmentCohort { strong_count: 2 })
-        ));
+        assert_eq!(
+            empty
+                .scope(&domains.vm)
+                .unwrap()
+                .put(shared_key, small(1))
+                .err()
+                .unwrap()
+                .cause(),
+            &PersistentMapRejection::SharedFragmentCohort { strong_count: 2 }
+        );
         drop(retained);
 
         let (key, _) = domains.tuple_of_smalls(&[3]);
@@ -3683,7 +5471,7 @@ mod tests {
         {
             let source = PersistentRootSemanticSource::fragment_projection(&backing, resolved);
             assert_eq!(
-                exact_semantic_hash(&RandomState::new(), &source)
+                exact_semantic_hash(&FixedMapKeyState, &source)
                     .err()
                     .unwrap(),
                 PersistentMapRejection::CyclicFragmentGraph
@@ -3694,33 +5482,9 @@ mod tests {
     }
 
     #[test]
-    fn collision_probe_exact_compares_every_candidate() {
-        let routing = RandomState::new();
-        let query = small(2);
-        let (hash, _) = semantic_hash(&routing, &query).unwrap();
-        let entry = |key: PersistentRoot, value: i64| {
-            Arc::new(PersistentEntry {
-                key: Arc::new(PersistentKey { root: key, hash }),
-                value: small(value),
-            })
-        };
-        let root = Arc::new(PersistentNode::Collision(CollisionNode {
-            hash,
-            entries: vec![entry(small(1), 10), entry(small(2), 20)].into_boxed_slice(),
-        }));
-        let probed = probe(Some(&root), &query, hash).unwrap();
-        assert!(matches!(
-            probed.terminal,
-            ProbeTerminal::Collision {
-                match_index: Some(1),
-                ..
-            }
-        ));
-        assert_eq!(probed.work.exact_comparisons, 2);
-        assert!(probed.work.equality_stack_peak_len >= 1);
-        assert!(probed.work.scratch_peak_known_payload_bytes > 0);
-        assert!(probed.work.hash_table_bucket_layout_unavailable);
-        assert!(probed.work.allocator_header_bytes_unavailable);
+    fn semantic_comparison_distinguishes_candidates_exactly() {
+        assert!(!semantic_equal(&small(1), &small(2)).unwrap().0);
+        assert!(semantic_equal(&small(2), &small(2)).unwrap().0);
     }
 
     #[test]
@@ -3729,7 +5493,7 @@ mod tests {
         let values: Vec<i64> = (0..2_048).collect();
         let (deep_left, _) = domains.proper_list(&values);
         let (deep_right, _) = domains.proper_list(&values);
-        let routing = RandomState::new();
+        let routing = FixedMapKeyState;
         let (_, hash_work) = semantic_hash(&routing, &deep_left).unwrap();
         assert_eq!(hash_work.object_visits, 2_048);
         assert!(hash_work.task_peak_len >= 2_048);
@@ -3756,7 +5520,9 @@ mod tests {
     #[test]
     fn cursor_retains_only_a_bounded_path_and_visits_every_entry_once() {
         let vm = VmIdentityDomain::new();
-        let pairs = (0..256).map(|value| (small(value), small(value * 10)));
+        let pairs = (0..256)
+            .map(|value| (small(value), small(value * 10)))
+            .collect();
         let store = PersistentMapStore::from_pairs_last_wins(vm, pairs).unwrap();
         let mut cursor = store.cursor().unwrap();
         let mut seen = HashSet::new();
@@ -3768,16 +5534,12 @@ mod tests {
             cursor.advance().unwrap();
         }
         assert_eq!(seen.len(), 256);
-        assert!(cursor.maximum_frames_seen <= MAX_CURSOR_FRAMES);
-        assert_eq!(
-            cursor.retained_capacity_bytes(),
-            MAX_CURSOR_FRAMES * size_of::<CursorFrame>()
-        );
+        assert_eq!(cursor.heap_reserved_bytes(), 0);
+        assert_eq!(cursor.inline_bytes(), 584);
         let observation = store.observe().unwrap();
         assert_eq!(observation.entries, 256);
-        assert_eq!(observation.key_allocations, 256);
         assert_eq!(observation.entry_allocations, 256);
-        assert!(observation.maximum_path_depth < HAMT_LEVELS);
+        assert!(observation.maximum_path_depth <= 16);
     }
 
     #[test]
@@ -3794,7 +5556,7 @@ mod tests {
         assert_eq!(first_observation.vm_domain_arc_edges, 1);
         assert_eq!(first_observation.fragment_backing_arc_edges, 1);
         assert_eq!(first_observation.portable_atom_arc_edges, 0);
-        assert!(first_observation.hamt_arc_edges >= 3);
+        assert_eq!(first_observation.hamt_arc_edges, 2);
         assert_eq!(first_observation.fragment_roots, 1);
         assert!(first_observation.fragment_requested_bytes > 0);
         assert!(first_observation.fragment_requested_allocations > 0);
@@ -3868,11 +5630,8 @@ mod tests {
     #[test]
     fn fault_matrix_preserves_source_and_retires_candidates_once() {
         let domains = TestDomains::new();
-        for fault in [
-            PersistentMapFault::AfterSemanticValidation,
-            PersistentMapFault::AfterEntryConstruction,
-            PersistentMapFault::BeforePublication,
-        ] {
+        {
+            let fault = PersistentMapFault::BeforeKernelMutation;
             let store = PersistentMapStore::new(domains.vm.clone());
             let (key, key_probe) = domains.tuple_of_smalls(&[1]);
             let (value, value_probe) = domains.tuple_of_smalls(&[2]);
@@ -3897,14 +5656,14 @@ mod tests {
         )
         .unwrap();
         let (replacement, replacement_probe) = domains.tuple_of_smalls(&[30]);
-        arm_fault(PersistentMapFault::RebuildLevel(0));
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
         assert_eq!(
             base.scope(&domains.vm)
                 .unwrap()
                 .put(small(1), replacement)
                 .err()
                 .unwrap(),
-            PersistentMapRejection::FaultInjected(PersistentMapFault::RebuildLevel(0))
+            PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
         );
         assert_small(
             base.scope(&domains.vm)
@@ -3918,14 +5677,14 @@ mod tests {
         );
         assert!(replacement_probe.upgrade().is_none());
 
-        arm_fault(PersistentMapFault::RebuildLevel(0));
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
         assert_eq!(
             base.scope(&domains.vm)
                 .unwrap()
                 .remove(&small(2))
                 .err()
                 .unwrap(),
-            PersistentMapRejection::FaultInjected(PersistentMapFault::RebuildLevel(0))
+            PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
         );
         assert_eq!(base.len(), 2);
         assert!(
@@ -3946,7 +5705,10 @@ mod tests {
             let vm = VmIdentityDomain::new();
             let store = PersistentMapStore::from_pairs_last_wins(
                 vm.clone(),
-                pairs.iter().map(|(key, value)| (small(*key), small(*value))),
+                pairs
+                    .iter()
+                    .map(|(key, value)| (small(*key), small(*value)))
+                    .collect(),
             ).unwrap();
             let model: std::collections::BTreeMap<_, _> = pairs.into_iter().collect();
             prop_assert_eq!(store.len(), model.len());
@@ -3963,7 +5725,7 @@ mod tests {
             let domains = TestDomains::new();
             let (stored_key, _) = domains.proper_list(&values);
             let (query_key, _) = domains.proper_list(&values);
-            let routing = RandomState::new();
+            let routing = FixedMapKeyState;
             prop_assert!(semantic_equal(&stored_key, &query_key).unwrap().0);
             prop_assert_eq!(
                 semantic_hash(&routing, &stored_key).unwrap().0,
@@ -3998,7 +5760,7 @@ mod tests {
             ),
         ) {
             let domains = TestDomains::new();
-            let routing = RandomState::new();
+            let routing = FixedMapKeyState;
             let big = NumBigInt::from(integer);
             let current_big = Term::bigint(big.clone());
             let current_big_source = CurrentTermSemanticSource { root: &current_big };
@@ -4074,13 +5836,17 @@ mod tests {
         assert_eq!(observation.fragment_backing_arc_edges, 2);
         let clone = first.clone();
         let (replacement, replacement_probe) = domains.improper_list(4, 5);
-        arm_fault(PersistentMapFault::BeforePublication);
-        assert!(matches!(
-            first.scope(&domains.vm).unwrap().put(small(9), replacement),
-            Err(PersistentMapRejection::FaultInjected(
-                PersistentMapFault::BeforePublication
-            ))
-        ));
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        assert_eq!(
+            first
+                .scope(&domains.vm)
+                .unwrap()
+                .put(small(9), replacement)
+                .err()
+                .unwrap()
+                .cause(),
+            &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        );
         assert!(replacement_probe.upgrade().is_none());
         drop(first);
         assert!(key_probe.upgrade().is_some());
@@ -4094,11 +5860,8 @@ mod tests {
     fn persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact() {
         let domains = TestDomains::new();
         let integer = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(3_u8);
-        for fault in [
-            PersistentMapFault::AfterSemanticValidation,
-            PersistentMapFault::AfterEntryConstruction,
-            PersistentMapFault::BeforePublication,
-        ] {
+        {
+            let fault = PersistentMapFault::BeforeKernelMutation;
             let store = PersistentMapStore::new(domains.vm.clone());
             let (key, key_probe) = domains.boxed_bigint(&integer);
             let (value, value_probe) = domains.boxed_float(-0.0);
@@ -4123,14 +5886,14 @@ mod tests {
         )
         .unwrap();
         let (replacement, replacement_probe) = domains.boxed_bigint(&integer);
-        arm_fault(PersistentMapFault::RebuildLevel(0));
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
         assert_eq!(
             base.scope(&domains.vm)
                 .unwrap()
                 .put(small(1), replacement)
                 .err()
                 .unwrap(),
-            PersistentMapRejection::FaultInjected(PersistentMapFault::RebuildLevel(0))
+            PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
         );
         assert_small(
             base.scope(&domains.vm)

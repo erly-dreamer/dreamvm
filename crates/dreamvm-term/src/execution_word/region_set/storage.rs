@@ -14677,7 +14677,7 @@ mod tests {
         Arc::new(
             PersistentMapStore::from_pairs_last_wins(
                 domain.vm.clone(),
-                [(persistent_small(1), persistent_small(10))],
+                vec![(persistent_small(1), persistent_small(10))],
             )
             .unwrap(),
         )
@@ -14690,7 +14690,7 @@ mod tests {
         let (key, backing_probe) = fragments.tuple_root(&[1, 2, 3]);
         let store = PersistentMapStore::from_pairs_last_wins(
             domain.vm.clone(),
-            [(key, persistent_small(10))],
+            vec![(key, persistent_small(10))],
         )
         .unwrap();
         (Arc::new(store), backing_probe)
@@ -16942,7 +16942,7 @@ mod tests {
                     descriptor_record_bytes: 8,
                     store_arc_edges: 1,
                     store_allocations: 1,
-                    known_store_payload_bytes: 40,
+                    known_store_payload_bytes: 24,
                     arc_header_bytes_unavailable: true,
                     allocator_header_bytes_unavailable: true,
                     rss_unavailable: true,

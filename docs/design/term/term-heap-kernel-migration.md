@@ -773,10 +773,11 @@ faults, property schedules, strict-provenance Miri, UI boundaries, and exact
 64-bit layout guards cover that precursor.
 
 The closed admitted-universe store is now implemented beside it. One exact VM
-owns a private `RandomState` and an immutable 32-way bitmap HAMT. Nodes
-path-copy, collisions exact-compare, replacement shares the stored key
-allocation, values retire independently, and the owning cursor retains at most
-fourteen frames instead of an O(n) snapshot. Absent-key publication requires
+owns an immutable map built by the shared private 16-way OTP-shaped HAMT
+kernel and fixed DREAM-local semantic hash stream. Nodes path-copy, collisions
+exact-compare, changed-value replacement installs the whole incoming key and
+value pair, and values retire independently. The owning cursor uses a fixed
+17-frame stack and reserves no heap storage. Absent-key publication requires
 sole Fragment-backing ownership and distinct backing identity across key and
 value. Since no backing `Weak` or clone seam escapes, observing a strong count
 of one while consuming the root cannot race upward. Old versions, lookups, and
@@ -784,9 +785,10 @@ cursors retain entries through ordinary `Arc` edges and release them exactly
 when their final handle drops.
 
 One private semantic-source seam exposes a root, object shape and arity, and an
-indexed field projection. Its iterative walker supplies exact equality and a
-private equality-consistent routing hash without assuming Fragment-contiguous
-fields. `PersistentRoot` is its only production adapter. Selected finite-float
+indexed field projection. Its reusable fallible workspace supplies exact
+equality, ordering, and a private equality-consistent routing hash without
+assuming Fragment-contiguous fields. `PersistentRoot` is its only production
+adapter. Selected finite-float
 and canonical-bignum roots and descendants use the same Fragment cohort. Their
 allocation-free semantic views preserve exact float bits and project one
 canonical sign plus little-endian `u64` limb stream across Fragment and
@@ -797,15 +799,28 @@ deferred family remain open, so this does not close the complete
 representation-neutral semantic-kernel row. The routing seed and node layout
 are private and rebuildable.
 
-The 64-bit store evidence pins 40-byte keys and entries, 32-byte nodes, a
-40-byte store, 16-byte cursor frames, and a 40-byte cursor. Observations split
+The 64-bit store evidence pins 72-byte direct-root entries, 16-byte children,
+a 24-byte store, and a 584-byte owning cursor. Observations split
 HAMT, VM-domain, Fragment-backing, and portable-atom `Arc` edges. Semantic work
 reports visit counts, peak task, digest, memo, equality-stack and equality-set
 lengths and capacities, plus only the known scratch payload lower bound.
 Hash-table bucket and control bytes and allocator headers are explicitly
 unavailable; no RSS claim is made. The pinned OTP 29.0.5 map vector confirms
-last-wins construction, lookup, stored-key retention, replacement, removal,
-and length for the admitted universe.
+last-wins construction, lookup, replacement, removal, and length for the
+admitted universe. Point replacement installs the whole incoming key and value
+pair. Bulk construction separately keeps the first strict-key position and
+rightmost value.
+
+Fresh bulk construction computes an explicit comparison bound from selected
+keys only. Fewer than two selected keys require no pair workspace. Otherwise,
+for distinct selected keys i and j with object counts Ni and Nj and maximum
+object arities Ai and Aj, it takes the maximum Ni times Nj pair visits and one
+plus the maximum Ni times Nj times min(Ai, Aj) task slots. Values and duplicate
+losers are excluded. A 64 MiB ceiling covers only the known payload of those
+pair-visit and task workspaces; exceeding it returns typed
+`SemanticWorkspaceLimit` before candidate owner allocation. Hash-table
+buckets, control bytes, allocator headers, and spare capacity remain
+unavailable, so the ceiling is neither an RSS nor a total-allocation claim.
 
 Production `HamtMapStorage` still owns `imbl::HashMap<Term, Term>`, a local
 `RandomState`, `OnceLock` ordering state, and an O(n) retained default-iteration
@@ -836,8 +851,8 @@ HAMT maps use the detached-only exception to these child-owner forms.
 `HamtDescriptor` owns one `Arc<PersistentMapStore>` and exposes no mutable
 process word slots. It presents an immutable HAMT interface under a
 `PersistentMapScope`; node layout, fanout, routing-hash width and seed, and
-allocation strategy remain private and reversible. `PersistentKey` and
-`PersistentValue` entries contain only these roots:
+allocation strategy remain private and reversible. HAMT key and value entries
+contain direct roots of these forms:
 
 ```text
 PersistentRoot::Inline(PortableImmediate)
@@ -845,9 +860,9 @@ PersistentRoot::FragmentRoot(SharedFragmentRoot)
 ```
 
 Only portable small integers, atoms, and nil use `Inline`; the interpreter
-non-value and every compound or boxed value use a Fragment root. A
-`PersistentKey` and its independently replaceable `PersistentValue` cannot
-share one Fragment backing: retaining the key after an update must not retain
+non-value and every compound or boxed value use a Fragment root. A key and its
+independently replaceable value cannot share one Fragment backing: retaining
+the key after an update must not retain
 the old value graph or its manifest. A multi-root Fragment is permitted only
 within one semantic lifetime unit, such as one compound key graph or one
 compound value graph whose roots retire together. Sharing across independently
@@ -880,14 +895,15 @@ corresponding values under the requested comparison mode, matching
 remains physical only.
 
 Lookup, membership, remove, and update probing use borrowed scoped keys and
-allocate no Fragment. Identity is only a fast path. An existing-key put retains
-the stored key root and converts only the new value. An absent-key put converts
-key and value into independently retireable backings, acquires every lease,
-computes the routing hash, and builds the candidate path before atomic
-publication. `update_existing` raises the OTP `badkey` exception without
-publication when absent. Source maps and `from_list`
-make the last exact duplicate win, merge makes the right-hand value win, and
-ETF rejects an exact duplicate.
+allocate no Fragment. Identity is only a fast path. A changed existing-key put
+installs the whole incoming key and value pair. An exact same-storage value
+reuses the exact HAMT root and returns the incoming pair unused. An absent-key
+put converts key and value into independently retireable backings, acquires
+every lease, computes the routing hash, and builds the candidate path before
+atomic publication. `update_existing` raises the OTP `badkey` exception
+without publication when absent. Bulk source construction keeps the first
+strict-key position and rightmost value, merge makes the right-hand value win,
+and ETF rejects an exact duplicate.
 
 Default `keys`, `values`, `to_list`, and iterator order is unspecified. The
 default iterator holds a bounded path cursor rather than an O(n) snapshot.
