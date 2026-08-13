@@ -288,12 +288,12 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         );
     }
     assert!(lifecycle.contains("pub struct LocalFragmentManifest {"));
-    assert!(lifecycle.contains("inner: ExternalManifest<FragmentBinaryLeaseCarrier>"));
+    assert!(lifecycle.contains("inner: ExternalManifest<FragmentLeaseCarrier>"));
     assert!(!lifecycle.contains("impl Clone for LocalFragmentManifest"));
     for forbidden in [
-        "pub struct FragmentBinaryLeaseCarrier",
+        "pub struct FragmentLeaseCarrier",
         "pub struct FragmentBinarySourceGroup",
-        "pub struct FragmentBinaryManifestBuilder",
+        "pub struct FragmentManifestBuilder",
     ] {
         assert!(
             !lifecycle.contains(forbidden),
@@ -327,6 +327,38 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert!(!planner.contains(".leases()") && !planner.contains(".lease("));
     assert!(!planner.contains(".binary_projection("));
+    assert_eq!(
+        lifecycle.matches("fn joined_resource_projection(").count(),
+        2,
+        "one Resource backing join and one heap-copy source forwarding seam remain"
+    );
+    assert_eq!(
+        lifecycle.matches(".resource_projection(resolved)").count(),
+        1,
+        "lifecycle alone joins structural Resource projection to its carrier"
+    );
+    assert_eq!(
+        lifecycle
+            .matches("self.backing().joined_resource_projection(root)")
+            .count(),
+        1,
+        "the heap-copy source forwards exactly once to the proven Resource join"
+    );
+    assert_eq!(
+        planner
+            .matches(".joined_resource_projection(frame.root)")
+            .count(),
+        1,
+        "the planner has one joined owner-bearing Resource projection consumer"
+    );
+    assert!(!planner.contains(".resource_projection("));
+    assert_eq!(
+        planner
+            .matches("FragmentHeapCopyFaultPoint::AfterResourcePrepared")
+            .count(),
+        1,
+        "the prepared Resource cache has one deterministic terminal seam"
+    );
     assert!(lifecycle.contains("NonEmptyManifestUnsupported"));
     assert!(lifecycle.contains("transition_for_fragment_attachment"));
     assert!(lifecycle.contains("arm_contained_binary_owner_drop_fault"));
@@ -334,7 +366,7 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     for forbidden in ["ProcessHeap", "OffHeapTerm", "MatchContext"] {
         assert!(
             !lifecycle.contains(forbidden),
-            "binary manifest gained {forbidden}"
+            "Fragment manifest gained {forbidden}"
         );
     }
     for forbidden in ["ExternalPid", "ExternalPort", "ExternalRef", "MagicRef"] {
@@ -394,6 +426,43 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             assert!(
                 !source.contains(".joined_binary_projection("),
                 "joined binary projection consumer escaped into {}",
+                source_path.display()
+            );
+        }
+        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+            && source_path
+                != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+        {
+            assert!(
+                !source.contains(".joined_resource_projection("),
+                "joined Resource projection consumer escaped into {}",
+                source_path.display()
+            );
+        }
+        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs") {
+            let production =
+                if source_path == manifest.join("src/execution_word/region_set/storage.rs") {
+                    source
+                        .split("#[cfg(test)]\nmod tests")
+                        .next()
+                        .expect("B5 production prefix")
+                } else {
+                    &source
+                };
+            for constructor in ["begin_resource_source(", "acquire_resource("] {
+                assert!(
+                    !production.contains(constructor),
+                    "Resource manifest constructor escaped into {}: {constructor}",
+                    source_path.display()
+                );
+            }
+        }
+        if source_path != manifest.join("src/execution_word/structural_fragment.rs")
+            && source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+        {
+            assert!(
+                !source.contains(".resource_projection("),
+                "raw Resource projection consumer escaped into {}",
                 source_path.display()
             );
         }

@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+use crate::execution_word::fragment_lifecycle::{
+    JoinedFragmentBinaryProjection, JoinedFragmentResourceProjection,
+};
 use crate::execution_word::structural_fragment::{
     FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
     FragmentProjectionRejection, ResolvedFragmentRoot,
@@ -150,6 +152,10 @@ impl FragmentCopyPlan {
         }
         let mut binary_by_locus = HashMap::new();
         binary_by_locus
+            .try_reserve(root_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut resource_by_locus = HashMap::new();
+        resource_by_locus
             .try_reserve(root_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
 
@@ -304,6 +310,18 @@ impl FragmentCopyPlan {
                 if binary_by_locus.insert(locus, prepared).is_some() {
                     return Err(FragmentHeapCopyRejection::DuplicateObject);
                 }
+            } else if frame.root.shape() == FragmentObjectShape::Resource {
+                resource_by_locus
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                let JoinedFragmentResourceProjection { owner } = source
+                    .joined_resource_projection(frame.root)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidResource)?;
+                let prepared = ContainedResourceDescriptor::new(owner.clone());
+                if resource_by_locus.insert(locus, prepared).is_some() {
+                    return Err(FragmentHeapCopyRejection::DuplicateObject);
+                }
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterResourcePrepared)?;
             } else {
                 source
                     .storage()
@@ -335,6 +353,7 @@ impl FragmentCopyPlan {
                         | FragmentObjectShape::Port
                         | FragmentObjectShape::Pid
                         | FragmentObjectShape::NativeRecord
+                        | FragmentObjectShape::Resource
                 )
             })
             .count()
@@ -397,7 +416,8 @@ impl FragmentCopyPlan {
                 | FragmentObjectShape::Ref
                 | FragmentObjectShape::Port
                 | FragmentObjectShape::Pid
-                | FragmentObjectShape::NativeRecord => {
+                | FragmentObjectShape::NativeRecord
+                | FragmentObjectShape::Resource => {
                     let zero_based_slot = first_descriptor_slot
                         .checked_add(descriptor_inputs.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
@@ -559,6 +579,13 @@ impl FragmentCopyPlan {
                                 },
                             )
                         }
+                        FragmentObjectShape::Resource => {
+                            PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Resource(
+                                resource_by_locus
+                                    .remove(&FragmentLocus::from(root))
+                                    .ok_or(FragmentHeapCopyRejection::InvalidResource)?,
+                            ))
+                        }
                         FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
                             unreachable!("term-bearing Fragment objects use direct placement")
                         }
@@ -634,6 +661,12 @@ impl FragmentCopyPlan {
                 binary_lease_slot,
             });
             binary_inputs.push(binary_input);
+        }
+        if !binary_by_locus.is_empty() {
+            return Err(FragmentHeapCopyRejection::InvalidBinary);
+        }
+        if !resource_by_locus.is_empty() {
+            return Err(FragmentHeapCopyRejection::InvalidResource);
         }
 
         let mut direct_starts = Vec::new();
@@ -759,6 +792,7 @@ pub(super) enum FragmentHeapCopyRejection {
     InvalidNumeric,
     InvalidNativeRecord,
     InvalidBinary,
+    InvalidResource,
     NonTermField,
     DuplicateObject,
     Cycle,
@@ -777,6 +811,7 @@ pub(super) enum FragmentHeapCopyFaultPoint {
     BeforePlanning,
     AfterPlanning,
     BeforeBinaryInlineDataBox,
+    AfterResourcePrepared,
     BeforeNativeRecordFieldNamesBox,
     BeforeNativeRecordSourceChildrenBox,
     BeforeNativeRecordDestinationChildrenBox,

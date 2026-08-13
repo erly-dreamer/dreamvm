@@ -73,7 +73,7 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
     );
     assert_eq!(
         lifecycle
-            .matches("owner: source.owner.clone_exact(),")
+            .matches("Some(Self::binary(self.binary_owner()?.clone_exact()))")
             .count(),
         1,
         "one source group clone enters each manifest entry"
@@ -97,8 +97,8 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
     );
     assert_eq!(
         lifecycle.matches(".clone_exact()").count(),
-        2,
-        "the contained-owner wrapper and manifest acquire are the lifecycle clone callers"
+        1,
+        "the mixed contained-owner wrapper is the sole lifecycle clone caller"
     );
     assert_eq!(
         planner.matches(".clone_exact()").count(),

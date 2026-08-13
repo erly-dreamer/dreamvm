@@ -323,9 +323,13 @@ Flags: `GATED`, `PLANNED`.
   exact retirement inside one private module. Its safe nonrecursive Fragment
   planner and private transaction copy the closed immediate, tuple, cons,
   float, bignum, VM-local Ref/Port/Pid, self-describing NativeRecord, and
-  validated Binary/BitBinary cohort into a complete replacement allocation.
+  validated Binary/BitBinary and Resource cohort into a complete replacement
+  allocation.
   Binary placement stays safe: inline values use direct words, while each
   joined leased locus adds one direct window and one fresh cold support slot.
+  Each joined Resource locus adds only one fresh cold `0x87` descriptor and
+  qualified `INITIAL` slot, preserving the exact Arc and open or closed state
+  without invoking explicit close.
   NativeRecord
   metadata and value planning remains safe and adds no raw authority.
   The existing audited retirement boundary now uses an allocation-free plan to

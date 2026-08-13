@@ -4,7 +4,7 @@ Status: implemented C1 production-owner precursor through destination
 admission; the precursor remains candidate-only and the private Slice 4
 RegionSet consumer is implemented in its own packet; immutable sharing and
 exact full-locus shared root capabilities cover the closed local scanner
-cohort, including proof-only Binary/BitBinary carriers
+cohort, including proof-only Binary/BitBinary and Resource carriers
 
 ## Outcome
 
@@ -12,8 +12,8 @@ The admitted local structural proof now moves into `FragmentBackingV1` and
 joins an exact VM identity, one VM-wide nonzero
 Fragment owner generation, one complete nonempty root group, and one real
 validated external manifest. Ordinary admitted graphs keep it empty. Private
-proof builders may populate it with one frozen binary owner per leased object
-locus.
+proof builders may populate it with one frozen binary owner or contained exact
+Resource owner per object locus.
 The resulting owner follows one of these consuming paths:
 
 ```text
@@ -22,7 +22,8 @@ Building -> SealedUnique -> SharedImmutableFragment -> SharedFragmentRoot
                          -> InTransit -> UniqueAttachmentCandidate (empty only)
 ```
 
-The heap-copy branch admits the validated binary manifest and remains private
+The heap-copy branch admits the validated mixed Binary and Resource manifest
+and remains private
 and production-unreachable. The historical `InTransit` branch requires an
 empty manifest. Its `UniqueAttachmentCandidate` is intentionally not ADR 0041
 `AttachedUnique`. It proves that one in-transit owner, transfer ticket, and
@@ -125,21 +126,22 @@ splitting backing or manifest authority.
 The admitted scanner set contains two-word cons cells, tuples whose payload is
 entirely term-bearing Fragment words, exact finite floats, and canonical
 signed-magnitude bignums, VM-local identities, self-describing NativeRecord,
-and inline or leased Binary/BitBinary windows. `fragment-word-v1` uses its
+inline or leased Binary/BitBinary windows, and exact Resource shells.
+`fragment-word-v1` uses its
 boxed and cons reference
 classes for Fragment-local segment and word offsets. Numeric payload words are
-scanner-owned scalar data rather than term edges. Only leased Binary/BitBinary
-loci have an external owner edge in this closed cohort.
+scanner-owned scalar data rather than term edges. Leased Binary/BitBinary and
+Resource loci have external owner edges in this closed cohort.
 
 The exact manifest is an opaque move-only `LocalFragmentManifest` over a
-private binary carrier. Build admission requires the exact manifest protocol
+private Binary or Resource carrier. Build admission requires the exact manifest protocol
 domain bound to the Fragment domain and proves a complete bijection between
 leased structural loci and manifest entries. A manifest from another
 protocol domain is retired and rejected before a Fragment generation or live
-registration is created. Inline and nonbinary graphs retain the empty case.
+registration is created. Inline and ordinary noncarrier graphs retain the empty case.
 
-The carrier authority is limited to Binary/BitBinary. It does not authorize
-resource, magic, literal, deferred, or other owner families. Each such family
+The carrier authority is limited to Binary/BitBinary and Resource. It does not
+authorize magic, literal, deferred, or other owner families. Each such family
 still needs its descriptor location, closed concrete lease carrier, and
 one-to-one manifest seal check.
 

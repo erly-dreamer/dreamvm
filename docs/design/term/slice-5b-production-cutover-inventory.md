@@ -187,17 +187,18 @@ Slice 4 and Slice 5a are necessary but insufficient:
 - `LocalFragmentBuilding`, `SealedUniqueFragment`, and
   `SharedImmutableFragment` prove the local
   tuple, cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
-  self-describing NativeRecord, and validated Binary/BitBinary lifecycle
+  self-describing NativeRecord, and validated Binary/BitBinary and Resource lifecycle
   precursor. The
   shared branch is one-way safe `Arc` ownership,
   publishes complete root-capability batches pairing the exact owner with each
   `RootId`, rolls back partial preparation, and gives final-owner drop the sole
-  retirement authority. A nonempty binary manifest can also enter the private
+  retirement authority. A nonempty manifest containing Binary and/or Resource
+  entries can also enter the private
   heap-copy transit. The historical empty-manifest unique transfer path still
   ends at an attachment candidate. That private heap-copy transit can copy
   the portable-immediate, tuple, cons, finite-float, canonical-bignum,
   VM-local `Ref`/`Port`/`Pid`, self-describing NativeRecord, and joined
-  Binary/BitBinary cohort into B5 while
+  Binary/BitBinary and Resource cohort into B5 while
   preserving a caller-supplied root cohort. Neither path supplies a production
   graph builder, public owner,
   durable holder, exhaustive runtime root join, or receiver consumer.
@@ -217,6 +218,9 @@ Slice 4 and Slice 5a are necessary but insufficient:
   now joins those owners to exact structural loci and the inactive heap-copy
   path reacquires them into fresh B5 support slots. This grants no public or
   production transfer authority.
+  Resource entries join the same whole-manifest bijection. The copy path clones
+  each distinct locus into one fresh cold `0x87` descriptor and qualified
+  `INITIAL` slot without invoking explicit close.
   It still cannot allocate production process objects or install arbitrary
   valid graphs, and no production holder supplies its exhaustive root set.
 - Portable immediates, tuple, cons, finite float, canonical bignum, and VM-local
@@ -231,8 +235,9 @@ Slice 4 and Slice 5a are necessary but insufficient:
   their representation-neutral semantic kernel closes. The private B5
   resource descriptor now retains one exact `ResourceRef` Arc identity under
   code `0x87`; its prepublication and terminal guards contain hostile final
-  Drop without invoking explicit close. It has no Fragment, 5c, public term,
-  or production consumer. Every other family
+  Drop without invoking explicit close. The inactive private Fragment copy is
+  its sole Fragment consumer. It has no 5c, public term, or production
+  consumer. Every other family
   still needs its exact owner-level descriptor before
   arbitrary execution slots can switch to `ExecutionWord`.
 

@@ -400,8 +400,9 @@ RegionSet convergence uses these review boundaries:
   allocation, or aggregate unsafe implementation.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
   collector integration, the callable-generation and code lease for funs,
-  the concrete magic and resource Fragment manifest carriers, and the full map semantic
-  adapters. Close the binary family with cross-owner destination-lease
+  the concrete magic Fragment manifest carrier, production Resource holders
+  and exhaustive root integration, and the full map semantic adapters. Close
+  the binary family with cross-owner destination-lease
   minting, Fragment and message transfer, alias-sensitive introspection, and
   authoritative B5-to-`ProcessHeap` usage accounting for all five policy
   words. The maintained
@@ -511,15 +512,20 @@ RegionSet convergence uses these review boundaries:
   heap-or-attached schema.
   The inactive private prerequisite now copies the portable immediate, tuple,
   cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
-  self-describing NativeRecord, and validated Binary/BitBinary cohort into a
+  self-describing NativeRecord, and validated Binary/BitBinary and Resource
+  cohort into a
   complete replacement B5 allocation. Inline binaries stay direct; each
   distinct joined leased locus gets one fresh B5 support slot. It preserves
-  full-locus aliases and rewrites the
-  caller-supplied root cohorts, and retires its source on every terminal.
+  full-locus aliases and rewrites the caller-supplied root cohorts. Each joined
+  Resource locus receives one fresh cold `0x87` descriptor and qualified
+  `INITIAL` slot. Pointer-equal distinct loci retain distinct Arc edges, and
+  rollback never invokes explicit close. It retains its source through every
+  transaction terminal.
   NativeRecord needs no definition lease in this transaction, but
   `PersistentRoot` still rejects it until its representation-neutral semantic
   kernel closes. This prerequisite does not close arbitrary families, external
-  manifest families beyond the closed binary carrier, production holders, or
+  manifest families beyond the closed Binary and Resource carrier, production
+  holders, or
   the exhaustive `RootInventory` join
   required to check this item.
 - [ ] Account for descriptor registries and children; persistent HAMT nodes,

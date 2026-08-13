@@ -481,16 +481,21 @@ owner with every opaque `RootId`; checked reserve, exact retained-root
 validation, accounting exhaustion, and deterministic partial-construction
 failure all return without changing the borrowed shared owner. Only the final
 shared capability retires the backing, root group, validated manifest, and
-registration. Private binary proof builders can populate that manifest with
-one frozen owner per leased object locus; ordinary graphs keep it empty. This
+registration. Private Binary and Resource proof builders can populate that
+manifest with one contained owner per exact object locus; ordinary graphs keep
+it empty. This
 is not the full 5b Fragment lifecycle. A separate inactive private
 `HeapCopyTransit` now consumes the portable immediate, tuple, cons,
 finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing
-NativeRecord, and joined Binary/BitBinary cohort into a complete replacement
+NativeRecord, and joined Binary/BitBinary and Resource cohort into a complete replacement
 B5 allocation and
 rewrites its explicitly supplied roots. Local identity shells preserve their
 numeric shape and bind to the exact Fragment VM during same-VM admission;
 external identities and `MagicRef` remain deferred.
+Each joined Resource locus becomes one fresh cold `0x87` descriptor and
+qualified `INITIAL` slot. Same-locus aliases share an Arc edge, pointer-equal
+distinct loci remain distinct, and rollback preserves state without invoking
+explicit close.
 Remaining graph families, production transfer consumers, the exhaustive
 `RootInventory` join, and durable holders stay open. The same cohort also
 admits selected finite-float and canonical-bignum roots through the private
@@ -724,11 +729,13 @@ magic refs need a concrete manifest carrier. The private resource family now
 has an exact `0x87` resident descriptor retaining one `ResourceRef` Arc
 identity. Build, relocation, collection, rollback, receiver loss, and terminal
 retirement preserve that identity and never invoke explicit close. This is not
-a Fragment manifest carrier or production constructor. HAMTs now have their
+a production constructor. The private Fragment carrier and heap-copy join now
+preserve the same identity and terminal law. HAMTs now have their
 physical B5 descriptor but still need full semantic adapters around
 `PersistentMapStore`. This is current private implementation evidence, not a
-production constructor, holder cutover, resource Fragment manifest carrier,
-magic-ref carrier, or claim of unrestricted fresh-input family closure. The current build path
+production constructor, holder cutover, production Resource holder or root
+integration, magic-ref carrier, or claim of unrestricted fresh-input family
+closure. The current build path
 does not yet establish arbitrary graph admission, so a successful stopped
 collection proves closure only for the already admitted physical universe.
 Production usage accounting,
@@ -1544,7 +1551,8 @@ The
 now consumes that proof for the closed local scanner families. It joins exact
 VM identity, a VM-wide nonwrapping owner generation, and a real validated
 external manifest, then implements consuming `Building` and `SealedUnique`
-ownership. A nonempty binary manifest may enter shared ownership or the
+ownership. A nonempty manifest containing Binary and/or Resource entries may
+enter shared ownership or the
 private heap-copy transit. The historical empty-manifest branch enters
 `InTransit`; destination admission validates the source, Fragment, manifest,
 and intended destination fields and produces `UniqueAttachmentCandidate`.
@@ -2219,7 +2227,7 @@ work.
   scheduler's shallow root-admission proof. Its inactive Fragment copy
   transaction installs the portable-immediate, tuple, cons, finite-float,
   canonical-bignum, VM-local Ref/Port/Pid, self-describing NativeRecord, and
-  validated Binary/BitBinary cohort into a complete replacement B5 and
+  validated Binary/BitBinary and Resource cohort into a complete replacement B5 and
   rewrites an explicitly supplied root cohort. It has no production consumer
   or exhaustive `RootInventory` join. Unrestricted valid-graph and deferred
   family coverage, all five binary-vheap policy laws, final density,
@@ -2240,8 +2248,10 @@ work.
   returning the 592-byte report separately from runtime backing.
 - The first production-owner join now consumes that proof for tuple, cons,
   finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing
-  NativeRecord, and private Binary/BitBinary storage through `Building` and
-  `SealedUnique`. A nonempty binary manifest may enter `SharedImmutableFragment`
+  NativeRecord, and private Binary/BitBinary and Resource storage through
+  `Building` and `SealedUnique`. A nonempty manifest containing Binary and/or
+  Resource entries may
+  enter `SharedImmutableFragment`
   or the private heap-copy transit. Only the historical empty-manifest branch
   enters `InTransit` and a destination-admitted `UniqueAttachmentCandidate`.
   The lifecycle supplies VM-wide owner generation uniqueness,

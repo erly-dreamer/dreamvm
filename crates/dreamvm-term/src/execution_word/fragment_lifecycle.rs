@@ -25,7 +25,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::VmIdentityDomain;
 use crate::binary_storage::BinaryOwnerLease;
 #[cfg(test)]
 use crate::binary_storage::{BinaryOwnerLeaseRejection, BinaryStorage};
@@ -41,14 +40,15 @@ use crate::external_manifest::{
     ManifestAcquireFailure, ManifestBuilder, ManifestLeaseMetadata, ManifestSegment,
 };
 use crate::vm_identity::FragmentGenerationMintError;
+use crate::{ResourceRef, VmIdentityDomain};
 
 #[cfg(test)]
 use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
 #[cfg(test)]
 use super::StructuralFragmentSealReport;
 use super::structural_fragment::{
-    FragmentBinaryProjection, FragmentNumericProjection, FragmentProjectionRejection,
-    ResolvedFragmentRoot, ValidatedFragmentRootTable,
+    FragmentBinaryProjection, FragmentManifestProjection, FragmentNumericProjection,
+    FragmentProjectionRejection, ResolvedFragmentRoot, ValidatedFragmentRootTable,
 };
 use super::term_domain::{
     FragmentHeapCopyBinding, FragmentHeapCopyBindingRejection, FragmentHeapCopyDestination,
@@ -85,7 +85,9 @@ fn subtract(counter: &AtomicU64, amount: u64, name: &str) {
 std::thread_local! {
     static POST_JOIN_LIFECYCLE_FAULT: Cell<bool> = const { Cell::new(false) };
     static SHARED_ROOT_PUBLICATION_FAULT_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
-    static BINARY_MANIFEST_JOIN_STORAGE_FAULT: Cell<bool> = const { Cell::new(false) };
+    static MANIFEST_JOIN_STORAGE_FAULT: Cell<bool> = const { Cell::new(false) };
+    static RESOURCE_OWNER_BOX_RESERVE_FAULT: Cell<bool> = const { Cell::new(false) };
+    static RESOURCE_OWNER_BOX_CAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
     static CONTAINED_BINARY_OWNER_DROP_FAULT: std::cell::RefCell<Option<Arc<AtomicU64>>> = const {
         std::cell::RefCell::new(None)
     };
@@ -113,11 +115,28 @@ fn arm_contained_binary_owner_drop_fault(payload_drops: Arc<AtomicU64>) {
 }
 
 #[cfg(test)]
-fn arm_binary_manifest_join_storage_fault() {
-    BINARY_MANIFEST_JOIN_STORAGE_FAULT.with(|armed| {
+fn arm_manifest_join_storage_fault() {
+    MANIFEST_JOIN_STORAGE_FAULT.with(|armed| {
+        assert!(!armed.replace(true), "manifest join fault already armed");
+    });
+}
+
+#[cfg(test)]
+fn arm_resource_owner_box_reserve_fault() {
+    RESOURCE_OWNER_BOX_RESERVE_FAULT.with(|armed| {
         assert!(
             !armed.replace(true),
-            "binary manifest join fault already armed"
+            "Resource owner box reserve fault already armed"
+        );
+    });
+}
+
+#[cfg(test)]
+fn arm_resource_owner_box_capacity_fault() {
+    RESOURCE_OWNER_BOX_CAPACITY_FAULT.with(|armed| {
+        assert!(
+            !armed.replace(true),
+            "Resource owner box capacity fault already armed"
         );
     });
 }
@@ -158,25 +177,71 @@ fn inject_shared_root_publication_fault(published: usize) -> bool {
     })
 }
 
-struct ContainedBinaryOwner(Option<BinaryOwnerLease>);
+#[allow(
+    dead_code,
+    reason = "proof-only manifest source constructors are erased from production"
+)]
+enum FragmentLeaseOwner {
+    Binary(BinaryOwnerLease),
+    Resource(Box<[ResourceRef]>),
+}
 
-impl ContainedBinaryOwner {
+struct ContainedFragmentLeaseOwner(Option<FragmentLeaseOwner>);
+
+const _: () = {
+    assert!(core::mem::size_of::<ContainedFragmentLeaseOwner>() == 32);
+};
+
+impl ContainedFragmentLeaseOwner {
     #[cfg(test)]
-    fn new(owner: BinaryOwnerLease) -> Self {
-        Self(Some(owner))
+    fn binary(owner: BinaryOwnerLease) -> Self {
+        Self(Some(FragmentLeaseOwner::Binary(owner)))
     }
 
-    fn get(&self) -> &BinaryOwnerLease {
-        self.0.as_ref().expect("live contained binary owner")
+    #[cfg(test)]
+    fn resource(owner: Box<[ResourceRef]>) -> Self {
+        assert_eq!(owner.len(), 1, "one Resource locus owns one manifest entry");
+        Self(Some(FragmentLeaseOwner::Resource(owner)))
+    }
+
+    fn binary_owner(&self) -> Option<&BinaryOwnerLease> {
+        match self.0.as_ref().expect("live contained Fragment owner") {
+            FragmentLeaseOwner::Binary(owner) => Some(owner),
+            FragmentLeaseOwner::Resource(_) => None,
+        }
+    }
+
+    fn resource_owner(&self) -> Option<&ResourceRef> {
+        match self.0.as_ref().expect("live contained Fragment owner") {
+            FragmentLeaseOwner::Binary(_) => None,
+            FragmentLeaseOwner::Resource(owners) => {
+                let [owner] = owners.as_ref() else {
+                    panic!("one Resource locus owns one manifest entry");
+                };
+                Some(owner)
+            }
+        }
+    }
+
+    fn retained_nested_storage_report(&self) -> Option<(u64, u64)> {
+        match self.0.as_ref().expect("live contained Fragment owner") {
+            FragmentLeaseOwner::Binary(_) => Some((0, 0)),
+            FragmentLeaseOwner::Resource(owners) => {
+                let [_] = owners.as_ref() else {
+                    return None;
+                };
+                Some((u64::try_from(core::mem::size_of::<ResourceRef>()).ok()?, 1))
+            }
+        }
     }
 
     #[cfg(test)]
-    fn clone_exact(&self) -> Self {
-        Self::new(self.get().clone_exact())
+    fn clone_binary_exact(&self) -> Option<Self> {
+        Some(Self::binary(self.binary_owner()?.clone_exact()))
     }
 }
 
-impl Drop for ContainedBinaryOwner {
+impl Drop for ContainedFragmentLeaseOwner {
     fn drop(&mut self) {
         let Some(owner) = self.0.take() else {
             return;
@@ -195,8 +260,44 @@ impl Drop for ContainedBinaryOwner {
     }
 }
 
-struct FragmentBinaryLeaseCarrier {
-    owner: ContainedBinaryOwner,
+#[cfg(test)]
+struct ContainedResourceRef(Option<ResourceRef>);
+
+#[cfg(test)]
+impl ContainedResourceRef {
+    fn new(resource: ResourceRef) -> Self {
+        Self(Some(resource))
+    }
+
+    fn get(&self) -> &ResourceRef {
+        self.0.as_ref().expect("live contained ResourceRef")
+    }
+
+    fn take(&mut self) -> ResourceRef {
+        self.0.take().expect("live contained ResourceRef")
+    }
+
+    fn into_resource(mut self) -> ResourceRef {
+        self.take()
+    }
+}
+
+#[cfg(test)]
+impl Drop for ContainedResourceRef {
+    fn drop(&mut self) {
+        let Some(resource) = self.0.take() else {
+            return;
+        };
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(resource);
+        })) {
+            core::mem::forget(payload);
+        }
+    }
+}
+
+struct FragmentLeaseCarrier {
+    owner: ContainedFragmentLeaseOwner,
     owner_generation: ExternalOwnerGeneration,
     segment: SegmentId,
     lease_word_offset: WordOffset,
@@ -206,7 +307,7 @@ struct FragmentBinaryLeaseCarrier {
 #[doc(hidden)]
 #[must_use = "a local Fragment manifest must join or retire"]
 pub struct LocalFragmentManifest {
-    inner: ExternalManifest<FragmentBinaryLeaseCarrier>,
+    inner: ExternalManifest<FragmentLeaseCarrier>,
 }
 
 impl LocalFragmentManifest {
@@ -227,14 +328,26 @@ impl LocalFragmentManifest {
     }
 
     fn retained_storage_report(&self) -> Option<(u64, u64)> {
-        self.inner
-            .retained_storage_report()
-            .map(|report| (report.requested_bytes, report.requested_allocations))
+        let report = self.inner.retained_storage_report()?;
+        self.inner.leases().try_fold(
+            (report.requested_bytes, report.requested_allocations),
+            |(bytes, allocations), lease| {
+                let (nested_bytes, nested_allocations) =
+                    lease.carrier().owner.retained_nested_storage_report()?;
+                Some((
+                    bytes.checked_add(nested_bytes)?,
+                    allocations.checked_add(nested_allocations)?,
+                ))
+            },
+        )
     }
 
     fn retained_binary_charge(&self) -> Option<u64> {
         self.inner.leases().try_fold(0_u64, |total, lease| {
-            let charge = u64::try_from(lease.carrier().owner.get().retained_byte_charge()).ok()?;
+            let Some(owner) = lease.carrier().owner.binary_owner() else {
+                return Some(total);
+            };
+            let charge = u64::try_from(owner.retained_byte_charge()).ok()?;
             total.checked_add(charge)
         })
     }
@@ -254,22 +367,25 @@ impl LocalFragmentManifest {
 }
 
 #[cfg(test)]
-impl FragmentBinaryManifestBuilder {
+impl FragmentManifestBuilder {
     pub(super) fn acquire(
         &mut self,
         source: &FragmentBinarySourceGroup,
         segment: SegmentId,
         lease_word_offset: WordOffset,
-    ) -> Result<ManifestLeaseId, FragmentBinaryManifestAcquireRejection> {
+    ) -> Result<ManifestLeaseId, FragmentManifestAcquireRejection> {
         if source
             .domain
             .upgrade()
             .is_none_or(|domain| !Arc::ptr_eq(&domain, &self.domain.0))
         {
-            return Err(FragmentBinaryManifestAcquireRejection::ForeignDomain);
+            return Err(FragmentManifestAcquireRejection::ForeignDomain);
         }
-        let carrier = FragmentBinaryLeaseCarrier {
-            owner: source.owner.clone_exact(),
+        let carrier = FragmentLeaseCarrier {
+            owner: source
+                .owner
+                .clone_binary_exact()
+                .expect("binary source group retains a binary owner"),
             owner_generation: source.owner_generation,
             segment,
             lease_word_offset,
@@ -281,10 +397,47 @@ impl FragmentBinaryManifestBuilder {
         );
         self.inner.acquire(metadata, carrier).map_err(|error| {
             let reason = match error.reason() {
-                ManifestAcquireFailure::EntryLimit => {
-                    FragmentBinaryManifestAcquireRejection::EntryLimit
-                }
-                ManifestAcquireFailure::Storage => FragmentBinaryManifestAcquireRejection::Storage,
+                ManifestAcquireFailure::EntryLimit => FragmentManifestAcquireRejection::EntryLimit,
+                ManifestAcquireFailure::Storage => FragmentManifestAcquireRejection::Storage,
+            };
+            drop(error.into_carrier());
+            reason
+        })
+    }
+
+    pub(super) fn acquire_resource(
+        &mut self,
+        source: &FragmentResourceSourceGroup,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<ManifestLeaseId, FragmentManifestAcquireRejection> {
+        if source
+            .domain
+            .upgrade()
+            .is_none_or(|domain| !Arc::ptr_eq(&domain, &self.domain.0))
+        {
+            return Err(FragmentManifestAcquireRejection::ForeignDomain);
+        }
+        let owner = exact_resource_owner_box(ContainedResourceRef::new(source.owner.get().clone()))
+            .map_err(|owner| {
+                drop(owner);
+                FragmentManifestAcquireRejection::Storage
+            })?;
+        let carrier = FragmentLeaseCarrier {
+            owner: ContainedFragmentLeaseOwner::resource(owner),
+            owner_generation: source.owner_generation,
+            segment,
+            lease_word_offset,
+        };
+        let metadata = ManifestLeaseMetadata::new(
+            ExternalLeaseKind::Resource,
+            source.owner_generation,
+            ManifestSegment::new(segment.get() - 1),
+        );
+        self.inner.acquire(metadata, carrier).map_err(|error| {
+            let reason = match error.reason() {
+                ManifestAcquireFailure::EntryLimit => FragmentManifestAcquireRejection::EntryLimit,
+                ManifestAcquireFailure::Storage => FragmentManifestAcquireRejection::Storage,
             };
             drop(error.into_carrier());
             reason
@@ -310,14 +463,21 @@ impl fmt::Debug for LocalFragmentManifest {
 
 #[cfg(test)]
 pub(super) struct FragmentBinarySourceGroup {
-    owner: ContainedBinaryOwner,
+    owner: ContainedFragmentLeaseOwner,
     owner_generation: ExternalOwnerGeneration,
     domain: Weak<FragmentDomainState>,
 }
 
 #[cfg(test)]
-pub(super) struct FragmentBinaryManifestBuilder {
-    inner: ManifestBuilder<FragmentBinaryLeaseCarrier>,
+pub(super) struct FragmentResourceSourceGroup {
+    owner: ContainedResourceRef,
+    owner_generation: ExternalOwnerGeneration,
+    domain: Weak<FragmentDomainState>,
+}
+
+#[cfg(test)]
+pub(super) struct FragmentManifestBuilder {
+    inner: ManifestBuilder<FragmentLeaseCarrier>,
     domain: FragmentVmDomain,
 }
 
@@ -338,10 +498,53 @@ pub(super) struct FragmentBinarySourceFailure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(test)]
-pub(super) enum FragmentBinaryManifestAcquireRejection {
+pub(super) enum FragmentResourceSourceRejection {
+    DomainClosed,
+    VmTerminal,
+    GenerationExhausted,
+}
+
+#[cfg(test)]
+pub(super) struct FragmentResourceSourceFailure {
+    resource: ContainedResourceRef,
+    pub(super) rejection: FragmentResourceSourceRejection,
+}
+
+#[cfg(test)]
+impl FragmentResourceSourceFailure {
+    pub(super) fn into_resource(self) -> ResourceRef {
+        self.resource.into_resource()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub(super) enum FragmentManifestAcquireRejection {
     ForeignDomain,
     EntryLimit,
     Storage,
+}
+
+#[cfg(test)]
+fn exact_resource_owner_box(
+    mut owner: ContainedResourceRef,
+) -> Result<Box<[ResourceRef]>, ContainedResourceRef> {
+    let mut owners = Vec::new();
+    if RESOURCE_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
+        || owners.try_reserve_exact(1).is_err()
+        || RESOURCE_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false))
+        || owners.capacity() != 1
+    {
+        return Err(owner);
+    }
+    owners.push(owner.take());
+    assert_eq!(
+        owners.len(),
+        1,
+        "one Resource locus owns one manifest entry"
+    );
+    assert_eq!(owners.capacity(), 1, "exact Resource owner box stays exact");
+    Ok(owners.into_boxed_slice())
 }
 
 pub(super) enum JoinedFragmentBinaryProjection<'backing> {
@@ -358,98 +561,129 @@ pub(super) enum JoinedFragmentBinaryProjection<'backing> {
     },
 }
 
-fn validate_binary_manifest(
+pub(super) struct JoinedFragmentResourceProjection<'backing> {
+    pub(super) owner: &'backing ResourceRef,
+}
+
+fn validate_fragment_manifest(
     backing: &FragmentBackingV1,
     manifest: &LocalFragmentManifest,
 ) -> Result<(), FragmentBuildRejection> {
     let entry_count = manifest.inner.len();
     let mut seen = Vec::new();
     #[cfg(test)]
-    if BINARY_MANIFEST_JOIN_STORAGE_FAULT.with(|armed| armed.replace(false)) {
-        return Err(FragmentBuildRejection::BinaryManifestStorage);
+    if MANIFEST_JOIN_STORAGE_FAULT.with(|armed| armed.replace(false)) {
+        return Err(FragmentBuildRejection::ManifestStorage);
     }
     seen.try_reserve_exact(entry_count)
-        .map_err(|_| FragmentBuildRejection::BinaryManifestStorage)?;
+        .map_err(|_| FragmentBuildRejection::ManifestStorage)?;
     seen.resize(entry_count, false);
     let mut rejection = None;
     backing
-        .visit_binary_projections(|resolved, projection| {
+        .visit_manifest_projections(|resolved, projection| {
             if rejection.is_some() {
                 return Ok(());
             }
-            let FragmentBinaryProjection::Leased {
-                kind,
-                bit_len,
-                bit_start,
-                lease_id,
-                lease_word_offset,
-            } = projection
-            else {
-                return Ok(());
+            let (lease_id, lease_word_offset, expected_kind, binary_window) = match projection {
+                FragmentManifestProjection::Binary(FragmentBinaryProjection::Inline { .. }) => {
+                    return Ok(());
+                }
+                FragmentManifestProjection::Binary(FragmentBinaryProjection::Leased {
+                    kind,
+                    bit_len,
+                    bit_start,
+                    lease_id,
+                    lease_word_offset,
+                }) => (
+                    lease_id,
+                    lease_word_offset,
+                    ExternalLeaseKind::Binary,
+                    Some((kind, bit_len, bit_start)),
+                ),
+                FragmentManifestProjection::Resource(projection) => (
+                    projection.lease_id,
+                    projection.lease_word_offset.get(),
+                    ExternalLeaseKind::Resource,
+                    None,
+                ),
             };
             let Some(index) = usize::try_from(lease_id.get() - 1).ok() else {
-                rejection = Some(FragmentBuildRejection::BinaryManifestLeaseId);
+                rejection = Some(FragmentBuildRejection::ManifestLeaseId);
                 return Ok(());
             };
             let Some(mark) = seen.get_mut(index) else {
-                rejection = Some(FragmentBuildRejection::BinaryManifestLeaseId);
+                rejection = Some(FragmentBuildRejection::ManifestLeaseId);
                 return Ok(());
             };
             if core::mem::replace(mark, true) {
-                rejection = Some(FragmentBuildRejection::BinaryManifestDuplicateLease);
+                rejection = Some(FragmentBuildRejection::ManifestDuplicateLease);
                 return Ok(());
             }
             let manifest_id = ManifestLeaseId::from_raw_for_fragment_join(lease_id);
             let Some(entry) = manifest.inner.lease(manifest_id) else {
-                rejection = Some(FragmentBuildRejection::BinaryManifestLeaseId);
+                rejection = Some(FragmentBuildRejection::ManifestLeaseId);
                 return Ok(());
             };
             let carrier = entry.carrier();
             let metadata = entry.metadata();
             if entry.id().get() != lease_id
-                || metadata.kind() != ExternalLeaseKind::Binary
+                || metadata.kind() != expected_kind
                 || metadata.owner_generation() != carrier.owner_generation
                 || metadata.segment().get() != resolved.segment() - 1
             {
-                rejection = Some(FragmentBuildRejection::BinaryManifestMetadata);
+                rejection = Some(FragmentBuildRejection::ManifestMetadata);
                 return Ok(());
             }
             if carrier.segment.get() != resolved.segment()
                 || carrier.lease_word_offset.get() != lease_word_offset
             {
-                rejection = Some(FragmentBuildRejection::BinaryManifestLocus);
+                rejection = Some(FragmentBuildRejection::ManifestLocus);
                 return Ok(());
             }
-            let owner = carrier.owner.get();
-            if owner.validate().is_err() {
-                rejection = Some(FragmentBuildRejection::BinaryManifestOwner);
-                return Ok(());
-            }
-            let Some(accessible_bits) = owner.accessible_bit_len() else {
-                rejection = Some(FragmentBuildRejection::BinaryManifestOwner);
-                return Ok(());
-            };
-            let Some(end) = bit_start.checked_add(bit_len) else {
-                rejection = Some(FragmentBuildRejection::BinaryManifestWindow);
-                return Ok(());
-            };
-            let small_is_exact_forced = bit_len > 512
-                || (owner.is_forced_retained() && bit_start == 0 && bit_len == accessible_bits);
-            if end > accessible_bits
-                || !small_is_exact_forced
-                || (kind == ObjectKind::Binary
-                    && (!bit_start.is_multiple_of(8) || !bit_len.is_multiple_of(8)))
-            {
-                rejection = Some(FragmentBuildRejection::BinaryManifestWindow);
+            match binary_window {
+                Some((kind, bit_len, bit_start)) => {
+                    let Some(owner) = carrier.owner.binary_owner() else {
+                        rejection = Some(FragmentBuildRejection::ManifestMetadata);
+                        return Ok(());
+                    };
+                    if owner.validate().is_err() {
+                        rejection = Some(FragmentBuildRejection::BinaryManifestOwner);
+                        return Ok(());
+                    }
+                    let Some(accessible_bits) = owner.accessible_bit_len() else {
+                        rejection = Some(FragmentBuildRejection::BinaryManifestOwner);
+                        return Ok(());
+                    };
+                    let Some(end) = bit_start.checked_add(bit_len) else {
+                        rejection = Some(FragmentBuildRejection::BinaryManifestWindow);
+                        return Ok(());
+                    };
+                    let small_is_exact_forced = bit_len > 512
+                        || (owner.is_forced_retained()
+                            && bit_start == 0
+                            && bit_len == accessible_bits);
+                    if end > accessible_bits
+                        || !small_is_exact_forced
+                        || (kind == ObjectKind::Binary
+                            && (!bit_start.is_multiple_of(8) || !bit_len.is_multiple_of(8)))
+                    {
+                        rejection = Some(FragmentBuildRejection::BinaryManifestWindow);
+                    }
+                }
+                None => {
+                    if carrier.owner.resource_owner().is_none() {
+                        rejection = Some(FragmentBuildRejection::ManifestMetadata);
+                    }
+                }
             }
             Ok(())
         })
-        .map_err(|_| FragmentBuildRejection::BinaryManifestLocus)?;
+        .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
     if let Some(rejection) = rejection {
         return Err(rejection);
     }
     if seen.iter().any(|seen| !seen) {
-        return Err(FragmentBuildRejection::BinaryManifestUnusedLease);
+        return Err(FragmentBuildRejection::ManifestUnusedLease);
     }
     Ok(())
 }
@@ -693,22 +927,22 @@ pub enum FragmentBuildRejection {
     ManifestVmMismatch,
     /// The supplied manifest came from another protocol domain.
     ManifestDomainMismatch,
-    /// A leased binary shell names no manifest entry.
-    BinaryManifestLeaseId,
-    /// Two distinct binary loci name the same manifest entry.
-    BinaryManifestDuplicateLease,
-    /// A manifest entry is not named by exactly one leased binary locus.
-    BinaryManifestUnusedLease,
-    /// Binary lease family, generation, or segment metadata disagrees.
-    BinaryManifestMetadata,
+    /// An external-owner shell names no manifest entry.
+    ManifestLeaseId,
+    /// Two distinct external-owner loci name the same manifest entry.
+    ManifestDuplicateLease,
+    /// A manifest entry is not named by exactly one external-owner locus.
+    ManifestUnusedLease,
+    /// Lease family, generation, or segment metadata disagrees.
+    ManifestMetadata,
     /// The carrier does not name the shell's exact lease-ID word.
-    BinaryManifestLocus,
+    ManifestLocus,
     /// The leased window is outside its owner or violates small-value policy.
     BinaryManifestWindow,
     /// The frozen binary owner no longer validates exactly.
     BinaryManifestOwner,
     /// Join scratch storage could not be reserved exactly.
-    BinaryManifestStorage,
+    ManifestStorage,
     /// The VM-lifetime Fragment owner has closed admission.
     DomainClosed,
     /// The VM identity is terminal.
@@ -732,20 +966,19 @@ impl fmt::Display for FragmentBuildRejection {
             Self::ManifestDomainMismatch => {
                 formatter.write_str("local Fragment manifest belongs to another protocol domain")
             }
-            Self::BinaryManifestLeaseId => {
-                formatter.write_str("Fragment binary shell names no manifest entry")
+            Self::ManifestLeaseId => {
+                formatter.write_str("Fragment external-owner shell names no manifest entry")
             }
-            Self::BinaryManifestDuplicateLease => {
-                formatter.write_str("distinct Fragment binary loci share one manifest entry")
+            Self::ManifestDuplicateLease => formatter
+                .write_str("distinct Fragment external-owner loci share one manifest entry"),
+            Self::ManifestUnusedLease => {
+                formatter.write_str("Fragment manifest entry has no exact shell locus")
             }
-            Self::BinaryManifestUnusedLease => {
-                formatter.write_str("Fragment binary manifest entry has no exact shell locus")
+            Self::ManifestMetadata => {
+                formatter.write_str("Fragment manifest metadata is not exact")
             }
-            Self::BinaryManifestMetadata => {
-                formatter.write_str("Fragment binary manifest metadata is not exact")
-            }
-            Self::BinaryManifestLocus => {
-                formatter.write_str("Fragment binary carrier locus is not exact")
+            Self::ManifestLocus => {
+                formatter.write_str("Fragment manifest carrier locus is not exact")
             }
             Self::BinaryManifestWindow => {
                 formatter.write_str("Fragment binary window is not canonical for its owner")
@@ -753,8 +986,8 @@ impl fmt::Display for FragmentBuildRejection {
             Self::BinaryManifestOwner => {
                 formatter.write_str("Fragment binary owner capability is invalid")
             }
-            Self::BinaryManifestStorage => {
-                formatter.write_str("Fragment binary manifest validation could not reserve storage")
+            Self::ManifestStorage => {
+                formatter.write_str("Fragment manifest validation could not reserve storage")
             }
             Self::DomainClosed => formatter.write_str("Fragment VM domain is closed"),
             Self::VmTerminal => formatter.write_str("Fragment VM identity is terminal"),
@@ -776,7 +1009,7 @@ impl std::error::Error for FragmentBuildRejection {}
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UniqueFragmentTransferRejection {
-    /// Historical attachment has no external binary-carrier authority.
+    /// Historical attachment has no nonempty external-owner manifest authority.
     NonEmptyManifestUnsupported,
     /// Cross-VM transfer requires a destination rebuild and lease reacquisition.
     DestinationVmMismatch,
@@ -798,9 +1031,8 @@ pub(super) enum FragmentHeapCopyAdmissionRejection {
 impl fmt::Display for UniqueFragmentTransferRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NonEmptyManifestUnsupported => {
-                formatter.write_str("unique Fragment attachment rejects external binary manifests")
-            }
+            Self::NonEmptyManifestUnsupported => formatter
+                .write_str("unique Fragment attachment rejects nonempty external-owner manifests"),
             Self::DestinationVmMismatch => {
                 formatter.write_str("unique Fragment transfer targets another VM")
             }
@@ -1060,7 +1292,7 @@ impl FragmentVmDomain {
         }
         self.0
             .manifest
-            .begin_manifest::<FragmentBinaryLeaseCarrier>()
+            .begin_manifest::<FragmentLeaseCarrier>()
             .map(|builder| LocalFragmentManifest {
                 inner: builder.seal(),
             })
@@ -1105,16 +1337,53 @@ impl FragmentVmDomain {
             }
         };
         Ok(FragmentBinarySourceGroup {
-            owner: ContainedBinaryOwner::new(owner),
+            owner: ContainedFragmentLeaseOwner::binary(owner),
             owner_generation,
             domain: Arc::downgrade(&self.0),
         })
     }
 
     #[cfg(test)]
-    pub(super) fn begin_binary_manifest(
+    pub(super) fn begin_resource_source(
         &self,
-    ) -> Result<FragmentBinaryManifestBuilder, FragmentBuildRejection> {
+        resource: ResourceRef,
+    ) -> Result<FragmentResourceSourceGroup, FragmentResourceSourceFailure> {
+        let resource = ContainedResourceRef::new(resource);
+        let admission_open = self
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission_open {
+            return Err(FragmentResourceSourceFailure {
+                resource,
+                rejection: FragmentResourceSourceRejection::DomainClosed,
+            });
+        }
+        let owner_generation = match self.0.vm.mint_fragment_external_owner_generation() {
+            Ok(generation) => generation,
+            Err(FragmentGenerationMintError::Terminal) => {
+                return Err(FragmentResourceSourceFailure {
+                    resource,
+                    rejection: FragmentResourceSourceRejection::VmTerminal,
+                });
+            }
+            Err(FragmentGenerationMintError::Exhausted) => {
+                return Err(FragmentResourceSourceFailure {
+                    resource,
+                    rejection: FragmentResourceSourceRejection::GenerationExhausted,
+                });
+            }
+        };
+        Ok(FragmentResourceSourceGroup {
+            owner: resource,
+            owner_generation,
+            domain: Arc::downgrade(&self.0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_manifest(&self) -> Result<FragmentManifestBuilder, FragmentBuildRejection> {
         let admission_open = self
             .0
             .admission_open
@@ -1128,10 +1397,8 @@ impl FragmentVmDomain {
         }
         self.0
             .manifest
-            .begin_manifest_with_limit::<FragmentBinaryLeaseCarrier>(
-                MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
-            )
-            .map(|inner| FragmentBinaryManifestBuilder {
+            .begin_manifest_with_limit::<FragmentLeaseCarrier>(MAX_EXECUTION_EXTERNAL_OWNER_SLOT)
+            .map(|inner| FragmentManifestBuilder {
                 inner,
                 domain: self.clone(),
             })
@@ -1140,10 +1407,10 @@ impl FragmentVmDomain {
 
     /// Consume a structural proof and exact manifest into real Building state.
     ///
-    /// Private proof-only builders may populate binary owner entries. This
-    /// join proves their complete locus-to-entry bijection and exact bound
-    /// manifest domain before registering storage. The structural attempt
-    /// report remains with the caller and never enters this lifecycle.
+    /// Private proof-only builders may populate Binary and Resource owner
+    /// entries. This join proves their complete locus-to-entry bijection and
+    /// exact bound manifest domain before registering storage. The structural
+    /// attempt report remains with the caller and never enters this lifecycle.
     ///
     /// # Errors
     ///
@@ -1198,7 +1465,7 @@ impl FragmentVmDomain {
             return Err(FragmentBuildRejection::AccountingOverflow);
         }
         let (fragment_storage, roots) = backing_parts.into_parts();
-        if let Err(rejection) = validate_binary_manifest(&fragment_storage, &manifest) {
+        if let Err(rejection) = validate_fragment_manifest(&fragment_storage, &manifest) {
             manifest.retire();
             return Err(rejection);
         }
@@ -1633,7 +1900,7 @@ impl SealedFragmentBacking {
         let projection = self
             .fragment_storage
             .binary_projection(resolved)
-            .map_err(|_| FragmentBuildRejection::BinaryManifestLocus)?;
+            .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
         let FragmentBinaryProjection::Leased {
             kind,
             bit_len,
@@ -1662,12 +1929,38 @@ impl SealedFragmentBacking {
             .as_ref()
             .and_then(|manifest| manifest.inner.lease(id))
             .map(|lease| lease.carrier())
-            .ok_or(FragmentBuildRejection::BinaryManifestLeaseId)?;
+            .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
         Ok(JoinedFragmentBinaryProjection::Leased {
             kind,
             bit_len,
             bit_start,
-            owner: carrier.owner.get(),
+            owner: carrier
+                .owner
+                .binary_owner()
+                .ok_or(FragmentBuildRejection::ManifestMetadata)?,
+        })
+    }
+
+    pub(super) fn joined_resource_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentResourceProjection<'_>, FragmentBuildRejection> {
+        let projection = self
+            .fragment_storage
+            .resource_projection(resolved)
+            .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
+        let id = ManifestLeaseId::from_raw_for_fragment_join(projection.lease_id);
+        let carrier = self
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.inner.lease(id))
+            .map(|lease| lease.carrier())
+            .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
+        Ok(JoinedFragmentResourceProjection {
+            owner: carrier
+                .owner
+                .resource_owner()
+                .ok_or(FragmentBuildRejection::ManifestMetadata)?,
         })
     }
 
@@ -2424,6 +2717,13 @@ impl FragmentHeapCopySource {
     ) -> Result<JoinedFragmentBinaryProjection<'_>, FragmentBuildRejection> {
         self.backing().joined_binary_projection(root)
     }
+
+    pub(super) fn joined_resource_projection(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentResourceProjection<'_>, FragmentBuildRejection> {
+        self.backing().joined_resource_projection(root)
+    }
 }
 
 impl Drop for FragmentHeapCopySource {
@@ -2843,8 +3143,10 @@ impl fmt::Debug for UniqueAttachmentCandidate {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::collections::HashSet;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
     use std::sync::{Arc, Weak};
 
     use proptest::prelude::*;
@@ -2853,12 +3155,120 @@ mod tests {
     use super::super::term_domain::{PublicationTargetMarker, SchedulerTermLease, TermDomainOwner};
     use crate::external_manifest::ExternalManifestVmOwner;
     use crate::{
-        FragmentBigIntSign, FragmentObjectShape, FragmentRootLocation, FragmentRootShape,
-        FragmentStorageSealCandidate, ObjectKind, SegmentId, StructuralFragmentSegment,
-        VmIdentityRuntimeOwner, WordCount, WordOffset, execution_word_proof,
+        ErasedResource, FragmentBigIntSign, FragmentObjectShape, FragmentRootLocation,
+        FragmentRootShape, FragmentStorageSealCandidate, ObjectKind, SegmentId,
+        StructuralFragmentSegment, VmIdentityRuntimeOwner, WordCount, WordOffset,
+        execution_word_proof,
     };
 
     use super::*;
+
+    struct FragmentTestResource {
+        closed: AtomicBool,
+    }
+
+    impl ErasedResource for FragmentTestResource {
+        fn is_closed(&self) -> bool {
+            self.closed.load(AtomicOrdering::SeqCst)
+        }
+
+        fn force_close(&self) {
+            self.closed.store(true, AtomicOrdering::SeqCst);
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn test_resource() -> ResourceRef {
+        ResourceRef::from_erased(
+            Arc::new(FragmentTestResource {
+                closed: AtomicBool::new(false),
+            }),
+            "fragment::FragmentTestResource",
+        )
+    }
+
+    struct HostileFragmentResource {
+        drops: Arc<AtomicU64>,
+        close_calls: Arc<AtomicU64>,
+        payload_drops: Arc<AtomicU64>,
+    }
+
+    struct HostileFragmentResourcePanicPayload(Arc<AtomicU64>);
+
+    impl Drop for HostileFragmentResourcePanicPayload {
+        fn drop(&mut self) {
+            increment(&self.0, "hostile Fragment Resource panic payload drop");
+            panic!("hostile Fragment Resource panic payload drop");
+        }
+    }
+
+    impl ErasedResource for HostileFragmentResource {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn force_close(&self) {
+            increment(&self.close_calls, "hostile Fragment Resource close");
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    impl Drop for HostileFragmentResource {
+        fn drop(&mut self) {
+            increment(&self.drops, "hostile Fragment Resource drop");
+            std::panic::panic_any(HostileFragmentResourcePanicPayload(Arc::clone(
+                &self.payload_drops,
+            )));
+        }
+    }
+
+    fn hostile_resource(
+        drops: Arc<AtomicU64>,
+        close_calls: Arc<AtomicU64>,
+        payload_drops: Arc<AtomicU64>,
+    ) -> ResourceRef {
+        ResourceRef::from_erased(
+            Arc::new(HostileFragmentResource {
+                drops,
+                close_calls,
+                payload_drops,
+            }),
+            "fragment::HostileFragmentResource",
+        )
+    }
+
+    struct CountedFragmentResource(Arc<AtomicU64>);
+
+    impl ErasedResource for CountedFragmentResource {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn force_close(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    impl Drop for CountedFragmentResource {
+        fn drop(&mut self) {
+            increment(&self.0, "counted Fragment Resource drop");
+        }
+    }
+
+    fn counted_resource(drops: Arc<AtomicU64>) -> ResourceRef {
+        ResourceRef::from_erased(
+            Arc::new(CountedFragmentResource(drops)),
+            "fragment::CountedFragmentResource",
+        )
+    }
 
     fn nonzero(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).expect("test value is nonzero")
@@ -2945,6 +3355,148 @@ mod tests {
 
     fn leased_binary_structural_proof(lease_id: u32) -> ValidatedFragmentStorageProof {
         leased_binary_window_structural_proof(lease_id, 520, 0)
+    }
+
+    fn resource_structural_proof(lease_id: u32) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let offset = WordOffset::new(0).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+            proof
+                .fragment_resource_lease_id(NonZeroU32::new(lease_id).unwrap())
+                .unwrap(),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(2).unwrap(),
+            words,
+            vec![proof.fragment_object_start(offset, FragmentObjectShape::Resource)],
+        );
+        let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
+        proof
+            .fragment_storage_seal_candidate(vec![segment], vec![root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn resource_pair_structural_proof(
+        first_id: u32,
+        second_id: u32,
+    ) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+            proof
+                .fragment_resource_lease_id(NonZeroU32::new(first_id).unwrap())
+                .unwrap(),
+            proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+            proof
+                .fragment_resource_lease_id(NonZeroU32::new(second_id).unwrap())
+                .unwrap(),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(4).unwrap(),
+            words,
+            vec![
+                proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Resource,
+                ),
+                proof.fragment_object_start(
+                    WordOffset::new(2).unwrap(),
+                    FragmentObjectShape::Resource,
+                ),
+            ],
+        );
+        let roots = [0, 2].map(|offset| {
+            proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment_id,
+                WordOffset::new(offset).unwrap(),
+            )
+        });
+        proof
+            .fragment_storage_seal_candidate(vec![segment], roots.into())
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn aliased_resource_structural_proof() -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let offset = WordOffset::new(0).unwrap();
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(2).unwrap(),
+            vec![
+                proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                proof
+                    .fragment_resource_lease_id(NonZeroU32::new(1).unwrap())
+                    .unwrap(),
+            ],
+            vec![proof.fragment_object_start(offset, FragmentObjectShape::Resource)],
+        );
+        let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
+        proof
+            .fragment_storage_seal_candidate(vec![segment], vec![root, root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn mixed_binary_resource_structural_proof(
+        binary_id: u32,
+        resource_id: u32,
+    ) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+            proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
+            proof.fragment_bigint_limb(520),
+            proof.fragment_bigint_limb(0),
+            proof.fragment_bigint_limb(u64::from(binary_id)),
+            proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+            proof
+                .fragment_resource_lease_id(NonZeroU32::new(resource_id).unwrap())
+                .unwrap(),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(7).unwrap(),
+            words,
+            vec![
+                proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Binary,
+                ),
+                proof.fragment_object_start(
+                    WordOffset::new(5).unwrap(),
+                    FragmentObjectShape::Resource,
+                ),
+            ],
+        );
+        let roots = [0, 5].map(|offset| {
+            proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment_id,
+                WordOffset::new(offset).unwrap(),
+            )
+        });
+        proof
+            .fragment_storage_seal_candidate(vec![segment], roots.into())
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
     }
 
     fn leased_binary_window_structural_proof(
@@ -3119,7 +3671,7 @@ mod tests {
         let source = fragment_domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = fragment_domain.begin_binary_manifest().unwrap();
+        let mut builder = fragment_domain.begin_manifest().unwrap();
         let id = builder
             .acquire(
                 &source,
@@ -3166,6 +3718,632 @@ mod tests {
     }
 
     #[test]
+    fn resource_manifest_join_is_bijective_accounted_and_closed_to_5c() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
+            protocol(vm.clone());
+        let source = fragment_domain
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!("Resource owner must capture"));
+        let expected = source.owner.get().clone();
+        let mut builder = fragment_domain.begin_manifest().unwrap();
+        let id = builder
+            .acquire_resource(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(id.get().get(), 1);
+        assert!(source.owner.get().ptr_eq(&expected));
+        assert_eq!(expected.strong_count(), 3);
+        drop(source);
+        assert_eq!(expected.strong_count(), 2);
+        let manifest = builder.seal();
+        let report = manifest.retained_storage_report().unwrap();
+        assert_eq!(report, (352, 2));
+        let building = fragment_domain
+            .begin_local(resource_structural_proof(1), manifest)
+            .unwrap();
+        let root = building.backing.root_id(0).unwrap();
+        let resolved = building.backing.resolve_root(&root).unwrap();
+        let joined = building
+            .backing
+            .joined_resource_projection(resolved)
+            .unwrap();
+        assert!(joined.owner.ptr_eq(&expected));
+        assert!(!joined.owner.is_closed());
+        let snapshot = fragment_domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_manifest_requested_bytes, 352);
+        assert_eq!(snapshot.live_manifest_requested_allocations, 2);
+        assert_eq!(snapshot.live_manifest_retained_binary_bytes, 0);
+        assert_eq!(manifest_domain.conservation().acquired.resource, 1);
+        let publication_domain = TestPublicationDomain::new(vm);
+        assert_eq!(
+            building
+                .seal()
+                .unwrap()
+                .into_transit(publication_domain.target().claim())
+                .unwrap_err(),
+            UniqueFragmentTransferRejection::NonEmptyManifestUnsupported
+        );
+        assert_eq!(expected.strong_count(), 1);
+        drop(expected);
+        let snapshot = fragment_domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_manifest_requested_bytes, 0);
+        assert_eq!(snapshot.live_manifest_requested_allocations, 0);
+        assert_eq!(manifest_domain.conservation().released.resource, 1);
+    }
+
+    #[test]
+    fn resource_source_failure_returns_only_through_contained_escape() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, fragment_owner, fragment_domain) = protocol(vm);
+        fragment_owner.close();
+        let resource = test_resource();
+        let expected = resource.clone();
+        let failure = match fragment_domain.begin_resource_source(resource) {
+            Ok(_) => panic!("closed Fragment domain must reject Resource source"),
+            Err(failure) => failure,
+        };
+        assert_eq!(
+            failure.rejection,
+            FragmentResourceSourceRejection::DomainClosed
+        );
+        let returned = failure.into_resource();
+        assert!(returned.ptr_eq(&expected));
+        assert!(!returned.is_closed());
+    }
+
+    #[test]
+    fn resource_source_terminal_and_exhausted_failures_return_exact_owner() {
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_fragment_owner, domain) =
+            FragmentVmOwner::new(vm.clone(), manifest_domain.clone()).unwrap();
+        drop(runtime);
+        let resource = test_resource();
+        let expected = resource.clone();
+        let failure = match domain.begin_resource_source(resource) {
+            Ok(_) => panic!("terminal VM must reject Resource source"),
+            Err(failure) => failure,
+        };
+        assert_eq!(
+            failure.rejection,
+            FragmentResourceSourceRejection::VmTerminal
+        );
+        let returned = failure.into_resource();
+        assert!(returned.ptr_eq(&expected));
+        assert_eq!(manifest_domain.conservation(), Default::default());
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        vm.exhaust_fragment_generation_for_test();
+        let resource = test_resource();
+        let expected = resource.clone();
+        let failure = match domain.begin_resource_source(resource) {
+            Ok(_) => panic!("exhausted VM cursor must reject Resource source"),
+            Err(failure) => failure,
+        };
+        assert_eq!(
+            failure.rejection,
+            FragmentResourceSourceRejection::GenerationExhausted
+        );
+        let returned = failure.into_resource();
+        assert!(returned.ptr_eq(&expected));
+        assert_eq!(manifest_domain.conservation(), Default::default());
+    }
+
+    #[test]
+    fn resource_owner_box_failures_preserve_source_edge_and_manifest() {
+        for arm in [
+            arm_resource_owner_box_reserve_fault as fn(),
+            arm_resource_owner_box_capacity_fault as fn(),
+        ] {
+            let vm = VmIdentityDomain::new();
+            let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm);
+            let source = domain
+                .begin_resource_source(test_resource())
+                .unwrap_or_else(|_| panic!("Resource owner must capture"));
+            let expected = source.owner.get().clone();
+            assert_eq!(expected.strong_count(), 2);
+            let mut builder = domain.begin_manifest().unwrap();
+            arm();
+            assert_eq!(
+                builder.acquire_resource(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(1).unwrap(),
+                ),
+                Err(FragmentManifestAcquireRejection::Storage)
+            );
+            assert!(source.owner.get().ptr_eq(&expected));
+            assert_eq!(expected.strong_count(), 2);
+            assert_eq!(manifest_domain.conservation().acquired.resource, 0);
+            drop(builder);
+            drop(source);
+            assert_eq!(expected.strong_count(), 1);
+            assert!(!expected.is_closed());
+        }
+    }
+
+    #[test]
+    fn resource_manifest_entry_limit_returns_contained_carrier() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let source = domain
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!());
+        let expected = source.owner.get().clone();
+        let inner = domain
+            .0
+            .manifest
+            .begin_manifest_with_limit::<FragmentLeaseCarrier>(1)
+            .unwrap();
+        let mut builder = FragmentManifestBuilder {
+            inner,
+            domain: domain.clone(),
+        };
+        builder
+            .acquire_resource(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        let before = expected.strong_count();
+        assert_eq!(
+            builder.acquire_resource(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(3).unwrap(),
+            ),
+            Err(FragmentManifestAcquireRejection::EntryLimit)
+        );
+        assert_eq!(expected.strong_count(), before);
+        drop(builder);
+        assert_eq!(manifest_domain.conservation().acquired.resource, 1);
+        assert_eq!(manifest_domain.conservation().released.resource, 1);
+    }
+
+    #[test]
+    fn resource_manifest_wrong_generation_and_segment_metadata_rejects() {
+        for wrong_generation in [true, false] {
+            let vm = VmIdentityDomain::new();
+            let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+            let source = domain
+                .begin_resource_source(test_resource())
+                .unwrap_or_else(|_| panic!());
+            let owner =
+                exact_resource_owner_box(ContainedResourceRef::new(source.owner.get().clone()))
+                    .unwrap_or_else(|_| panic!());
+            let carrier = FragmentLeaseCarrier {
+                owner: ContainedFragmentLeaseOwner::resource(owner),
+                owner_generation: source.owner_generation,
+                segment: SegmentId::new(1).unwrap(),
+                lease_word_offset: WordOffset::new(1).unwrap(),
+            };
+            let metadata = ManifestLeaseMetadata::new(
+                ExternalLeaseKind::Resource,
+                if wrong_generation {
+                    ExternalOwnerGeneration::new(
+                        NonZeroU64::new(source.owner_generation.get().get() + 1).unwrap(),
+                    )
+                } else {
+                    source.owner_generation
+                },
+                ManifestSegment::new(if wrong_generation { 0 } else { 1 }),
+            );
+            let mut builder = domain.begin_manifest().unwrap();
+            builder.inner.acquire(metadata, carrier).unwrap();
+            assert_eq!(
+                domain
+                    .begin_local(resource_structural_proof(1), builder.seal())
+                    .unwrap_err(),
+                FragmentBuildRejection::ManifestMetadata
+            );
+        }
+    }
+
+    #[test]
+    fn closed_resource_source_rejection_does_not_burn_vm_generation() {
+        let vm = VmIdentityDomain::new();
+        let (_owner_a, manifest_a) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_owner_b, manifest_b) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (fragment_owner_a, domain_a) = FragmentVmOwner::new(vm.clone(), manifest_a).unwrap();
+        let (_fragment_owner_b, domain_b) = FragmentVmOwner::new(vm, manifest_b).unwrap();
+        let before = domain_b
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!());
+        fragment_owner_a.close();
+        let failure = match domain_a.begin_resource_source(test_resource()) {
+            Ok(_) => panic!("closed Fragment domain must reject Resource source"),
+            Err(failure) => failure,
+        };
+        assert_eq!(
+            failure.rejection,
+            FragmentResourceSourceRejection::DomainClosed
+        );
+        let after = domain_b
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!());
+        assert_eq!(
+            after.owner_generation.get().get(),
+            before.owner_generation.get().get() + 1
+        );
+    }
+
+    #[test]
+    fn resource_manifest_join_rejects_missing_duplicate_unused_locus_and_foreign() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+        assert_eq!(
+            domain
+                .begin_local(
+                    resource_structural_proof(1),
+                    domain.empty_local_manifest().unwrap()
+                )
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestLeaseId
+        );
+
+        let source = domain
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!());
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_resource(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .begin_local(resource_pair_structural_proof(1, 1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestDuplicateLease
+        );
+
+        let mut builder = domain.begin_manifest().unwrap();
+        for offset in [1, 3] {
+            builder
+                .acquire_resource(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(offset).unwrap(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            domain
+                .begin_local(resource_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestUnusedLease
+        );
+
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_resource(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(2).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .begin_local(resource_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestLocus
+        );
+
+        let other_vm = VmIdentityDomain::new();
+        let (_other_manifest_owner, _, _other_fragment_owner, other_domain) = protocol(other_vm);
+        let foreign = other_domain
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!());
+        let mut builder = domain.begin_manifest().unwrap();
+        assert_eq!(
+            builder.acquire_resource(
+                &foreign,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            ),
+            Err(FragmentManifestAcquireRejection::ForeignDomain)
+        );
+
+        let same_vm = VmIdentityDomain::new();
+        let (_owner_a, manifest_a) = ExternalManifestVmOwner::new(same_vm.clone()).unwrap();
+        let (_owner_b, manifest_b) = ExternalManifestVmOwner::new(same_vm.clone()).unwrap();
+        let (_fragment_owner_a, domain_a) =
+            FragmentVmOwner::new(same_vm.clone(), manifest_a).unwrap();
+        let (_fragment_owner_b, domain_b) = FragmentVmOwner::new(same_vm, manifest_b).unwrap();
+        let same_vm_foreign = domain_b
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!());
+        let before = same_vm_foreign.owner.get().strong_count();
+        let mut builder = domain_a.begin_manifest().unwrap();
+        assert_eq!(
+            builder.acquire_resource(
+                &same_vm_foreign,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            ),
+            Err(FragmentManifestAcquireRejection::ForeignDomain)
+        );
+        assert_eq!(same_vm_foreign.owner.get().strong_count(), before);
+    }
+
+    #[test]
+    fn resource_alias_and_distinct_loci_preserve_identity_generation_and_density() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let source = domain
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!());
+        let expected = source.owner.get().clone();
+
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_resource(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        let manifest = builder.seal();
+        assert_eq!(manifest.retained_storage_report(), Some((352, 2)));
+        domain
+            .begin_local(aliased_resource_structural_proof(), manifest)
+            .unwrap()
+            .retire();
+
+        let mut builder = domain.begin_manifest().unwrap();
+        for offset in [1, 3] {
+            builder
+                .acquire_resource(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(offset).unwrap(),
+                )
+                .unwrap();
+        }
+        let manifest = builder.seal();
+        assert_eq!(manifest.retained_storage_report(), Some((384, 3)));
+        let leases: Vec<_> = manifest.inner.leases().collect();
+        assert_ne!(leases[0].id(), leases[1].id());
+        assert_eq!(
+            leases[0].metadata().owner_generation(),
+            leases[1].metadata().owner_generation()
+        );
+        assert!(
+            leases[0]
+                .carrier()
+                .owner
+                .resource_owner()
+                .unwrap()
+                .ptr_eq(leases[1].carrier().owner.resource_owner().unwrap())
+        );
+        domain
+            .begin_local(resource_pair_structural_proof(1, 2), manifest)
+            .unwrap()
+            .retire();
+        assert!(source.owner.get().ptr_eq(&expected));
+    }
+
+    #[test]
+    fn closed_resource_stays_closed_through_join() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let resource = test_resource();
+        resource.close();
+        let source = domain
+            .begin_resource_source(resource.clone())
+            .unwrap_or_else(|_| panic!());
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_resource(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        let building = domain
+            .begin_local(resource_structural_proof(1), builder.seal())
+            .unwrap();
+        let root = building.backing.root_id(0).unwrap();
+        let joined = building
+            .backing
+            .joined_resource_projection(building.backing.resolve_root(&root).unwrap())
+            .unwrap();
+        assert!(joined.owner.ptr_eq(&resource));
+        assert!(joined.owner.is_closed());
+        building.retire();
+    }
+
+    #[test]
+    fn mixed_binary_resource_manifest_is_one_bijection_in_both_entry_orders() {
+        for resource_first in [false, true] {
+            let vm = VmIdentityDomain::new();
+            let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+            let binary = domain
+                .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])))
+                .unwrap_or_else(|_| panic!());
+            let resource = domain
+                .begin_resource_source(test_resource())
+                .unwrap_or_else(|_| panic!());
+            let mut builder = domain.begin_manifest().unwrap();
+            let (binary_id, resource_id) = if resource_first {
+                let resource_id = builder
+                    .acquire_resource(
+                        &resource,
+                        SegmentId::new(1).unwrap(),
+                        WordOffset::new(6).unwrap(),
+                    )
+                    .unwrap();
+                let binary_id = builder
+                    .acquire(
+                        &binary,
+                        SegmentId::new(1).unwrap(),
+                        WordOffset::new(4).unwrap(),
+                    )
+                    .unwrap();
+                (binary_id, resource_id)
+            } else {
+                let binary_id = builder
+                    .acquire(
+                        &binary,
+                        SegmentId::new(1).unwrap(),
+                        WordOffset::new(4).unwrap(),
+                    )
+                    .unwrap();
+                let resource_id = builder
+                    .acquire_resource(
+                        &resource,
+                        SegmentId::new(1).unwrap(),
+                        WordOffset::new(6).unwrap(),
+                    )
+                    .unwrap();
+                (binary_id, resource_id)
+            };
+            let manifest = builder.seal();
+            assert_eq!(manifest.retained_storage_report(), Some((352, 2)));
+            assert_eq!(manifest.retained_binary_charge(), Some(65));
+            domain
+                .begin_local(
+                    mixed_binary_resource_structural_proof(
+                        binary_id.get().get(),
+                        resource_id.get().get(),
+                    ),
+                    manifest,
+                )
+                .unwrap()
+                .retire();
+        }
+    }
+
+    #[test]
+    fn resource_shell_rejects_binary_carrier_and_binary_shell_rejects_resource_carrier() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let binary = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!());
+        let resource = domain
+            .begin_resource_source(test_resource())
+            .unwrap_or_else(|_| panic!());
+
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire(
+                &binary,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .begin_local(resource_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestMetadata
+        );
+
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_resource(
+                &resource,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .begin_local(leased_binary_structural_proof(1), builder.seal())
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestMetadata
+        );
+    }
+
+    #[test]
+    fn hostile_resource_carriers_retire_all_entries_and_final_shared_owner() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let drops = Arc::new(AtomicU64::new(0));
+        let closes = Arc::new(AtomicU64::new(0));
+        let payload_drops = Arc::new(AtomicU64::new(0));
+        let later_drops = Arc::new(AtomicU64::new(0));
+        let first = domain
+            .begin_resource_source(hostile_resource(
+                Arc::clone(&drops),
+                Arc::clone(&closes),
+                Arc::clone(&payload_drops),
+            ))
+            .unwrap_or_else(|_| panic!());
+        let second = domain
+            .begin_resource_source(counted_resource(Arc::clone(&later_drops)))
+            .unwrap_or_else(|_| panic!());
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_resource(
+                &first,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(1).unwrap(),
+            )
+            .unwrap();
+        builder
+            .acquire_resource(
+                &second,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(3).unwrap(),
+            )
+            .unwrap();
+        drop(first);
+        drop(second);
+        let shared = domain
+            .begin_local(resource_pair_structural_proof(1, 2), builder.seal())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        let result = catch_unwind(AssertUnwindSafe(|| drop(shared)));
+        assert!(result.is_ok());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(closes.load(Ordering::Relaxed), 0);
+        assert_eq!(payload_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(later_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(manifest_domain.conservation().released.resource, 2);
+        let snapshot = domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_registrations, 0);
+        assert_eq!(snapshot.live_manifest_requested_bytes, 0);
+        assert_eq!(snapshot.live_manifest_requested_allocations, 0);
+        assert_eq!(snapshot.retirements, 1);
+    }
+
+    #[test]
+    fn ignored_hostile_resource_source_failure_is_contained() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, fragment_owner, domain) = protocol(vm);
+        fragment_owner.close();
+        let drops = Arc::new(AtomicU64::new(0));
+        let closes = Arc::new(AtomicU64::new(0));
+        let payload_drops = Arc::new(AtomicU64::new(0));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            drop(domain.begin_resource_source(hostile_resource(
+                Arc::clone(&drops),
+                Arc::clone(&closes),
+                Arc::clone(&payload_drops),
+            )));
+        }));
+        assert!(result.is_ok());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(closes.load(Ordering::Relaxed), 0);
+        assert_eq!(payload_drops.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn binary_manifest_join_rejects_missing_duplicate_unused_and_foreign_entries() {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
@@ -3175,13 +4353,13 @@ mod tests {
             domain
                 .begin_local(leased_binary_structural_proof(1), manifest)
                 .unwrap_err(),
-            FragmentBuildRejection::BinaryManifestLeaseId
+            FragmentBuildRejection::ManifestLeaseId
         );
 
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3201,13 +4379,13 @@ mod tests {
             domain
                 .begin_local(leased_binary_structural_proof(1), builder.seal())
                 .unwrap_err(),
-            FragmentBuildRejection::BinaryManifestUnusedLease
+            FragmentBuildRejection::ManifestUnusedLease
         );
 
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3223,13 +4401,13 @@ mod tests {
                     builder.seal()
                 )
                 .unwrap_err(),
-            FragmentBuildRejection::BinaryManifestDuplicateLease
+            FragmentBuildRejection::ManifestDuplicateLease
         );
 
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3252,7 +4430,7 @@ mod tests {
                     builder.seal()
                 )
                 .unwrap_err(),
-            FragmentBuildRejection::BinaryManifestLocus
+            FragmentBuildRejection::ManifestLocus
         );
 
         let other_vm = VmIdentityDomain::new();
@@ -3260,7 +4438,7 @@ mod tests {
         let foreign = other_domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         assert_eq!(
             builder
                 .acquire(
@@ -3269,7 +4447,7 @@ mod tests {
                     WordOffset::new(4).unwrap()
                 )
                 .unwrap_err(),
-            FragmentBinaryManifestAcquireRejection::ForeignDomain
+            FragmentManifestAcquireRejection::ForeignDomain
         );
 
         let same_vm = VmIdentityDomain::new();
@@ -3281,7 +4459,7 @@ mod tests {
         let same_vm_foreign = domain_b
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain_a.begin_binary_manifest().unwrap();
+        let mut builder = domain_a.begin_manifest().unwrap();
         assert_eq!(
             builder
                 .acquire(
@@ -3290,7 +4468,7 @@ mod tests {
                     WordOffset::new(4).unwrap()
                 )
                 .unwrap_err(),
-            FragmentBinaryManifestAcquireRejection::ForeignDomain
+            FragmentManifestAcquireRejection::ForeignDomain
         );
     }
 
@@ -3304,7 +4482,7 @@ mod tests {
         let other = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![1; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3458,7 +4636,7 @@ mod tests {
             let source = domain
                 .begin_binary_source(storage)
                 .unwrap_or_else(|_| panic!("forced whole small owner must capture"));
-            let mut builder = domain.begin_binary_manifest().unwrap();
+            let mut builder = domain.begin_manifest().unwrap();
             builder
                 .acquire(
                     &source,
@@ -3485,7 +4663,7 @@ mod tests {
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3518,7 +4696,7 @@ mod tests {
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3550,7 +4728,7 @@ mod tests {
         let source = domain
             .begin_binary_source(native_binary_storage(vec![0xa5; 3]))
             .unwrap_or_else(|_| panic!("whole small native owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3571,7 +4749,7 @@ mod tests {
             let source = domain
                 .begin_binary_source(native_binary_storage(vec![0xa5; 3]))
                 .unwrap_or_else(|_| panic!("native owner capture is valid"));
-            let mut builder = domain.begin_binary_manifest().unwrap();
+            let mut builder = domain.begin_manifest().unwrap();
             builder
                 .acquire(
                     &source,
@@ -3595,7 +4773,7 @@ mod tests {
             let source = domain
                 .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0x7c; 65])))
                 .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-            let mut builder = domain.begin_binary_manifest().unwrap();
+            let mut builder = domain.begin_manifest().unwrap();
             builder
                 .acquire(
                     &source,
@@ -3626,13 +4804,13 @@ mod tests {
     }
 
     #[test]
-    fn binary_manifest_join_storage_failure_retires_every_unregistered_owner() {
+    fn manifest_join_storage_failure_retires_every_unregistered_owner() {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm);
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3641,12 +4819,12 @@ mod tests {
             )
             .unwrap();
         drop(source);
-        arm_binary_manifest_join_storage_fault();
+        arm_manifest_join_storage_fault();
         assert_eq!(
             domain
                 .begin_local(leased_binary_structural_proof(1), builder.seal())
                 .unwrap_err(),
-            FragmentBuildRejection::BinaryManifestStorage
+            FragmentBuildRejection::ManifestStorage
         );
         assert_eq!(domain.lifecycle_snapshot(), Default::default());
         let conservation = manifest_domain.conservation();
@@ -3656,7 +4834,7 @@ mod tests {
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3678,7 +4856,7 @@ mod tests {
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3718,7 +4896,7 @@ mod tests {
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -3751,7 +4929,7 @@ mod tests {
         let source = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
-        let mut builder = domain.begin_binary_manifest().unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
         builder
             .acquire(
                 &source,
@@ -4581,10 +5759,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<SharedFragmentRoot>(), 32);
         assert_eq!(std::mem::size_of::<SharedFragmentRootGroup>(), 24);
         assert_eq!(std::mem::size_of::<LocalFragmentManifest>(), 48);
-        assert_eq!(std::mem::size_of::<ContainedBinaryOwner>(), 32);
-        assert_eq!(std::mem::size_of::<FragmentBinaryLeaseCarrier>(), 56);
+        assert_eq!(std::mem::size_of::<ContainedFragmentLeaseOwner>(), 32);
+        assert_eq!(std::mem::size_of::<FragmentLeaseCarrier>(), 56);
         assert_eq!(std::mem::size_of::<FragmentBinarySourceGroup>(), 48);
-        assert_eq!(std::mem::size_of::<FragmentBinaryManifestBuilder>(), 56);
+        assert_eq!(std::mem::size_of::<FragmentManifestBuilder>(), 56);
         assert_eq!(std::mem::size_of::<FragmentRegistration>(), 16);
         assert_eq!(std::mem::size_of::<SealedFragmentBacking>(), 128);
         assert_eq!(
@@ -4603,7 +5781,7 @@ mod tests {
             FragmentVmOwner::new(vm.clone(), first_manifest).unwrap();
         let foreign_empty = LocalFragmentManifest {
             inner: second_manifest
-                .begin_manifest::<FragmentBinaryLeaseCarrier>()
+                .begin_manifest::<FragmentLeaseCarrier>()
                 .unwrap()
                 .seal(),
         };

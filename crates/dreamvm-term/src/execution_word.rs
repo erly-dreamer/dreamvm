@@ -58,9 +58,10 @@ pub use region_set::{
 pub use structural_fragment::{
     FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign,
     FragmentNumericPayloadRejection, FragmentObjectShape, FragmentObjectStart,
-    FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
-    StructuralFragmentSealError, StructuralFragmentSealRejection, StructuralFragmentSealReport,
-    StructuralFragmentSealSuccess, StructuralFragmentSegment, ValidatedFragmentStorageProof,
+    FragmentResourcePayloadRejection, FragmentRootLocation, FragmentRootShape,
+    FragmentStorageSealCandidate, StructuralFragmentSealError, StructuralFragmentSealRejection,
+    StructuralFragmentSealReport, StructuralFragmentSealSuccess, StructuralFragmentSegment,
+    ValidatedFragmentStorageProof,
 };
 pub use term_domain::{
     RegionOwnerGeneration, SchedulerTermLease, SchedulerTermLeaseRejection,

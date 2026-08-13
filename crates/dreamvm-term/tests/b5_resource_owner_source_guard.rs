@@ -64,6 +64,13 @@ fn b5_resource_owner_stays_private_feature_only_and_unconsumed() {
         "stopped relocation has the sole production preparation constructor"
     );
     assert_eq!(
+        planner
+            .matches("ContainedResourceDescriptor::new(owner.clone())")
+            .count(),
+        1,
+        "one joined Fragment Resource locus prepares the B5 descriptor"
+    );
+    assert_eq!(
         production
             .matches("let record = record.into_inner();")
             .count(),
@@ -100,32 +107,34 @@ fn b5_resource_owner_stays_private_feature_only_and_unconsumed() {
             "private resource symbol {symbol} must not be re-exported"
         );
     }
-    for (name, source) in [
-        ("Fragment lifecycle", lifecycle.as_str()),
-        ("Fragment planner", planner.as_str()),
-    ] {
-        for forbidden in [
-            "ExternalLeaseKind::Resource",
-            "ResourceRef",
-            "ResidentResourceDescriptor",
-            "ContainedResourceDescriptor",
-        ] {
-            assert!(
-                !source.contains(forbidden),
-                "{name} must not consume the inactive Resource carrier: {forbidden}"
-            );
-        }
-    }
-    for forbidden in [
-        "FragmentObjectShape::Resource",
-        "resource_projection(",
-        "ResourceRef",
+    for required in [
+        "FragmentLeaseOwner::Resource(",
+        "pub(super) fn begin_resource_source(",
+        "pub(super) fn acquire_resource(",
+        "fn joined_resource_projection(",
     ] {
         assert!(
-            !structural.contains(forbidden),
-            "structural Fragment must keep Resource closed: {forbidden}"
+            lifecycle.contains(required),
+            "the private Fragment Resource carrier must retain {required}"
         );
     }
+    for required in [
+        "FragmentObjectShape::Resource",
+        "pub(super) fn resource_projection(",
+    ] {
+        assert!(
+            structural.contains(required),
+            "the structural Resource shell must retain {required}"
+        );
+    }
+    assert_eq!(
+        planner
+            .matches(".joined_resource_projection(frame.root)")
+            .count(),
+        1,
+        "one planner locus consumes the proven Resource join"
+    );
+    assert!(!planner.contains(".resource_projection("));
 
     let mut sources = Vec::new();
     for entry in fs::read_dir(workspace.join("crates")).expect("workspace crates") {
@@ -135,7 +144,10 @@ fn b5_resource_owner_stays_private_feature_only_and_unconsumed() {
         }
     }
     for source_path in sources {
-        if source_path == storage_path {
+        if source_path == storage_path
+            || source_path
+                == manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+        {
             continue;
         }
         let source = fs::read_to_string(&source_path).expect("Rust source");

@@ -8333,6 +8333,256 @@ mod tests {
                 .unwrap()
         }
 
+        fn sealed_resource(
+            &self,
+            resource: ResourceRef,
+            root_aliases: usize,
+        ) -> SealedUniqueFragment {
+            assert!(root_aliases > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_resource_source(resource)
+                .unwrap_or_else(|_| panic!("fixture Resource owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let id = manifest
+                .acquire_resource(&source, segment, WordOffset::new(1).unwrap())
+                .unwrap();
+            drop(source);
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(2).unwrap(),
+                vec![
+                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                    proof.fragment_resource_lease_id(id.get()).unwrap(),
+                ],
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Resource,
+                )],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate =
+                proof.fragment_storage_seal_candidate(vec![structural], vec![root; root_aliases]);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_two_resources(&self, resource: ResourceRef) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_resource_source(resource)
+                .unwrap_or_else(|_| panic!("fixture Resource owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let first_id = manifest
+                .acquire_resource(&source, segment, WordOffset::new(1).unwrap())
+                .unwrap();
+            let second_id = manifest
+                .acquire_resource(&source, segment, WordOffset::new(3).unwrap())
+                .unwrap();
+            drop(source);
+            let words = [first_id, second_id]
+                .into_iter()
+                .flat_map(|id| {
+                    [
+                        proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                        proof.fragment_resource_lease_id(id.get()).unwrap(),
+                    ]
+                })
+                .collect();
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(4).unwrap(),
+                words,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Resource,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::Resource,
+                    ),
+                ],
+            );
+            let roots = [0, 2]
+                .map(|offset| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .into();
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_many_resources(
+            &self,
+            resource: ResourceRef,
+            count: usize,
+        ) -> SealedUniqueFragment {
+            assert!(count > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_resource_source(resource)
+                .unwrap_or_else(|_| panic!("fixture Resource owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let tuple_words = 1 + count;
+            let mut words = Vec::new();
+            words.push(
+                proof
+                    .fragment_header(ObjectKind::Tuple, count as u64)
+                    .unwrap(),
+            );
+            for index in 0..count {
+                let object_offset = tuple_words + index * 2;
+                words.push(proof.fragment_local(
+                    super::super::super::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(object_offset as u64).unwrap(),
+                ));
+            }
+            let mut starts =
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Tuple,
+                )];
+            for index in 0..count {
+                let object_offset = tuple_words + index * 2;
+                let id = manifest
+                    .acquire_resource(
+                        &source,
+                        segment,
+                        WordOffset::new((object_offset + 1) as u64).unwrap(),
+                    )
+                    .unwrap();
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(object_offset as u64).unwrap(),
+                    FragmentObjectShape::Resource,
+                ));
+                words.extend([
+                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                    proof.fragment_resource_lease_id(id.get()).unwrap(),
+                ]);
+            }
+            drop(source);
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                starts,
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
+        fn sealed_mixed_binary_resource(
+            &self,
+            storage: BinaryStorage,
+            resource: ResourceRef,
+            resource_entry_first: bool,
+        ) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let binary_source = self
+                .fragment_domain
+                .begin_binary_source(storage)
+                .unwrap_or_else(|_| panic!("fixture binary owner must capture"));
+            let resource_source = self
+                .fragment_domain
+                .begin_resource_source(resource)
+                .unwrap_or_else(|_| panic!("fixture Resource owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let (binary_id, resource_id) = if resource_entry_first {
+                let resource_id = manifest
+                    .acquire_resource(&resource_source, segment, WordOffset::new(6).unwrap())
+                    .unwrap();
+                let binary_id = manifest
+                    .acquire(&binary_source, segment, WordOffset::new(4).unwrap())
+                    .unwrap();
+                (binary_id, resource_id)
+            } else {
+                let binary_id = manifest
+                    .acquire(&binary_source, segment, WordOffset::new(4).unwrap())
+                    .unwrap();
+                let resource_id = manifest
+                    .acquire_resource(&resource_source, segment, WordOffset::new(6).unwrap())
+                    .unwrap();
+                (binary_id, resource_id)
+            };
+            drop(binary_source);
+            drop(resource_source);
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(7).unwrap(),
+                vec![
+                    proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+                    proof.fragment_bigint_limb(BINARY_WINDOW_LEASED),
+                    proof.fragment_bigint_limb(520),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(u64::from(binary_id.get().get())),
+                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                    proof.fragment_resource_lease_id(resource_id.get()).unwrap(),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Binary,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(5).unwrap(),
+                        FragmentObjectShape::Resource,
+                    ),
+                ],
+            );
+            let roots = [0, 5]
+                .map(|offset| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .into();
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            self.fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
         fn sealed_leased_binary(
             &self,
             storage: BinaryStorage,
@@ -8353,7 +8603,7 @@ mod tests {
                 .fragment_domain
                 .begin_binary_source(storage)
                 .unwrap_or_else(|_| panic!("fixture owner must capture"));
-            let mut manifest = self.fragment_domain.begin_binary_manifest().unwrap();
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
             let id = manifest
                 .acquire(&source, segment, WordOffset::new(4).unwrap())
                 .unwrap();
@@ -8393,7 +8643,7 @@ mod tests {
                 .fragment_domain
                 .begin_binary_source(storage)
                 .unwrap_or_else(|_| panic!("fixture owner must capture"));
-            let mut manifest = self.fragment_domain.begin_binary_manifest().unwrap();
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
             let first_id = manifest
                 .acquire(&source, segment, WordOffset::new(4).unwrap())
                 .unwrap();
@@ -8456,7 +8706,7 @@ mod tests {
                 .fragment_domain
                 .begin_binary_source(storage)
                 .unwrap_or_else(|_| panic!("fixture owner must capture"));
-            let mut manifest = self.fragment_domain.begin_binary_manifest().unwrap();
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
             let tuple_words = 1 + count;
             let mut words = Vec::new();
             words.push(
@@ -9304,6 +9554,795 @@ mod tests {
         );
         drop(bytes);
         success.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_resource_aliases_share_one_fresh_cold_slot() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        let alias = resource_ref.clone();
+        let identity = alias.as_ptr().addr();
+        let manifest_before = fragments.manifest_domain.conservation();
+        let fragment = fragments.sealed_resource(resource_ref, 2);
+        assert_eq!(alias.strong_count(), 2);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("aliased Fragment Resource copy must succeed"));
+        assert_eq!(success.exported_roots.as_ref(), [external_word(1); 2]);
+        assert_eq!(alias.strong_count(), 2);
+        let projection = owner_projection_state(&success.owner);
+        assert_eq!(projection.requested_bytes, 128);
+        assert_eq!(projection.descriptor.young_len, 0);
+        assert_eq!(projection.descriptor.cold_len, 1);
+        assert!(projection.direct_words.is_empty());
+        let DescriptorProjectionState::Resource {
+            reference,
+            identity: observed_identity,
+            closed,
+        } = projection.descriptors[0]
+        else {
+            panic!("the imported locus must own a Resource descriptor")
+        };
+        assert_eq!(reference.one_based_slot, NonZeroU32::MIN);
+        assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+        assert_eq!(reference.kind, DescriptorRecordKind::ResidentResource);
+        assert_eq!(observed_identity, identity);
+        assert!(!closed);
+        match success.owner.project_descriptor(reference).unwrap() {
+            ResidentDescriptorView::Resource(descriptor) => {
+                assert!(descriptor.resource.ptr_eq(&alias));
+                assert_eq!(descriptor.resource.type_name(), alias.type_name());
+            }
+            _ => panic!("the fresh slot must project the Resource owner"),
+        }
+        let manifest_after = fragments.manifest_domain.conservation();
+        assert_eq!(
+            manifest_after.acquired.resource,
+            manifest_before.acquired.resource + 1
+        );
+        assert_eq!(
+            manifest_after.released.resource,
+            manifest_before.released.resource + 1
+        );
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        success.owner.close();
+        assert_eq!(alias.strong_count(), 1);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fragment_heap_copy_distinct_resource_loci_keep_distinct_slots_and_state() {
+        for initially_closed in [false, true] {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let (resource_ref, close_calls, drops) = resource_fixture(None);
+            let alias = resource_ref.clone();
+            if initially_closed {
+                alias.close();
+            }
+            let identity = alias.as_ptr().addr();
+            let fragment = fragments.sealed_two_resources(resource_ref);
+            assert_eq!(alias.strong_count(), 3);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let success = owner
+                .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                .unwrap_or_else(|_| panic!("distinct Fragment Resource loci must copy"));
+            assert_eq!(
+                success.exported_roots.as_ref(),
+                [external_word(1), external_word(2)]
+            );
+            assert_eq!(alias.strong_count(), 3);
+            let projection = owner_projection_state(&success.owner);
+            assert_eq!(projection.requested_bytes, 176);
+            assert_eq!(projection.descriptor.young_len, 0);
+            assert_eq!(projection.descriptor.cold_len, 2);
+            assert!(projection.direct_words.is_empty());
+            for (index, descriptor) in projection.descriptors.iter().enumerate() {
+                let DescriptorProjectionState::Resource {
+                    reference,
+                    identity: observed_identity,
+                    closed,
+                } = descriptor
+                else {
+                    panic!("each distinct locus must own a Resource descriptor")
+                };
+                assert_eq!(reference.one_based_slot.get() as usize, index + 1);
+                assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+                assert_eq!(reference.kind, DescriptorRecordKind::ResidentResource);
+                assert_eq!(*observed_identity, identity);
+                assert_eq!(*closed, initially_closed);
+            }
+            assert_eq!(
+                close_calls.load(Ordering::SeqCst),
+                usize::from(initially_closed)
+            );
+            success.owner.close();
+            assert_eq!(alias.strong_count(), 1);
+            assert_eq!(
+                close_calls.load(Ordering::SeqCst),
+                usize::from(initially_closed)
+            );
+            drop(alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_mixed_binary_resource_order_is_manifest_independent() {
+        for resource_entry_first in [false, true] {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let bytes: Arc<[u8]> = Arc::from(vec![0x5c; 65]);
+            let (resource_ref, close_calls, drops) = resource_fixture(None);
+            let alias = resource_ref.clone();
+            let identity = alias.as_ptr().addr();
+            let fragment = fragments.sealed_mixed_binary_resource(
+                BinaryStorage::ordinary(Arc::clone(&bytes)),
+                resource_ref,
+                resource_entry_first,
+            );
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let success = owner
+                .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                .unwrap_or_else(|_| panic!("mixed Fragment owners must copy"));
+            assert_eq!(success.exported_roots.len(), 2);
+            assert!(matches!(
+                success.exported_roots[0].decode().unwrap(),
+                DecodedExecutionWord::Direct(DirectReference {
+                    kind: DirectKind::Boxed,
+                    ..
+                })
+            ));
+            assert_eq!(success.exported_roots[1], external_word(2));
+            let projection = owner_projection_state(&success.owner);
+            assert_eq!(projection.requested_bytes, 232);
+            assert_eq!(projection.descriptor.young_len, 6);
+            assert_eq!(projection.descriptor.cold_len, 2);
+            assert!(matches!(
+                projection.descriptors[0],
+                DescriptorProjectionState::BinaryLease { .. }
+            ));
+            let DescriptorProjectionState::Resource {
+                reference,
+                identity: observed_identity,
+                closed,
+            } = projection.descriptors[1]
+            else {
+                panic!("the Resource root must select the second cold slot")
+            };
+            assert_eq!(reference.one_based_slot.get(), 2);
+            assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+            assert_eq!(observed_identity, identity);
+            assert!(!closed);
+            assert_eq!(Arc::strong_count(&bytes), 2);
+            assert_eq!(alias.strong_count(), 2);
+            success.owner.close();
+            assert_eq!(Arc::strong_count(&bytes), 1);
+            assert_eq!(alias.strong_count(), 1);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            drop(alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delta() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for (resource_count, expected_bytes, expected_cold_len) in [(1, 288, 2), (2, 320, 3)] {
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                    old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 4,
+                },
+            )
+            .unwrap();
+            let before = owner_projection_state(&owner);
+            assert_eq!(before.requested_bytes, 256);
+            let existing_roots = vec![
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                    .unwrap(),
+                external_word(1),
+            ]
+            .into_boxed_slice();
+            let (resource_ref, close_calls, drops) = resource_fixture(None);
+            let alias = resource_ref.clone();
+            let fragment = if resource_count == 1 {
+                fragments.sealed_resource(resource_ref, 1)
+            } else {
+                fragments.sealed_two_resources(resource_ref)
+            };
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let success = owner
+                .install_fragment_copy(&domain.lease, existing_roots, transit)
+                .unwrap_or_else(|_| panic!("the inhabited Resource import must install"));
+            let after = owner_projection_state(&success.owner);
+            assert_eq!(after.requested_bytes, expected_bytes);
+            assert_eq!(
+                after.requested_bytes - before.requested_bytes,
+                resource_count * size_of::<ResidentResourceDescriptor>()
+            );
+            assert_eq!(after.descriptor.young_len, 3);
+            assert_eq!(after.descriptor.young_capacity, 7);
+            assert_eq!(after.descriptor.cold_len, expected_cold_len);
+            assert_eq!(after.descriptor.cold_capacity, 4);
+            assert_eq!(success.existing_roots.len(), 2);
+            assert_eq!(success.exported_roots.len(), resource_count);
+            assert_eq!(alias.strong_count(), resource_count + 1);
+            success.owner.close();
+            assert_eq!(alias.strong_count(), 1);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            drop(alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_resource_faults_preserve_inhabited_owner_and_source() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for fault in [
+            FragmentHeapCopyFaultPoint::BeforePlanning,
+            FragmentHeapCopyFaultPoint::AfterPlanning,
+            FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+            FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
+            FragmentHeapCopyFaultPoint::AfterExportedRoot(1),
+            FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+            FragmentHeapCopyFaultPoint::BeforeSwap,
+        ] {
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                    old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 4,
+                },
+            )
+            .unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                    .unwrap(),
+                external_word(1),
+            ]
+            .into_boxed_slice();
+            let roots_content = roots.clone();
+            let roots_ptr = roots.as_ptr();
+            let (resource_ref, close_calls, drops) = resource_fixture(None);
+            let alias = resource_ref.clone();
+            let manifest_before = fragments.manifest_domain.conservation();
+            let fragment = fragments.sealed_resource(resource_ref, 1);
+            assert_eq!(alias.strong_count(), 2);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let physical_before = test_lifecycle();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, roots, transit, fault)
+                .err()
+                .expect("an imported Resource fault must reject before publication");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(failure.existing_roots, roots_content);
+            assert_eq!(alias.strong_count(), 1);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                retirements + 1
+            );
+            let manifest_after = fragments.manifest_domain.conservation();
+            assert_eq!(
+                manifest_after.acquired.resource,
+                manifest_before.acquired.resource + 1
+            );
+            assert_eq!(
+                manifest_after.released.resource,
+                manifest_before.released.resource + 1
+            );
+            let physical_after = test_lifecycle();
+            assert_eq!(
+                physical_after.fragment_copy_commits,
+                physical_before.fragment_copy_commits
+            );
+            let candidate = usize::from(!matches!(
+                fault,
+                FragmentHeapCopyFaultPoint::BeforePlanning
+                    | FragmentHeapCopyFaultPoint::AfterPlanning
+            ));
+            assert_eq!(
+                physical_after.allocations - physical_before.allocations,
+                candidate
+            );
+            assert_eq!(
+                physical_after.deallocations - physical_before.deallocations,
+                candidate
+            );
+            assert_eq!(
+                physical_after.initialized_records_dropped
+                    - physical_before.initialized_records_dropped,
+                candidate * 2
+            );
+            failure.owner.close();
+            drop(alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_existing_relocation_faults_keep_resource_source_live() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for point in [
+            RelocationFaultPoint::BeforeAllocation,
+            RelocationFaultPoint::AfterHeader,
+            RelocationFaultPoint::AfterDescriptor,
+            RelocationFaultPoint::AfterYoungWord(1),
+            RelocationFaultPoint::AfterDescriptorPayloadClone(1),
+            RelocationFaultPoint::AfterDescriptorRecord(1),
+            RelocationFaultPoint::AfterDescriptorSlot(1),
+        ] {
+            let fault = FragmentHeapCopyFaultPoint::Existing(point);
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
+                    old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+                    resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 4,
+                },
+            )
+            .unwrap();
+            let projection = owner_projection_state(&owner);
+            let roots = vec![
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                    .unwrap(),
+                external_word(1),
+            ]
+            .into_boxed_slice();
+            let roots_content = roots.clone();
+            let roots_ptr = roots.as_ptr();
+            let (resource_ref, close_calls, drops) = resource_fixture(None);
+            let alias = resource_ref.clone();
+            let manifest_before = fragments.manifest_domain.conservation();
+            let fragment = fragments.sealed_resource(resource_ref, 1);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let physical_before = test_lifecycle();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, roots, transit, fault)
+                .err()
+                .unwrap_or_else(|| panic!("existing-owner relocation fault {point:?} must reject"));
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
+            assert_eq!(failure.existing_roots, roots_content);
+            assert_eq!(alias.strong_count(), 1);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            let manifest_after = fragments.manifest_domain.conservation();
+            assert_eq!(
+                manifest_after.acquired.resource,
+                manifest_before.acquired.resource + 1
+            );
+            assert_eq!(
+                manifest_after.released.resource,
+                manifest_before.released.resource + 1
+            );
+            let physical_after = test_lifecycle();
+            assert_eq!(
+                physical_after.fragment_copy_commits,
+                physical_before.fragment_copy_commits
+            );
+            let candidate = usize::from(!matches!(point, RelocationFaultPoint::BeforeAllocation));
+            assert_eq!(
+                physical_after.allocations - physical_before.allocations,
+                candidate
+            );
+            assert_eq!(
+                physical_after.deallocations - physical_before.deallocations,
+                candidate
+            );
+            failure.owner.close();
+            drop(alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_resource_prepared_and_record_faults_contain_hostile_source() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for fault in [
+            FragmentHeapCopyFaultPoint::AfterResourcePrepared,
+            FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+        ] {
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let payload_drops = Arc::new(AtomicUsize::new(0));
+            let (resource_ref, close_calls, drops) =
+                resource_fixture(Some(Arc::clone(&payload_drops)));
+            let manifest_before = fragments.manifest_domain.conservation();
+            let fragment = fragments.sealed_resource(resource_ref, 1);
+            let physical_before = test_lifecycle();
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, Box::new([]), transit, fault)
+                .err()
+                .expect("a hostile Resource cannot replace the selected copy rejection");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(failure.retirement_incident, None);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            let manifest_after = fragments.manifest_domain.conservation();
+            assert_eq!(
+                manifest_after.acquired.resource,
+                manifest_before.acquired.resource + 1
+            );
+            assert_eq!(
+                manifest_after.released.resource,
+                manifest_before.released.resource + 1
+            );
+            let physical_after = test_lifecycle();
+            let candidate = usize::from(fault != FragmentHeapCopyFaultPoint::AfterResourcePrepared);
+            assert_eq!(
+                physical_after.allocations - physical_before.allocations,
+                candidate
+            );
+            assert_eq!(
+                physical_after.deallocations - physical_before.deallocations,
+                candidate
+            );
+            assert_eq!(
+                physical_after.draft_descriptor_retirement_incidents
+                    - physical_before.draft_descriptor_retirement_incidents,
+                0
+            );
+            assert_eq!(
+                physical_after.contained_resource_retirement_incidents
+                    - physical_before.contained_resource_retirement_incidents,
+                0
+            );
+            failure.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_two_resource_record_slot_faults_retire_both_clones() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        for fault in (1..=2).flat_map(|ordinal| {
+            [
+                FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal),
+                FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal),
+            ]
+        }) {
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let (resource_ref, close_calls, drops) = resource_fixture(None);
+            let alias = resource_ref.clone();
+            let manifest_before = fragments.manifest_domain.conservation();
+            let fragment = fragments.sealed_two_resources(resource_ref);
+            let physical_before = test_lifecycle();
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, Box::new([]), transit, fault)
+                .err()
+                .expect("each Resource record and slot boundary must reject atomically");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(alias.strong_count(), 1);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            let manifest_after = fragments.manifest_domain.conservation();
+            assert_eq!(
+                manifest_after.acquired.resource,
+                manifest_before.acquired.resource + 2
+            );
+            assert_eq!(
+                manifest_after.released.resource,
+                manifest_before.released.resource + 2
+            );
+            let physical_after = test_lifecycle();
+            assert_eq!(physical_after.allocations - physical_before.allocations, 1);
+            assert_eq!(
+                physical_after.deallocations - physical_before.deallocations,
+                1
+            );
+            let ordinal = match fault {
+                FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal)
+                | FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal) => ordinal,
+                _ => unreachable!("the two-Resource fault cohort is closed"),
+            };
+            assert_eq!(
+                physical_after.initialized_records_dropped
+                    - physical_before.initialized_records_dropped,
+                ordinal
+            );
+            failure.owner.close();
+            drop(alias);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_one_root_plans_many_resource_loci_iteratively() {
+        const COUNT: usize = 257;
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        let alias = resource_ref.clone();
+        let identity = alias.as_ptr().addr();
+        let manifest_before = fragments.manifest_domain.conservation();
+        let fragment = fragments.sealed_many_resources(resource_ref, COUNT);
+        assert_eq!(alias.strong_count(), COUNT + 1);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("one root with many Resource descendants must install"));
+        assert_eq!(success.exported_roots.len(), 1);
+        let projection = owner_projection_state(&success.owner);
+        assert_eq!(projection.descriptor.cold_len, COUNT);
+        assert_eq!(projection.descriptor.young_len, 1 + COUNT);
+        for (index, descriptor) in projection.descriptors.iter().enumerate() {
+            let DescriptorProjectionState::Resource {
+                reference,
+                identity: observed_identity,
+                closed,
+            } = descriptor
+            else {
+                panic!("each discovered Resource locus must own one cold descriptor")
+            };
+            assert_eq!(reference.one_based_slot.get() as usize, index + 1);
+            assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+            assert_eq!(*observed_identity, identity);
+            assert!(!closed);
+        }
+        let manifest_after = fragments.manifest_domain.conservation();
+        assert_eq!(
+            manifest_after.acquired.resource,
+            manifest_before.acquired.resource + COUNT as u64
+        );
+        assert_eq!(
+            manifest_after.released.resource,
+            manifest_before.released.resource + COUNT as u64
+        );
+        assert_eq!(alias.strong_count(), COUNT + 1);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        success.owner.close();
+        assert_eq!(alias.strong_count(), 1);
+        drop(alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fragment_heap_copy_closed_resource_survives_grow_and_collect() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        let alias = resource_ref.clone();
+        alias.close();
+        let identity = alias.as_ptr().addr();
+        let fragment = fragments.sealed_resource(resource_ref, 1);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("the closed Resource must install"));
+        assert_eq!(alias.strong_count(), 2);
+        let grown = success
+            .owner
+            .grow_stopped(
+                success.exported_roots,
+                B5Growth {
+                    young_capacity: 2,
+                    old_capacity: 1,
+                    cold_capacity: 3,
+                },
+            )
+            .ok()
+            .expect("the imported Resource must survive stopped growth");
+        assert_eq!(alias.strong_count(), 2);
+        let collected = grown
+            .owner
+            .collect_stopped(grown.roots)
+            .ok()
+            .expect("the imported Resource must survive stopped collection");
+        assert_eq!(alias.strong_count(), 2);
+        let projection = owner_projection_state(&collected.owner);
+        assert_eq!(projection.descriptor.cold_len, 1);
+        let DescriptorProjectionState::Resource {
+            reference,
+            identity: observed_identity,
+            closed,
+        } = projection.descriptors[0]
+        else {
+            panic!("the collected slot must remain a Resource descriptor")
+        };
+        assert_eq!(reference.one_based_slot, NonZeroU32::MIN);
+        assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
+        assert_eq!(observed_identity, identity);
+        assert!(closed);
+        match collected.owner.project_descriptor(reference).unwrap() {
+            ResidentDescriptorView::Resource(descriptor) => {
+                assert!(descriptor.resource.ptr_eq(&alias));
+                assert_eq!(descriptor.resource.type_name(), alias.type_name());
+            }
+            _ => panic!("the relocated slot must retain the exact Resource owner"),
+        }
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        collected.owner.close();
+        assert_eq!(alias.strong_count(), 1);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        drop(alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fragment_heap_copy_resource_receiver_loss_contains_final_source_drop() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let payload_drops = Arc::new(AtomicUsize::new(0));
+        let (resource_ref, close_calls, drops) = resource_fixture(Some(Arc::clone(&payload_drops)));
+        let manifest_before = fragments.manifest_domain.conservation();
+        let fragment = fragments.sealed_resource(resource_ref, 1);
+        let before = test_lifecycle();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || drop(transit))
+                .join()
+                .expect("receiver loss must contain final Resource retirement");
+        });
+        let manifest_after = fragments.manifest_domain.conservation();
+        assert_eq!(
+            manifest_after.acquired.resource,
+            manifest_before.acquired.resource + 1
+        );
+        assert_eq!(
+            manifest_after.released.resource,
+            manifest_before.released.resource + 1
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        let after = test_lifecycle();
+        assert_eq!(after.allocations, before.allocations);
+        assert_eq!(after.deallocations, before.deallocations);
+        owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_resource_receiver_loss_preserves_external_alias() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (resource_ref, close_calls, drops) = resource_fixture(None);
+        let alias = resource_ref.clone();
+        let manifest_before = fragments.manifest_domain.conservation();
+        let fragment = fragments.sealed_resource(resource_ref, 1);
+        assert_eq!(alias.strong_count(), 2);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(transit)).join().unwrap();
+        });
+        assert_eq!(alias.strong_count(), 1);
+        assert!(!alias.is_closed());
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let manifest_after = fragments.manifest_domain.conservation();
+        assert_eq!(
+            manifest_after.acquired.resource,
+            manifest_before.acquired.resource + 1
+        );
+        assert_eq!(
+            manifest_after.released.resource,
+            manifest_before.released.resource + 1
+        );
+        owner.close();
+        drop(alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fragment_heap_copy_final_b5_close_contains_hostile_resource_owner() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let payload_drops = Arc::new(AtomicUsize::new(0));
+        let (resource_ref, close_calls, drops) = resource_fixture(Some(Arc::clone(&payload_drops)));
+        let manifest_before = fragments.manifest_domain.conservation();
+        let fragment = fragments.sealed_resource(resource_ref, 1);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("the hostile Resource owner must install"));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        let manifest_after = fragments.manifest_domain.conservation();
+        assert_eq!(
+            manifest_after.acquired.resource,
+            manifest_before.acquired.resource + 1
+        );
+        assert_eq!(
+            manifest_after.released.resource,
+            manifest_before.released.resource + 1
+        );
+        let before = test_lifecycle();
+        success.owner.close();
+        let after = test_lifecycle();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(after.allocations, before.allocations);
+        assert_eq!(after.deallocations, before.deallocations + 1);
+        assert_eq!(
+            after.close_terminalizations,
+            before.close_terminalizations + 1
+        );
+        assert_eq!(
+            after.initialized_records_dropped, before.initialized_records_dropped,
+            "the hostile Resource record is attempted but cannot report completed Drop"
+        );
     }
 
     #[test]
@@ -13244,6 +14283,20 @@ mod tests {
         fragment_heap_copy_binary_faults_preserve_inhabited_owner_and_source_root();
         fragment_heap_copy_native_source_retires_before_final_b5_owner();
         fragment_heap_copy_writable_and_repacked_charges_survive_grow_and_collect();
+    }
+
+    #[cfg(miri)]
+    #[test]
+    fn b5_miri_fragment_resource_copy_alias_fault_relocation_and_retirement() {
+        fragment_heap_copy_resource_aliases_share_one_fresh_cold_slot();
+        fragment_heap_copy_distinct_resource_loci_keep_distinct_slots_and_state();
+        fragment_heap_copy_mixed_binary_resource_order_is_manifest_independent();
+        fragment_heap_copy_resource_import_has_exact_inhabited_layout_delta();
+        fragment_heap_copy_resource_faults_preserve_inhabited_owner_and_source();
+        fragment_heap_copy_existing_relocation_faults_keep_resource_source_live();
+        fragment_heap_copy_two_resource_record_slot_faults_retire_both_clones();
+        fragment_heap_copy_closed_resource_survives_grow_and_collect();
+        fragment_heap_copy_resource_receiver_loss_preserves_external_alias();
     }
 
     #[test]

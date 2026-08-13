@@ -129,6 +129,8 @@ pub enum FragmentObjectShape {
     Binary,
     /// Canonical non-byte-aligned bitstring with inline or leased storage.
     BitBinary,
+    /// Exact external resource lease-ID shell.
+    Resource,
     /// Two headerless term-bearing words.
     Cons,
 }
@@ -144,7 +146,8 @@ impl FragmentObjectShape {
             | Self::Pid
             | Self::NativeRecord
             | Self::Binary
-            | Self::BitBinary => FragmentRootShape::Boxed,
+            | Self::BitBinary
+            | Self::Resource => FragmentRootShape::Boxed,
             Self::Cons => FragmentRootShape::Cons,
         }
     }
@@ -177,6 +180,18 @@ pub(super) enum FragmentBinaryProjection<'backing> {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FragmentResourceProjection {
+    pub(super) lease_id: NonZeroU32,
+    pub(super) lease_word_offset: WordOffset,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FragmentManifestProjection<'backing> {
+    Binary(FragmentBinaryProjection<'backing>),
+    Resource(FragmentResourceProjection),
+}
+
 /// Closed sign code in one immutable Fragment bignum payload.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +209,14 @@ pub enum FragmentBigIntSign {
 pub enum FragmentNumericPayloadRejection {
     /// Nonfinite floats are not valid BEAM terms.
     NonFiniteFloat,
+}
+
+/// Why a proof builder could not encode one Resource lease-ID payload.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FragmentResourcePayloadRejection {
+    /// The nonzero ID exceeds the shared 28-bit external-owner schema.
+    LeaseIdOutsideSchema,
 }
 
 /// One exact object start in an unpublished segment ledger.
@@ -553,7 +576,8 @@ impl PackedFragmentStartKind {
             | FragmentObjectShape::Pid
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
-            | FragmentObjectShape::BitBinary => Self::Boxed,
+            | FragmentObjectShape::BitBinary
+            | FragmentObjectShape::Resource => Self::Boxed,
             FragmentObjectShape::Cons => Self::Cons,
         }
     }
@@ -733,9 +757,37 @@ fn exact_boxed_shape_and_span(
                 },
             }
         }
+        ObjectKind::Resource => {
+            fragment_resource_payload(payload, offset).ok()?;
+            FragmentObjectShape::Resource
+        }
         _ => return None,
     };
     Some((shape, payload_words.checked_add(1)?))
+}
+
+fn fragment_resource_payload(
+    payload: &[FragmentStorageWord],
+    object_offset: usize,
+) -> Result<FragmentResourceProjection, FragmentProjectionRejection> {
+    let [lease_word] = payload else {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    };
+    let raw_id = u32::try_from(lease_word.scalar_payload_bits())
+        .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+    if raw_id > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    }
+    let lease_id = NonZeroU32::new(raw_id).ok_or(FragmentProjectionRejection::MalformedObject)?;
+    let lease_word_offset = u64::try_from(object_offset)
+        .ok()
+        .and_then(|offset| offset.checked_add(1))
+        .and_then(|offset| WordOffset::new(offset).ok())
+        .ok_or(FragmentProjectionRejection::MalformedObject)?;
+    Ok(FragmentResourceProjection {
+        lease_id,
+        lease_word_offset,
+    })
 }
 
 fn fragment_binary_payload(
@@ -998,11 +1050,11 @@ impl FragmentBackingV1 {
         segment_backing_allocation_count(&self.segments)
     }
 
-    pub(super) fn visit_binary_projections(
+    pub(super) fn visit_manifest_projections(
         &self,
         mut visit: impl FnMut(
             ResolvedFragmentRoot,
-            FragmentBinaryProjection<'_>,
+            FragmentManifestProjection<'_>,
         ) -> Result<(), FragmentProjectionRejection>,
     ) -> Result<(), FragmentProjectionRejection> {
         for segment in &self.segments {
@@ -1014,8 +1066,11 @@ impl FragmentBackingV1 {
                         .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?,
                 )
                 .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-                let Some(shape @ (FragmentObjectShape::Binary | FragmentObjectShape::BitBinary)) =
-                    segment.exact_start_shape(offset_word)
+                let Some(
+                    shape @ (FragmentObjectShape::Binary
+                    | FragmentObjectShape::BitBinary
+                    | FragmentObjectShape::Resource),
+                ) = segment.exact_start_shape(offset_word)
                 else {
                     continue;
                 };
@@ -1027,7 +1082,16 @@ impl FragmentBackingV1 {
                     ),
                     shape,
                 };
-                visit(resolved, self.binary_projection(resolved)?)?;
+                let projection = match shape {
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                        FragmentManifestProjection::Binary(self.binary_projection(resolved)?)
+                    }
+                    FragmentObjectShape::Resource => {
+                        FragmentManifestProjection::Resource(self.resource_projection(resolved)?)
+                    }
+                    _ => unreachable!("manifest visitor is closed"),
+                };
+                visit(resolved, projection)?;
             }
         }
         Ok(())
@@ -1307,7 +1371,8 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Pid
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
-            | FragmentObjectShape::BitBinary => Err(FragmentProjectionRejection::NotTermContainer),
+            | FragmentObjectShape::BitBinary
+            | FragmentObjectShape::Resource => Err(FragmentProjectionRejection::NotTermContainer),
         }
     }
 
@@ -1385,7 +1450,8 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Pid
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
-            | FragmentObjectShape::BitBinary => Err(FragmentProjectionRejection::NotBoxedNumeric),
+            | FragmentObjectShape::BitBinary
+            | FragmentObjectShape::Resource => Err(FragmentProjectionRejection::NotBoxedNumeric),
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
                 Err(FragmentProjectionRejection::MalformedObject)
             }
@@ -1448,6 +1514,7 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
+            | FragmentObjectShape::Resource
             | FragmentObjectShape::Cons => {
                 return Err(FragmentProjectionRejection::MalformedObject);
             }
@@ -1521,6 +1588,23 @@ impl FragmentBackingV1 {
         let offset = usize::try_from(resolved.word_offset())
             .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
         fragment_binary_payload(expected, boxed_payload(segment, offset, expected)?, offset)
+    }
+
+    pub(super) fn resource_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<FragmentResourceProjection, FragmentProjectionRejection> {
+        let resolved = self
+            .resolve_location(resolved.location)
+            .filter(|current| current.shape == FragmentObjectShape::Resource)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let segment = self.segment_for(resolved)?;
+        let offset = usize::try_from(resolved.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        fragment_resource_payload(
+            boxed_payload(segment, offset, ObjectKind::Resource)?,
+            offset,
+        )
     }
 
     fn segment_for(
@@ -1828,6 +1912,21 @@ impl ExecutionWordProof {
     #[must_use]
     pub const fn fragment_bigint_limb(&self, limb: u64) -> FragmentStorageWord {
         FragmentStorageWord::scalar_payload(limb)
+    }
+
+    /// Encode one exact nonzero Resource manifest lease ID.
+    ///
+    /// # Errors
+    ///
+    /// Rejects IDs outside the shared 28-bit external-owner schema.
+    pub const fn fragment_resource_lease_id(
+        &self,
+        lease_id: NonZeroU32,
+    ) -> Result<FragmentStorageWord, FragmentResourcePayloadRejection> {
+        if lease_id.get() > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
+            return Err(FragmentResourcePayloadRejection::LeaseIdOutsideSchema);
+        }
+        Ok(FragmentStorageWord::scalar_payload(lease_id.get() as u64))
     }
 
     /// Pack one proof-only typed Fragment root location.
@@ -2621,7 +2720,8 @@ fn scan_object_layout(
         | FragmentObjectShape::Port
         | FragmentObjectShape::Pid
         | FragmentObjectShape::Binary
-        | FragmentObjectShape::BitBinary => {
+        | FragmentObjectShape::BitBinary
+        | FragmentObjectShape::Resource => {
             let header_word = segment
                 .words
                 .get(start)
@@ -2640,6 +2740,7 @@ fn scan_object_layout(
                 ObjectKind::Pid => FragmentObjectShape::Pid,
                 ObjectKind::Binary => FragmentObjectShape::Binary,
                 ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
+                ObjectKind::Resource => FragmentObjectShape::Resource,
                 ObjectKind::Tuple => FragmentObjectShape::Tuple,
                 _ => {
                     add(&mut report.unsupported_objects, 1)?;
@@ -3044,6 +3145,91 @@ mod tests {
             vec![segment(proof, 1, words, vec![object(proof, 0, shape)], 0)],
             vec![root(proof, 1, 0, FragmentRootShape::Boxed)],
         )
+    }
+
+    fn resource_candidate(
+        proof: &ExecutionWordProof,
+        kind: ObjectKind,
+        shape: FragmentObjectShape,
+        payload: &[u64],
+    ) -> FragmentStorageSealCandidate {
+        binary_candidate(proof, kind, shape, payload)
+    }
+
+    fn valid_resource_candidate(
+        proof: &ExecutionWordProof,
+        lease_id: NonZeroU32,
+    ) -> FragmentStorageSealCandidate {
+        let words = vec![
+            proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+            proof.fragment_resource_lease_id(lease_id).unwrap(),
+        ];
+        candidate(
+            proof,
+            vec![segment(
+                proof,
+                1,
+                words,
+                vec![object(proof, 0, FragmentObjectShape::Resource)],
+                0,
+            )],
+            vec![root(proof, 1, 0, FragmentRootShape::Boxed)],
+        )
+    }
+
+    #[test]
+    fn resource_shell_pins_exact_id_word_locus_and_boundaries() {
+        let proof = super::super::execution_word_proof();
+        for raw_id in [1, MAX_EXECUTION_EXTERNAL_OWNER_SLOT] {
+            let backing = valid_resource_candidate(&proof, NonZeroU32::new(raw_id).unwrap())
+                .seal()
+                .unwrap()
+                .into_parts()
+                .0
+                .into_fragment_backing()
+                .unwrap()
+                .into_parts()
+                .0;
+            let root = backing
+                .resolve_location(root(&proof, 1, 0, FragmentRootShape::Boxed))
+                .unwrap();
+            let projection = backing.resource_projection(root).unwrap();
+            assert_eq!(projection.lease_id.get(), raw_id);
+            assert_eq!(projection.lease_word_offset.get(), 1);
+            assert!(matches!(
+                backing.object_fields(root),
+                Err(FragmentProjectionRejection::NotTermContainer)
+            ));
+        }
+
+        for (kind, shape, payload) in [
+            (
+                ObjectKind::Resource,
+                FragmentObjectShape::Resource,
+                Vec::new(),
+            ),
+            (
+                ObjectKind::Resource,
+                FragmentObjectShape::Resource,
+                vec![1, 2],
+            ),
+            (ObjectKind::Resource, FragmentObjectShape::Resource, vec![0]),
+            (
+                ObjectKind::Resource,
+                FragmentObjectShape::Resource,
+                vec![u64::from(MAX_EXECUTION_EXTERNAL_OWNER_SLOT) + 1],
+            ),
+            (ObjectKind::Binary, FragmentObjectShape::Resource, vec![1]),
+            (ObjectKind::Resource, FragmentObjectShape::Binary, vec![1]),
+        ] {
+            assert_eq!(
+                resource_candidate(&proof, kind, shape, &payload)
+                    .seal()
+                    .unwrap_err()
+                    .reason(),
+                StructuralFragmentSealRejection::MalformedWord
+            );
+        }
     }
 
     #[test]

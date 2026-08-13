@@ -94,8 +94,11 @@ allowed.
 The inactive term-only owner now has one private Fragment copy transaction for
 portable immediates, tuple, cons, finite float, canonical bignum, VM-local
 `Ref`/`Port`/`Pid`, self-describing NativeRecord, and validated
-Binary/BitBinary graphs. Inline binary windows remain direct. Each joined
+Binary/BitBinary and Resource graphs. Inline binary windows remain direct. Each joined
 leased locus receives one fresh B5 support slot without pointer deduplication.
+Each joined Resource locus receives one fresh cold `0x87` descriptor and
+qualified `INITIAL` slot, preserving exact Arc identity and state without
+invoking explicit close.
 It copies into a complete replacement B5 allocation and rewrites
 only the explicitly supplied destination and exported roots. That proves
 full-locus alias preservation, consuming transfer retirement, inhabited-space

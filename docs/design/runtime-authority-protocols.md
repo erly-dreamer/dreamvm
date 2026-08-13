@@ -266,10 +266,16 @@ the root offset, and the external manifest before publication.
 
 The implemented heap-copy precursor admits the portable immediate, tuple,
 cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
-self-describing NativeRecord, and validated Binary/BitBinary families.
+self-describing NativeRecord, and validated Binary/BitBinary and Resource
+families.
 Binary manifest entries join exact structural loci to frozen owners before the
 copy reacquires each distinct locus into a fresh B5 support slot. Inline
-binaries need no manifest entry. Historical 5c transfer and attachment remain
+binaries need no manifest entry. Resource manifest entries likewise join exact
+structural loci before the copy clones each owner into one fresh cold `0x87`
+descriptor and qualified `INITIAL` slot. Same-locus aliases share that Arc
+edge, while pointer-equal distinct loci remain distinct. Rollback and receiver
+loss retire the contained source without invoking explicit close. Historical
+5c transfer and attachment remain
 empty-manifest-only. NativeRecord
 sealing resolves module, name, ordered field-name, and value atoms through the
 canonical registry. Its exact export bit and values-only child range enter the

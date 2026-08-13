@@ -671,7 +671,8 @@ impl<'root> PersistentRootSemanticSource<'root> {
             | FragmentObjectShape::Pid
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
-            | FragmentObjectShape::BitBinary => {
+            | FragmentObjectShape::BitBinary
+            | FragmentObjectShape::Resource => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
         }
@@ -703,7 +704,8 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
             | FragmentObjectShape::Pid
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
-            | FragmentObjectShape::BitBinary => {
+            | FragmentObjectShape::BitBinary
+            | FragmentObjectShape::Resource => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
         }
@@ -957,7 +959,8 @@ where
                     | FragmentObjectShape::Pid
                     | FragmentObjectShape::NativeRecord
                     | FragmentObjectShape::Binary
-                    | FragmentObjectShape::BitBinary => {
+                    | FragmentObjectShape::BitBinary
+                    | FragmentObjectShape::Resource => {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     }
                 }
