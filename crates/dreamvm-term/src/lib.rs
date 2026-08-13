@@ -160,6 +160,9 @@ pub mod match_context;
 mod native_resource;
 #[allow(unsafe_code)]
 mod off_heap;
+// D0 is private until the production map owner switches to this kernel.
+#[allow(dead_code)]
+mod otp_hamt;
 pub mod portable_hash;
 mod repr_view;
 pub mod resource;
