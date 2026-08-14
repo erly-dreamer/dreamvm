@@ -3786,6 +3786,75 @@ fn every_invalid_bs_match_command_poisons_the_suffix() {
 }
 
 #[test]
+fn never_matches_has_only_a_failure_edge_and_hides_its_suffix() {
+    let instruction = Instruction::BsMatch {
+        fail: Label(2),
+        ctx: Operand::Register(Register::X(0)),
+        commands: vec![
+            BsMatchCommand::Integer {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: 1,
+                unit: 1,
+                dst: Register::X(1),
+            },
+            BsMatchCommand::NeverMatches,
+            BsMatchCommand::GetTail {
+                live: 7,
+                unit: 1,
+                dst: Register::X(2),
+            },
+        ],
+    };
+    let module = constructed_bs_match_module(
+        "never_matches_suffix",
+        match &instruction {
+            Instruction::BsMatch { commands, .. } => commands.clone(),
+            _ => unreachable!(),
+        },
+    );
+    assert_eq!(module.instructions[1].flow(), InstructionFlow::Jump);
+
+    let mut definitions = Vec::new();
+    module.instructions[1].visit_term_register_defs(&mut |register| definitions.push(register));
+    assert!(
+        definitions.is_empty(),
+        "a failed command list commits neither prefix nor suffix bindings"
+    );
+
+    let facts = module
+        .analyze_function(&module.functions[0])
+        .expect("unconditional bs_match failure remains structurally analyzable");
+    let source = InstructionOffset::new(1);
+    let edges = facts
+        .edges()
+        .iter()
+        .filter(|edge| edge.source == source)
+        .collect::<Vec<_>>();
+    assert_eq!(edges.len(), 1);
+    assert!(matches!(edges[0].kind, ControlFlowEdgeKind::BranchFailure));
+    assert_eq!(edges[0].target, Some(InstructionOffset::new(3)));
+    assert!(matches!(
+        facts
+            .instruction(InstructionOffset::new(2))
+            .expect("fall-through residual remains in the canonical range")
+            .reachability,
+        InstructionReachability::Unreachable
+    ));
+
+    let command_facts = facts.instruction(source).expect("bs_match facts");
+    assert_eq!(command_facts.liveness_inputs().len(), 1);
+    assert_eq!(
+        command_facts.liveness_inputs()[0].subsite,
+        InstructionSubsite::BsMatchCommand(0)
+    );
+    assert!(facts.unresolved_outcomes().iter().all(|proof| !matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand { command: 2, .. }
+    )));
+}
+
+#[test]
 fn folded_utf_bs_match_subsite_remains_an_unresolved_native_proof() {
     let name = AtomIndex::pack(Atom::from_utf8(b"folded_utf_site").unwrap(), 0, 0);
     let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
@@ -4969,6 +5038,355 @@ fn bignum_inline_fixture_lowers_inline_operands_to_bigint() {
         moved_ints.iter().any(|t| **t == over_max),
         "i64::MAX + 1 must lower to Repr::BigInt; got {moved_ints:?}"
     );
+}
+
+// Real fixture: a bs_match tail size past u64 remains loadable.
+
+#[test]
+fn huge_tail_fixture_lowers_past_u64_size() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("bs_match_huge_tail");
+    let module = parse_beam(bytes).expect("bs_match_huge_tail.beam must parse cleanly");
+
+    let lowered = lower(&module, &lowerer, &make_bif_table())
+        .expect("a bs_match size past u64 must lower without rejecting the module");
+
+    let commands = lowered
+        .instructions
+        .iter()
+        .filter_map(|instruction| match instruction {
+            Instruction::BsMatch { commands, .. } => Some(commands),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(commands.len(), 4, "fixture carries one site per m_* clause");
+    assert_eq!(
+        commands
+            .iter()
+            .map(|commands| &commands[0])
+            .collect::<Vec<_>>(),
+        [
+            &BsMatchCommand::EnsureExactly { stride: 4105 },
+            &BsMatchCommand::EnsureExactly {
+                stride: 2_147_483_656
+            },
+            &BsMatchCommand::EnsureExactly {
+                stride: 9_223_372_036_854_775_816,
+            },
+            &BsMatchCommand::NeverMatches,
+        ],
+        "only 2^64 + 8 is outside the bounded IR count"
+    );
+    assert!(
+        matches!(commands[3][1], BsMatchCommand::Integer { .. }),
+        "the structurally decoded suffix remains in IR even though it is unreachable"
+    );
+}
+
+fn lower_constructed_bs_match_commands(
+    items: Vec<DisasmOperand>,
+) -> Result<Vec<BsMatchCommand>, IrError> {
+    let module = one_function_module(
+        "bs_match_wide_counts",
+        "run",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"bs_match_wide_counts").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"run").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_match", 182, 3),
+                vec![
+                    DisasmOperand::Label(3),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::List(items),
+                ],
+            ),
+            instr(opcode("return", 19, 0), Vec::new()),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(3)]),
+            instr(opcode("return", 19, 0), Vec::new()),
+        ],
+    );
+    let table = make_table();
+    let lowered = lower(&module, &make_lowerer(&table), &make_bif_table())?;
+    Ok(lowered
+        .instructions
+        .into_iter()
+        .find_map(|instruction| match instruction {
+            Instruction::BsMatch { commands, .. } => Some(commands),
+            _ => None,
+        })
+        .expect("constructed module contains bs_match"))
+}
+
+fn command_atom(name: &str) -> DisasmOperand {
+    DisasmOperand::Atom(Some(Atom::from_utf8(name.as_bytes()).unwrap()))
+}
+
+fn positive_2pow64() -> erly_etf::BigInt {
+    erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+    }
+}
+
+#[test]
+fn every_bs_match_bit_count_position_maps_positive_overflow_to_never_matches() {
+    let wide = || DisasmOperand::UOverflow(positive_2pow64());
+    let items = vec![
+        command_atom("ensure_at_least"),
+        wide(),
+        DisasmOperand::U(1),
+        command_atom("ensure_exactly"),
+        wide(),
+        command_atom("integer"),
+        DisasmOperand::U(0),
+        DisasmOperand::Atom(None),
+        wide(),
+        DisasmOperand::U(1),
+        DisasmOperand::XReg(0),
+        command_atom("binary"),
+        DisasmOperand::U(0),
+        DisasmOperand::Atom(None),
+        wide(),
+        DisasmOperand::U(1),
+        DisasmOperand::XReg(0),
+        command_atom("=:="),
+        DisasmOperand::Atom(None),
+        wide(),
+        DisasmOperand::Integer(0),
+        command_atom("skip"),
+        wide(),
+    ];
+    let commands = lower_constructed_bs_match_commands(items).expect("wide counts remain valid");
+    assert_eq!(commands, vec![BsMatchCommand::NeverMatches; 6]);
+}
+
+#[test]
+fn fixed_bs_match_fields_classify_unrepresentable_bit_products() {
+    let positive_u64_max = erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: u64::MAX.to_le_bytes().to_vec(),
+    };
+    let commands = lower_constructed_bs_match_commands(vec![
+        command_atom("integer"),
+        DisasmOperand::U(0),
+        DisasmOperand::Atom(None),
+        DisasmOperand::U(u64::MAX),
+        DisasmOperand::U(2),
+        DisasmOperand::XReg(0),
+        command_atom("binary"),
+        DisasmOperand::U(0),
+        DisasmOperand::Atom(None),
+        DisasmOperand::BigInteger(positive_u64_max),
+        DisasmOperand::U(2),
+        DisasmOperand::XReg(0),
+        command_atom("integer"),
+        DisasmOperand::U(0),
+        DisasmOperand::Atom(None),
+        DisasmOperand::Integer(i64::MAX),
+        DisasmOperand::U(3),
+        DisasmOperand::XReg(0),
+        command_atom("binary"),
+        DisasmOperand::U(0),
+        DisasmOperand::Atom(None),
+        DisasmOperand::U(2),
+        DisasmOperand::U(8),
+        DisasmOperand::XReg(0),
+    ])
+    .expect("positive fixed sizes remain semantic match outcomes");
+
+    assert_eq!(
+        commands,
+        vec![
+            BsMatchCommand::NeverMatches,
+            BsMatchCommand::NeverMatches,
+            BsMatchCommand::NeverMatches,
+            BsMatchCommand::Binary {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: Some(2),
+                unit: 8,
+                dst: Register::X(0),
+            },
+        ]
+    );
+}
+
+#[test]
+fn ensure_at_least_does_not_multiply_its_residue_unit() {
+    let commands = lower_constructed_bs_match_commands(vec![
+        command_atom("ensure_at_least"),
+        DisasmOperand::U(u64::MAX),
+        DisasmOperand::U(2),
+    ])
+    .expect("ensure_at_least keeps a fixed bit count and residue unit");
+
+    assert_eq!(
+        commands,
+        vec![BsMatchCommand::EnsureAtLeast {
+            size: u64::MAX,
+            unit: 2,
+        }]
+    );
+}
+
+#[test]
+fn bs_match_big_integer_counts_distinguish_fit_overflow_and_negative() {
+    let positive_u64 = erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: vec![0, 0, 0, 0, 0, 0, 0, 0x80],
+    };
+    let commands = lower_constructed_bs_match_commands(vec![
+        command_atom("ensure_exactly"),
+        DisasmOperand::BigInteger(positive_u64),
+        command_atom("ensure_exactly"),
+        DisasmOperand::BigInteger(positive_2pow64()),
+    ])
+    .expect("positive BigInteger counts classify by their full magnitude");
+    assert_eq!(
+        commands,
+        vec![
+            BsMatchCommand::EnsureExactly {
+                stride: 1_u64 << 63,
+            },
+            BsMatchCommand::NeverMatches,
+        ]
+    );
+
+    let negative = erly_etf::BigInt {
+        sign: erly_etf::Sign::Negative,
+        digits: vec![1],
+    };
+    let error = lower_constructed_bs_match_commands(vec![
+        command_atom("ensure_exactly"),
+        DisasmOperand::BigInteger(negative),
+    ])
+    .expect_err("negative bit counts remain malformed");
+    assert!(matches!(
+        error,
+        IrError::OperandMismatch { ref reason, .. }
+            if reason.contains("ensure_exactly stride") && reason.contains("negative big integer")
+    ));
+}
+
+#[test]
+fn fixed_bs_match_fields_reject_negative_big_integer_sizes() {
+    for selector in ["integer", "binary"] {
+        let negative = erly_etf::BigInt {
+            sign: erly_etf::Sign::Negative,
+            digits: vec![1],
+        };
+        let error = lower_constructed_bs_match_commands(vec![
+            command_atom(selector),
+            DisasmOperand::U(0),
+            DisasmOperand::Atom(None),
+            DisasmOperand::BigInteger(negative),
+            DisasmOperand::U(1),
+            DisasmOperand::XReg(0),
+        ])
+        .expect_err("a negative fixed field size is malformed");
+        assert!(
+            matches!(error, IrError::OperandMismatch { ref reason, .. }
+                if reason.contains(&format!("{selector} size"))
+                    && reason.contains("negative big integer")),
+            "{selector} must identify its negative size, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn bs_match_overflow_outside_bit_counts_remains_a_loader_error() {
+    let cases = [
+        (
+            "ensure_at_least unit",
+            vec![
+                command_atom("ensure_at_least"),
+                DisasmOperand::U(1),
+                DisasmOperand::UOverflow(positive_2pow64()),
+            ],
+        ),
+        (
+            "integer live",
+            vec![
+                command_atom("integer"),
+                DisasmOperand::UOverflow(positive_2pow64()),
+                DisasmOperand::Atom(None),
+                DisasmOperand::U(1),
+                DisasmOperand::U(1),
+                DisasmOperand::XReg(0),
+            ],
+        ),
+        (
+            "integer dst",
+            vec![
+                command_atom("integer"),
+                DisasmOperand::U(0),
+                DisasmOperand::Atom(None),
+                DisasmOperand::U(1),
+                DisasmOperand::U(1),
+                DisasmOperand::UOverflow(positive_2pow64()),
+            ],
+        ),
+        (
+            "integer unit",
+            vec![
+                command_atom("integer"),
+                DisasmOperand::U(0),
+                DisasmOperand::Atom(None),
+                DisasmOperand::U(1),
+                DisasmOperand::UOverflow(positive_2pow64()),
+                DisasmOperand::XReg(0),
+            ],
+        ),
+        (
+            "binary unit",
+            vec![
+                command_atom("binary"),
+                DisasmOperand::U(0),
+                DisasmOperand::Atom(None),
+                DisasmOperand::U(1),
+                DisasmOperand::UOverflow(positive_2pow64()),
+                DisasmOperand::XReg(0),
+            ],
+        ),
+        (
+            "=:= live placeholder",
+            vec![
+                command_atom("=:="),
+                DisasmOperand::UOverflow(positive_2pow64()),
+                DisasmOperand::U(1),
+                DisasmOperand::Integer(0),
+            ],
+        ),
+        (
+            "=:= value",
+            vec![
+                command_atom("=:="),
+                DisasmOperand::Atom(None),
+                DisasmOperand::U(1),
+                DisasmOperand::UOverflow(positive_2pow64()),
+            ],
+        ),
+    ];
+
+    for (position, items) in cases {
+        let error = lower_constructed_bs_match_commands(items)
+            .expect_err("overflow is semantic only at bit-count positions");
+        assert!(
+            matches!(error, IrError::OperandMismatch { ref reason, .. } if reason.contains(position)),
+            "{position} must identify its rejected operand, got {error:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

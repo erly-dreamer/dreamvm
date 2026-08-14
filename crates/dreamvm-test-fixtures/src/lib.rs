@@ -649,7 +649,9 @@ static BS_U64_FASTPATH_BEAM: &[u8] = include_bytes!("../fixtures/bs_u64_fastpath
 // bs_get_float2, and bs_skip_bits2 so the pinned OTP oracle reaches
 // BS_GET_FIELD_SIZE for dynamic runtime operands.
 static BS_MATCH_FIELD_SIZE_BEAM: &[u8] = include_bytes!("../fixtures/bs_match_field_size.beam");
-
+// OTP compiles the oversized tail tests with TAG_o operands in a combined
+// bs_match command list. The VM must load them and take the match-failure edge.
+static BS_MATCH_HUGE_TAIL_BEAM: &[u8] = include_bytes!("../fixtures/bs_match_huge_tail.beam");
 // ---------------------------------------------------------------------------
 // Type and size BIFs on sub-byte BitBinary values
 // Exercises bit_size/1, byte_size/1, and is_binary/1 on Repr::BitBinary
@@ -2098,6 +2100,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bs_float_match" => BS_FLOAT_MATCH_BEAM,
         // Dynamic standalone match-side field-size classification.
         "bs_match_field_size" => BS_MATCH_FIELD_SIZE_BEAM,
+        "bs_match_huge_tail" => BS_MATCH_HUGE_TAIL_BEAM,
         // A failed sub-byte bs_match must restore the source binary.
         "bs_match_fail_restore" => BS_MATCH_FAIL_RESTORE_BEAM,
         // u64 integer field extraction and construction.
@@ -2532,6 +2535,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bs_float_match",
         "bs_match_fail_restore",
         "bs_match_field_size",
+        "bs_match_huge_tail",
         "bs_skip_utf_test",
         "bs_test_tail2_fixture",
         "bs_u64_fastpath",

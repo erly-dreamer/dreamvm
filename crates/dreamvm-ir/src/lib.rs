@@ -2786,12 +2786,23 @@ impl Instruction {
 /// change.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BsMatchCommand {
+    /// The command list cannot match because an encoded bit count, or a fixed
+    /// field's `size * unit`, exceeds the largest count this VM can represent.
+    ///
+    /// OTP's loader retags an out-of-word compact-term operand as `TAG_o`, and
+    /// its `bs_test_tail2` transform rewrites that command to the failure jump.
+    /// A fixed command product past the match-context position domain is
+    /// equally unsatisfiable. This operand-free variant preserves both
+    /// outcomes without retaining or truncating the impossible count. Commands
+    /// after it are unreachable.
+    NeverMatches,
     /// `{ensure_at_least, Size, Unit}` -- fail unless at least `size` bits
-    /// (a multiple of `unit`) remain. OTP `i_bs_ensure_bits_unit`.
+    /// remain and the residue after that prefix is a multiple of `unit`. OTP
+    /// `i_bs_ensure_bits_unit`.
     EnsureAtLeast {
         /// Minimum bits required.
         size: u64,
-        /// Unit (the size must be a multiple of this).
+        /// Unit constraining the remaining residue after `size` bits.
         unit: u32,
     },
     /// `{ensure_exactly, Stride}` -- fail unless exactly `stride` bits remain.
@@ -2808,7 +2819,8 @@ pub enum BsMatchCommand {
         live: u32,
         /// Field flags (signed / endianness).
         flags: BsFieldFlags,
-        /// Field size in units.
+        /// Field size in units. Loader-produced commands have a `size * unit`
+        /// product representable by the runtime match-context index.
         size: u64,
         /// Bits per unit.
         unit: u32,
@@ -2823,7 +2835,9 @@ pub enum BsMatchCommand {
         live: u32,
         /// Field flags (endianness; not meaningful for binaries but carried).
         flags: BsFieldFlags,
-        /// Field size in units; `None` means "all remaining" (`all`).
+        /// Field size in units; `None` means "all remaining" (`all`). A fixed
+        /// loader-produced size has a `size * unit` product representable by
+        /// the runtime match-context index.
         size: Option<u64>,
         /// Bits per unit.
         unit: u32,

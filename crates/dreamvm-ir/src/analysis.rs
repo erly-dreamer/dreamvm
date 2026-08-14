@@ -92,7 +92,8 @@ fn visit_bs_match_defs(command: &BsMatchCommand, visit: &mut impl FnMut(Register
         | BsMatchCommand::Utf8 { dst, .. }
         | BsMatchCommand::Utf16 { dst, .. }
         | BsMatchCommand::Utf32 { dst, .. } => visit(*dst),
-        BsMatchCommand::EnsureAtLeast { .. }
+        BsMatchCommand::NeverMatches
+        | BsMatchCommand::EnsureAtLeast { .. }
         | BsMatchCommand::EnsureExactly { .. }
         | BsMatchCommand::Eq { .. }
         | BsMatchCommand::Skip { .. } => {}
@@ -449,8 +450,16 @@ impl Instruction {
             | Instruction::NifStartBifIntercept { .. }
             | Instruction::Apply { .. } => visit(Register::X(0)),
             Instruction::BsMatch { commands, .. } => {
-                for command in commands {
-                    visit_bs_match_defs(command, visit);
+                // Extracted values commit only when the complete command list
+                // succeeds. An unconditional mismatch rolls every preceding
+                // speculative binding back, and its suffix is unreachable.
+                if !commands
+                    .iter()
+                    .any(|command| matches!(command, BsMatchCommand::NeverMatches))
+                {
+                    for command in commands {
+                        visit_bs_match_defs(command, visit);
+                    }
                 }
             }
             Instruction::Trim { remaining, .. } => {
@@ -815,6 +824,13 @@ impl Instruction {
     pub fn flow(&self) -> InstructionFlow {
         match self {
             Instruction::SelectVal { .. } | Instruction::SelectTupleArity { .. } => {
+                InstructionFlow::Jump
+            }
+            Instruction::BsMatch { commands, .. }
+                if commands
+                    .iter()
+                    .any(|command| matches!(command, BsMatchCommand::NeverMatches)) =>
+            {
                 InstructionFlow::Jump
             }
             Instruction::Jump { .. } | Instruction::LoopRecEnd { .. } => InstructionFlow::Jump,
@@ -1224,6 +1240,29 @@ mod tests {
         };
         assert_eq!(term_uses(&matched), [Register::X(5)]);
         assert_eq!(term_defs(&matched), [Register::X(6), Register::Y(1)]);
+
+        let never_matches = Instruction::BsMatch {
+            fail: Label(9),
+            ctx: Operand::Register(Register::X(5)),
+            commands: vec![
+                BsMatchCommand::Integer {
+                    live: 2,
+                    flags: BsFieldFlags::default(),
+                    size: 8,
+                    unit: 1,
+                    dst: Register::X(6),
+                },
+                BsMatchCommand::NeverMatches,
+                BsMatchCommand::GetTail {
+                    live: 0,
+                    unit: 8,
+                    dst: Register::Y(1),
+                },
+            ],
+        };
+        assert_eq!(term_uses(&never_matches), [Register::X(5)]);
+        assert!(term_defs(&never_matches).is_empty());
+        assert_eq!(never_matches.flow(), InstructionFlow::Jump);
 
         let trimmed = Instruction::Trim {
             words: 2,

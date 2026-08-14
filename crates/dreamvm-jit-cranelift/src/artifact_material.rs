@@ -5,7 +5,7 @@ use dreamvm_term::Term;
 use crate::context::MaterialOperand;
 
 const MATERIAL_MAGIC: &[u8; 8] = b"DREAMMAT";
-const MATERIAL_ENCODING_VERSION: u16 = 1;
+const MATERIAL_ENCODING_VERSION: u16 = 2;
 const MATERIAL_HEADER_LEN: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
@@ -301,6 +301,7 @@ fn decode_bs_command(
 ) -> Result<BsMatchCommand, StaticArtifactMaterialDecodeError> {
     let tag = decoder.u8()?;
     Ok(match tag {
+        11 => BsMatchCommand::NeverMatches,
         1 => BsMatchCommand::EnsureAtLeast {
             size: decoder.u64()?,
             unit: decoder.u32()?,
@@ -534,6 +535,7 @@ impl SerializedArtifactMaterial {
         payload.extend_from_slice(&count.to_le_bytes());
         for command in commands {
             match command {
+                BsMatchCommand::NeverMatches => payload.push(11),
                 BsMatchCommand::EnsureAtLeast { size, unit } => {
                     payload.push(1);
                     payload.extend_from_slice(&size.to_le_bytes());
@@ -841,6 +843,7 @@ mod tests {
             native: false,
         };
         let commands = vec![
+            BsMatchCommand::NeverMatches,
             BsMatchCommand::EnsureAtLeast { size: 9, unit: 8 },
             BsMatchCommand::EnsureExactly { stride: 17 },
             BsMatchCommand::Integer {
@@ -898,6 +901,8 @@ mod tests {
         assert_eq!(bytes[10], ArtifactMaterialKind::BitSyntaxCommands as u8);
         let mut cursor = 0;
         assert_eq!(take_u32(payload, &mut cursor), commands.len() as u32);
+
+        assert_eq!(take_u8(payload, &mut cursor), 11);
 
         assert_eq!(take_u8(payload, &mut cursor), 1);
         assert_eq!(take_u64(payload, &mut cursor), 9);
@@ -988,13 +993,13 @@ mod tests {
         ));
 
         let mut damaged = material.bytes().to_vec();
-        damaged[8..10].copy_from_slice(&2_u16.to_le_bytes());
+        damaged[8..10].copy_from_slice(&1_u16.to_le_bytes());
         assert!(matches!(
             decode_static_artifact_material(
                 reidentify(ArtifactMaterialKind::LiteralEtf, &damaged),
                 &damaged
             ),
-            Err(StaticArtifactMaterialDecodeError::UnsupportedVersion(2))
+            Err(StaticArtifactMaterialDecodeError::UnsupportedVersion(1))
         ));
 
         let mut damaged = material.bytes().to_vec();

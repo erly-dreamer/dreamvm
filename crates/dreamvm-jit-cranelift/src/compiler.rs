@@ -5262,7 +5262,7 @@ fn current_static_artifact_dimensions(runtime: RuntimeIdentity) -> ArtifactDimen
         product: NativeExecutionProduct::LegacyOwningAbi12,
         schemas: ArtifactSchemaVersions::new(
             ARTIFACT_MANIFEST_ENCODING_VERSION,
-            1,
+            2,
             1,
             1,
             1,
@@ -7218,7 +7218,8 @@ fn bs_command_dst(cmd: &BsMatchCommand) -> Option<Register> {
         | BsMatchCommand::Utf8 { dst, .. }
         | BsMatchCommand::Utf16 { dst, .. }
         | BsMatchCommand::Utf32 { dst, .. } => Some(*dst),
-        BsMatchCommand::EnsureAtLeast { .. }
+        BsMatchCommand::NeverMatches
+        | BsMatchCommand::EnsureAtLeast { .. }
         | BsMatchCommand::EnsureExactly { .. }
         | BsMatchCommand::Eq { .. }
         | BsMatchCommand::Skip { .. } => None,
@@ -9575,10 +9576,15 @@ fn instruction_writes_x(instr: &Instruction, x: usize) -> bool {
             elements.iter().any(|(_, dst)| reg_is_x(dst, x))
         }
         // bs_match extracts fields into the per-command destination registers.
-        Instruction::BsMatch { commands, .. } => commands
-            .iter()
-            .filter_map(bs_command_dst)
-            .any(|dst| reg_is_x(&dst, x)),
+        Instruction::BsMatch { commands, .. } => {
+            !commands
+                .iter()
+                .any(|command| matches!(command, BsMatchCommand::NeverMatches))
+                && commands
+                    .iter()
+                    .filter_map(bs_command_dst)
+                    .any(|dst| reg_is_x(&dst, x))
+        }
         Instruction::Swap { a, b } => reg_is_x(a, x) || reg_is_x(b, x),
         Instruction::Call { .. }
         | Instruction::CallExt { .. }
@@ -22058,6 +22064,43 @@ mod tests {
         DreamModule::with_defaults(module, function_irs, lowered, offsets)
     }
 
+    #[test]
+    fn never_matching_bs_match_command_is_admitted_by_native_compiler() {
+        let module = synthetic_module(
+            "never_match_native",
+            vec![(
+                "run",
+                1,
+                2,
+                vec![
+                    Instruction::BsMatch {
+                        fail: Label(3),
+                        ctx: Operand::Register(Register::X(0)),
+                        commands: vec![
+                            BsMatchCommand::NeverMatches,
+                            BsMatchCommand::Integer {
+                                live: 1,
+                                size: 8,
+                                unit: 1,
+                                flags: Default::default(),
+                                dst: Register::X(1),
+                            },
+                        ],
+                    },
+                    Instruction::Return,
+                    Instruction::Label { n: 3 },
+                    Instruction::Return,
+                ],
+            )],
+        );
+        let function = &module.functions[0];
+        let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("test compiler");
+
+        compiler
+            .compile_function(&module, function.name.clone(), function.arity)
+            .expect("operand-free failure marker remains native-admissible");
+    }
+
     fn s3d_graph_module() -> DreamModule {
         let mut large_callee = (0..140)
             .map(|_| Instruction::Move {
@@ -22276,7 +22319,7 @@ mod tests {
             source,
             ArtifactDimensions {
                 product: NativeExecutionProduct::LegacyOwningAbi12,
-                schemas: ArtifactSchemaVersions::new(1, 1, 1, 1, 1, 1, 1, 1),
+                schemas: ArtifactSchemaVersions::new(1, 2, 1, 1, 1, 1, 1, 1),
                 compiler: CompilerIdentity {
                     backend: "cranelift".to_owned(),
                     version: cranelift_object::VERSION.to_owned(),
@@ -22359,23 +22402,23 @@ mod tests {
         // and material assertions below must remain stable.
         assert_eq!(
             digest(format!("{graph:#?}").as_bytes()).to_string(),
-            "3f7e3e92e7a2b4d15521f6f982c9144603cb70b9c10a20665103bd6dff7e2873"
+            "3ee0a62882282e81abe0314bfdf5166620faf672d381300d09dd3666ff87b2c2"
         );
         assert_eq!(
             digest(format!("{plan:#?}").as_bytes()).to_string(),
-            "bacdba2e68d84816979f05e6c3cf2d8633aaa81a380db26336ef1c989996fc16"
+            "a0d419d238c4688334b3e34e1d8f84880ad8d67c31c4fb5c85e51a91946c69d7"
         );
 
         assert_eq!(product.object().len(), 6_464);
         assert_eq!(
             digest(product.object()).to_string(),
-            "8c5d711d92ac1630848f91ce68bdc75a21bab65e0cbfac0686d4962d3bd29d65"
+            "1b2f6a310d3a41207687603137e4803d498d6ad170132ee8173e6f9020c55770"
         );
         let manifest = product.manifest().canonical_bytes();
         assert_eq!(manifest.len(), 1_109);
         assert_eq!(
             digest(&manifest).to_string(),
-            "11ac47a5ed3282587f6d0035dc3e35c0be1fd563beccd0bcf50991be6e78c936"
+            "a226f698a03bf91e7ddad2c1814d202a9f50d95a1ac26cc68e00ee277b82be2a"
         );
 
         let materials = product
@@ -22403,21 +22446,21 @@ mod tests {
             materials,
             concat!(
                 "2:Entry:0:LiteralEtf:26:",
-                "937f6b0c53eb89b8d780cf4abd970dacd3b2b66e88d8809d6fc1eb19b43d4b61\n",
+                "b60561c8046f2ec9c53138fe1974a1cb199b5d9c5a51f8e3a1f3a88269729a08\n",
                 "2:Entry:1:LiteralEtf:29:",
-                "1e9e364043d0ec343a101c30adc96da939d02557f9932afd95028fab34786ff9\n",
+                "c0a0df843da533bc1fd33e61cd63b209278f92708d8ff2e0ab71bffa5fa5cdec\n",
                 "2:Entry:2:LiteralEtf:27:",
-                "447c2ff8f0552cd8868a7224f41f173cb4e316e44fa8efd7c6ab8fe0ef59fe02\n",
+                "db6d3c734add6932a6333ea6a3946a9169dcf24f346723715d4b0b6ad9ba7100\n",
                 "2:Entry:3:OperandEncoding:48:",
-                "80e99c03f96c1fd53c47399f8cf8b9af145796706de9444ebaa82d832d75b167\n",
+                "8a63e339139f4b17cf0767326c81c3812427a69a4c29d0b828aff90af46ad845\n",
                 "19:Entry:0:LiteralEtf:48:",
-                "457a2ab5a5e8e96b67c0982fa6f1d5942bf061c9fb7fc6f965c7af9c6e1c942f\n",
+                "ddf98245adf05e5abeb7f2053d5cc2cf8913756c6410ad2ce237e0f2b53e282c\n",
                 "19:Entry:1:LiteralEtf:26:",
-                "cbe514fac8b077d5328c4264dd78c82ddb11a6eb154690d735b67c34713c7fe9\n",
+                "1080bff4461228086b3a07fc852baff749b7984448ce46e6491137953e1135ee\n",
                 "19:Entry:2:OperandEncoding:47:",
-                "bd7346fde1100e8847fef445c65e9eeb0e6aced10399d45904cbc027ddb9a10c\n",
+                "9dc63afc321ef7de205c849fa5628bbbd36cba11b6e05ec619152263de6cbe31\n",
                 "19:Entry:3:LiteralEtf:27:",
-                "36bdffad881897ff7cd428ec3ec2acc32012400458aae6964704c2e958cb45ef\n",
+                "56ee8f57ac1633ba2661ab96cb1c790c7d35b943e46f6503674a44688903a357\n",
             )
         );
     }
@@ -23320,11 +23363,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "arith",
             key_bytes: 328,
-            key_sha256: "9ba67236465e538c3a0e4984fd6a208fe62ead875ff0f49a47ba434d119db3ca",
+            key_sha256: "bf0fcb57945e284ef363bfa693975e156be8f489b45e8c7d0c411e1b6ea4f67d",
             object_bytes: 2_392,
-            object_sha256: "6424e34b263e96f3d73494ab0ef5e8fdf9dab900b94450aee02d325bcc6edbd9",
+            object_sha256: "6ce2ccc43822ca692545ded343f82b6e3ca1552307edbc91707216460a463b46",
             manifest_bytes: 668,
-            manifest_sha256: "706980774e5e4104093a0d65e81dfc926664d546fe0788dd34c0422bb2f2b839",
+            manifest_sha256: "b8afbc27cf185163ae22a7f726b636f7ab0e0716c5808ca22fd584bebed73835",
             definition_descriptor_count: 5,
             definition_descriptor_sha256: "27f5b435e8a7b2eb40f9fb58cd5fdf4411679519e031c5ee1a9714cc887a6a58",
             relocation_count: 0,
@@ -23334,11 +23377,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "rec_mutual",
             key_bytes: 328,
-            key_sha256: "2fcf8c4209cdf34c0179f1ef3dd07030edaaae625f29211f3c64b2d825d6d875",
+            key_sha256: "f282333e14dd3cbfed99d353cdae43d0bf08dc0ffc02a168b2fe2f15063405b9",
             object_bytes: 23_296,
-            object_sha256: "aa4be407ab74627f0798954b5922dc59ca9eb25a9704d4f6f4ee33684e76b7da",
+            object_sha256: "526d5522717457ab60726d342ce1be1397aadc1dac7790f024dfd3fdaae7d40d",
             manifest_bytes: 1_611,
-            manifest_sha256: "06617bbd13b963faaedb651264959d6bece5c2c41e78e36ed393c17d05d9c119",
+            manifest_sha256: "c50759e8bc2c1705c4b1492d21ee599e73d58f6a1cff9cefb49be9cf693558cc",
             definition_descriptor_count: 19,
             definition_descriptor_sha256: "8f61a9bdec8ba9f5a63f17865a557a588aedde31bc67d17a0d080e87c2d7b4ac",
             relocation_count: 13,
@@ -23348,11 +23391,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "sieve",
             key_bytes: 328,
-            key_sha256: "4d08d785735ccde8841ea63d0308dab938acabb6a277d7b7c9ea89234a3b051c",
+            key_sha256: "67faa992fa5a5a53f9070ac5ca7df7680a4f75c3a3473c1d2ea8bf6c2ea3c60f",
             object_bytes: 2_040,
-            object_sha256: "df11da187ba6b728f877d4c45b7ff4e7d99c493789651f088f2d15a6f2057922",
+            object_sha256: "c8fc5b19187a6ccff1a4879a0a2d92cee2ce9a0eec2e393aa129702a7c6a7583",
             manifest_bytes: 599,
-            manifest_sha256: "a5a181df495caa7d6efbd09a65b0810fa44f8d84ce2d48563ad36e0f9e72cc51",
+            manifest_sha256: "01bb4b176ba80c334492c23d3e84b9d9e92f1ab3e52184ec091c37cb4951aa29",
             definition_descriptor_count: 2,
             definition_descriptor_sha256: "147c4d98d9ec54809030e0de5a721d257cc7a45a5991311665ad9b22f8f697b7",
             relocation_count: 1,
@@ -23362,13 +23405,13 @@ mod tests {
         BaseArtifactGolden {
             fixture: "jit_shared_callout_literals",
             key_bytes: 328,
-            key_sha256: "a06d3607a828fcbdc1c978425295e6db74a50fc7d82b4baacd4cebf25d469134",
+            key_sha256: "f393d6c4af5d19171883c3042ed68ea2b5c56e63504397411226cd1e70198739",
             object_bytes: 6_464,
-            object_sha256: "8c5d711d92ac1630848f91ce68bdc75a21bab65e0cbfac0686d4962d3bd29d65",
+            object_sha256: "1b2f6a310d3a41207687603137e4803d498d6ad170132ee8173e6f9020c55770",
             manifest_bytes: 1_109,
-            manifest_sha256: "11ac47a5ed3282587f6d0035dc3e35c0be1fd563beccd0bcf50991be6e78c936",
+            manifest_sha256: "a226f698a03bf91e7ddad2c1814d202a9f50d95a1ac26cc68e00ee277b82be2a",
             definition_descriptor_count: 5,
-            definition_descriptor_sha256: "c552f4da1e41d92762406e8b63672526c88fbff9a06ecbd23c75a2318c77c806",
+            definition_descriptor_sha256: "cdae55a0c0ab632052279071cfa8201350e6ee1f555a6e2d804fcc78e7a75aea",
             relocation_count: 3,
             relocation_sha256: "942d224525a16e40b550ee8948433b460b438726e51865107a4f385b909d3662",
             rejected_entries: &[12, 15, 23, 25],

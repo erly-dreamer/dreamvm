@@ -67,6 +67,17 @@ Match attempts use commit-on-success semantics. A failing clause does not
 leave the source cursor advanced. The representation does not change that
 rule; it only determines how a successful extracted value is stored.
 
+A constant binary-pattern size can exceed the runtime's bit-position domain.
+OTP retains a compact operand past the host word as a valueless overflow and
+makes its tail test fail. Fixed combined integer and binary fields also name
+their actual bit count as `size * unit`; individually bounded operands can
+still produce an unrepresentable product. DREAM accepts both positive
+impossibilities, lowers them to an operand-free failure marker, restores any
+progress made earlier in the combined match, and skips its suffix commands.
+`ensure_at_least` keeps its separate fixed-prefix-plus-unit-residue meaning.
+Negative sizes and oversized live counts, units, registers, or literal values
+remain typed load errors.
+
 `BinaryBuilder` writes fields MSB-first across byte boundaries. Its final
 buffer may become an ordinary binary or a `BitBinary`; there is no special
 "unaligned" failure for a valid bitstring result.
@@ -90,9 +101,11 @@ buffer may become an ordinary binary or a `BitBinary`; there is no special
   values report their retained root allocation.
 
 The primary differential fixtures are `bin_match_bits`,
-`bin_construct_bits`, `bitstring_predicates`, and `bitstring_badarg`. They
-cover sub-byte extraction and construction, re-matching, type predicates,
-sizes, and invalid binary-only operations against the pinned OTP runtime.
+`bin_construct_bits`, `bitstring_predicates`, `bitstring_badarg`, and
+`bs_match_huge_tail`. They cover sub-byte extraction and construction,
+re-matching, type predicates, sizes, invalid binary-only operations, and
+positive match sizes through and beyond the host word against the pinned OTP
+runtime.
 
 ## OTP correspondence
 

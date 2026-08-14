@@ -784,6 +784,58 @@ function = "add_wide"
 args = ["-5"]
 expected_value = "18446744073709551611"
 
+# bs_match_huge_tail fixture: tail sizes past a machine word
+#
+# The compact-term `u` tag is arbitrary precision. A bs_match command-list
+# size comes directly from the source pattern, so the 2^64-bit tail compiles
+# to `{ensure_exactly, 18446744073709551624}`, which needs nine value bytes.
+# C BEAM retags the operand `TAG_o` in beam_file.c and rewrites the
+# bs_test_tail2 operation to its failure jump in ops.tab. The clause therefore
+# never matches, while the complete module remains loadable.
+#
+# This fixture reduces OTP's bs_match_tail_SUITE huge_tail case to directly
+# driveable integer entry points. The smaller case proves the success path.
+# The misses bracket the machine-word boundary and must all raise the same
+# function_clause exception.
+[[entries]]
+name = "bs_match_huge_tail_hit_4097"
+fixture = "bs_match_huge_tail"
+function = "hit_4097"
+args = ["42"]
+expected_value = "42"
+
+[[entries]]
+name = "bs_match_huge_tail_miss_4097"
+fixture = "bs_match_huge_tail"
+function = "miss_4097"
+args = ["7"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "bs_match_huge_tail_miss_2pow31"
+fixture = "bs_match_huge_tail"
+function = "miss_2pow31"
+args = ["7"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "bs_match_huge_tail_miss_2pow63"
+fixture = "bs_match_huge_tail"
+function = "miss_2pow63"
+args = ["7"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "bs_match_huge_tail_miss_2pow64"
+fixture = "bs_match_huge_tail"
+function = "miss_2pow64"
+args = ["7"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
 # ---------------------------------------------------------------------------
 # float_arith fixture: the float-arithmetic opcode family (v0.5 A3)
 #

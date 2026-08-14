@@ -22,7 +22,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 8;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 9;
 
 /// Atoms in first lowering-admission-attempt order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2077,6 +2077,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
 
     fn bs_match_command(&mut self, command: &BsMatchCommand) -> Result<(), RelocatableCodecError> {
         match command {
+            BsMatchCommand::NeverMatches => self.u32(11),
             BsMatchCommand::EnsureAtLeast { size, unit } => {
                 self.u32(1);
                 self.u64(*size);
@@ -3731,6 +3732,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 flags: self.flags()?,
                 dst: self.register()?,
             },
+            11 => BsMatchCommand::NeverMatches,
             tag => {
                 return Err(RelocatableCodecError::UnknownTag {
                     kind: "bit-match command",
@@ -4760,9 +4762,9 @@ mod tests {
     }
 
     #[test]
-    fn prior_relocatable_schema_is_rejected_before_live_admission() {
+    fn prior_relocatable_schema_eight_is_rejected_before_live_admission() {
         let (mut bytes, _) = encoded_simple();
-        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&6_u32.to_le_bytes());
+        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&8_u32.to_le_bytes());
         let lowerer = CountingLowerer::default();
 
         assert!(matches!(
@@ -4774,7 +4776,7 @@ mod tests {
                 true,
                 RelocatableDecodeLimits::default(),
             ),
-            Err(RelocatableCodecError::UnsupportedVersion(6))
+            Err(RelocatableCodecError::UnsupportedVersion(8))
         ));
         assert_eq!(lowerer.attempts(), 0);
     }

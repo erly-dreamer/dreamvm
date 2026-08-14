@@ -3432,7 +3432,6 @@ mod tests {
     use std::ptr;
     use std::sync::Arc;
 
-    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
     use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
     use dreamvm_term::{BinaryMatchContext, Term, fixnum::FIXNUM_MAX};
 
@@ -3441,7 +3440,6 @@ mod tests {
         X_REG_COUNT,
     };
 
-    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
     use super::shim_bs_match;
     use super::{
         shim_bif1, shim_bs_get_binary2, shim_counters_add_call_ext, shim_filter_rem_ne_zero,
@@ -3500,6 +3498,76 @@ mod tests {
             status: JITFRAME_OK,
             exception_ptr: ptr::null_mut(),
         }
+    }
+
+    #[test]
+    fn bs_match_never_matches_rolls_back_prefix_and_skips_suffix() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = Term::match_context(BinaryMatchContext::from_bytes(Arc::from([0xa5_u8])));
+        x[1] = Term::int(11);
+        x[2] = Term::int(22);
+        let commands = [
+            BsMatchCommand::Integer {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: 4,
+                unit: 1,
+                dst: Register::X(1),
+            },
+            BsMatchCommand::NeverMatches,
+            BsMatchCommand::Integer {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: 4,
+                unit: 1,
+                dst: Register::X(2),
+            },
+        ];
+        let mut frame = frame_for(&mut x);
+
+        assert_eq!(
+            shim_bs_match(
+                &mut frame,
+                0,
+                0,
+                commands.as_ptr().expose_provenance() as u64,
+                commands.len() as u64,
+            ),
+            1
+        );
+        assert_eq!(frame.status, JITFRAME_OK);
+        assert_eq!(x[0].as_match_context().unwrap().bit_pos(), 0);
+        assert_eq!(x[1], Term::int(11));
+        assert_eq!(x[2], Term::int(22));
+    }
+
+    #[test]
+    fn bs_match_unrepresentable_fixed_product_fails_without_writes() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = Term::match_context(BinaryMatchContext::from_bytes(Arc::from([])));
+        x[1] = Term::int(11);
+        let commands = [BsMatchCommand::Integer {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            size: 1_u64 << 63,
+            unit: 2,
+            dst: Register::X(1),
+        }];
+        let mut frame = frame_for(&mut x);
+
+        assert_eq!(
+            shim_bs_match(
+                &mut frame,
+                0,
+                0,
+                commands.as_ptr().expose_provenance() as u64,
+                commands.len() as u64,
+            ),
+            1
+        );
+        assert_eq!(frame.status, JITFRAME_OK);
+        assert_eq!(x[0].as_match_context().unwrap().bit_pos(), 0);
+        assert_eq!(x[1], Term::int(11));
     }
 
     #[test]

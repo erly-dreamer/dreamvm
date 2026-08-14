@@ -216,15 +216,14 @@ fn canonical_permutations_match_golden_and_lookup_is_bounded() {
     assert_eq!(forward.canonical_bytes().len(), 915);
     // This golden follows SchemaVersions::CURRENT; update it only after a
     // deliberate schema change and an independent canonical-byte reproduction.
-    // Last moved by relocatable IR schema 7 -> 8 (complete FunT declarations):
-    // reproduced by dumping the canonical bytes at each version, which differ
-    // in exactly one semantic byte, the `ir_wire` field at offset 64, 7 -> 8,
-    // plus the body checksum it feeds. Length is unchanged at 915.
+    // Last moved by relocatable IR schema 8 -> 9 (operand-free NeverMatches):
+    // reproduced by hashing both canonical input permutations after changing
+    // the `ir_wire` field and its body checksum. Length is unchanged at 915.
     assert_eq!(
         digest,
         [
-            88, 211, 84, 50, 47, 182, 8, 63, 62, 41, 29, 161, 148, 27, 180, 156, 144, 47, 51, 119,
-            16, 38, 190, 89, 25, 119, 174, 27, 123, 200, 62, 131,
+            14, 79, 35, 151, 180, 198, 226, 13, 171, 99, 21, 107, 51, 38, 122, 62, 250, 126, 136,
+            227, 250, 87, 162, 253, 166, 202, 253, 203, 9, 195, 148, 194,
         ],
         "schema-v2 canonical bytes changed"
     );

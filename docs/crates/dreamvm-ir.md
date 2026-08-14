@@ -77,6 +77,37 @@ the limit carries an exception edge and runtime execution raises
 `error:timeout_value`. It does not govern BIF timers or native mailbox-await
 deadlines, which have distinct contracts.
 
+OTP preserves a positive compact integer that exceeds the host word in a
+`bs_match` bit-count position as the valueless `TAG_o` operand. DREAM lowers
+that semantic impossibility to the operand-free
+`BsMatchCommand::NeverMatches` marker. The complete source command is still
+shape-checked before the marker is published, and every later command is still
+lowered so malformed unreachable data remains a typed loader error. Negative
+big integers and oversized values in live counts, units, registers, equality
+values, or other positional fields remain errors rather than match failures.
+
+Fixed integer and binary commands name their width as `size * unit`, exactly
+as OTP's `bs_match` generator expands them. Lowering checks that complete
+product against the `usize` bit-position domain used by `BinaryMatchContext`.
+A positive product outside that domain is also `NeverMatches`; it cannot name
+any representable source field. `ensure_at_least` is deliberately different:
+its size is already a bit count and its unit constrains the residue after that
+fixed prefix, so the two fields are not multiplied.
+
+`NeverMatches` makes the combined instruction atomic failure-only control
+flow. It defines no registers, reaches only the fail edge (or the exception
+edge for `Label::NO_FAIL`), rolls back speculative match-context progress, and
+makes every later command semantically unreachable. This IR distinction keeps
+a valid but unsatisfiable pattern separate from corrupt bytecode.
+
+The pinned OTP compiler currently emits a wide combined-command bit count only
+as `ensure_exactly`. Wide source sizes in integer, binary, equality, skip, and
+prefix shapes use legacy standalone instructions. DREAM still applies the
+same defensive classification to every semantic bit-count position in a
+decoded combined list, including an unrepresentable fixed-field product in
+hand-assembled input, while preserving the compiler's standalone dynamic
+field-size path.
+
 Heap reservations remain explicit in the IR. `allocate_heap` becomes
 `AllocateHeap`, preserving its stack, heap-word, and live-register operands;
 `test_heap` becomes `TestHeap` with the requested words and live extent. Runtime
@@ -492,7 +523,7 @@ source code-server admission and the CLI's deterministic build-time OTP image
 producer. No executable carries the payload yet. These functions are
 intentionally not a public boot-image promise or multi-module envelope.
 
-Schema version 8 uses a fixed magic, little-endian fixed-width scalar fields,
+Schema version 9 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
 `Operand`, register, binary command, binary segment, type fact, and optional
 value. Both instruction matches are compile-time exhaustive, so adding an IR
@@ -501,7 +532,9 @@ use deterministic, version-prefixed ETF. Atom fields use indices into a
 canonical UTF-8 name table, while direct BIF operands use stable MFAs and are
 resolved against the destination registry.
 
-Schema 8 carries the complete ordered `FunT` declaration table, including
+Schema 9 adds the operand-free `NeverMatches` binary-match command and rejects
+schema-8 payloads before atom admission. Schema 9 carries the complete ordered
+`FunT` declaration table, including
 unreferenced and duplicate rows. Lowering validates the entire table before
 atom admission or instruction publication. A canonical `(index, callable
 arity)` projection keeps the first row's signed legacy index and uniqueness
@@ -515,7 +548,7 @@ modules never gain wire-resolution authority.
 
 Schema 6 added the `BreakpointLineTable` beside the line map, as
 `(function index, line)` pairs validated against the decoded function list.
-Schema 8 retains allocation liveness operands on `put_record`,
+Schema 9 retains allocation liveness operands on `put_record`,
 `put_map_assoc`, and `put_map_exact`. It also persists the exact lowered offsets
 paired by an atomic source `call_last` or `call_ext_last`, so decoding cannot
 mistake an arbitrary adjacent `Deallocate` and tail call for one source opcode.
@@ -530,7 +563,7 @@ binding reconstruct OTP export-entry visibility even when an import is never
 reached by a lowered instruction. Schema 3 added this field and rejects older
 payloads before atom admission.
 
-The schema-2 `NifStart` rule remains in schema 8: `NifStart` at a function body
+The schema-2 `NifStart` rule remains in schema 9: `NifStart` at a function body
 head and the live `NifStartBifIntercept` form
 share one canonical wire marker. The payload carries neither producer-side
 native coverage nor a numeric BIF handle. Binding resolves the containing MFA

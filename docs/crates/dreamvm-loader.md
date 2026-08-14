@@ -85,6 +85,28 @@ installed module generations.
 adds DREAM's policy checks and assembles their output without panicking on
 malformed input.
 
+Compact integers that OTP's instruction reader retags as `TAG_o` cross the
+erly boundary as `Operand::UOverflow`. The loader preserves that typed operand
+instead of rejecting the complete module. IR lowering then applies the
+instruction-position contract: a positive overflow in a combined `bs_match`
+bit-count position is a valid, semantically unsatisfiable pattern, while an
+overflow in a live count, unit, register, literal value, or other bounded field
+is a typed error. This division mirrors OTP's valueless operand handling
+without letting a wide value silently truncate.
+
+For fixed combined integer and binary commands, the semantic bit count is the
+complete `size * unit` product. A positive product outside
+`BinaryMatchContext`'s `usize` position domain is likewise unsatisfiable and
+lowers to the operand-free failure marker. `ensure_at_least` keeps its separate
+meaning: the size is a fixed bit prefix and the unit constrains the remaining
+residue, so lowering does not multiply those operands.
+
+Pinned OTP emits this combined-list shape only for `ensure_exactly`; other
+wide source field sizes remain on the standalone matching opcodes. Preserving
+the operand here lets the IR enforce both the reachable rule and the defensive
+contract for hand-assembled combined commands, including individually bounded
+fixed-size operands whose product is not representable.
+
 DREAM follows OTP in rejecting a module that has only the obsolete Latin-1
 `Atom` table. Modern modules use `AtU8`.
 

@@ -1366,6 +1366,9 @@ impl Instruction {
             }
             Instruction::BsMatch { fail, commands, .. } => {
                 for (index, command) in commands.iter().enumerate() {
+                    if matches!(command, BsMatchCommand::NeverMatches) {
+                        break;
+                    }
                     if bs_match_live(command).is_none() {
                         continue;
                     }
@@ -1526,6 +1529,9 @@ impl Instruction {
             )),
             Instruction::BsMatch { commands, .. } => {
                 for (index, command) in commands.iter().enumerate() {
+                    if matches!(command, BsMatchCommand::NeverMatches) {
+                        break;
+                    }
                     let Some(live) = bs_match_live(command) else {
                         continue;
                     };
@@ -1695,7 +1701,8 @@ fn bs_match_live(command: &BsMatchCommand) -> Option<u32> {
         | BsMatchCommand::Utf8 { live, .. }
         | BsMatchCommand::Utf16 { live, .. }
         | BsMatchCommand::Utf32 { live, .. } => Some(*live),
-        BsMatchCommand::EnsureAtLeast { .. }
+        BsMatchCommand::NeverMatches
+        | BsMatchCommand::EnsureAtLeast { .. }
         | BsMatchCommand::EnsureExactly { .. }
         | BsMatchCommand::Eq { .. }
         | BsMatchCommand::Skip { .. } => None,
@@ -2897,6 +2904,9 @@ fn internal_subsite_facts(
             for (command_index, command) in commands.iter().enumerate() {
                 let index =
                     u32::try_from(command_index).map_err(|_| AnalysisError::IndexOverflow)?;
+                if matches!(command, BsMatchCommand::NeverMatches) {
+                    break;
+                }
                 let before = remaining;
                 if let Some(command) = poisoned_by {
                     unresolved.push(UnresolvedOutcomeProof::UnprovenBsMatchCommand {
@@ -2910,6 +2920,7 @@ fn internal_subsite_facts(
                 let mut gap = None;
 
                 match command {
+                    BsMatchCommand::NeverMatches => break,
                     BsMatchCommand::EnsureAtLeast { size, unit } => {
                         if *unit == 0 {
                             gap = Some(BsMatchProofGap::InvalidEnsureUnit { unit: *unit });
@@ -3522,6 +3533,24 @@ fn analyze_jump(
             empty_transfer(),
             state.clone(),
         )?),
+        Instruction::BsMatch { fail, commands, .. }
+            if commands
+                .iter()
+                .any(|command| matches!(command, BsMatchCommand::NeverMatches)) =>
+        {
+            if *fail == Label::NO_FAIL {
+                outcomes.push(exception_outcome(instruction, source, state)?);
+            } else {
+                outcomes.push(branch_failure_outcome(
+                    module,
+                    range,
+                    instruction,
+                    source,
+                    *fail,
+                    state,
+                )?);
+            }
+        }
         _ => unreachable!("InstructionFlow::Jump must name a jump instruction"),
     }
     Ok(outcomes)

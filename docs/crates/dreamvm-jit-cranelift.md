@@ -1206,7 +1206,7 @@ The lowering store and its runtime consumers form this closed inventory:
 | Bit-syntax commands | A `BsMatchCommand` slice consumed by the bit-syntax match helper and interpreter command runner |
 
 Artifact blobs use a common byte envelope: ASCII `DREAMMAT`, little-endian
-version 1, one material-kind byte, a zero flags byte, a little-endian `u64`
+version 2, one material-kind byte, a zero flags byte, a little-endian `u64`
 payload length, then the kind payload. A literal payload is canonical,
 131-prefixed ETF. A select-case payload starts with a little-endian `u32`
 count, followed in dense runtime order by a little-endian `u64` ETF byte
@@ -1218,7 +1218,10 @@ Serialization verifies that every referenced ordinal exists and names a
 literal, so runtime pointers and the literal flag never enter artifact bytes.
 The bit-syntax payload starts with a little-endian `u32` command count.
 `EnsureAtLeast`, `EnsureExactly`, `Integer`, `Binary`, `Eq`, `Skip`, `GetTail`,
-`Utf8`, `Utf16`, and `Utf32` have stable tags 1 through 10 in that order.
+`Utf8`, `Utf16`, and `Utf32` retain stable tags 1 through 10 in that order.
+The operand-free `NeverMatches` command uses tag 11. Material version 2 and
+lowering-schema dimension 2 keep artifacts that understand this failure-only
+command distinct from older artifacts.
 Numeric fields use their explicit typed little-endian width. Binary size uses
 option tag 0 for `None` or tag 1 plus a `u64` for `Some`. Field flags use bits
 0 through 2 for little-endian, signed, and native. Registers use tag 1 for X

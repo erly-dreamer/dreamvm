@@ -3303,31 +3303,40 @@ fn lower_bs_match_commands(
         match selector {
             // {ensure_at_least, Size, Unit}
             "ensure_at_least" => {
-                let size = bs_u64(op, items, i, "ensure_at_least size")?;
+                let size = bs_bit_count(op, items, i, "ensure_at_least size")?;
                 let unit = bs_u32(op, items, i + 1, "ensure_at_least unit")?;
                 i += 2;
-                cmds.push(BsMatchCommand::EnsureAtLeast { size, unit });
+                cmds.push(match size {
+                    BsBitCount::Fits(size) => BsMatchCommand::EnsureAtLeast { size, unit },
+                    BsBitCount::Unsatisfiable => BsMatchCommand::NeverMatches,
+                });
             }
             // {ensure_exactly, Stride}
             "ensure_exactly" => {
-                let stride = bs_u64(op, items, i, "ensure_exactly stride")?;
+                let stride = bs_bit_count(op, items, i, "ensure_exactly stride")?;
                 i += 1;
-                cmds.push(BsMatchCommand::EnsureExactly { stride });
+                cmds.push(match stride {
+                    BsBitCount::Fits(stride) => BsMatchCommand::EnsureExactly { stride },
+                    BsBitCount::Unsatisfiable => BsMatchCommand::NeverMatches,
+                });
             }
             // {integer, Live, Flags, Size, Unit, Dst}
             "integer" => {
                 let live = bs_u32(op, items, i, "integer live")?;
                 let flags = bs_flags(op, items, i + 1, "integer flags")?;
-                let size = bs_u64(op, items, i + 2, "integer size")?;
+                let size = bs_bit_count(op, items, i + 2, "integer size")?;
                 let unit = bs_u32(op, items, i + 3, "integer unit")?;
                 let dst = bs_reg(op, items, i + 4, "integer dst")?;
                 i += 5;
-                cmds.push(BsMatchCommand::Integer {
-                    live,
-                    flags,
-                    size,
-                    unit,
-                    dst,
+                cmds.push(match bs_fixed_field_size(size, unit) {
+                    BsBitCount::Fits(size) => BsMatchCommand::Integer {
+                        live,
+                        flags,
+                        size,
+                        unit,
+                        dst,
+                    },
+                    BsBitCount::Unsatisfiable => BsMatchCommand::NeverMatches,
                 });
             }
             // {binary, Live, Flags, Size, Unit, Dst}; Size may be `all` (atom).
@@ -3338,27 +3347,48 @@ fn lower_bs_match_commands(
                 let unit = bs_u32(op, items, i + 3, "binary unit")?;
                 let dst = bs_reg(op, items, i + 4, "binary dst")?;
                 i += 5;
-                cmds.push(BsMatchCommand::Binary {
-                    live,
-                    flags,
-                    size,
-                    unit,
-                    dst,
+                cmds.push(match size {
+                    BsSizeOrAll::All => BsMatchCommand::Binary {
+                        live,
+                        flags,
+                        size: None,
+                        unit,
+                        dst,
+                    },
+                    BsSizeOrAll::Fits(size) => {
+                        match bs_fixed_field_size(BsBitCount::Fits(size), unit) {
+                            BsBitCount::Fits(size) => BsMatchCommand::Binary {
+                                live,
+                                flags,
+                                size: Some(size),
+                                unit,
+                                dst,
+                            },
+                            BsBitCount::Unsatisfiable => BsMatchCommand::NeverMatches,
+                        }
+                    }
+                    BsSizeOrAll::Unsatisfiable => BsMatchCommand::NeverMatches,
                 });
             }
             // {'=:=', nil, Bits, Value}
             "=:=" => {
-                // items[i] is the `nil` live placeholder; skip it.
-                let bits = bs_u64(op, items, i + 1, "=:= bits")?;
+                bs_nil(op, items, i, "=:= live placeholder")?;
+                let bits = bs_bit_count(op, items, i + 1, "=:= bits")?;
                 let value = bs_i64(op, items, i + 2, "=:= value")?;
                 i += 3;
-                cmds.push(BsMatchCommand::Eq { bits, value });
+                cmds.push(match bits {
+                    BsBitCount::Fits(bits) => BsMatchCommand::Eq { bits, value },
+                    BsBitCount::Unsatisfiable => BsMatchCommand::NeverMatches,
+                });
             }
             // {skip, Stride}
             "skip" => {
-                let stride = bs_u64(op, items, i, "skip stride")?;
+                let stride = bs_bit_count(op, items, i, "skip stride")?;
                 i += 1;
-                cmds.push(BsMatchCommand::Skip { stride });
+                cmds.push(match stride {
+                    BsBitCount::Fits(stride) => BsMatchCommand::Skip { stride },
+                    BsBitCount::Unsatisfiable => BsMatchCommand::NeverMatches,
+                });
             }
             // {get_tail, Live, Unit, Dst}
             "get_tail" => {
@@ -3407,6 +3437,84 @@ fn lower_bs_match_commands(
     Ok(cmds)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BsBitCount {
+    Fits(u64),
+    Unsatisfiable,
+}
+
+/// Classify the final width of a fixed integer or binary command.
+///
+/// OTP's `bs_match` generator multiplies the encoded size by its field unit
+/// before issuing the fixed read. Compiler-produced commands are bounded to a
+/// much smaller width, but a structurally valid hand-assembled command can
+/// carry any unsigned-word pair. DREAM match contexts represent bit positions
+/// with `usize`, so a positive product outside that domain cannot match any
+/// representable context and lowers to [`BsBitCount::Unsatisfiable`].
+fn bs_fixed_field_size(size: BsBitCount, unit: u32) -> BsBitCount {
+    let BsBitCount::Fits(size) = size else {
+        return BsBitCount::Unsatisfiable;
+    };
+    let bits = u128::from(size) * u128::from(unit);
+    if usize::try_from(bits).is_ok() {
+        BsBitCount::Fits(size)
+    } else {
+        BsBitCount::Unsatisfiable
+    }
+}
+
+/// Read a non-negative bs_match bit count without truncating wide integers.
+///
+/// A positive value past `u64` is a valid compact-term operand whose match is
+/// semantically impossible in DREAM's bounded bitstring representation. A
+/// negative value is malformed at a size position and remains a typed loader
+/// error. This classifier is deliberately local to combined bs_match command
+/// lists; standalone dynamic field sizes keep their existing lowering path.
+fn bs_bit_count(
+    op: Opcode,
+    items: &[DisasmOperand],
+    idx: usize,
+    what: &'static str,
+) -> Result<BsBitCount, IrError> {
+    match items.get(idx) {
+        Some(DisasmOperand::U(n)) => Ok(BsBitCount::Fits(*n)),
+        Some(DisasmOperand::Integer(n)) => u64::try_from(*n)
+            .map(BsBitCount::Fits)
+            .map_err(|_| mismatch(op, what, "negative integer where bit count expected")),
+        Some(DisasmOperand::UOverflow(value)) => {
+            if value.sign == erly_etf::Sign::Negative {
+                return Err(mismatch(
+                    op,
+                    what,
+                    "negative UOverflow where bit count expected",
+                ));
+            }
+            Ok(BsBitCount::Unsatisfiable)
+        }
+        Some(DisasmOperand::BigInteger(value)) => {
+            if value.sign == erly_etf::Sign::Negative {
+                return Err(mismatch(
+                    op,
+                    what,
+                    "negative big integer where bit count expected",
+                ));
+            }
+            Ok(erly_etf::bigint_to_u64(value)
+                .map(BsBitCount::Fits)
+                .unwrap_or(BsBitCount::Unsatisfiable))
+        }
+        Some(other) => Err(mismatch(
+            op,
+            what,
+            &format!(
+                "expected U/Integer/UOverflow/BigInteger, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+        None => Err(mismatch(op, what, "command list truncated")),
+    }
+}
+
 /// Read a `U`/`Integer` operand from a bs_match command list as `u64`.
 fn bs_u64(
     op: Opcode,
@@ -3419,6 +3527,16 @@ fn bs_u64(
         Some(DisasmOperand::Integer(n)) => {
             u64::try_from(*n).map_err(|_| mismatch(op, what, "negative integer where u64 expected"))
         }
+        Some(DisasmOperand::UOverflow(_)) => Err(mismatch(
+            op,
+            what,
+            "UOverflow value exceeds the required u64 operand",
+        )),
+        Some(DisasmOperand::BigInteger(value)) if value.sign == erly_etf::Sign::Negative => Err(
+            mismatch(op, what, "negative big integer where u64 expected"),
+        ),
+        Some(DisasmOperand::BigInteger(value)) => erly_etf::bigint_to_u64(value)
+            .ok_or_else(|| mismatch(op, what, "BigInteger value exceeds u64")),
         Some(other) => Err(mismatch(
             op,
             what,
@@ -3426,6 +3544,24 @@ fn bs_u64(
                 "expected U/Integer, got {:?}",
                 std::mem::discriminant(other)
             ),
+        )),
+        None => Err(mismatch(op, what, "command list truncated")),
+    }
+}
+
+/// Require the nil placeholder used by the bs_match equality command.
+fn bs_nil(
+    op: Opcode,
+    items: &[DisasmOperand],
+    idx: usize,
+    what: &'static str,
+) -> Result<(), IrError> {
+    match items.get(idx) {
+        Some(DisasmOperand::Atom(None)) => Ok(()),
+        Some(other) => Err(mismatch(
+            op,
+            what,
+            &format!("expected nil, got {:?}", std::mem::discriminant(other)),
         )),
         None => Err(mismatch(op, what, "command list truncated")),
     }
@@ -3481,17 +3617,30 @@ fn bs_reg(
 
 /// Read a binary-segment size: either a `U`/`Integer` count of units, or the
 /// `all` atom (extract the remaining bits), which maps to `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BsSizeOrAll {
+    All,
+    Fits(u64),
+    Unsatisfiable,
+}
+
 fn bs_size_or_all(
     op: Opcode,
     items: &[DisasmOperand],
     idx: usize,
     what: &'static str,
-) -> Result<Option<u64>, IrError> {
+) -> Result<BsSizeOrAll, IrError> {
     match items.get(idx) {
-        Some(DisasmOperand::Atom(Some(a))) if a.as_str() == "all" => Ok(None),
-        Some(DisasmOperand::U(_)) | Some(DisasmOperand::Integer(_)) => {
-            Ok(Some(bs_u64(op, items, idx, what)?))
-        }
+        Some(DisasmOperand::Atom(Some(a))) if a.as_str() == "all" => Ok(BsSizeOrAll::All),
+        Some(
+            DisasmOperand::U(_)
+            | DisasmOperand::Integer(_)
+            | DisasmOperand::UOverflow(_)
+            | DisasmOperand::BigInteger(_),
+        ) => Ok(match bs_bit_count(op, items, idx, what)? {
+            BsBitCount::Fits(size) => BsSizeOrAll::Fits(size),
+            BsBitCount::Unsatisfiable => BsSizeOrAll::Unsatisfiable,
+        }),
         Some(other) => Err(mismatch(
             op,
             what,

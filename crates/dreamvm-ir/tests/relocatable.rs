@@ -128,6 +128,7 @@ fn every_instruction_variant() -> Vec<Instruction> {
         native: false,
     };
     let commands = vec![
+        BsMatchCommand::NeverMatches,
         BsMatchCommand::EnsureAtLeast { size: 8, unit: 1 },
         BsMatchCommand::EnsureExactly { stride: 16 },
         BsMatchCommand::Integer {

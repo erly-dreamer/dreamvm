@@ -480,6 +480,15 @@ enum CommandOutcome {
     Fail,
 }
 
+/// Resolve a fixed combined-command field width without truncation.
+///
+/// Lowered BEAM commands have already passed this bound. The checked runtime
+/// path also keeps hand-built IR and decoded internal artifacts from turning
+/// an impossible positive field into a debug panic or a wrapped release read.
+fn fixed_bs_match_field_bits(size: u64, unit: u32) -> Option<usize> {
+    usize::try_from(u128::from(size) * u128::from(unit)).ok()
+}
+
 /// Execute a single `bs_match` command against the working context.
 ///
 /// `NotEnoughBits` maps to a match failure (branch). A non-byte-aligned
@@ -493,6 +502,10 @@ fn run_command(
     writes: &mut MatchWrites,
 ) -> Result<CommandOutcome, InterpError> {
     match cmd {
+        // The loader proved this encoded bit count cannot be satisfied by any
+        // representable bitstring. OTP rewrites the corresponding TAG_o tail
+        // test directly to the failure jump.
+        BsMatchCommand::NeverMatches => Ok(CommandOutcome::Fail),
         // ensure_at_least: require `size` bits, a multiple of `unit`.
         BsMatchCommand::EnsureAtLeast { size, unit } => {
             let size = *size as usize;
@@ -522,7 +535,9 @@ fn run_command(
             dst,
             ..
         } => {
-            let num_bits = (*size as usize) * (*unit as usize);
+            let Some(num_bits) = fixed_bs_match_field_bits(*size, *unit) else {
+                return Ok(CommandOutcome::Fail);
+            };
             match ctx.get_integer(num_bits, term_flags(*flags)) {
                 Ok(term) => {
                     writes.push((*dst, term));
@@ -543,7 +558,9 @@ fn run_command(
         } => {
             let result = match size {
                 Some(s) => {
-                    let num_bits = (*s as usize) * (*unit as usize);
+                    let Some(num_bits) = fixed_bs_match_field_bits(*s, *unit) else {
+                        return Ok(CommandOutcome::Fail);
+                    };
                     ctx.get_binary(num_bits)
                 }
                 None => ctx.get_tail(),
@@ -2317,6 +2334,68 @@ mod observability_tests {
             bs_match_observability_snapshot(),
             BsMatchObservability::default()
         );
+    }
+
+    #[test]
+    fn hand_built_fixed_commands_fail_when_the_bit_product_is_unrepresentable() {
+        let commands = [
+            BsMatchCommand::Integer {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: 1_u64 << 63,
+                unit: 2,
+                dst: Register::X(0),
+            },
+            BsMatchCommand::Binary {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: Some(1_u64 << 63),
+                unit: 2,
+                dst: Register::X(0),
+            },
+            BsMatchCommand::Integer {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: u64::MAX,
+                unit: 2,
+                dst: Register::X(0),
+            },
+            BsMatchCommand::Binary {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: Some(u64::MAX),
+                unit: 2,
+                dst: Register::X(0),
+            },
+        ];
+
+        for command in commands {
+            let mut context = BinaryMatchContext::from_bytes(Arc::from([]));
+            assert!(
+                run_bs_match_commands(&mut context, &[command])
+                    .expect("an unrepresentable positive field is a mismatch")
+                    .is_none()
+            );
+            assert_eq!(context.bit_pos(), 0);
+        }
+    }
+
+    #[test]
+    fn fixed_integer_command_multiplies_a_representable_field_unit() {
+        let mut context = BinaryMatchContext::from_bytes(Arc::from([0x12_u8, 0x34, 0x56, 0x78]));
+        let commands = [BsMatchCommand::Integer {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            size: 2,
+            unit: 8,
+            dst: Register::X(0),
+        }];
+
+        let writes = run_bs_match_commands(&mut context, &commands)
+            .expect("the fixed command core remains infallible")
+            .expect("two eight-bit units fit the context");
+        assert_eq!(writes.as_slice(), [(Register::X(0), Term::int(0x1234))]);
+        assert_eq!(context.bit_pos(), 16);
     }
 
     #[test]

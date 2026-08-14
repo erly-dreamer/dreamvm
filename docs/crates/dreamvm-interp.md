@@ -183,6 +183,18 @@ word overflow takes the instruction's fail label without mutating its match
 context. Construction keeps its separate size resolver because its bad sizes
 raise `badarg` or `system_limit` instead of failing a pattern.
 
+Combined `bs_match` commands use a distinct lowered marker for a positive
+constant bit count that cannot fit in `u64`, or a fixed integer/binary
+`size * unit` product that cannot fit the match context's `usize` bit-position
+domain. `NeverMatches` immediately takes the instruction's failure outcome,
+restores the match cursor to its entry position, commits no destination
+writes, and does not execute suffix commands. The command runner repeats the
+product check for defensive hand-built IR and internal artifact input, so the
+same impossible field cannot panic in debug or wrap in release. This does not
+change the standalone dynamic field-size classifier above, multiply
+`ensure_at_least`'s distinct residue unit, or turn bounded positional
+overflows into ordinary match failures.
+
 Module metadata answers construct export, function, and full-property lists
 directly from reverse iterators. They do not collect temporary pair vectors
 before building the BEAM lists.
