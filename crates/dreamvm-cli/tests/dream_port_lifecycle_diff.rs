@@ -39,6 +39,13 @@
 //!   `nosuspend`. The raw `erts_internal` call returns its sentinel atoms;
 //!   the public wrapper turns them into exceptions.
 //!
+//! - **Port commands use OTP's full iodata grammar.** Binary roots, nested
+//!   lists, and binary improper tails flatten in byte order. Byte integers are
+//!   valid only as list elements. Whole-byte sub-binaries remain valid even
+//!   when their bit offset is unaligned, while a partial bitstring is rejected.
+//!   OTP: `generic_iolist_size` and `generic_iolist_copy` in
+//!   `erts/emulator/beam/erl_iolist.c`.
+//!
 //! - **Unsupported driver callbacks keep the wrapper contract.** The raw
 //!   `erts_internal:port_control/3` and `port_call/3` entries return the atom
 //!   `badarg` for an OS-process port. Their public `erlang` wrappers raise
@@ -240,6 +247,68 @@ fn port_command_options_and_registered_names_match_otp() {
          \x20\x20\x20\x20undefined = whereis(bang_close_port),\n\
          \x20\x20\x20\x20halt(0).\n\
          capture(Fun) -> try Fun() catch error:Reason -> Reason end.\n",
+    );
+}
+
+/// `port_command/2` accepts precisely OTP's byte-oriented iodata grammar.
+///
+/// Each valid case traverses the registered BIF and a real `/bin/cat` port, so
+/// the assertion covers flattening and write ordering together. Each invalid
+/// case then writes a marker through the same still-live port. Seeing only the
+/// marker proves the rejected iodata emitted no prefix before `badarg`.
+#[test]
+fn port_command_iodata_grammar_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: port_command_iodata_grammar_matches_otp requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "command_iodata",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell -kernel logger_level none\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20AlignedBacking = <<0, (binary:copy(<<$a>>, 80))/binary, 0>>,\n\
+         \x20\x20\x20\x20Aligned = binary:part(AlignedBacking, 1, 80),\n\
+         \x20\x20\x20\x20UnalignedPayload = binary:copy(<<$u>>, 80),\n\
+         \x20\x20\x20\x20UnalignedBacking = <<0:3, UnalignedPayload/binary, 0:5>>,\n\
+         \x20\x20\x20\x20<<_:3, Unaligned:640/bits, _:5>> = UnalignedBacking,\n\
+         \x20\x20\x20\x20Valid = [valid(binary_root, <<\"root\">>, <<\"root\">>),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20valid(nested, [<<\"ne\">>, [115, <<\"t\">>]], <<\"nest\">>),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20valid(binary_improper_tail, [65 | <<\"tail\">>], <<\"Atail\">>),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20valid(aligned_sub_binary, Aligned, binary:copy(<<$a>>, 80)),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20valid(unaligned_whole_bytes, Unaligned, UnalignedPayload)],\n\
+         \x20\x20\x20\x20Invalid = [invalid(integer_root, 65),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20invalid(integer_improper_tail, [65 | 66]),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20invalid(partial_bitstring, <<1:1>>)],\n\
+         \x20\x20\x20\x20io:format(\"valid=~p~ninvalid=~p~n\", [Valid, Invalid]),\n\
+         \x20\x20\x20\x20halt(0).\n\
+         open_cat() ->\n\
+         \x20\x20\x20\x20open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio]).\n\
+         valid(Label, Data, Expected) ->\n\
+         \x20\x20\x20\x20P = open_cat(),\n\
+         \x20\x20\x20\x20Result = capture(fun() -> port_command(P, Data) end),\n\
+         \x20\x20\x20\x20Echo = receive_bytes(P, byte_size(Expected), <<>>),\n\
+         \x20\x20\x20\x20true = port_close(P),\n\
+         \x20\x20\x20\x20{Label, Result, Echo =:= Expected}.\n\
+         invalid(Label, Data) ->\n\
+         \x20\x20\x20\x20P = open_cat(),\n\
+         \x20\x20\x20\x20Result = capture(fun() -> port_command(P, Data) end),\n\
+         \x20\x20\x20\x20true = port_command(P, <<\"ok\">>),\n\
+         \x20\x20\x20\x20Echo = receive_bytes(P, 2, <<>>),\n\
+         \x20\x20\x20\x20true = port_close(P),\n\
+         \x20\x20\x20\x20{Label, Result, Echo}.\n\
+         receive_bytes(_P, Size, Acc) when byte_size(Acc) >= Size -> Acc;\n\
+         receive_bytes(P, Size, Acc) ->\n\
+         \x20\x20\x20\x20receive\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{P, {data, Chunk}} when is_binary(Chunk) ->\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20receive_bytes(P, Size, <<Acc/binary, Chunk/binary>>)\n\
+         \x20\x20\x20\x20after 2000 -> timeout\n\
+         \x20\x20\x20\x20end.\n\
+         capture(Fun) ->\n\
+         \x20\x20\x20\x20try Fun() of Value -> {ok, Value}\n\
+         \x20\x20\x20\x20catch Class:Reason -> {Class, Reason}\n\
+         \x20\x20\x20\x20end.\n",
     );
 }
 

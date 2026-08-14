@@ -889,7 +889,8 @@ fn parse_busy_limits(value: &Term) -> Result<BusyLimits, Exception> {
 /// Write `data` to a port's stdin.
 ///
 /// `port_term` must be a `Repr::Port(Box::new(...))` term.
-/// `data` must be a binary or a proper iolist of binaries/bytes.
+/// `data` must be a binary or an iolist of binaries and bytes. A binary is
+/// permitted as an improper list tail, matching OTP's iodata grammar.
 ///
 /// Returns `Ok(NativeOutcome::Trap(future))` on the scheduler hot path (parks the
 /// caller until the write completes). Returns `Ok(NativeOutcome::Return(true_atom))`
@@ -1756,26 +1757,46 @@ fn term_to_string(t: &Term) -> Result<String, Exception> {
     }
 }
 
-/// Flatten an iodata term (binary | list of binaries/bytes) to `Vec<u8>`.
-fn flatten_iodata(t: Term) -> Result<Vec<u8>, Exception> {
-    let mut out = Vec::new();
-    flatten_iodata_inner(t, &mut out)?;
-    Ok(out)
+/// Position of one term in the iodata grammar.
+///
+/// A byte integer is valid only as a list head. A binary is also valid as the
+/// root or as an improper list tail.
+#[derive(Clone, Copy)]
+enum IodataPosition {
+    ListHead,
+    RootOrTail,
 }
 
-fn flatten_iodata_inner(t: Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match t.into_repr_owned() {
-        ReprOwned::Binary(b) => out.extend_from_slice(&b),
-        ReprOwned::Nil => {}
-        ReprOwned::Cons(cell_h, cell_t) => {
-            let (head, tail) = (cell_h, cell_t);
-            flatten_iodata_inner(head, out)?;
-            flatten_iodata_inner(tail, out)?;
+/// Flatten an iodata term (binary | list of binaries/bytes) to `Vec<u8>`.
+///
+/// OTP's `generic_iolist_size` and `generic_iolist_copy` use an explicit
+/// `ErtsEStack`. Keeping the same traversal state on the heap prevents a long
+/// charlist or deeply nested iolist from consuming one native stack frame per
+/// cons cell.
+fn flatten_iodata(t: Term) -> Result<Vec<u8>, Exception> {
+    let mut out = Vec::new();
+    let mut work = vec![(t, IodataPosition::RootOrTail)];
+
+    while let Some((term, position)) = work.pop() {
+        match term.into_repr_owned() {
+            ReprOwned::Binary(bytes) => out.extend_from_slice(&bytes),
+            ReprOwned::Nil => {}
+            ReprOwned::Int(byte)
+                if matches!(position, IodataPosition::ListHead) && (0..=255).contains(&byte) =>
+            {
+                out.push(byte as u8);
+            }
+            ReprOwned::Cons(head, tail) => {
+                // Push the tail first so the LIFO traversal preserves byte
+                // order while retaining ownership of every unvisited term.
+                work.push((tail, IodataPosition::RootOrTail));
+                work.push((head, IodataPosition::ListHead));
+            }
+            _ => return Err(badarg()),
         }
-        ReprOwned::Int(n) if (0..=255).contains(&n) => out.push(n as u8),
-        _ => return Err(badarg()),
     }
-    Ok(())
+
+    Ok(out)
 }
 
 /// Walk a proper list of `Term`, converting each element to a `String`.
@@ -3472,6 +3493,39 @@ mod tests {
         );
         let result = flatten_iodata(list).expect("flatten list");
         assert_eq!(result, b"hello");
+    }
+
+    #[test]
+    fn flatten_iodata_handles_a_charlist_longer_than_the_native_stack() {
+        const LEN: usize = 100_000;
+        let mut list = Term::nil();
+        for _ in 0..LEN {
+            list = Term::cons(Term::from(i64::from(b'x')), list);
+        }
+
+        let result = flatten_iodata(list).expect("a long charlist is valid iodata");
+        assert_eq!(result, vec![b'x'; LEN]);
+    }
+
+    #[test]
+    fn flatten_iodata_handles_deep_nesting_without_native_recursion() {
+        let mut value = Term::binary(b"z".to_vec());
+        for _ in 0..100_000 {
+            value = Term::cons(value, Term::nil());
+        }
+
+        assert_eq!(flatten_iodata(value).expect("nested iodata"), b"z");
+    }
+
+    #[test]
+    fn flatten_iodata_accepts_bytes_only_as_list_heads() {
+        assert!(flatten_iodata(Term::from(65_i64)).is_err());
+        assert!(flatten_iodata(Term::cons(Term::from(65_i64), Term::from(66_i64))).is_err());
+        assert_eq!(
+            flatten_iodata(Term::cons(Term::from(65_i64), Term::binary(b"x".to_vec()),))
+                .expect("a binary improper tail is valid iodata"),
+            b"Ax"
+        );
     }
 
     // ------------------------------------------------------------------

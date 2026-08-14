@@ -71,10 +71,13 @@ watermarks implement OTP-style busy-port backpressure; `nosuspend` reports
 `notsup` because DREAM's current drivers do not advertise the corresponding
 OTP capability.
 
-The command path moves its flattened iodata buffer into the port writer. Raw
-and line modes retain that allocation unchanged. Packet modes prepend the
-length header within the same vector, growing it only when the flattened buffer
-has no spare capacity.
+The command path flattens iodata with an explicit heap work stack, so long
+charlists and deeply nested lists do not consume one native stack frame per
+cons cell. It accepts binaries as roots, list elements, or improper tails and
+accepts byte integers only as list elements, matching OTP's iodata grammar.
+The path then moves that buffer into the port writer. Raw and line modes retain
+the allocation unchanged. Packet modes prepend the length header within the
+same vector, growing it only when the flattened buffer has no spare capacity.
 
 When an owner exits, the scheduler closes its ports and releases registrations
 and port data. Explicit close propagates the normal link exit and releases the
