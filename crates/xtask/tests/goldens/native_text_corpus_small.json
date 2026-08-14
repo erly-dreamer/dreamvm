@@ -31,22 +31,22 @@
         }
       },
       "actuals": {
-        "object_bytes": 2504,
+        "object_bytes": 2392,
         "definition_count": 5,
         "material_count": 0,
         "relocation_count": 0,
         "text_mapped_bytes": 4096,
         "material_mapped_bytes": 0,
         "retained_requested_bytes": 6390,
-        "transient_peak_bytes": 3840
+        "transient_peak_bytes": 3728
       },
       "accounting_after_drop": {
         "load_attempts": 1,
         "successful_loads": 1,
         "build_failures": 0,
         "drafts_constructed": 1,
-        "object_bytes_received": 2504,
-        "object_bytes_retired": 2504,
+        "object_bytes_received": 2392,
+        "object_bytes_retired": 2392,
         "scratch_owners_received": 2,
         "scratch_owners_retired": 2,
         "maps_created": 1,
@@ -99,22 +99,22 @@
         }
       },
       "actuals": {
-        "object_bytes": 2504,
+        "object_bytes": 2392,
         "definition_count": 5,
         "material_count": 0,
         "relocation_count": 0,
         "text_mapped_bytes": 4096,
         "material_mapped_bytes": 0,
         "retained_requested_bytes": 6390,
-        "transient_peak_bytes": 3840
+        "transient_peak_bytes": 3728
       },
       "accounting_after_drop": {
         "load_attempts": 1,
         "successful_loads": 1,
         "build_failures": 0,
         "drafts_constructed": 1,
-        "object_bytes_received": 2504,
-        "object_bytes_retired": 2504,
+        "object_bytes_received": 2392,
+        "object_bytes_retired": 2392,
         "scratch_owners_received": 2,
         "scratch_owners_retired": 2,
         "maps_created": 1,
@@ -152,22 +152,22 @@
         }
       },
       "actuals": {
-        "object_bytes": 2152,
+        "object_bytes": 2040,
         "definition_count": 2,
         "material_count": 0,
         "relocation_count": 1,
         "text_mapped_bytes": 4096,
         "material_mapped_bytes": 0,
         "retained_requested_bytes": 6113,
-        "transient_peak_bytes": 2956
+        "transient_peak_bytes": 2844
       },
       "accounting_after_drop": {
         "load_attempts": 1,
         "successful_loads": 1,
         "build_failures": 0,
         "drafts_constructed": 1,
-        "object_bytes_received": 2152,
-        "object_bytes_retired": 2152,
+        "object_bytes_received": 2040,
+        "object_bytes_retired": 2040,
         "scratch_owners_received": 2,
         "scratch_owners_retired": 2,
         "maps_created": 1,
@@ -198,31 +198,31 @@
     "basis": "checked prior retained plus current retained owners and mappings plus the current P1/P2 transient peak; all are conservatively treated as coexisting",
     "phase_ledger": [
       {
-        "artifact": "6ee6b63e7b3855605180d0dab23e0a56d777f211e5fbd6d9192b6e4e2ffc8a9a",
+        "artifact": "43700a18f84cc591ccdfbc5d6f9e7b78c569ba8a4fd81a626722757b9bf062d4",
         "before_retained_requested_bytes": 0,
         "current_retained_requested_bytes": 6390,
-        "current_transient_peak_bytes": 3840,
-        "conservative_coexistence_peak_bytes": 10230,
+        "current_transient_peak_bytes": 3728,
+        "conservative_coexistence_peak_bytes": 10118,
         "after_retained_requested_bytes": 6390
       },
       {
-        "artifact": "1aa96fbe5c03a2b9a695631d709b1ec8b51dc3fa3d3f2b2c3587146f907e99ff",
+        "artifact": "a043ce12fb5aa579e8ab84f568f08d11b35e44772f142258e6275d0a3a9003c1",
         "before_retained_requested_bytes": 6390,
         "current_retained_requested_bytes": 6113,
-        "current_transient_peak_bytes": 2956,
-        "conservative_coexistence_peak_bytes": 15459,
+        "current_transient_peak_bytes": 2844,
+        "conservative_coexistence_peak_bytes": 15347,
         "after_retained_requested_bytes": 12503
       }
     ],
     "non_artifact_rows": [
       {
-        "artifact": "7c59f464027e0a6aeae46310b12b51dd599f4b5bb76ea6e130a7c59010e25d28",
+        "artifact": "ec8dbd8d4a1c01f2815699b59f617d28ddee842ff1c3b88bf1d91b1dd772f10d",
         "terminal": "no_definitions",
         "disposition": "not_applicable",
         "reason": "the module produced no native artifact definition"
       }
     ],
-    "peak_total_requested_bytes": 15459,
+    "peak_total_requested_bytes": 15347,
     "final_retained_requested_bytes": 12503
   }
 }

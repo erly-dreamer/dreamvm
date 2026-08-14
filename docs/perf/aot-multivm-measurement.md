@@ -121,9 +121,9 @@ fail closed. Packet labels are printable and path-free. These counters and byte
 extents do not require a quiet host.
 
 The output buffer sees the exact serialized size before attempting its output
-allocation. The focused feasibility case presents a 2,503-byte bound to the
-2,504-byte `arith` object and receives a typed rejection with no output
-allocation and no P1 load attempt. An exact 2,504-byte bound succeeds. This
+allocation. The focused feasibility case presents a 2,391-byte bound to the
+2,392-byte `arith` object and receives a typed rejection with no output
+allocation and no P1 load attempt. An exact 2,392-byte bound succeeds. This
 proves only that a future object-output envelope can fail before allocating
 the serialized buffer. It does not bound allocations Cranelift owns before
 serialization.
@@ -132,17 +132,17 @@ The initial x86_64 Linux, 4,096-byte-page goldens are:
 
 | Fixture | Source | Definitions | Rejected | Local bindings | Recipe members | Identity heap | Object |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `arith` | 7 | 5 | 2 | 0 | 0 | 1,281 | 2,504 |
-| `rec_mutual` | 17 | 19 | 4 | 13 | 13 | 4,143 | 24,688 |
-| `sieve` | 5 | 2 | 3 | 1 | 1 | 734 | 2,152 |
-| `jit_shared_callout_literals` | 9 | 5 | 4 | 3 | 2 | 1,333 | 6,856 |
+| `arith` | 7 | 5 | 2 | 0 | 0 | 1,281 | 2,392 |
+| `rec_mutual` | 17 | 19 | 4 | 13 | 13 | 4,143 | 23,296 |
+| `sieve` | 5 | 2 | 3 | 1 | 1 | 734 | 2,040 |
+| `jit_shared_callout_literals` | 9 | 5 | 4 | 3 | 2 | 1,333 | 6,464 |
 
 | Fixture | Text mapped | Material mapped | Sealed metadata | Retained requested | P1 scratch | P2 scratch | Transient peak |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `arith` | 4,096 | 0 | 2,092 | 6,188 | 1,336 | 1,456 | 3,840 |
-| `rec_mutual` | 20,480 | 0 | 5,419 | 25,899 | 5,550 | 3,624 | 30,238 |
-| `sieve` | 4,096 | 0 | 1,815 | 5,911 | 804 | 1,264 | 2,956 |
-| `jit_shared_callout_literals` | 4,096 | 4,096 | 3,141 | 11,333 | 3,064 | 2,360 | 9,920 |
+| `arith` | 4,096 | 0 | 2,092 | 6,188 | 1,336 | 1,456 | 3,728 |
+| `rec_mutual` | 20,480 | 0 | 5,419 | 25,899 | 5,550 | 3,624 | 28,846 |
+| `sieve` | 4,096 | 0 | 1,815 | 5,911 | 804 | 1,264 | 2,844 |
+| `jit_shared_callout_literals` | 4,096 | 4,096 | 3,141 | 11,333 | 3,064 | 2,360 | 9,528 |
 
 Each successful row records one load terminal, one draft and final-owner
 terminal, and exact map and mapped-byte creation and retirement. Repeating an
