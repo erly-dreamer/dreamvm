@@ -2,9 +2,10 @@
 //!
 //! The observer is VM-local, fixed-size, and content-blind. It retains no
 //! module, application, function, process, address, term, or bytecode identity.
-//! Ordinary builds omit this module and every handle, timer, and recording
-//! call. An observer-enabled runtime waits for code-service workers to stop,
-//! then consumes the VM's snapshot exactly once.
+//! The carrier types remain available in every build so cross-crate context
+//! layouts stay stable. Ordinary builds install no handle and compile out every
+//! recording call. An observer-enabled runtime waits for code-service workers
+//! to stop, then consumes the VM's snapshot exactly once.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};

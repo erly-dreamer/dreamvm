@@ -144,7 +144,10 @@ fn enter_interpreter_external_callsite(
 }
 
 mod code_service;
-#[cfg(feature = "test-observability")]
+// Not gated on `test-observability`. `ProcessBifCtx` names this module in a
+// field that scheduler crates fill in with a struct literal, and a struct's
+// field set may not depend on a feature its constructors cannot observe. See
+// the `code_service_observation` field for the full reasoning.
 #[doc(hidden)]
 pub mod code_service_observation;
 pub mod cpu_topology;
@@ -1204,11 +1207,20 @@ pub struct ProcessBifCtx<'a> {
     pub code_service: Option<CodeServiceHandle>,
     /// VM-local aggregate observer for trapped and compatibility code paths.
     ///
-    /// The handle and every use are absent from ordinary builds. It remains
-    /// separate from `code_service` so constructed contexts can exercise and
-    /// classify the synchronous compatibility path without installing a
-    /// scheduler service.
-    #[cfg(feature = "test-observability")]
+    /// `None` in ordinary builds, and every recording site that reads it is
+    /// still compiled out without `test-observability`. The *field* is
+    /// deliberately ungated: `ProcessBifCtx` is filled in by a struct literal
+    /// in `dreamvm-sched`, and Cargo gives that crate no way to `cfg` on this
+    /// crate's features. Gating the declaration made the struct's shape depend
+    /// on `dreamvm-interp/test-observability` while the only constructor was
+    /// gated on `dreamvm-sched/test-observability`; any dependent that turned
+    /// on the first without the second (the AOT link probe does exactly that,
+    /// via `dreamvm-jit-cranelift/test-observability`) failed to build
+    /// `dreamvm-sched` with a missing-field error. Keep it unconditional.
+    ///
+    /// It remains separate from `code_service` so constructed contexts can
+    /// exercise and classify the synchronous compatibility path without
+    /// installing a scheduler service.
     #[doc(hidden)]
     pub code_service_observation: Option<Arc<code_service_observation::CodeServiceObservation>>,
     /// The parsed command-line flag table read back by
@@ -1766,7 +1778,6 @@ impl<'a> ProcessBifCtx<'a> {
             code_server: None,
             code_path: None,
             code_service: None,
-            #[cfg(feature = "test-observability")]
             code_service_observation: None,
             loaded_modules: Vec::new(),
             deleted_modules: Vec::new(),

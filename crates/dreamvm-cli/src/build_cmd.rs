@@ -1573,7 +1573,8 @@ fn generate_and_build(
     let cargo_toml = generate_cargo_toml(&effective_manifest, &manifest_dir, &generated_dir);
     write_file(&crate_dir.path().join("Cargo.toml"), cargo_toml.as_bytes())?;
 
-    // Phase 1: a placeholder main so `cargo generate-lockfile` can resolve.
+    // Phase 1: a placeholder main so `cargo fetch` can resolve the complete
+    // generated crate.
     let manifest_sha = sha256_hex(manifest_bytes);
     let placeholder = generate_main_rs(
         &effective_manifest,
@@ -3344,6 +3345,24 @@ mod tests {
             EXIT_BUILD_FAILED
         })?;
         run_cargo_build_in_target(dir, target, locked, &target_dir)
+    }
+
+    fn prepare_generated_probe_lock(generated: &Path, workspace_root: &Path) {
+        std::fs::copy(
+            workspace_root.join("Cargo.lock"),
+            generated.join("Cargo.lock"),
+        )
+        .expect("seed generated probe lockfile from the producing workspace");
+        let fetch = std::process::Command::new("cargo")
+            .args(["fetch", "--offline", "--target", STATIC_ARTIFACT_TARGET])
+            .current_dir(generated)
+            .output()
+            .expect("generated probe dependency fetch starts");
+        assert!(
+            fetch.status.success(),
+            "generated probe dependency fetch failed:\n{}",
+            String::from_utf8_lossy(&fetch.stderr)
+        );
     }
 
     const SAMPLE: &str = r#"
@@ -5941,16 +5960,7 @@ mod tests {
             .replace("__ARGS__", &generated_args)
             .replace("__EXPECTED_RESULT__", &expected_result);
         std::fs::write(generated.join("src/main.rs"), probe_source).unwrap();
-        let lock = std::process::Command::new("cargo")
-            .args(["generate-lockfile", "--offline"])
-            .current_dir(&generated)
-            .output()
-            .expect("probe lockfile generation starts");
-        assert!(
-            lock.status.success(),
-            "probe lockfile generation failed:\n{}",
-            String::from_utf8_lossy(&lock.stderr)
-        );
+        prepare_generated_probe_lock(&generated, workspace_root);
         let executable = run_generated_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
             .expect("probe links");
         let executable_bytes = std::fs::read(&executable).unwrap();
@@ -6410,16 +6420,7 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let lock = std::process::Command::new("cargo")
-            .args(["generate-lockfile", "--offline"])
-            .current_dir(&generated)
-            .output()
-            .expect("old-code probe lockfile generation starts");
-        assert!(
-            lock.status.success(),
-            "old-code probe lockfile generation failed:\n{}",
-            String::from_utf8_lossy(&lock.stderr)
-        );
+        prepare_generated_probe_lock(&generated, workspace_root);
         let executable = run_generated_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
             .expect("old-code probe links");
         let output = std::process::Command::new(executable)
@@ -6743,16 +6744,7 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let lock = std::process::Command::new("cargo")
-            .args(["generate-lockfile", "--offline"])
-            .current_dir(&generated)
-            .output()
-            .expect("probe lockfile generation starts");
-        assert!(
-            lock.status.success(),
-            "probe lockfile generation failed:\n{}",
-            String::from_utf8_lossy(&lock.stderr)
-        );
+        prepare_generated_probe_lock(&generated, workspace_root);
         let executable = run_generated_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
             .expect("probe links");
         let executable_bytes = std::fs::read(&executable).unwrap();
@@ -6973,16 +6965,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let lock = std::process::Command::new("cargo")
-            .args(["generate-lockfile", "--offline"])
-            .current_dir(&generated)
-            .output()
-            .expect("probe lockfile generation starts");
-        assert!(
-            lock.status.success(),
-            "probe lockfile generation failed:\n{}",
-            String::from_utf8_lossy(&lock.stderr)
-        );
+        prepare_generated_probe_lock(&generated, workspace_root);
         let executable = run_generated_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
             .expect("probe links");
         let executable_bytes = std::fs::read(&executable).unwrap();

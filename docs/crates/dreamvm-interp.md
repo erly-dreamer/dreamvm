@@ -631,6 +631,19 @@ process-wide owner, and is not a production telemetry or performance surface.
 The real `subsys_counters` fixture pins the complete interpreter path and
 proves that a selector mismatch remains empty.
 
+The recording *calls* are gated; the struct *fields* that carry the handles
+are not. `ProcessBifCtx` is filled in by a struct literal in `dreamvm-sched`,
+and Cargo gives a dependent crate no way to `cfg` on this crate's features,
+so a field whose presence depends on `dreamvm-interp/test-observability`
+cannot be initialised correctly from `dreamvm-sched`. The two features look
+interchangeable only because `dreamvm-sched/test-observability` forwards down,
+and because `dreamvm-interp`'s dev-dependency on `dreamvm` forwards back up in
+test builds; neither holds for an ordinary dependent. The jit-cranelift crate's
+`test-observability` enables the interpreter's feature without the scheduler's,
+and the generated AOT link probe depends on that valid feature composition. Any
+field on a type another crate constructs by literal stays unconditional, holds
+`Option`, and is left `None` when the observability feature is off.
+
 The same feature exposes a separate caller-thread-local map-update observer.
 It classifies interpreter and native assoc and exact attempts by flat, HAMT,
 or non-map source, with exactly one terminal and one fixed size bucket per
@@ -646,10 +659,11 @@ explicit code-service work. The interpreter classifies every normalized
 `code:*` submission and each synchronous compatibility fallback without
 retaining module, application, function, process, term, bytecode, or address
 identity. Scheduler-owned workers complete the operation rows. All observer
-types, handles, timers, and recording branches are absent from ordinary
-builds. Interpreter tests that select this feature forward the same cfg through
-their dev-only VM facade, so a standalone observer test cannot construct a
-feature-mismatched scheduler context.
+handles and recording branches are absent from ordinary runtime operation. The
+inert carrier types remain available so cross-crate context layouts do not vary
+with dependency features. Interpreter tests that select this feature forward
+the same cfg through their dev-only VM facade, so a standalone observer test
+cannot construct a feature-mismatched scheduler context.
 
 ## Dependency boundaries
 
