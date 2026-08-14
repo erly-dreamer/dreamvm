@@ -22,6 +22,21 @@ const PINNED_OTP_MAJOR: &str = "29";
 /// banner string.
 pub(crate) const PINNED_OTP_VERSION: &str = "29.0.5";
 
+/// Return the build type reported by this compiled interpreter.
+///
+/// OTP selects `debug` when ERTS is built with `DEBUG` and `opt` otherwise.
+/// Rust's `debug_assertions` is DREAM's corresponding instrumentation switch.
+/// Keeping this decision in the interpreter crate ensures launchers describe
+/// the same binary capability even when a custom Cargo profile uses
+/// package-specific settings.
+pub const fn compiled_emulator_type() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "opt"
+    }
+}
+
 /// The ERTS version shipped by the pinned OTP (OTP 29.0.5 -> erts-17.0.5;
 /// authority: the mise install's `releases/*/start_erl.data`, the same
 /// mapping `xtask/src/install.rs::erts_vsn_for_otp` reads when it creates
@@ -805,13 +820,14 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         }
 
         // `build_type` / `emu_type` -- the runtime build variant. A default
-        // (release) build returns the atom `opt`; DEBUG/asan/valgrind/... builds
-        // return their respective tags. DREAM's shipped `dreamvm` binary is a
-        // release build -> `opt`. `crashdump_viewer` and recon read this for
-        // their build banners; pure `opt` keeps those displays correct.
+        // build returns the atom `opt`; DEBUG/asan/valgrind/... builds return
+        // their respective tags. Rust's `debug_assertions` is DREAM's DEBUG
+        // instrumentation switch, including when a custom Cargo profile sets
+        // it independently of optimization. `crashdump_viewer` and recon read
+        // these keys for their build banners.
         // OTP source: `erl_bif_info.c:2799-2822` (`am_build_type`/`am_emu_type`
-        // both map to `am_opt` for the default build).
-        "build_type" | "emu_type" => Some(atom("opt")),
+        // both map to `am_debug` under DEBUG and `am_opt` by default).
+        "build_type" | "emu_type" => Some(atom(compiled_emulator_type())),
 
         // `emu_flavor` -- `jit` under BEAMASM, else `emu`. The shipped `dreamvm`
         // binary runs the interpreter dispatch loop (the Cranelift JIT is an
@@ -1019,6 +1035,27 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // returns `true` when built with `--enable-lock-count`, otherwise `false`.
         // DREAM has no lock-level counters; return `false` (the "not compiled in" value).
         "lock_counting" => Some(atom("false")),
+
+        // `lock_checking` reports whether the runtime was built with the ERTS
+        // lock-order checker. DREAM has no corresponding instrumented build.
+        // OTP source: `erl_bif_info.c::system_info_1`, where this is true only
+        // under `ERTS_ENABLE_LOCK_CHECK`.
+        "lock_checking" => Some(atom("false")),
+
+        // `debug_compiled` reports whether runtime invariant instrumentation
+        // is compiled in. OTP gates this with DEBUG; DREAM gates the
+        // corresponding Rust assertions with `debug_assertions`. Cargo permits
+        // this setting independently of optimization. Query the capability
+        // itself instead of inferring it from a profile name.
+        //
+        // OTP suites use this as a capability guard. For example,
+        // `dets_SUITE:feasible/0` excludes timing-sensitive work when either
+        // this key or `lock_checking` is true.
+        "debug_compiled" => Some(atom(if cfg!(debug_assertions) {
+            "true"
+        } else {
+            "false"
+        })),
 
         // `microstate_accounting` -- thread-level microstate breakdown.
         // Not implemented. OTP returns `undefined` when msacc is disabled
@@ -2990,11 +3027,11 @@ mod tests {
     }
 
     #[test]
-    fn build_type_is_atom_opt() {
-        // OTP erl_bif_info.c:2799-2822: a default (non-DEBUG/ASAN/...) build
-        // returns the atom `opt`. DREAM's shipped `dreamvm` binary is a release
-        // build, so `opt` is the faithful answer. `crashdump_viewer` and recon
-        // banners read this key.
+    fn build_type_matches_debug_instrumentation() {
+        // OTP erl_bif_info.c:2799-2822 reports `debug` under DEBUG and `opt`
+        // otherwise. DREAM's corresponding instrumentation switch is Rust's
+        // independently configurable `debug_assertions` capability.
+        let expected = super::compiled_emulator_type();
         for key in ["build_type", "emu_type"] {
             let t = si(key).unwrap_or_else(|| panic!("system_info({key}) must be Some"));
             let ReprView::Atom(a) = t.view() else {
@@ -3002,9 +3039,28 @@ mod tests {
             };
             assert_eq!(
                 a.atom().as_str(),
-                "opt",
-                "system_info({key}) must be `opt` for a default build"
+                expected,
+                "system_info({key}) must describe this build's instrumentation"
             );
+        }
+    }
+
+    #[test]
+    fn build_capability_guards_match_compiled_in_instrumentation() {
+        let expected_debug = if cfg!(debug_assertions) {
+            "true"
+        } else {
+            "false"
+        };
+        for (key, expected) in [
+            ("lock_checking", "false"),
+            ("debug_compiled", expected_debug),
+        ] {
+            let t = si(key).unwrap_or_else(|| panic!("system_info({key}) must be Some"));
+            let ReprView::Atom(a) = t.view() else {
+                panic!("system_info({key}) must be an atom, got {t:?}");
+            };
+            assert_eq!(a.atom().as_str(), expected);
         }
     }
 

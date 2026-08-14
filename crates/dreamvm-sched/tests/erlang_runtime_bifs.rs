@@ -1182,6 +1182,93 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Build-variant capability queries match OTP's compile-time relationships.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::system_info_1`. The
+/// `lock_checking` arm is true only under `ERTS_ENABLE_LOCK_CHECK`; both
+/// `debug_compiled` and the `debug` build tags are selected by `DEBUG`.
+#[test]
+fn erlang_system_info_build_variant_guards_match_pinned_otp() {
+    let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(error) if error.is_absent() => {
+            eprintln!("skipping pinned OTP differential: {error}");
+            return;
+        }
+        Err(error) => panic!("pinned OTP discovery failed: {error}"),
+    };
+    otp.require_canonical_beam()
+        .expect("build-variant oracle must be C BEAM");
+    let erlc = otp.executable("erlc").expect("pinned erlc");
+    let erl = otp.executable("erl").expect("pinned erl");
+    let dir = unique_tmpdir("system-info-build-variant");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_sysinfo_build",
+        "-module(erlang_runtime_sysinfo_build).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {erlang:system_info(lock_checking),\n\
+              erlang:system_info(debug_compiled),\n\
+              erlang:system_info(build_type),\n\
+              erlang:system_info(emu_type)}.\n",
+    );
+
+    // The pinned OTP installation is the ordinary optimized build. Running the
+    // same real BEAM module there pins the reference build's exact capability
+    // tuple rather than predicting it from DREAM's implementation.
+    let otp = Command::new(&erl)
+        .args(["-noshell", "-pa"])
+        .arg(&dir)
+        .args([
+            "-eval",
+            "io:format(\"~p\", [erlang_runtime_sysinfo_build:run()]), halt().",
+        ])
+        .output()
+        .expect("spawn pinned OTP build-variant oracle");
+    assert!(
+        otp.status.success(),
+        "OTP build-variant oracle failed:\n{}\n{}",
+        String::from_utf8_lossy(&otp.stdout),
+        String::from_utf8_lossy(&otp.stderr)
+    );
+    assert_eq!(otp.stdout, b"{false,false,opt,opt}");
+
+    let value = drive_caller(&dir, "erlang_runtime_sysinfo_build");
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!("expected 4-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 4, "expected 4-tuple, got {value:?}");
+    let atom = |term: &Term| match term.view() {
+        ReprView::Atom(atom) => atom.atom().as_str().to_owned(),
+        other => panic!("expected atom, got {other:?}"),
+    };
+
+    let expected_build = dreamvm_interp::compiled_emulator_type();
+    let expected_debug = if expected_build == "debug" {
+        "true"
+    } else {
+        "false"
+    };
+    assert_eq!(atom(&elems[0]), "false");
+    assert_eq!(atom(&elems[1]), expected_debug);
+    assert_eq!(atom(&elems[2]), expected_build);
+    assert_eq!(atom(&elems[3]), expected_build);
+
+    // The ordinary release build has the same compile-time capabilities as the
+    // pinned reference. Debug tests instead prove OTP's DEBUG relationship.
+    if expected_build == "opt" {
+        assert_eq!(atom(&elems[0]), "false");
+        assert_eq!(atom(&elems[1]), "false");
+        assert_eq!(atom(&elems[2]), "opt");
+        assert_eq!(atom(&elems[3]), "opt");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:memory/0` returns a proplist of 9 categories, each with a
 /// non-negative integer value. The `total` value must be >= `processes`.
 #[test]

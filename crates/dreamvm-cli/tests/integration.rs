@@ -1175,11 +1175,12 @@ fn namespaced_erl_version_identifies_dream_and_the_compatible_otp_release() {
 
 #[test]
 fn namespaced_erl_accepts_its_canonical_emulator_selection() {
+    let emu_type = dreamvm_interp::compiled_emulator_type();
     dreamvm_cli()
         .args([
             "erl",
             "-emu_type",
-            "opt",
+            emu_type,
             "-emu_flavor",
             "smp",
             "-noshell",
@@ -1189,20 +1190,28 @@ fn namespaced_erl_accepts_its_canonical_emulator_selection() {
         .timeout(std::time::Duration::from_secs(60))
         .assert()
         .success()
-        .stdout(predicate::str::contains("emu={opt,emu}"))
+        .stdout(predicate::str::contains(format!(
+            "emu={{{emu_type},emu}}"
+        )))
         .stderr(predicate::str::is_empty());
 }
 
 #[test]
 fn namespaced_erl_rejects_an_unavailable_emulator_variant_clearly() {
+    let available_type = dreamvm_interp::compiled_emulator_type();
+    let unavailable_type = if available_type == "debug" {
+        "opt"
+    } else {
+        "debug"
+    };
     dreamvm_cli()
-        .args(["erl", "-emu_type", "debug", "-noshell"])
+        .args(["erl", "-emu_type", unavailable_type, "-noshell"])
         .assert()
         .code(2)
         .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(
-            "DREAM provides '-emu_type opt -emu_flavor smp'",
-        ));
+        .stderr(predicate::str::contains(format!(
+            "DREAM provides '-emu_type {available_type} -emu_flavor smp'"
+        )));
 }
 
 #[test]
@@ -1478,19 +1487,6 @@ fn compatibility_launchers_match_the_pinned_tools() {
     // These queries have no VM branding. Status and both streams are exact;
     // the matrix intentionally includes empty, help, and version forms.
     let exact_cases = [
-        ExactCase {
-            tool: "erl",
-            args: &[
-                "-emu_type",
-                "opt",
-                "-emu_flavor",
-                "smp",
-                "-noshell",
-                "-eval",
-                "io:format(\"variant_ok~n\"), halt().",
-            ],
-            toolchain: Toolchain::Otp,
-        },
         ExactCase {
             tool: "erl",
             args: &[

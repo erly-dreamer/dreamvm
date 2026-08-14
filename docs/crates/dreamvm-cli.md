@@ -565,10 +565,12 @@ compatibility check as command-line options.
 `-connect_all false` remains an init argument. OTP's `global:init/1` consumes
 that argument, writes `kernel.connect_all = false`, and disables its automatic
 full-mesh connection policy.
-The launcher accepts the canonical `-emu_type opt -emu_flavor smp` selection
-for DREAM's sole optimized, SMP-capable emulator and consumes both flags before
-`init:get_arguments/0`. Requests for a debug, lock-counting, or other flavor
-fail clearly and name the available pair instead of being silently ignored.
+The launcher accepts the `-emu_type TYPE -emu_flavor smp` selection for the
+current executable and consumes both flags before `init:get_arguments/0`.
+`TYPE` is `debug` when Rust assertions are compiled in and `opt` otherwise,
+matching `erlang:system_info(emu_type)`. Omitting the pair selects the current
+executable. Requests for a different type, lock-counting build, or flavor fail
+clearly and name the available pair instead of being silently ignored.
 `-start_epmd true` uses the normal first-node-starts policy, while
 `-start_epmd false` requires an external EPMD. This erlexec-only flag is also
 consumed before init; an explicit daemon `--epmd-mode` takes precedence.

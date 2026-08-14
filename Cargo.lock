@@ -2461,6 +2461,7 @@ dependencies = [
  "dreamvm-test",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
+ "dreamvm-test-toolchain",
  "dreamvm-timer",
  "dreamvm-trace",
  "erly-app-resource",

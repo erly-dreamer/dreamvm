@@ -189,9 +189,9 @@ Common runtime controls:
   +fnl | +fnu[wie] | +fna[wie]
                                Select filename encoding and error handling
   +W w|i|e                     Map legacy warning reports
-  -emu_type opt
-  -emu_flavor smp              Select DREAM's sole optimized, SMP-capable
-                               emulator variant
+  -emu_type TYPE
+  -emu_flavor smp              Select this executable's compiled type
+                               (opt or debug) and SMP flavor
   -epmd COMMAND                Run COMMAND to start an external EPMD for a
                                named node (Unix)
   -start_epmd true|false       Start EPMD when absent, or require an external

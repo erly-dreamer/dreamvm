@@ -1106,17 +1106,17 @@ fn parse_start_epmd(tokens: &[String]) -> Result<Option<&'static str>, String> {
     Ok(mode)
 }
 
-/// Validate the erlexec executable-selection pair against DREAM's one shipped
+/// Validate the erlexec executable-selection pair against DREAM's current
 /// emulator.
 ///
 /// OTP appends these values to the `beam` executable name. The pinned release
 /// ships `beam.smp`, with `opt` represented by the absence of a type suffix.
-/// DREAM likewise has one optimized, SMP-capable executable, so the canonical
-/// `opt`/`smp` pair is accepted and consumed. Other values must stay loud: they
-/// request a separate debug, lock-counting, or flavor binary that DREAM does
-/// not provide.
+/// DREAM has one SMP-capable executable per Cargo build. Its type is `debug`
+/// when Rust assertions are compiled in and `opt` otherwise, matching the
+/// value that executable reports through `system_info(emu_type)`. Other values
+/// must stay loud because they request a different executable.
 fn validate_emulator_selection(tokens: &[String]) -> Result<(), String> {
-    let mut emu_type = "opt";
+    let mut emu_type = dreamvm_interp::compiled_emulator_type();
     let mut emu_flavor = "smp";
     let mut i = 0;
 
@@ -1138,12 +1138,13 @@ fn validate_emulator_selection(tokens: &[String]) -> Result<(), String> {
         i += 1 + erlexec_value_skip(tokens, i);
     }
 
-    if emu_type == "opt" && emu_flavor == "smp" {
+    let current_type = dreamvm_interp::compiled_emulator_type();
+    if emu_type == current_type && emu_flavor == "smp" {
         Ok(())
     } else {
         Err(format!(
             "emulator variant '-emu_type {emu_type} -emu_flavor {emu_flavor}' is unavailable; \
-             DREAM provides '-emu_type opt -emu_flavor smp'"
+             DREAM provides '-emu_type {current_type} -emu_flavor smp'"
         ))
     }
 }
@@ -16455,9 +16456,10 @@ mod tests {
 
     #[test]
     fn canonical_emulator_selection_is_consumed_before_init() {
+        let current_type = dreamvm_interp::compiled_emulator_type();
         let tokens = flags(&[
             "-emu_type",
-            "opt",
+            current_type,
             "-noshell",
             "-emu_flavor",
             "smp",
@@ -16465,7 +16467,7 @@ mod tests {
             "halt().",
         ]);
         check_compat_flag_support("erl", &tokens)
-            .expect("DREAM's optimized SMP emulator selection is available");
+            .expect("DREAM's current SMP emulator selection is available");
         let frontend = extract_erlexec_frontend_flags(tokens).expect("selection is valid");
         assert_eq!(
             frontend.flags,
@@ -16478,15 +16480,26 @@ mod tests {
 
     #[test]
     fn emulator_selection_is_last_wins_and_rejects_unavailable_variants() {
-        check_compat_flag_support("erl", &flags(&["-emu_type", "debug", "-emu_type", "opt"]))
-            .expect("the final emulator type selects the available binary");
+        let current_type = dreamvm_interp::compiled_emulator_type();
+        let unavailable_type = if current_type == "debug" {
+            "opt"
+        } else {
+            "debug"
+        };
+        check_compat_flag_support(
+            "erl",
+            &flags(&["-emu_type", unavailable_type, "-emu_type", current_type]),
+        )
+        .expect("the final emulator type selects the available binary");
 
         let error = check_compat_flag_support("erl", &flags(&["-emu_flavor", "jit"]))
             .expect_err("DREAM does not ship a separate beam.jit-style executable");
         assert_eq!(
             error.message,
-            "dream: erl: emulator variant '-emu_type opt -emu_flavor jit' is unavailable; \
-             DREAM provides '-emu_type opt -emu_flavor smp'"
+            format!(
+                "dream: erl: emulator variant '-emu_type {current_type} -emu_flavor jit' \
+                 is unavailable; DREAM provides '-emu_type {current_type} -emu_flavor smp'"
+            )
         );
     }
 

@@ -163,6 +163,13 @@ pub fn warm_host_system_info() {
     dispatch::runtime_system_info::warm_host_system_info();
 }
 
+/// The build type reported by this compiled interpreter.
+///
+/// Compatibility launchers use this value so their executable-selection
+/// checks cannot drift from `erlang:system_info(emu_type)` under custom Cargo
+/// profiles.
+pub use dispatch::runtime_system_info::compiled_emulator_type;
+
 #[doc(hidden)]
 pub use code_service::{
     AtomicLoadInput, CodeService, CodeServiceHandle, CodeServiceOperation, ModuleStatusRequest,

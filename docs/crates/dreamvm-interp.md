@@ -91,6 +91,14 @@ the initial count from `SchedulerInfo`. Detached test contexts fall back to the
 slot snapshot. DREAM still has no separate dirty-CPU execution pool; this
 readback is an OTP-compatible state contract, not topology reporting.
 
+Build-capability queries describe the compiled runtime rather than VM state.
+`system_info(lock_checking)` is false because DREAM has no lock-order-checking
+build. Rust's `debug_assertions` setting is DREAM's equivalent of ERTS DEBUG:
+it controls `system_info(debug_compiled)` and selects `debug` rather than `opt`
+for `build_type` and `emu_type`. Reading the capability itself remains correct
+for custom Cargo profiles that configure assertions independently of
+optimization.
+
 VM-specific state must arrive through this context or an explicit `Arc`.
 Independent VMs must not discover one another through a process-global cache.
 The typed `InitStartedGate`, `CodeLoadEpoch`, prepared-code registry, and BIF
