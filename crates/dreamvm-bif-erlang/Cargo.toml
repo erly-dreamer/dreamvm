@@ -83,6 +83,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-timer = { path = "../dreamvm-timer" }
 dreamvm-trace = { path = "../dreamvm-trace" }
 erly-etf = { workspace = true }
+erly-file-host-core = { workspace = true }
 erly-io-lib = { workspace = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }

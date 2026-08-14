@@ -1158,6 +1158,7 @@ dependencies = [
  "dreamvm-trace",
  "erly-beam-format",
  "erly-etf",
+ "erly-file-host-core",
  "erly-io-lib",
  "erly-symbols",
  "fancy-regex",

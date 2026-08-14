@@ -13,6 +13,7 @@
 //! dispatch path reaches them. Full rationale (and the dynamic-apply caveat)
 //! lives on the pdict section comment above `bif_get_0`.
 
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -22,6 +23,7 @@ use dreamvm_error::{
     extra_reductions::charge_extra_reductions,
 };
 use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
+use erly_file_host_core::posix::io_error_to_posix;
 
 /// OTP's `ERTS_MAX_TUPLE_SIZE` -- the largest arity any tuple may have.
 ///
@@ -5369,21 +5371,26 @@ fn count_iolist_counted(term: &Term, total: &mut u64, cells: &mut u64) -> Result
 /// (or `"string"` when all elements are printable ASCII), tuples as `{...}`,
 /// maps as `#{...}`.
 ///
+/// Host output is best-effort. OTP does not inspect the result of
+/// `erts_printf`, so a failed stdout write does not change the `true` result.
+///
 /// OTP source: `erts/emulator/beam/bif.c:4134` (`display_1`):
 /// `erts_printf("%.*T\n", INT_MAX, BIF_ARG_1); BIF_RET(am_true);`
 #[dreamvm_bif_macro::bif(module = "erlang", name = "display", arity = 1, cost = 1)]
 pub fn bif_display(term: Term) -> Result<Term, Exception> {
-    println!("{term}");
+    let _ = writeln!(io::stdout(), "{term}");
     Ok(atom_true())
 }
 
 /// `erlang:display_string/2` -- write a string to a standard I/O device.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `display_string_2`. The `Device`
-/// argument is `stdout` or `stderr`; DREAM maps both to `print!` / `eprint!`.
-/// Returns `true`. This BIF is called by `logger_simple_h` and `logger:internal_log`
-/// during kernel boot; without it the `logger_simple_h` handler crashes on the
-/// first log event, cascading to `logger_sup` exit and a failing kernel start.
+/// argument is `stdout` or `stderr`. Successful writes return `true`.
+/// Interrupted and temporarily blocked writes are retried. Other host write
+/// failures raise `badarg` with the POSIX reason in EEP-54 `error_info`.
+/// This BIF is called by `logger_simple_h` and `logger:internal_log` during
+/// kernel boot; without it the `logger_simple_h` handler crashes on the first
+/// log event, cascading to `logger_sup` exit and a failing kernel start.
 ///
 /// OTP signature: `erlang:display_string(Device :: atom(), IoList :: iolist()) -> true`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "display_string", arity = 2, cost = 1)]
@@ -5392,12 +5399,117 @@ pub fn bif_display_string_2(device: Term, string: Term) -> Result<Term, Exceptio
     // Route to stderr if Device is the atom `stderr`; everything else (including
     // `stdout`) goes to stdout to match OTP's default terminal output path.
     let is_stderr = matches!(device.view(), ReprView::Atom(a) if a.atom().as_str() == "stderr");
-    if is_stderr {
-        eprint!("{text}");
+    let result = if is_stderr {
+        write_display_string(io::stderr(), text.as_bytes())
     } else {
-        print!("{text}");
-    }
+        write_display_string(io::stdout(), text.as_bytes())
+    };
+    result.map_err(|error| display_string_write_exception(&error))?;
     Ok(atom_true())
+}
+
+/// Write the complete string and make buffered standard output observable.
+///
+/// OTP retries `EINTR` and `EAGAIN` in `display_string_2`. Rust exposes those
+/// as `Interrupted` and `WouldBlock`. Flushing matters for short stdout
+/// strings because a buffered success must not hide a later host write error.
+fn write_display_string(mut output: impl Write, mut remaining: &[u8]) -> Result<(), io::Error> {
+    while !remaining.is_empty() {
+        match output.write(remaining) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => remaining = &remaining[written..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    loop {
+        match output.flush() {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Build OTP's `badarg` plus `#{module => erl_erts_errors, cause => Posix}`.
+fn display_string_write_exception(error: &io::Error) -> Exception {
+    let posix = io_error_to_posix(error);
+    let atom = |name: &str| {
+        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid POSIX atom"))
+    };
+    Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
+        (atom("module"), atom("erl_erts_errors")),
+        (atom("cause"), atom(posix.to_atom_str())),
+    ]))
+}
+
+#[cfg(test)]
+mod display_write_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct TransientWriter {
+        bytes: Vec<u8>,
+        write_attempts: usize,
+        flush_attempts: usize,
+    }
+
+    impl Write for TransientWriter {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            self.write_attempts += 1;
+            match self.write_attempts {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                2 => Err(io::ErrorKind::WouldBlock.into()),
+                _ => {
+                    let written = input.len().min(1);
+                    self.bytes.extend_from_slice(&input[..written]);
+                    Ok(written)
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_attempts += 1;
+            match self.flush_attempts {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                2 => Err(io::ErrorKind::WouldBlock.into()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn display_string_retries_transient_partial_writes_and_flushes() {
+        let mut writer = TransientWriter::default();
+        write_display_string(&mut writer, b"write").expect("transient errors are retried");
+        assert_eq!(writer.bytes, b"write");
+        assert_eq!(writer.write_attempts, 7);
+        assert_eq!(writer.flush_attempts, 3);
+    }
+
+    #[test]
+    fn display_string_broken_pipe_carries_otp_error_info() {
+        let exception = display_string_write_exception(&io::ErrorKind::BrokenPipe.into());
+        let atom = |name: &str| {
+            Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
+        };
+        let expected = Term::map_from_pairs(vec![
+            (atom("module"), atom("erl_erts_errors")),
+            (atom("cause"), atom("epipe")),
+        ]);
+        assert_eq!(
+            exception,
+            Exception::badarg_no_interner().with_top_frame_error_info(expected)
+        );
+    }
 }
 
 /// Render a term as a display string for `erlang:display_string/2`.

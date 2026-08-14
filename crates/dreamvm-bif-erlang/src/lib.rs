@@ -73,6 +73,11 @@
 //! feature selects PCRE2 (via its safe Rust wrapper) for regex constructs the
 //! default backend cannot represent.
 //!
+//! Standard-stream failures follow OTP's BIF-specific contracts.
+//! `erlang:display/1` treats stdout as best-effort and still returns `true`.
+//! `erlang:display_string/2` reports a failed stdout or stderr write as
+//! `badarg`, with the POSIX cause in the top frame's EEP-54 metadata.
+//!
 //! The scheduler owns process state; process-aware BIFs receive it through
 //! explicit traits and tables rather than reaching into the interpreter.
 //! Distribution BIFs can queue connect, disconnect, node-flag,

@@ -164,6 +164,10 @@ OTP's file layout exactly:
   than a type error. A term that fails such a guard raises whatever the wrapper
   raises: `function_clause` for the `rand` and `io` heads, which carry no
   fall-through clause, never a synthesised `badarg`.
+  Standard-stream writes retain OTP's two distinct failure contracts.
+  `erlang:display/1` discards a failed stdout write and returns `true`, while
+  `erlang:display_string/2` retries interrupted or temporarily blocked writes
+  and otherwise raises `badarg` with the POSIX cause in EEP-54 `error_info`.
 - `process` owns process-table operations such as spawn, send, links, monitors,
   timers, registration, process flags, and process introspection. Every local
   BEAM spawn form constructs its detached execution intent before calling the
