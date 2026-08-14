@@ -1,22 +1,26 @@
-//! Two-node differential: the monitor a `spawn_request/5` installs must fire
-//! `noconnection` when the peer's connection dies, DREAM vs the pinned OTP 29.
+//! Two-node differential: the monitor a distributed spawn request installs
+//! must fire `noconnection` when the peer's connection dies, DREAM vs the
+//! pinned OTP 29.
 //!
 //! # What it proves
 //!
-//! `spawn_request(Node, M, F, A, [..., monitor])` installs an origin-side
-//! monitor on the child. When the connection to `Node` is lost, OTP's
-//! `erts_do_net_exits` walks the dying connection's origin-monitor set and
-//! sends each watcher `{'DOWN', Ref, process, _, noconnection}`
+//! `spawn_request(Node, Fun, [..., monitor])` installs an origin-side monitor
+//! on the child after the remote node accepts the request. The fun form lowers
+//! to `erlang:apply/2` and uses the same distributed reply handler as the MFA
+//! form used by `erpc`. With `{reply, error_only}`, that successful reply
+//! updates monitor state without becoming a BEAM message. When the connection
+//! to `Node` is later lost,
+//! OTP's `erts_do_net_exits` walks the dying connection's origin-monitor set
+//! and sends each watcher `{'DOWN', Ref, process, _, noconnection}`
 //! (`erts_proc_sig_send_monitor_down(..., am_noconnection)`). That DOWN is the
-//! ONLY thing that ends the wait, because the child died with the node and can
-//! never reply.
+//! only thing that ends the wait because the parked child dies with the node.
 //!
-//! DREAM installed that monitor in the requester's own `monitors_out` but
-//! never recorded it in the connection's local-origin monitor table, which is
-//! what the node-down fan-out reads. The link half of the very same reply DID
-//! record itself (`bind_spawn_reply_link` -> `dist_links`), so links were torn
-//! down with `noconnection` and monitors silently were not. Nothing ever woke
-//! the requester.
+//! The original DREAM defect installed that monitor in the requester's own
+//! `monitors_out` but never recorded it in the connection's local-origin
+//! monitor table, which is what the node-down fan-out reads. The link half of
+//! the very same reply did record itself (`bind_spawn_reply_link` ->
+//! `dist_links`), so links were torn down with `noconnection` and monitors
+//! silently were not. Nothing ever woke the requester.
 //!
 //! # Why this shape and not a simpler one
 //!
@@ -24,15 +28,24 @@
 //! here as a control: it routes through `send_monitor_p`, which records the
 //! local-origin entry as a side effect of putting `DOP_MONITOR_P` on the wire.
 //! A test that only checked "remote monitors fire noconnection" would have
-//! passed throughout. The monitor established by a spawn REPLY is the one with
-//! no wire frame of its own, and therefore the one with no bookkeeping.
+//! passed throughout. The monitor established by a successful spawn reply has
+//! no separate monitor wire frame, so the reply handler must add the
+//! connection bookkeeping itself.
 //!
-//! The control probe runs FIRST and against its own peer, so a regression in
+//! The control probe runs first and against its own peer, so a regression in
 //! the measured probe cannot contaminate it.
+//!
+//! The measured probe spawns a zero-arity function whose child sends
+//! `{spawn_ready, Child}` to the requester and then parks. OTP orders the
+//! successful spawn reply from that child PID, so the child's later readiness
+//! signal cannot be applied first. Only after readiness arrives does the probe
+//! tell the relay to halt the peer. This separates an established monitor's
+//! node-down result from a still-pending spawn request, which correctly
+//! resolves as `{spawn_reply, Ref, error, noconnection}`.
 //!
 //! # What it cost in practice
 //!
-//! `erpc:call/5` -- which is what `rpc:call/4` is built on -- is exactly this
+//! `erpc:call/5`, which is what `rpc:call/4` is built on, has exactly this
 //! shape:
 //!
 //! ```erlang
@@ -49,9 +62,9 @@
 //! `rpc:call`/`erpc:call` to a node that goes down mid-call waited forever**
 //! instead of answering `{badrpc, nodedown}`.
 //!
-//! `test_server:stop_node/1` does precisely that -- `slave:stop(Slave)` is
-//! `rpc:call(Node, erlang, halt, [])` -- so every Common Test suite that stops
-//! a peer node hung there. It is what wedged `logger_std_h_SUITE` after
+//! `test_server:stop_node/1` does precisely that. `slave:stop(Slave)` is
+//! `rpc:call(Node, erlang, halt, [])`, so every Common Test suite that stops a
+//! peer node hung there. It is what wedged `logger_std_h_SUITE` after
 //! `crash_std_h_to_file`: the run-queue drained with the stopper parked in
 //! `erpc` and an unmatched `{nodedown, Slave}` sitting in its mailbox, waiting
 //! for the DOWN that the next line of `stop_node/1` would have consumed.
@@ -59,12 +72,12 @@
 //! # Topology
 //!
 //! Two OTP peer nodes on a private epmd, each of which halts when told. The
-//! node under test -- OTP `erl` for the reference, `dreamvm erl` for DREAM --
+//! node under test (OTP `erl` for the reference, `dreamvm erl` for DREAM)
 //! brings up distribution and kills one peer per probe. Keeping the peers real
-//! C BEAM keeps the two runs apples-to-apples on the node under test.
+//! C BEAM keeps the two runs comparable on the node under test.
 //!
 //! Skips (never fails the gate) when the pinned OTP is absent or the private
-//! epmd / peers cannot start.
+//! epmd / peers cannot launch.
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use std::path::{Path, PathBuf};
@@ -81,11 +94,11 @@ fn dream_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
 }
 
-/// An OTP peer node that halts on demand.
+/// An OTP peer node with a relay that halts on demand.
 ///
-/// `relay` answers `stop` by halting the whole node, which is what makes it a
-/// connection-loss source rather than a process-death source: a `DOP_EXIT` for
-/// one process would not exercise the node-down fan-out at all.
+/// `relay` answers `stop` by halting the whole node. Halting makes it a
+/// connection-loss source rather than a process-death source: a `DOP_EXIT`
+/// for one process would not exercise the node-down fan-out at all.
 struct PeerGuard {
     peer: Child,
 }
@@ -134,14 +147,11 @@ const PROBES: &[&str] = &["NAME_MONITOR=", "SPAWN_MONITOR="];
 
 /// The node-under-test eval.
 ///
-/// Both probes carry a bounded `after`, so the defect reports as `TIMEOUT`
-/// rather than as a hung test binary: the regression under measurement is a
-/// wait that never ends, and an unbounded probe would trade a named failure
-/// for a stuck CI job.
-///
-/// `erlang:halt/0` is the spawned MFA because killing the node is the whole
-/// point -- the child must become unreachable in the only way that reaches the
-/// connection teardown path.
+/// Every receive carries a bounded `after`, so broken readiness or monitor
+/// delivery reports as a named failure rather than a hung test binary. The
+/// measured child stays alive until the relay halts its node, ensuring this
+/// probe tests teardown of an established monitor rather than a pending spawn
+/// request.
 fn eval_src(uname: &str, ctrl_node: &str, subject_node: &str) -> String {
     format!(
         "{{ok,_}}=net_kernel:start([{uname},shortnames]), \
@@ -151,13 +161,28 @@ fn eval_src(uname: &str, ctrl_node: &str, subject_node: &str) -> String {
          {{relay, '{ctrl_node}'}} ! stop, \
          io:format(\"NAME_MONITOR=~p~n\", \
              [receive {{'DOWN',CtrlRef,process,_,R1}} -> R1 after 20000 -> 'TIMEOUT' end]), \
-         Req = spawn_request('{subject_node}', erlang, halt, [], \
+         Parent = self(), \
+         Probe = fun() -> \
+                     Parent ! {{spawn_ready, self()}}, \
+                     receive after infinity -> ok end \
+                 end, \
+         Req = spawn_request('{subject_node}', Probe, \
                              [{{reply, error_only}}, monitor]), \
+         Ready = receive {{spawn_ready, _Child}} -> ok after 20000 -> timeout end, \
+         SpawnResult = \
+             case Ready of \
+                 ok -> \
+                     {{relay, '{subject_node}'}} ! stop, \
+                     receive \
+                         {{spawn_reply, Req, error, R2}} -> \
+                             {{spawn_reply_error, R2}}; \
+                         {{'DOWN',Req,process,_,R3}} -> R3 \
+                     after 20000 -> 'TIMEOUT' \
+                     end; \
+                 timeout -> 'READY_TIMEOUT' \
+             end, \
          io:format(\"SPAWN_MONITOR=~p~n\", \
-             [receive \
-                {{spawn_reply, Req, error, R2}} -> {{spawn_reply_error, R2}}; \
-                {{'DOWN',Req,process,_,R3}} -> R3 \
-              after 20000 -> 'TIMEOUT' end]), \
+             [SpawnResult]), \
          halt(0)."
     )
 }
@@ -246,7 +271,7 @@ fn spawn_request_monitor_fires_noconnection_on_nodedown_like_otp() {
             Some(stdout_of(command.stderr(Stdio::null())))
         };
 
-    // --- OTP reference. ---
+    // OTP reference.
     let Some(otp_out) = run("otp", "smnotp", "smnoctl1", "smnosub1") else {
         return;
     };
@@ -263,12 +288,12 @@ fn spawn_request_monitor_fires_noconnection_on_nodedown_like_otp() {
     );
     assert_eq!(
         otp_map["SPAWN_MONITOR="], "noconnection",
-        "OTP sanity: the monitor a spawn_request installed resolves with \
-         noconnection too -- the child died with its node and can never \
-         reply\n(full: {otp_out:?})"
+        "OTP sanity: after the child readiness signal, the monitor installed \
+         by spawn_request resolves with noconnection when its parked child \
+         dies with the node\n(full: {otp_out:?})"
     );
 
-    // --- DREAM under test. ---
+    // DREAM under test.
     let Some(dream_out) = run("dream", "smndrm", "smnoctl2", "smnosub2") else {
         return;
     };
