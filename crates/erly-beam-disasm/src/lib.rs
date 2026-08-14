@@ -3,11 +3,11 @@
 //!
 //! [`erly_beam_format`] parses a `.beam` file into its IFF chunks but
 //! leaves the `Code` chunk as raw bytes. This crate decodes those bytes
-//! into a [`Disassembly`]: one entry per function, each a list of
-//! [`Instruction`]s whose [`Operand`]s are resolved against the
-//! module's atom, import, literal, string, lambda, and line tables.
-//! The output reads like `move {atom, undef} {x,0}` rather than a wall
-//! of tagged bytes.
+//! into a [`Disassembly`]: the complete lambda table plus one entry per
+//! function, each a list of [`Instruction`]s whose [`Operand`]s are
+//! resolved against the module's atom, import, literal, string, lambda,
+//! and line tables. The output reads like `move {atom, undef} {x,0}`
+//! rather than a wall of tagged bytes.
 //!
 //! ## Quick start
 //!
@@ -65,7 +65,8 @@
 //! - [`disassemble`] - decode a parsed module's `Code` chunk into a
 //!   [`Disassembly`].
 //! - [`Disassembly`] - the top-level result: the module atom, sub-header
-//!   fields, and one [`Function`] per function in code order.
+//!   fields, complete `FunT` table, and one [`Function`] per function in
+//!   code order.
 //! - [`Instruction`] / [`Operand`] / [`Opcode`] - the decoded
 //!   instruction shape. Operands stay in wire order; semantic roles
 //!   (fail label, destination, ...) follow from the opcode.

@@ -32,11 +32,12 @@ BEAM-analysis domain expects to be able to.
 ## Scope
 
 The crate decodes the `Code` chunk of a single module into a
-`Disassembly`: per-function instruction lists, each instruction a typed
-opcode plus a faithful, resolved operand list. Operands are resolved
-against the tables `erly-beam-format` exposes (atoms, imports,
-literals, lines) plus the `StrT` and `FunT` chunks this crate decodes
-itself.
+`Disassembly`: the complete `FunT` table plus per-function instruction
+lists, each instruction a typed opcode and a resolved operand list.
+Operands are resolved against the tables `erly-beam-format` exposes
+(atoms, imports, literals, lines) plus the `StrT` and `FunT` chunks this
+crate decodes itself. The public lambda table includes entries that no
+instruction references.
 
 ### Public API
 
@@ -58,6 +59,8 @@ pub struct Disassembly {
     /// carries no `Type` chunk. Lets a caller mirror OTP's trust posture
     /// (trust v3/v4, discard v2) without re-parsing the chunk.
     pub type_chunk_version: Option<u32>,
+    /// Every `FunT` entry in table order, including unused entries.
+    pub lambdas: Vec<Lambda>,
     pub functions: Vec<Function>,
 }
 
@@ -263,6 +266,12 @@ the compiler-assigned `Index` word and its zero-based table position,
 which `beam_disasm` exposes separately as `OldIndex`. `FunT` is decoded by
 this crate: `<<Count:32, [<<NameIdx:32, Arity:32, Label:32, Index:32,
 NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
+
+The same decoded `FunT` vector is borrowed while instruction operands
+resolve and then moved into `Disassembly::lambdas`. It is not decoded a
+second time. Keeping the complete table matters for loaders and static
+analysers because a valid module may carry entries that no instruction
+currently references.
 
 **Module-source name (`CInf` `source`).** `LineFile::Source` entries in
 the `Line` chunk name no file of their own; the name is the `source`

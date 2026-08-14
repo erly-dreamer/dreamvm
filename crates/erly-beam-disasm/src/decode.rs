@@ -12,7 +12,7 @@ use erly_symbols::Atom;
 
 use crate::error::DisasmError;
 use crate::opcodes::{self, Opcode};
-use crate::operand::{Cursor, Operand};
+use crate::operand::{Cursor, Lambda, Operand};
 use crate::resolve::{self, FunctionTable};
 use crate::types;
 
@@ -31,6 +31,12 @@ pub struct Disassembly {
     /// operand types (trust v3/v4, discard v2) without re-parsing the chunk.
     /// Read from the chunk's 4-byte version header (`types::type_chunk_version`).
     pub type_chunk_version: Option<u32>,
+    /// Every entry in the module's `FunT` chunk, in table order.
+    ///
+    /// This includes entries that no decoded instruction references. Each
+    /// [`Lambda`] retains its zero-based table position as `old_index` and its
+    /// independently encoded compiler `index` word.
+    pub lambdas: Vec<Lambda>,
     /// One entry per function in the module, in code order.
     pub functions: Vec<Function>,
 }
@@ -184,6 +190,7 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
         instruction_set,
         opcode_max,
         type_chunk_version,
+        lambdas,
         functions,
     })
 }
