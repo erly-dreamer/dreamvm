@@ -986,7 +986,7 @@ fn stress_ordered_set_read_concurrency_multi_reader() {
                             break;
                         }
                         assert!(
-                            nxt > prev,
+                            nxt.cmp_arith(&prev) == std::cmp::Ordering::Greater,
                             "oset rwc: first/next walk must be ascending, got {nxt:?} after {prev:?}"
                         );
                         prev = nxt;
@@ -1018,8 +1018,8 @@ fn stress_ordered_set_read_concurrency_multi_reader() {
         "oset rwc: size must be {KEY_SPACE} (5 and 5.0 alias to one row)"
     );
 
-    // 2. Numeric tie: lookup(5) and lookup(5.0) both return the SAME single
-    //    row (the last-written {5.0, 200}, per OTP ordered_set last-wins).
+    // 2. Numeric tie: lookup(5) and lookup(5.0) both return the same single
+    //    row even when concurrent writers replace its key representation.
     let lookup_int = term_to_list(
         &reg.lookup(&tid, &owner, int(5))
             .expect("oset rwc: lookup(5)"),
@@ -1056,7 +1056,7 @@ fn stress_ordered_set_read_concurrency_multi_reader() {
         };
         if let Some(pk) = &prev_key {
             assert!(
-                elems[0] > *pk,
+                elems[0].cmp_arith(pk) == std::cmp::Ordering::Greater,
                 "oset rwc: tab2list must be ascending, got {:?} after {:?}",
                 elems[0],
                 pk
