@@ -47,8 +47,8 @@
 //! adapter compares that side channel for `line`.
 
 use erly_beam_disasm::{
-    Alloc, AllocKind, BeamType, BeamTypeBound, BeamTypeKind, BeamTypeRange, Instruction, Lambda,
-    Operand, SourceLocation, disassemble,
+    Alloc, AllocKind, Atom, BeamType, BeamTypeBound, BeamTypeKind, BeamTypeRange, Instruction,
+    Lambda, Operand, SourceLocation, disassemble,
 };
 use erly_beam_format::ParsedBeam;
 use erly_etf::{Term, decode_with_prefix};
@@ -704,10 +704,8 @@ fn compare_inst(
         // ---- make_fun2 -> {make_fun2,{M,F,A},OldIndex,OldUniq,NumFree}.
         //      make_fun3 -> {make_fun3,{M,F,A},OldIndex,OldUniq,Dst,{list,Env}}.
         // resolve_inst ~834/839. Our wire: make_fun2 [Lambda];
-        // make_fun3 [Lambda, Dst, EnvList]. The Lambda carries M/F/A and
-        // old_uniq, which we check against the reshaped tuple; OldIndex
-        // (the table index) is not surfaced by `our_lambda` and is not
-        // compared (FunT-index decode is covered by the smoke test).
+        // make_fun3 [Lambda, Dst, EnvList]. The Lambda carries M/F/A,
+        // OldIndex, and OldUniq, which we check against the reshaped tuple.
         "make_fun2" => cmp_make_fun2(&ours.args, their_name, their_rest, where_),
         "make_fun3" => cmp_make_fun3(&ours.args, their_name, their_rest, where_),
 
@@ -1138,10 +1136,11 @@ fn cmp_local_call(
 }
 
 /// Compare our resolved `Lambda` operand against beam_disasm's
-/// `{M,F,A}` MFA tuple plus its separate `OldUniq` field.
+/// `{M,F,A}` MFA tuple plus its separate `OldIndex` and `OldUniq` fields.
 fn cmp_lambda_mfa(
     our_lambda_op: &Operand,
     their_mfa: &Term,
+    their_old_index: &Term,
     their_old_uniq: &Term,
     where_: &str,
 ) -> Result<(), String> {
@@ -1179,6 +1178,13 @@ fn cmp_lambda_mfa(
             int_of(their_old_uniq)
         ));
     }
+    if l.old_index as i64 != int_of(their_old_index) {
+        return Err(format!(
+            "{where_}: make_fun OldIndex mismatch ours={} theirs={}",
+            l.old_index,
+            int_of(their_old_index)
+        ));
+    }
     Ok(())
 }
 
@@ -1192,13 +1198,19 @@ fn cmp_make_fun2(
         return Err(format!("{where_}: expected make_fun2, got {their_name}"));
     }
     // {make_fun2, MFA, OldIndex, OldUniq, NumFree}
-    let [their_mfa, _old_index, their_old_uniq, _num_free] = their_rest else {
+    let [their_mfa, their_old_index, their_old_uniq, _num_free] = their_rest else {
         return Err(format!("{where_}: make_fun2 arity {}", their_rest.len()));
     };
     let [our_lambda] = our_args else {
         return Err(format!("{where_}: make_fun2 wire arity {}", our_args.len()));
     };
-    cmp_lambda_mfa(our_lambda, their_mfa, their_old_uniq, where_)
+    cmp_lambda_mfa(
+        our_lambda,
+        their_mfa,
+        their_old_index,
+        their_old_uniq,
+        where_,
+    )
 }
 
 fn cmp_make_fun3(
@@ -1211,14 +1223,27 @@ fn cmp_make_fun3(
         return Err(format!("{where_}: expected make_fun3, got {their_name}"));
     }
     // {make_fun3, MFA, OldIndex, OldUniq, Dst, {list,Env}}
-    let [their_mfa, _old_index, their_old_uniq, their_dst, their_env] = their_rest else {
+    let [
+        their_mfa,
+        their_old_index,
+        their_old_uniq,
+        their_dst,
+        their_env,
+    ] = their_rest
+    else {
         return Err(format!("{where_}: make_fun3 arity {}", their_rest.len()));
     };
     // Our wire: [Lambda, Dst, EnvList]
     let [our_lambda, our_dst, Operand::List(our_env)] = our_args else {
         return Err(format!("{where_}: make_fun3 wire shape: {our_args:?}"));
     };
-    cmp_lambda_mfa(our_lambda, their_mfa, their_old_uniq, where_)?;
+    cmp_lambda_mfa(
+        our_lambda,
+        their_mfa,
+        their_old_index,
+        their_old_uniq,
+        where_,
+    )?;
     cmp_one(our_dst, their_dst, where_, "make_fun3 dst")?;
     // {list, Env}
     let their_env_list = match their_env {
@@ -2557,4 +2582,39 @@ fn otp29_opcode_tail_fixture_exercises_every_new_opcode() {
             "record fixture must exercise OTP 29 opcode {expected}"
         );
     }
+}
+
+#[test]
+fn make_fun2_adapter_compares_old_index() {
+    let our_args = [Operand::Lambda(Lambda {
+        module: Atom::known("old_index_probe"),
+        function: Atom::known("-make/0-fun-0-"),
+        arity: 0,
+        label: 7,
+        index: 99,
+        old_index: 17,
+        num_free: 0,
+        old_uniq: 23,
+    })];
+    let mfa = Term::Tuple(vec![
+        Term::Atom(Atom::known("old_index_probe")),
+        Term::Atom(Atom::known("-make/0-fun-0-")),
+        Term::Integer(0),
+    ]);
+    let matching = [
+        mfa.clone(),
+        Term::Integer(17),
+        Term::Integer(23),
+        Term::Integer(0),
+    ];
+    cmp_make_fun2(&our_args, "make_fun2", &matching, "constructed make_fun2")
+        .expect("the adapter accepts the exact OldIndex independently of Index");
+
+    let mismatched = [mfa, Term::Integer(18), Term::Integer(23), Term::Integer(0)];
+    let error = cmp_make_fun2(&our_args, "make_fun2", &mismatched, "constructed make_fun2")
+        .expect_err("a different beam_disasm OldIndex must be rejected");
+    assert!(
+        error.contains("OldIndex mismatch ours=17 theirs=18"),
+        "unexpected comparison failure: {error}"
+    );
 }

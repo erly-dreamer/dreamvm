@@ -147,6 +147,41 @@ fn repeated_source_locations_share_one_filename_allocation() {
     );
 }
 
+#[test]
+fn funt_table_position_is_distinct_from_the_entry_index_word() {
+    let beam = ParsedBeam::parse(CORPUS_CORE).expect("corpus fixture should parse");
+    let mut funt = beam
+        .chunk(b"FunT")
+        .expect("corpus fixture has a FunT chunk")
+        .data
+        .to_vec();
+    assert!(
+        u32::from_be_bytes(funt[0..4].try_into().unwrap()) > 0,
+        "corpus fixture has a lambda entry"
+    );
+
+    // The first entry starts after the count word. Its fourth field is the
+    // compiler-assigned Index word. The entry's OldIndex remains its table
+    // position, zero, exactly as beam_disasm_lambdas/2 enumerates it.
+    funt[16..20].copy_from_slice(&37u32.to_be_bytes());
+    let patched = with_named_chunk_payload(CORPUS_CORE, b"FunT", &funt);
+
+    let beam = ParsedBeam::parse(&patched).expect("patched fixture should parse");
+    let dis = disassemble(&beam).expect("patched fixture should disassemble");
+    let lambda = dis
+        .functions
+        .iter()
+        .flat_map(|function| &function.instructions)
+        .flat_map(|instruction| &instruction.args)
+        .find_map(|operand| match operand {
+            Operand::Lambda(lambda) if lambda.index == 37 => Some(lambda),
+            _ => None,
+        })
+        .expect("make_fun resolves the patched first FunT entry");
+    assert_eq!(lambda.old_index, 0);
+    assert_eq!(lambda.index, 37);
+}
+
 /// Rebuild `base` with the named chunk's payload replaced. Fixes the
 /// chunk size word, the trailing pad, and the IFF form size.
 fn with_named_chunk_payload(base: &[u8], name: &[u8; 4], new_payload: &[u8]) -> Vec<u8> {

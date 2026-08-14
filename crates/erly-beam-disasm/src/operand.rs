@@ -153,8 +153,10 @@ pub struct Lambda {
     pub arity: u32,
     /// Entry label.
     pub label: u32,
-    /// Lambda index (matches the table position).
+    /// Compiler-assigned lambda index stored in the `FunT` entry.
     pub index: u32,
+    /// Zero-based position of this entry in the `FunT` table.
+    pub old_index: u32,
     /// Number of free variables captured.
     pub num_free: u32,
     /// Compiler-assigned uniqueness tag (`OldUniq`).

@@ -171,7 +171,8 @@ pub struct Alloc { pub kind: AllocKind, pub value: u64 }   // Words|Floats|Funs
 pub enum AllocKind { Words, Floats, Funs }
 pub struct Lambda {
     pub module: Atom, pub function: Atom, pub arity: u32,
-    pub label: u32, pub index: u32, pub num_free: u32, pub old_uniq: u32,
+    pub label: u32, pub index: u32, pub old_index: u32,
+    pub num_free: u32, pub old_uniq: u32,
 }
 
 pub struct BeamType {
@@ -257,7 +258,9 @@ need a bounded per-opcode table: import index -> `ExtFunc` (the
 `call_ext*` / `bif*` / `gc_bif*` family), string offset+len ->
 `String` (`bs_put_string`, `bs_match_string`, and the `{atom,string}`
 segments inside a `bs_create_bin` op-list), lambda index ->
-`Lambda` (`make_fun2`, `make_fun3`, `call_fun2`). `FunT` is decoded by
+`Lambda` (`make_fun2`, `make_fun3`, `call_fun2`). Each lambda keeps both
+the compiler-assigned `Index` word and its zero-based table position,
+which `beam_disasm` exposes separately as `OldIndex`. `FunT` is decoded by
 this crate: `<<Count:32, [<<NameIdx:32, Arity:32, Label:32, Index:32,
 NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
 
@@ -364,7 +367,7 @@ required at v0.1.
 
 ## Test strategy
 
-- **Differential oracle** (`tests/disasm_oracle.rs`, 2 tests,
+- **Differential oracle** (`tests/disasm_oracle.rs`, 3 tests,
   ADR 0008, the spine): `cargo xtask gen-beam-disasm-oracle`
   reads committed `.beam` fixtures built against the pinned
   toolchain and captures `term_to_binary(beam_disasm:file(Bytes))`
@@ -383,14 +386,16 @@ required at v0.1.
   in-word and past-`i64` boundaries), and a module with
   a `Line` chunk. A decode-only oracle is correct here because
   there is no encode direction (see Out of domain).
-- **Smoke tests** (`tests/disasm_smoke.rs`, 5 tests): basic smoke
+- **Smoke tests** (`tests/disasm_smoke.rs`, 6 tests): basic smoke
   over committed fixtures -- module decoded, instruction count > 0,
   function defs listed. Repeated line locations additionally assert
   exact filename text and `Arc` allocation identity. One test
   patches `disasm_corpus_core.beam`'s `CInf` chunk with a `source`
   path carrying a non-ASCII code point and asserts the resolved
   `SourceLocation.file` survives it -- OTP stores that value as a
-  list of code points, not UTF-8 bytes.
+  list of code points, not UTF-8 bytes. Another test changes the first
+  `FunT` entry's `Index` word while keeping its table position fixed and
+  asserts both values survive independently.
 - **Criterion benchmark.** `benches/disassemble.rs` repeatedly
   disassembles the line-bearing `disasm_corpus_core.beam` fixture.
 - **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 26 tests):

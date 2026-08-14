@@ -58,6 +58,7 @@ pub(crate) fn decode_funt(beam: &ParsedBeam, module: &Atom) -> Result<Vec<Lambda
     let atoms = beam.atoms();
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
+        let old_index = u32::try_from(i).expect("FunT count originates as u32");
         let base = i * ENTRY;
         let name_idx = be_u32(body, base);
         let arity = be_u32(body, base + 4);
@@ -73,6 +74,7 @@ pub(crate) fn decode_funt(beam: &ParsedBeam, module: &Atom) -> Result<Vec<Lambda
             arity,
             label,
             index,
+            old_index,
             num_free,
             old_uniq,
         });
