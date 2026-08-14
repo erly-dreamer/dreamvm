@@ -17,6 +17,12 @@ suspends it when the budget runs out. Nothing in the process asked to yield;
 the VM took the thread back. Latency therefore stays bounded by the budget
 rather than by the worst-behaved piece of code in the system.
 
+BEAM code can read the per-process budget with
+`erlang:system_info(context_reductions)`. DREAM reports 4,000, matching the
+pinned OTP release and the budget used by its production scheduler. Libraries
+use this value to size work to one scheduler slot; it is a read-only runtime
+contract rather than a tuning option.
+
 This is the property that makes the rest of the model usable. Isolation stops a
 failure from spreading, and preemption stops a *slow* process from spreading
 either.

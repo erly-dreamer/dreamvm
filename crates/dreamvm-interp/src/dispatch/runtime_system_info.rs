@@ -618,6 +618,14 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         "wordsize" | "wordsize_external" | "wordsize_internal" => {
             Some(Term::from((usize::BITS / 8) as i64))
         }
+        // OTP returns CONTEXT_REDS, the reductions available to one process
+        // before scheduler preemption. LatencyPolicy is DREAM's sole
+        // production BEAM scheduling policy, so its slot budget remains the
+        // single authority for both scheduling and this public readback.
+        // OTP source: `erl_bif_info.c::system_info_1` and `erl_vm.h`.
+        "context_reductions" => Some(Term::from(i64::from(
+            <crate::LatencyPolicy as crate::SchedulingPolicy>::SLOT_BUDGET,
+        ))),
         // Node-wide, matching `erlang:processes/0`'s length rather than the
         // calling scheduler's resident count. OTP source:
         // `erl_bif_info.c::system_info_1` `am_process_count` ->

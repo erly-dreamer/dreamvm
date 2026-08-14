@@ -326,6 +326,13 @@ and native intercepts that delegate to a registry body. It evaluates dynamic
 costs from the live arguments, applies the active policy multiplier, and drains
 body-computed extra reductions before returning the outcome.
 
+`erlang:system_info(context_reductions)` reads
+`LatencyPolicy::SLOT_BUDGET` through the scheduled runtime intercept. The
+public answer and the slot initialized by `Pool<LatencyPolicy>` therefore have
+one compile-time authority. `ProcessBifCtx` needs no policy field, and its
+unconditional cross-crate layout remains unchanged across interpreter and
+scheduler feature combinations.
+
 The send family has an explicit split cost matching OTP: the Send instruction
 or external call costs one reduction, and a successful `do_send` costs four
 more. Errors and `noconnect` returns do not pay the success-only charge. A send

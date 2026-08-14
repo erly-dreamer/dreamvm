@@ -70,6 +70,9 @@ static TPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tprof_driver.beam"
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
 // and round-trip identity against OTP 29.0.5.
 static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle.beam");
+// Public system-info differential: the value returned for
+// `context_reductions` is the production BEAM scheduler slot budget.
+static CONTEXT_REDUCTIONS_BEAM: &[u8] = include_bytes!("../fixtures/context_reductions.beam");
 // Public-MFA differential for bounded os_mon/prim_file/prim_net edge semantics.
 static BOUNDED_IO_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/bounded_io_parity.beam");
 // Public-MFA differential oracle for lists:min/max numeric representatives,
@@ -1904,6 +1907,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fprof_driver" => FPROF_DRIVER_BEAM,
         "tprof_driver" => TPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
+        "context_reductions" => CONTEXT_REDUCTIONS_BEAM,
         "bounded_io_parity" => BOUNDED_IO_PARITY_BEAM,
         "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
         "remote_monitor_unnamed" => REMOTE_MONITOR_UNNAMED_BEAM,
@@ -2536,6 +2540,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "compare",
         "compiled_magic_ref_test",
         "cons_ops_test",
+        "context_reductions",
         "conv_bif_oracle",
         "cover_compiled",
         "cprof_driver",
