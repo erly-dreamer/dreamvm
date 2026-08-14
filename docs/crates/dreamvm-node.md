@@ -444,6 +444,11 @@ enter the same pool, keyed by node name. When both nodes connect at once,
 `DreamNode` applies OTP's deterministic node-name arbitration so both ends keep
 the same physical connection.
 
+A demand-connect whose target is the live node's own name succeeds as a local
+no-op. The shared coordinator resolves it before peer setup, so neither the
+BEAM BIF path nor the native net-kernel host can dial the incumbent listener,
+install a self peer, or disturb listener and teardown state.
+
 `dial_seeds` converges a static seed list without replacing healthy
 connections. Passive peer loss records reconnect state. `reconnect_dropped`
 redials due peers with exponential backoff. Scheduler-owned runtime plumbing

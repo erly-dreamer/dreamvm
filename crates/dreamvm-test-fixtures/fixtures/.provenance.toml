@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-14T08:29:49Z"
-git_commit       = "f4d2b114e19b0235c41e4da96091548d9d14d5f2"
+generated_at     = "2026-08-14T10:36:01Z"
+git_commit       = "1d8461f980ef9b3b93591a79aeb3465c039560a2"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -299,6 +299,7 @@ ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 run_queue_probe = "e800b659f198eb317370768f2cbfe5e5ba7b218efa648f49ea4c921c58d97e38"
 sb_bridge_cb = "7fbe6be14dc351384aee5733df2447a84082a832c04f9b23fe5b97712bfd06a5"
 select_arity_test = "1371237069ede47193586363787e23fa190fffaa8fe6035146b2e16e664dabcd"
+self_node_routing = "97e1cc35ac5665636f907d65c966d6bd1599f8dd8b90329fe48c1f0f5c1b7646"
 seq_trace_events = "8a9617ca08c1604465df1f29b076953532bf6334eb079ec05d786ef916ab9df3"
 sieve = "01c794eaed276c8d5ed5e6b2c1c0167ad80aeaf049a2d3210e6c163ed9f1fc95"
 skip_split_SUITE = "88375ffb2bec99b2978c3a8185ca5329f327214239441cbfe60c3da1d67a4fec"

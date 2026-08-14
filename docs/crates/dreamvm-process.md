@@ -832,9 +832,12 @@ ahead of those operations from losing their terminal result or reordering an
 unlink handshake.
 
 Immediate pid-monitor completion uses one mailbox/wakeup/trace path with an
-explicit reason. An absent local pid resolves as `noproc`; an external pid
+explicit reason. An absent local pid resolves as `noproc`. A source-erased pid
+whose node atom equals the current wire node, but whose creation differs, is a
+stale local incarnation and also resolves as `noproc`. A genuinely remote pid
 which a push-only host monitor cannot route because distribution is unavailable
-resolves as `noconnection`. Neither terminal arm publishes monitor bookkeeping.
+resolves as `noconnection`. Neither terminal arm publishes monitor bookkeeping,
+and both use the same owner-routed delivery path for fixed-resident processes.
 
 A table-local link is different: while both process records are resident under
 one mutable owner, the table installs both halves atomically and does not also

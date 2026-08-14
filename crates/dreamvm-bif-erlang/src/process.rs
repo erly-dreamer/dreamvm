@@ -3512,6 +3512,20 @@ pub(crate) fn monitor_setup(
             // handled by `nodedown`. A stale remote entry causes no harm at
             // v0.5 scale; the cleanup gap is a known deferred item.
             if is_remote {
+                // `local_parts` rejects a source-erased pid from another
+                // creation, but OTP still resolves its node atom through the
+                // local distribution entry. If that atom equals `node()`, the
+                // pid is a stale local incarnation, not a remote target.
+                // `bif.c::monitor`'s `dep == erts_this_dist_entry` arm sends an
+                // immediate `noproc` DOWN and never prepares a distribution
+                // signal. This also covers `nonode@nohost` while it is the
+                // current node; once a named incarnation is live that sentinel
+                // is a distinct remote entry because it no longer equals
+                // `node()`.
+                if table.is_local_node(&target.node_atom()) {
+                    deliver_immediate_down(caller, &mref, &target, "noproc", table);
+                    return Ok(term_ref);
+                }
                 // Unlike `{Name, RemoteNode}`, an external pid remains a valid
                 // monitor target before distribution starts. OTP installs the
                 // origin monitor, then `erts_dsig_prepare`'s NOT_ALIVE arm
@@ -13848,6 +13862,114 @@ mod tests {
                 .and_then(|process| process.rare_opt())
                 .is_none_or(|rare| !rare.monitors_out.contains_key(monitor_ref)),
             "the immediately resolved monitor must not leave outgoing bookkeeping"
+        );
+    }
+
+    /// While the VM is unnamed, `nonode@nohost` is the current wire node, not
+    /// a remote distribution entry. A source-erased pid with that atom and a
+    /// different creation is therefore a stale local incarnation and resolves
+    /// as `noproc` before the unnamed-node `noconnection` arm.
+    #[test]
+    fn monitor_external_nonode_pid_on_unnamed_node_is_stale_local() {
+        let _guard = CurrentVmGuard::unnamed();
+        let at = Arc::new(AtomTable::default());
+        let mut pt = make_table_with_atoms(Arc::clone(&at));
+        let caller = pt.spawn(SpawnOpts::default());
+        let stale = external_pid(ErlPid::new(
+            pt.local_node(),
+            caller.id(),
+            caller.serial(),
+            caller.creation().wrapping_add(1),
+        ));
+
+        let result = bif_monitor_2_inner(
+            &caller,
+            Term::atom_indexed(at.intern("process").unwrap()),
+            Term::pid(stale.clone()),
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
+        .expect("a stale nonode pid remains a valid monitor target");
+        let ReprView::Ref(monitor_ref) = result.view() else {
+            panic!("monitor/2 must return a reference, got {result:?}");
+        };
+
+        let messages = pt.get(&caller).expect("caller exists").inbox.peek_all();
+        assert_eq!(messages.len(), 1, "monitor must resolve immediately");
+        let ReprView::Tuple(elements) = messages[0].view() else {
+            panic!("DOWN must be a tuple, got {:?}", messages[0]);
+        };
+        assert_eq!(elements.len(), 5);
+        assert!(is_atom_named(&elements[0], "DOWN"));
+        assert_eq!(elements[1], Term::reference(monitor_ref.clone()));
+        assert!(is_atom_named(&elements[2], "process"));
+        assert_eq!(elements[3], Term::pid(stale));
+        assert!(is_atom_named(&elements[4], "noproc"));
+        assert!(pt.take_pending_dist_monitors().is_empty());
+        let vm = crate::vm_registries::current_vm().expect("test VM is installed");
+        assert_eq!(vm.connect_state.depth(), 0);
+    }
+
+    /// A source-erased pid with this node's atom but a different creation is a
+    /// stale local incarnation. OTP's `dep == erts_this_dist_entry` monitor arm
+    /// resolves it immediately as `noproc`, including the monitor/3 custom tag,
+    /// without publishing any distribution or outgoing-monitor state.
+    #[test]
+    fn monitor_external_pid_with_live_local_name_finishes_without_distribution_state() {
+        let _guard = CurrentVmGuard::unnamed();
+        crate::lifecycle::set_is_alive_override(true);
+        let at = Arc::new(AtomTable::default());
+        let mut pt = make_named_table_with_creation("monitor_self@localhost", 4);
+        let caller = pt.spawn(SpawnOpts::default());
+        let (id, serial) = caller
+            .local_parts(pt.identity_domain())
+            .expect("spawned caller is local");
+        let stale = external_pid(ErlPid::new(
+            pt.local_node(),
+            id,
+            serial,
+            caller.creation().wrapping_add(1),
+        ));
+        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
+        let tag_key = Term::atom_indexed(at.intern("tag").unwrap());
+        let tag_value = Term::atom_indexed(at.intern("stale_down").unwrap());
+        let options = Term::cons(Term::tuple(vec![tag_key, tag_value]), Term::nil());
+
+        let result = bif_monitor_3_inner(
+            &caller,
+            process_atom,
+            Term::pid(stale.clone()),
+            options,
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
+        .expect("a stale same-name external pid remains a valid monitor target");
+        let ReprView::Ref(monitor_ref) = result.view() else {
+            panic!("monitor/3 must return a reference, got {result:?}");
+        };
+
+        let messages = pt.get(&caller).expect("caller exists").inbox.peek_all();
+        assert_eq!(messages.len(), 1, "monitor must resolve immediately");
+        let ReprView::Tuple(elements) = messages[0].view() else {
+            panic!("DOWN must be a tuple, got {:?}", messages[0]);
+        };
+        assert_eq!(elements.len(), 5);
+        assert!(is_atom_named(&elements[0], "stale_down"));
+        assert_eq!(elements[1], Term::reference(monitor_ref.clone()));
+        assert!(is_atom_named(&elements[2], "process"));
+        assert_eq!(elements[3], Term::pid(stale));
+        assert!(is_atom_named(&elements[4], "noproc"));
+        assert!(pt.take_pending_dist_monitors().is_empty());
+        assert!(pt.monitor_tags.is_empty());
+        assert!(
+            pt.get(&caller)
+                .and_then(|process| process.rare_opt())
+                .is_none_or(|rare| !rare.monitors_out.contains_key(monitor_ref)),
+            "the terminal monitor must not leave outgoing bookkeeping"
+        );
+        let vm = crate::vm_registries::current_vm().expect("test VM is installed");
+        assert_eq!(vm.connect_state.depth(), 0);
+        assert!(
+            !vm.connect_state
+                .is_pending(&erly_symbols::NodeName::parse("monitor_self@localhost").unwrap())
         );
     }
 

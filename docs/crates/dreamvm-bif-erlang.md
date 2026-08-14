@@ -162,9 +162,16 @@ OTP's file layout exactly:
   Timer access keeps OTP's asymmetric option surface: `cancel_timer/2` accepts
   `{async, Bool}` and `{info, Bool}`, while `read_timer/2` accepts only
   `{async, Bool}` and rejects `{info, Bool}` with `badarg`.
-  On an unnamed node, `monitor(process, ExternalPid)` returns its reference and
-  immediately delivers `{'DOWN', Ref, process, ExternalPid, noconnection}`.
-  This is intentionally distinct from
+  A source-erased external pid whose node atom equals the current wire node,
+  but whose creation differs, is a stale local incarnation. `monitor/2`
+  returns its reference and immediately delivers a `noproc` DOWN; `monitor/3`
+  does the same with its custom tag. Neither form publishes a pending connect,
+  distribution monitor, or outgoing-monitor relationship. This includes an
+  external `nonode@nohost` pid while the VM is unnamed. Once a named node is
+  live, `nonode@nohost` is instead a distinct remote entry. A genuinely remote
+  external pid on an unnamed node returns its reference and immediately
+  delivers `{'DOWN', Ref, process, ExternalPid, noconnection}`. That case is
+  intentionally distinct from
   `monitor(process, {Name, RemoteNode})`, which raises `badarg` until
   distribution is started, matching the separate guards in OTP's `bif.c`.
 - `lifecycle`, `dist_ctrl`, and `dreamvm_mod` expose the BIF-facing node and VM

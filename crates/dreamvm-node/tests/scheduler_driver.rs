@@ -45,3 +45,51 @@ async fn scheduler_drive_resolves_a_beam_connect_request() {
 
     epmd.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_drive_treats_the_local_node_as_connected_without_a_peer() {
+    let epmd = EpmdLease::start(
+        EpmdStrategy::Embedded,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    )
+    .await
+    .expect("start private EPMD");
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let local_name = erly_symbols::NodeName::parse("driver_self@localhost").unwrap();
+    let mut node = DreamNode::with_epmd(
+        local_name.clone(),
+        "driver-cookie",
+        scheduler.arc_atom_table(),
+        epmd.address(),
+    )
+    .expect("construct node");
+    let listen_port = node
+        .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind the incumbent distribution listener");
+    let creation = node.node_creation();
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    scheduler.connect_state().push(ConnectReq {
+        node: local_name.clone(),
+        reply: Some(Box::new(move |connected| {
+            reply_tx.send(connected).expect("receive connect result");
+        })),
+    });
+
+    let events = node
+        .drive_scheduler_once(&mut scheduler)
+        .await
+        .expect("drive distribution");
+
+    assert_eq!(events, 0);
+    assert!(reply_rx.recv().expect("connect result"));
+    assert!(scheduler.connect_state().drain().is_empty());
+    assert!(node.is_listening(), "self-connect must retain the listener");
+    assert_eq!(node.listen_port(), Some(listen_port));
+    assert_eq!(node.node_creation(), creation);
+    assert!(!node.is_connected(&local_name));
+    assert!(node.nodes_connected().is_empty());
+
+    epmd.shutdown().await;
+}

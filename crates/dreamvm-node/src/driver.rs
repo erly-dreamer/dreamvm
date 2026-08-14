@@ -413,7 +413,17 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
     let connect_state = scheduler.connect_state();
     for req in dreamvm_bif_erlang::lifecycle::drain_connect_requests_on(&connect_state) {
         let peer_node = req.node.clone();
-        let connected = if scheduler
+        let connected = if peer_node == *node.local_name() {
+            // A connect to this node's own name is a no-op success. OTP's
+            // `net_kernel:handle_call({connect, _, Node}, ...)` returns `true`
+            // when `Node =:= node()` before connection setup. Keep that rule at
+            // the shared driver boundary as well as the BIF front door because
+            // the native net_kernel host also produces connect requests.
+            // Reaching `DreamNode::connect` here would dial the incumbent
+            // listener, install the node as its own peer, and turn the later
+            // teardown into a spurious local `noconnection`.
+            true
+        } else if scheduler
             .process_table()
             .dist_spawn_cleanup_peer_quarantined(&peer_node)
         {
