@@ -78,6 +78,19 @@
 //! `erlang:display_string/2` reports a failed stdout or stderr write as
 //! `badarg`, with the POSIX cause in the top frame's EEP-54 metadata.
 //!
+//! On Unix, `os:cmd/{1,2}` validates its command and options synchronously,
+//! then traps while a blocking worker owns the shell and its output pipe.
+//! Standard output and standard error share one ordered pipe. OTP's EOT frame
+//! ends the read without waiting for background processes that inherited the
+//! writer, and `max_size` bounds bytes read rather than truncating a complete
+//! allocation afterward. With `exception_on_failure`, OTP applies a finite
+//! bound independently to the framed status remainder, so a bound too small
+//! for the frame can raise `badarg`. Status is an arbitrary-precision Erlang
+//! integer. `max_size => infinity` deliberately leaves both reads without a
+//! byte ceiling, so untrusted commands should use a finite bound. Killing the
+//! caller closes DREAM's reader promptly but does not kill the shell; a shared
+//! reaper collects it after natural exit.
+//!
 //! The scheduler owns process state; process-aware BIFs receive it through
 //! explicit traits and tables rather than reaching into the interpreter.
 //! Distribution BIFs can queue connect, disconnect, node-flag,

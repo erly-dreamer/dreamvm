@@ -442,6 +442,30 @@ Port-spawned children begin with the VM snapshot and then apply per-port
 overrides. This keeps child behavior consistent with BEAM environment changes
 without using process-global `set_var` in a multi-VM host.
 
+On Unix, `os:cmd/{1,2}` validates both the option map and command chardata on
+the caller's scheduler before it starts a shell. A valid call then traps while
+a blocking worker owns the child and reads one pipe shared by standard output
+and standard error. The read stops at OTP's EOT marker or the `max_size` byte
+bound, so it neither accumulates an infinite producer before truncation nor
+waits for a background process that inherited the pipe. With
+`exception_on_failure`, the framed subshell status takes precedence over the
+wrapper shell's eventual status. OTP applies the same `max_size` bound while
+decoding that status remainder, including its `badarg` result when the bound is
+too small for the frame. The status remains an arbitrary-precision Erlang
+integer even when command output contains an EOT byte and supplies the framed
+decimal itself.
+
+A finite `max_size` bounds the output and status-remainder buffers
+independently. `infinity` intentionally removes both byte ceilings. A command
+that continuously produces bytes after an EOT without a closing marker can
+therefore keep the worker and its status buffer growing; callers running
+untrusted commands should choose a finite bound.
+
+Killing a caller parked in `os:cmd` closes its reader promptly. It does not
+kill the command, matching OTP port ownership: the child continues until its
+own exit and moves to a shared reaper without retaining the cancelled trap's
+blocking worker. Argument and option failures never enter that worker.
+
 ## Stateful zlib streams
 
 Zlib resources retain their encoder or decoder across BIF calls. Consumption

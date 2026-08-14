@@ -75,6 +75,10 @@ static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle
 static CONTEXT_REDUCTIONS_BEAM: &[u8] = include_bytes!("../fixtures/context_reductions.beam");
 // Public-MFA differential for bounded os_mon/prim_file/prim_net edge semantics.
 static BOUNDED_IO_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/bounded_io_parity.beam");
+// Public os:cmd framing, bounded reads, ordered merged output, status,
+// scheduler liveness, and caller/child lifecycle differential.
+// Source: sources/os_cmd_trap_parity.erl.
+static OS_CMD_TRAP_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/os_cmd_trap_parity.beam");
 // Public-MFA differential oracle for lists:min/max numeric representatives,
 // concat exception classes, and flatten/2 improper-tail preservation.
 static LISTS_PARITY_EDGES_BEAM: &[u8] = include_bytes!("../fixtures/lists_parity_edges.beam");
@@ -1936,6 +1940,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "context_reductions" => CONTEXT_REDUCTIONS_BEAM,
         "bounded_io_parity" => BOUNDED_IO_PARITY_BEAM,
+        "os_cmd_trap_parity" => OS_CMD_TRAP_PARITY_BEAM,
         "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
         "remote_monitor_unnamed" => REMOTE_MONITOR_UNNAMED_BEAM,
         "rand_max_parity" => RAND_MAX_PARITY_BEAM,
@@ -2737,6 +2742,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "node_import_probe",
         "on_load_fail",
         "on_load_ok",
+        "os_cmd_trap_parity",
         "os_mon_callback_probe",
         "otp/application",
         "otp/application_controller",

@@ -81,7 +81,7 @@ Status key:
 | `prim_buffer` | faithful | Mutable byte-buffer NIF surface: `new/0`, `size/1`, `copying_read/2`, `write/2`, `skip/2`, `wipe/1`, `find_byte_index/2`. Backed by a Rust `Arc<Mutex<Vec<u8>>>` resource; semantics match the OTP NIF surface (`prim_buffer_nif.c`). Used by `prim_file` streaming I/O path. |
 | `prim_tty` | faithful (interactive CLI path) | Native NIF bindings back OTP's real `prim_tty.beam`, including terminal setup, read/write readiness, geometry, character widths, and terminfo expansion. `dreamvm erl` and IEx exercise this stack over real PTYs; non-interactive CLI modes use `dreamvm_user_io` instead. |
 | `standard_error` | partial | Non-interactive modes register a `dreamvm_user_io` I/O server as `standard_error` and route writes to host stderr. Compiler, logger, locale/encoding, and formatting differentials exercise this path; the complete OTP internal surface is not yet claimed. |
-| `os` | partial | `os:system_time/0,1`, `os:perf_counter/0,1`, `os:getenv/1,2` implemented natively. |
+| `os` | partial/faithful | `os:system_time/0,1`, `os:perf_counter/0,1`, and the environment surface are native. On Unix, `os:cmd/{1,2}` matches OTP for synchronous validation, bounded reads, ordered merged output, EOT completion with inherited background writers, exception status, scheduler progress, and caller/child lifecycle. Other exports are not claimed as a complete module surface. |
 | `erl_prim_loader` | stubbed | All `erl_prim_loader:*` calls are intercepted; `get_file/1` delegates to `prim_file`, `list_dir/1` delegates to `prim_file:list_dir`. Used by `code:load_file` internals. |
 
 ### Networking and distribution

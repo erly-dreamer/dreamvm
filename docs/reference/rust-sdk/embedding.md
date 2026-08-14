@@ -325,6 +325,17 @@ Programs launched through BEAM ports or `os:cmd` inherit its current contents.
 Direct Rust code and native libraries that call `std::env` still see the host
 process environment. VM mutations do not change it.
 
+On Unix, `os:cmd` traps only its calling BEAM process while the shell runs, so
+other processes on that scheduler continue. Its `max_size` option bounds the
+pipe read, and a background process that inherits the output pipe does not
+delay return after the command's EOT marker. With `exception_on_failure`, that
+same bound also governs the framed exit status and can raise `badarg` when it
+cannot contain the frame. The decoded status retains Erlang's arbitrary integer
+range. A finite bound limits output and status buffering independently;
+`max_size => infinity` deliberately leaves both without a byte ceiling, so use
+a finite value for untrusted commands. Killing the caller closes the reader but
+leaves the shell to finish naturally, as it does for an OTP port.
+
 On Unix, the environment preserves native strings byte-for-byte, including
 values that are not valid UTF-8.
 

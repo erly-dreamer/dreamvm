@@ -6412,12 +6412,17 @@ fn os_cmd_shell() -> &'static str {
 /// diagnostic is the command's output, not an empty string. DREAM previously
 /// returned `[]` here, diverging from C BEAM.
 ///
-/// DREAM keeps the `-c` invocation (rather than OTP's `-s unix:cmd` stdin
-/// feed + `^D` framing, which exists only to let background jobs detach
-/// without blocking the port) since the return-value contract is identical.
+/// DREAM keeps the `-c` invocation rather than OTP's `-s unix:cmd` stdin feed,
+/// which is only how the script reaches the shell. The end-of-transmission
+/// framing remains part of the observable contract: it lets `os:cmd` finish
+/// while a background process still owns the pipe.
+///
+/// With `exception_on_failure`, the command's status appears between two
+/// markers. This is the status of the subshell, which takes precedence over the
+/// wrapper shell's wait status.
 ///
 /// OTP source: `lib/kernel/src/os.erl::mk_cmd/3` (unix branch).
-fn wrap_cmd(cmd_str: &str) -> String {
+fn wrap_cmd(cmd_str: &str, exception_on_failure: bool) -> String {
     // OTP writes the command to the shell's *stdin*, which can carry a NUL
     // byte; `Command::arg` cannot, because argv is NUL-terminated. A NUL only
     // survives validation through the `orelse` short-circuit described on
@@ -6426,93 +6431,767 @@ fn wrap_cmd(cmd_str: &str) -> String {
     // `"ab\n"`, exactly as for `os:cmd("echo ab")`. Dropping the byte here
     // reproduces that instead of failing the whole call on an argv limitation.
     let cmd_str: String = cmd_str.chars().filter(|ch| *ch != '\0').collect();
-    format!("({cmd_str}\n) </dev/null")
+    let echo_status = if exception_on_failure { "$?\x04" } else { "" };
+    format!("({cmd_str}\n) </dev/null; echo \"\x04{echo_status}\"")
 }
 
-/// Run the shell command, collect stdout+stderr, and return the output
-/// as a `Term`. Enforces `max_size` if set.
+/// The byte used by OTP's Unix `os:cmd` framing.
+const OS_CMD_EOT: u8 = 0x04;
+
+/// Pipe-read chunk used for command output and an immediately available status
+/// remainder. This bounds each host read, not the BEAM-visible result.
+const OS_CMD_READ_CHUNK: usize = 4096;
+
+/// Plain data returned by the blocking command worker.
+enum CmdRun {
+    Ran {
+        bytes: Vec<u8>,
+        exit_status: Vec<u8>,
+    },
+    Badarg,
+    Cancelled,
+}
+
+/// Why the merged output read stopped.
+#[derive(Debug, Eq, PartialEq)]
+enum CmdReadEnd {
+    Marker(Vec<u8>),
+    Cap,
+    EndOfStream,
+    BadStatus,
+    Cancelled,
+    Failed,
+}
+
+/// Classify one pipe chunk using OTP's strict marker-before-cap precedence.
+fn consume_cmd_chunk(bytes: &[u8], collected: &mut Vec<u8>, cap: usize) -> Option<CmdReadEnd> {
+    if let Some(marker) = bytes.iter().position(|byte| *byte == OS_CMD_EOT)
+        && collected.len().saturating_add(marker) < cap
+    {
+        collected.extend_from_slice(&bytes[..marker]);
+        return Some(CmdReadEnd::Marker(bytes[marker + 1..].to_vec()));
+    }
+
+    if collected.len().saturating_add(bytes.len()) < cap {
+        collected.extend_from_slice(bytes);
+        return None;
+    }
+
+    let remaining = cap.saturating_sub(collected.len()).min(bytes.len());
+    collected.extend_from_slice(&bytes[..remaining]);
+    Some(CmdReadEnd::Cap)
+}
+
+/// Append status-remainder bytes and report whether the closing marker arrived.
+fn consume_cmd_status_chunk(bytes: &[u8], trailer: &mut Vec<u8>) -> bool {
+    trailer.extend_from_slice(bytes);
+    bytes.contains(&OS_CMD_EOT)
+}
+
+/// Read one chunk while letting cancellation interrupt an otherwise quiet pipe.
+#[cfg(unix)]
+fn read_cmd_chunk(
+    merged: &mut std::io::PipeReader,
+    chunk: &mut [u8],
+    cancel: &dreamvm_resources::cancel::CancelToken,
+) -> Result<Option<usize>, CmdReadEnd> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::Read as _;
+
+    const CANCEL_POLL: Timespec = Timespec {
+        tv_sec: 0,
+        tv_nsec: 20_000_000,
+    };
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CmdReadEnd::Cancelled);
+        }
+        let ready = {
+            let mut fds = [PollFd::new(
+                &*merged,
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )];
+            match poll(&mut fds, Some(&CANCEL_POLL)) {
+                Ok(0) => false,
+                Ok(_) => true,
+                Err(rustix::io::Errno::INTR) => false,
+                Err(_) => return Err(CmdReadEnd::Failed),
+            }
+        };
+        if !ready {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(CmdReadEnd::Cancelled);
+        }
+        return match merged.read(chunk) {
+            Ok(0) => Ok(None),
+            Ok(count) => Ok(Some(count)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => Err(CmdReadEnd::Failed),
+        };
+    }
+}
+
+/// Read bytes already queued after a marker without waiting for pipe closure.
 ///
-/// OTP source: `lib/kernel/src/os.erl` `do_cmd/2` + `mk_cmd/3`. On Unix,
-/// OTP runs `/bin/sh -s unix:cmd` with the wrapped command piped to stdin;
-/// DREAM runs the same `/bin/sh` with the OTP command wrapping via `-c`, which
-/// is equivalent for the return-value surface (see [`wrap_cmd`]).
-/// `stdout` and `stderr` are merged (OTP merges them via `stderr_to_stdout`
-/// in the port driver). The result is always a charlist per OTP `do_cmd/2`
-/// line 612: `String = unicode:characters_to_list(Bytes)`. With
-/// `exception_on_failure => true` and a non-zero exit, OTP raises
-/// `error({command_failed, Result, ExitStatus})`.
-fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<Term, Exception> {
-    // The child inherits the VM-owned env table (so `os:putenv` then `os:cmd`
-    // round-trips), not the C environ.  We clear the inherited set and re-seed
-    // it from the table snapshot.  OTP: `os:cmd` opens a port, which the driver
-    // spawns with the global `erts_osenv_t` as its base environment.
+/// The status framing is one short shell write, but a fixed-size Rust read can
+/// split that write immediately after the first marker. A zero-time poll lets
+/// the reader recover the queued remainder without making a command-produced
+/// marker wait for a quiet or inherited background pipe writer.
+#[cfg(unix)]
+fn read_available_cmd_chunk(
+    merged: &mut std::io::PipeReader,
+    chunk: &mut [u8],
+    cancel: &dreamvm_resources::cancel::CancelToken,
+) -> Result<Option<usize>, CmdReadEnd> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::Read as _;
+
+    if cancel.is_cancelled() {
+        return Err(CmdReadEnd::Cancelled);
+    }
+    let mut fds = [PollFd::new(
+        &*merged,
+        PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+    )];
+    match poll(
+        &mut fds,
+        Some(&Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+    ) {
+        Ok(0) => Ok(None),
+        Ok(_) => match merged.read(chunk) {
+            Ok(0) => Ok(None),
+            Ok(count) => Ok(Some(count)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(_) => Err(CmdReadEnd::Failed),
+        },
+        Err(rustix::io::Errno::INTR) => Ok(None),
+        Err(_) => Err(CmdReadEnd::Failed),
+    }
+}
+
+#[cfg(not(unix))]
+fn read_available_cmd_chunk(
+    _merged: &mut std::io::PipeReader,
+    _chunk: &mut [u8],
+    cancel: &dreamvm_resources::cancel::CancelToken,
+) -> Result<Option<usize>, CmdReadEnd> {
+    if cancel.is_cancelled() {
+        Err(CmdReadEnd::Cancelled)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Finish a status trailer if the pipe already holds its split remainder.
+fn complete_cmd_status(
+    merged: &mut std::io::PipeReader,
+    first: &[u8],
+    max_size: Option<usize>,
+    cancel: &dreamvm_resources::cancel::CancelToken,
+) -> Result<Vec<u8>, CmdReadEnd> {
+    // OTP applies Max again with byte_size(Remain) as Size. Once a finite
+    // remainder reaches Max, no marker can satisfy Size + Pos < Max and the
+    // fallback binary:part has an empty or negative length. The public result
+    // is therefore already badarg, and no more bytes need to be retained.
+    if max_size.is_some_and(|max| first.len() >= max) {
+        return Err(CmdReadEnd::BadStatus);
+    }
+
+    let mut trailer = first.to_vec();
+    if trailer.contains(&OS_CMD_EOT) {
+        return Ok(trailer);
+    }
+
+    let mut chunk = [0_u8; OS_CMD_READ_CHUNK];
+    loop {
+        let read_len = max_size
+            .map(|max| max - trailer.len())
+            .unwrap_or(chunk.len())
+            .min(chunk.len());
+        match read_available_cmd_chunk(merged, &mut chunk[..read_len], cancel)? {
+            Some(count) => {
+                let closed = consume_cmd_status_chunk(&chunk[..count], &mut trailer);
+                if max_size.is_some_and(|max| trailer.len() >= max) {
+                    return Err(CmdReadEnd::BadStatus);
+                }
+                if closed {
+                    return Ok(trailer);
+                }
+            }
+            None => return Ok(trailer),
+        }
+    }
+}
+
+/// Portable fallback for hosts without descriptor polling.
+#[cfg(not(unix))]
+fn read_cmd_chunk(
+    merged: &mut std::io::PipeReader,
+    chunk: &mut [u8],
+    cancel: &dreamvm_resources::cancel::CancelToken,
+) -> Result<Option<usize>, CmdReadEnd> {
+    use std::io::Read as _;
+
+    if cancel.is_cancelled() {
+        return Err(CmdReadEnd::Cancelled);
+    }
+    loop {
+        match merged.read(chunk) {
+            Ok(0) => return Ok(None),
+            Ok(count) => return Ok(Some(count)),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(CmdReadEnd::Failed),
+        }
+    }
+}
+
+/// Read merged output until OTP's marker, byte cap, stream end, or cancellation.
+fn read_cmd_output(
+    merged: &mut std::io::PipeReader,
+    max_size: Option<usize>,
+    exception_on_failure: bool,
+    cancel: &dreamvm_resources::cancel::CancelToken,
+) -> (Vec<u8>, CmdReadEnd) {
+    let mut collected = Vec::new();
+    let mut chunk = [0_u8; OS_CMD_READ_CHUNK];
+    let cap = max_size.unwrap_or(usize::MAX);
+    loop {
+        match read_cmd_chunk(merged, &mut chunk, cancel) {
+            Ok(Some(count)) => {
+                if let Some(end) = consume_cmd_chunk(&chunk[..count], &mut collected, cap) {
+                    let end = match end {
+                        CmdReadEnd::Marker(first) if exception_on_failure => {
+                            match complete_cmd_status(merged, &first, max_size, cancel) {
+                                Ok(status) => CmdReadEnd::Marker(status),
+                                Err(end) => end,
+                            }
+                        }
+                        end => end,
+                    };
+                    return (collected, end);
+                }
+            }
+            Ok(None) => return (collected, CmdReadEnd::EndOfStream),
+            Err(end) => return (collected, end),
+        }
+    }
+}
+
+/// Apply OTP's second `eot/4` pass to the status remainder.
+fn framed_cmd_status(mut trailer: Vec<u8>, max_size: Option<usize>) -> Option<Vec<u8>> {
+    let marker = trailer.iter().position(|byte| *byte == OS_CMD_EOT);
+    let take = if let Some(marker) = marker
+        && max_size.is_none_or(|max| trailer.len().saturating_add(marker) < max)
+    {
+        marker
+    } else if max_size.is_none_or(|max| trailer.len().saturating_mul(2) < max) {
+        return Some(b"0".to_vec());
+    } else {
+        max_size?.checked_sub(trailer.len())?
+    };
+    trailer.truncate(take);
+    Some(trailer)
+}
+
+/// Reap detached command shells without retaining a blocking-pool worker.
+fn command_reaper() -> Option<&'static std::sync::mpsc::Sender<std::process::Child>> {
+    static REAPER: OnceLock<Option<std::sync::mpsc::Sender<std::process::Child>>> = OnceLock::new();
+    REAPER
+        .get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("dreamvm-os-cmd-reaper".to_owned())
+                .spawn(move || {
+                    let mut children: Vec<std::process::Child> = Vec::new();
+                    loop {
+                        match receiver.recv_timeout(std::time::Duration::from_millis(20)) {
+                            Ok(child) => children.push(child),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                        while let Ok(child) = receiver.try_recv() {
+                            children.push(child);
+                        }
+                        children.retain_mut(|child| match child.try_wait() {
+                            Ok(None) => true,
+                            Ok(Some(_)) | Err(_) => false,
+                        });
+                    }
+                    for mut child in children {
+                        let _ = child.wait();
+                    }
+                });
+            match thread {
+                Ok(_) => Some(sender),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "dreamvm_bif_erlang::os_cmd",
+                        ?error,
+                        "could not start the os:cmd child reaper"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Transfer a live shell to the shared nonblocking reaper.
+fn reap_cmd_later(child: std::process::Child) {
+    transfer_cmd_child(child, command_reaper(), spawn_fallback_cmd_reaper);
+}
+
+/// Transfer a child to the shared reaper, with an injectable failure path.
+fn transfer_cmd_child(
+    mut child: std::process::Child,
+    reaper: Option<&std::sync::mpsc::Sender<std::process::Child>>,
+    fallback: impl FnOnce(std::process::Child),
+) {
+    if let Some(reaper) = reaper {
+        match reaper.send(child) {
+            Ok(()) => return,
+            Err(error) => child = error.0,
+        }
+    }
+    fallback(child);
+}
+
+/// Start a detached waiter without retaining the caller's blocking worker.
+fn spawn_cmd_waiter(
+    mut child: std::process::Child,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("dreamvm-os-cmd-reaper-fallback".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+}
+
+/// Fall back to a dedicated waiter when the shared reaper is unavailable.
+fn spawn_fallback_cmd_reaper(child: std::process::Child) {
+    let child_id = child.id();
+    if let Err(error) = spawn_cmd_waiter(child) {
+        // Thread creation failure must not make the trap worker wait for the
+        // command. Dropping Child leaves the OS process running; on Unix it can
+        // remain unreaped until the VM exits, so report the degraded cleanup.
+        tracing::warn!(
+            target: "dreamvm_bif_erlang::os_cmd",
+            ?error,
+            child_id,
+            "could not start a fallback os:cmd child reaper"
+        );
+    }
+}
+
+#[cfg(test)]
+mod os_cmd_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn status_trailer_can_cross_read_chunks() {
+        use std::io::Write as _;
+
+        let mut output = Vec::new();
+        let end = consume_cmd_chunk(b"abc\x04", &mut output, usize::MAX)
+            .expect("the first marker ends command output");
+        assert_eq!(output, b"abc");
+        assert_eq!(end, CmdReadEnd::Marker(Vec::new()));
+
+        let (mut reader, mut writer) = std::io::pipe().expect("create split-status pipe");
+        writer
+            .write_all(b"7\x04\n")
+            .expect("queue trailer after first marker chunk");
+        drop(writer);
+        let CmdReadEnd::Marker(first) = end else {
+            unreachable!("the first chunk ended at the marker")
+        };
+        let trailer = complete_cmd_status(
+            &mut reader,
+            &first,
+            None,
+            &dreamvm_resources::cancel::CancelToken::never(),
+        )
+        .expect("consume the queued split trailer");
+        assert_eq!(trailer, b"7\x04\n");
+        assert_eq!(framed_cmd_status(trailer, None), Some(b"7".to_vec()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finite_status_trailer_stops_at_the_output_bound() {
+        use std::io::Write as _;
+
+        let (mut reader, mut writer) = std::io::pipe().expect("create unterminated-status pipe");
+        writer
+            .write_all(&[b'7'; 64])
+            .expect("queue an unterminated status trailer");
+        let end = complete_cmd_status(
+            &mut reader,
+            &[],
+            Some(32),
+            &dreamvm_resources::cancel::CancelToken::never(),
+        )
+        .expect_err("the finite output bound makes the status invalid");
+        assert_eq!(end, CmdReadEnd::BadStatus);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn infinite_status_trailer_has_no_artificial_byte_cap() {
+        use std::io::Write as _;
+
+        let (mut reader, mut writer) = std::io::pipe().expect("create unbounded-status pipe");
+        writer
+            .write_all(&[b'7'; 64])
+            .expect("queue an unterminated status trailer");
+        let status = complete_cmd_status(
+            &mut reader,
+            &[],
+            None,
+            &dreamvm_resources::cancel::CancelToken::never(),
+        )
+        .expect("retain all currently available unbounded status bytes");
+        assert_eq!(status, vec![b'7'; 64]);
+    }
+
+    #[test]
+    fn status_remainder_reuses_the_output_cap() {
+        let trailer = b"123\x04\n".to_vec();
+        for cap in 0..=5 {
+            assert_eq!(
+                framed_cmd_status(trailer.clone(), Some(cap))
+                    .and_then(|bytes| parse_cmd_exit_status(&bytes)),
+                None,
+                "cap {cap} must reproduce OTP's public badarg"
+            );
+        }
+        assert_eq!(
+            framed_cmd_status(trailer.clone(), Some(6))
+                .and_then(|bytes| parse_cmd_exit_status(&bytes)),
+            Some(num_bigint::BigInt::from(1_u8))
+        );
+        assert_eq!(
+            framed_cmd_status(trailer.clone(), Some(7))
+                .and_then(|bytes| parse_cmd_exit_status(&bytes)),
+            Some(num_bigint::BigInt::from(12_u8))
+        );
+        assert_eq!(
+            framed_cmd_status(trailer.clone(), Some(8))
+                .and_then(|bytes| parse_cmd_exit_status(&bytes)),
+            Some(num_bigint::BigInt::from(123_u8))
+        );
+        assert_eq!(
+            framed_cmd_status(trailer.clone(), Some(9))
+                .and_then(|bytes| parse_cmd_exit_status(&bytes)),
+            Some(num_bigint::BigInt::from(123_u8))
+        );
+        assert_eq!(
+            framed_cmd_status(trailer, None).and_then(|bytes| parse_cmd_exit_status(&bytes)),
+            Some(num_bigint::BigInt::from(123_u8))
+        );
+        assert_eq!(
+            framed_cmd_status(b"123".to_vec(), Some(7))
+                .and_then(|bytes| parse_cmd_exit_status(&bytes)),
+            Some(num_bigint::BigInt::from(0_u8))
+        );
+    }
+
+    #[test]
+    fn status_remainder_preserves_an_arbitrary_precision_decimal() {
+        let digits = b"999999999999999999999999999999";
+        let mut trailer = digits.to_vec();
+        trailer.extend_from_slice(b"\x04\n");
+        let bytes = framed_cmd_status(trailer, Some(100)).expect("extract framed decimal");
+        assert_eq!(bytes, digits);
+        assert_eq!(
+            parse_cmd_exit_status(&bytes),
+            Some(
+                "999999999999999999999999999999"
+                    .parse::<num_bigint::BigInt>()
+                    .expect("valid arbitrary-precision decimal")
+            )
+        );
+    }
+
+    #[test]
+    fn framed_status_accepts_only_binary_to_integer_syntax() {
+        let parse = |bytes: &[u8]| parse_cmd_exit_status(bytes).map(|status| status.to_string());
+        assert_eq!(parse(b"7"), Some("7".to_owned()));
+        assert_eq!(parse(b"+5"), Some("5".to_owned()));
+        assert_eq!(parse(b"-5"), Some("-5".to_owned()));
+        assert_eq!(parse(b"007"), Some("7".to_owned()));
+        for rejected in [
+            &b""[..],
+            b"+",
+            b"-",
+            b"1_0",
+            b" 5",
+            b"5 ",
+            b"0x10",
+            b"1.0",
+            b"\xc2\xb2",
+        ] {
+            assert_eq!(
+                parse(rejected),
+                None,
+                "{rejected:?} is badarg for binary_to_integer/1"
+            );
+        }
+    }
+
+    #[test]
+    fn cap_wins_when_marker_is_exactly_at_the_bound() {
+        let mut output = Vec::new();
+        let end = consume_cmd_chunk(b"abc\x047\x04", &mut output, 3)
+            .expect("the cap ends command output");
+        assert_eq!(output, b"abc");
+        assert_eq!(end, CmdReadEnd::Cap);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnected_shared_reaper_uses_the_injected_fallback() {
+        let child = std::process::Command::new(os_cmd_shell())
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        drop(receiver);
+        let (fallback_sender, fallback_receiver) = std::sync::mpsc::channel();
+
+        transfer_cmd_child(child, Some(&sender), move |child| {
+            fallback_sender.send(child).expect("capture fallback child");
+        });
+
+        let mut child = fallback_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("disconnected reaper must return child ownership");
+        child.wait().expect("reap injected fallback child");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_reaper_does_not_wait_on_the_calling_thread() {
+        let child = std::process::Command::new(os_cmd_shell())
+            .args(["-c", "sleep 1"])
+            .spawn()
+            .expect("spawn quiet child");
+        let started = std::time::Instant::now();
+        let waiter = spawn_cmd_waiter(child).expect("spawn fallback waiter");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "fallback setup retained the calling worker until child exit"
+        );
+        waiter.join().expect("fallback waiter remains healthy");
+    }
+}
+
+/// Run the shell command on a blocking worker and return plain Rust data.
+fn run_cmd_blocking(
+    script: &str,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+    max_size: Option<usize>,
+    exception_on_failure: bool,
+    cancel: &dreamvm_resources::cancel::CancelToken,
+) -> CmdRun {
+    // The child inherits the VM-owned environment snapshot captured on the
+    // scheduler thread before this worker begins.
     let mut command = std::process::Command::new(os_cmd_shell());
     command
         .arg("-c")
-        .arg(wrap_cmd(cmd_str))
-        // OTP's wrapper redirects the command's stdin from /dev/null; close it
-        // at the port level too so a command that reads stdin (`cat`) does not
-        // block on an inherited descriptor when os:cmd runs outside escript.
+        .arg(script)
         .stdin(std::process::Stdio::null())
         .env_clear();
-    for (key, val) in current_environment().snapshot() {
-        command.env(key, val);
-    }
-    let output = command
-        .output()
-        .map_err(|_| Exception::badarg_no_interner())?;
-
-    // Merge stdout and stderr (OTP: `stderr_to_stdout` port option).
-    let mut bytes = output.stdout;
-    bytes.extend_from_slice(&output.stderr);
-
-    // Apply max_size cap.
-    if let Some(cap) = opts.max_size {
-        bytes.truncate(cap);
+    for (key, value) in environment {
+        command.env(key, value);
     }
 
-    // Convert bytes to a charlist; non-UTF-8 sequences fall back to raw byte
-    // codepoints (same as OTP's `binary_to_list` fallback at line 616).
-    let chars: Vec<char> = match std::str::from_utf8(&bytes) {
-        Ok(s) => s.chars().collect(),
-        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    // Both standard streams write into one pipe, matching OTP's
+    // `stderr_to_stdout` ordering and giving the framed reader one stop point.
+    let Ok((mut merged, writer)) = std::io::pipe() else {
+        return CmdRun::Badarg;
     };
-    let mut result = Term::nil();
-    for ch in chars.iter().rev() {
-        result = Term::cons(Term::int(*ch as i64), result);
-    }
+    let Ok(stderr_writer) = writer.try_clone() else {
+        return CmdRun::Badarg;
+    };
+    command
+        .stdout(std::process::Stdio::from(writer))
+        .stderr(std::process::Stdio::from(stderr_writer));
+    let Ok(mut child) = command.spawn() else {
+        return CmdRun::Badarg;
+    };
+    drop(command);
 
-    // `exception_on_failure => true` (OTP 28+): a non-zero exit raises
-    // `error({command_failed, Result, ExitStatus})`.  A signal-terminated
-    // child has no `code()`; OTP reports the port's exit_status, which for a
-    // signalled child is 128 + signal -- mirror that here.
-    if opts.exception_on_failure {
-        let status = output.status;
-        let exit_code = status.code().unwrap_or_else(|| {
+    let (bytes, end) = read_cmd_output(&mut merged, max_size, exception_on_failure, cancel);
+    drop(merged);
+    let exit_status = match end {
+        CmdReadEnd::Marker(trailer) => {
+            reap_cmd_later(child);
+            if exception_on_failure {
+                let Some(exit_status) = framed_cmd_status(trailer, max_size) else {
+                    return CmdRun::Badarg;
+                };
+                exit_status
+            } else {
+                b"0".to_vec()
+            }
+        }
+        CmdReadEnd::Cap => {
+            reap_cmd_later(child);
+            if exception_on_failure {
+                let Some(exit_status) = framed_cmd_status(Vec::new(), max_size) else {
+                    return CmdRun::Badarg;
+                };
+                exit_status
+            } else {
+                b"0".to_vec()
+            }
+        }
+        CmdReadEnd::BadStatus => {
+            reap_cmd_later(child);
+            return CmdRun::Badarg;
+        }
+        CmdReadEnd::Cancelled => {
+            reap_cmd_later(child);
+            return CmdRun::Cancelled;
+        }
+        CmdReadEnd::Failed => {
+            reap_cmd_later(child);
+            b"0".to_vec()
+        }
+        CmdReadEnd::EndOfStream => child
+            .wait()
+            .ok()
+            .map_or(0, exit_status_code)
+            .to_string()
+            .into_bytes(),
+    };
+    CmdRun::Ran { bytes, exit_status }
+}
+
+fn exit_status_code(status: std::process::ExitStatus) -> i64 {
+    status.code().map_or_else(
+        || {
             #[cfg(unix)]
             {
                 use std::os::unix::process::ExitStatusExt;
-                status.signal().map(|sig| 128 + sig).unwrap_or(0)
+                status.signal().map_or(0, |signal| i64::from(128 + signal))
             }
             #[cfg(not(unix))]
             {
                 0
             }
-        });
-        if exit_code != 0 {
-            let reason = Term::tuple(vec![
-                Term::atom(
-                    erly_symbols::Atom::from_utf8(b"command_failed")
-                        .expect("command_failed atom is valid ASCII"),
-                ),
-                result,
-                Term::int(exit_code as i64),
-            ]);
-            return Err(Exception::error(reason));
-        }
+        },
+        i64::from,
+    )
+}
+
+/// Parse OTP's framed decimal without narrowing the Erlang integer domain.
+///
+/// OTP decodes the frame with `binary_to_integer/1`: an optional sign followed
+/// by ASCII digits only. `num-bigint` also tolerates `_` separators, so the
+/// syntax is checked here before delegating the arbitrary-precision parse.
+fn parse_cmd_exit_status(bytes: &[u8]) -> Option<num_bigint::BigInt> {
+    let digits = bytes
+        .strip_prefix(b"+")
+        .or_else(|| bytes.strip_prefix(b"-"))
+        .unwrap_or(bytes);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    num_bigint::BigInt::parse_bytes(bytes, 10)
+}
+
+/// Build the command result while the resuming process's term region is active.
+fn build_cmd_result(run: CmdRun, exception_on_failure: bool) -> Result<Term, Exception> {
+    let CmdRun::Ran { bytes, exit_status } = run else {
+        return Err(Exception::badarg_no_interner());
+    };
+
+    let exit_status = if exception_on_failure {
+        Some(parse_cmd_exit_status(&exit_status).ok_or_else(Exception::badarg_no_interner)?)
+    } else {
+        None
+    };
+
+    let chars: Vec<char> = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.chars().collect(),
+        Err(_) => bytes.iter().map(|byte| *byte as char).collect(),
+    };
+    let mut result = Term::nil();
+    for character in chars.iter().rev() {
+        result = Term::cons(Term::int(*character as i64), result);
     }
 
+    if let Some(exit_status) = exit_status
+        && exit_status != num_bigint::BigInt::from(0_u8)
+    {
+        return Err(Exception::error(Term::tuple(vec![
+            Term::atom(
+                erly_symbols::Atom::from_utf8(b"command_failed")
+                    .expect("command_failed atom is valid ASCII"),
+            ),
+            result,
+            Term::bigint_or_int(exit_status),
+        ])));
+    }
     Ok(result)
+}
+
+/// A worker that ends without publishing a result is the same host-level
+/// failure as a shell that could not be spawned: `badarg`, never a silent `[]`.
+fn cmd_worker_died() -> Result<Term, Exception> {
+    Err(Exception::badarg_no_interner())
+}
+
+/// Run the shell command without blocking its BEAM scheduler.
+///
+/// OTP source: `lib/kernel/src/os.erl` `do_cmd/2` + `mk_cmd/3`. On Unix,
+/// OTP runs `/bin/sh -s unix:cmd` with the wrapped command piped to stdin;
+/// DREAM runs the same `/bin/sh` with the OTP command wrapping via `-c`, which
+/// keeps stdout and stderr on one pipe, and stops reading at the marker or
+/// byte cap. The blocking child and pipe read run behind a cancellable
+/// [`NativeOutcome::Trap`]. Argument and option validation remain on the caller
+/// before this handoff.
+fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<NativeOutcome, Exception> {
+    let script = wrap_cmd(cmd_str, opts.exception_on_failure);
+    let environment = current_environment().snapshot();
+    let max_size = opts.max_size;
+    let exception_on_failure = opts.exception_on_failure;
+    dreamvm_resources::native_trap::trap_blocking_with(
+        move |cancel| {
+            run_cmd_blocking(
+                &script,
+                &environment,
+                max_size,
+                exception_on_failure,
+                &cancel,
+            )
+        },
+        move |run| build_cmd_result(run, exception_on_failure),
+        cmd_worker_died,
+    )
 }
 
 /// `os:cmd/1` -- execute `Cmd` in a shell, return output as a charlist.
@@ -6526,11 +7205,16 @@ fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<Term, Exception> {
 /// are merged. The return value is always a charlist (proper list of Unicode
 /// codepoints), matching OTP's `do_cmd/2` output.
 ///
+/// The caller traps while the command runs. Other processes on its scheduler
+/// keep running, and killing the caller closes the output pipe promptly without
+/// killing the command. A shared reaper collects the shell after its natural
+/// exit without retaining a blocking-pool worker.
+///
 /// OTP source: `lib/kernel/src/os.erl:521-529` (`cmd/1` + `do_cmd/2`);
 /// `erts/emulator/beam/erl_process.c` provides the underlying port
 /// infrastructure. DREAM implements the same surface via `std::process::Command`.
 #[dreamvm_bif_macro::bif(module = "os", name = "cmd", arity = 1, cost = 10)]
-pub fn bif_os_cmd_1(cmd: Term) -> Result<Term, Exception> {
+pub fn bif_os_cmd_1(cmd: Term) -> Result<NativeOutcome, Exception> {
     let cmd_str = term_to_cmd_string(&cmd)?;
     let opts = CmdOpts {
         max_size: None,
@@ -6546,13 +7230,18 @@ pub fn bif_os_cmd_1(cmd: Term) -> Result<Term, Exception> {
 /// - `max_size => infinity | non_neg_integer()` -- cap output length in bytes.
 /// - `exception_on_failure => boolean()` (OTP 28+) -- when `true`, a non-zero
 ///   exit raises `error({command_failed, Result, ExitStatus})`.
+///   OTP applies `max_size` again while decoding this status frame, so a bound
+///   too small for the frame raises `badarg` before `command_failed`. The
+///   decoded status is an arbitrary-precision Erlang integer. With
+///   `max_size => infinity`, neither output nor status remainder has a byte
+///   ceiling; callers running untrusted commands should select a finite bound.
 ///
 /// Unknown keys are ignored (OTP's `get_option/3` matches any map); only a
 /// non-map `Options` raises `badarg`.
 ///
 /// OTP source: `lib/kernel/src/os.erl:582-597` (`cmd/2`); OTP 20.2.3+.
 #[dreamvm_bif_macro::bif(module = "os", name = "cmd", arity = 2, cost = 10)]
-pub fn bif_os_cmd_2(cmd: Term, opts_term: Term) -> Result<Term, Exception> {
+pub fn bif_os_cmd_2(cmd: Term, opts_term: Term) -> Result<NativeOutcome, Exception> {
     // Options FIRST: `do_cmd/2` reads `get_option/3` twice before it reaches
     // `validate(Cmd)`, so a call wrong in both arguments is a `badopt` about
     // argument 2, never a charlist complaint about argument 1.

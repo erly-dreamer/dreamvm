@@ -24,6 +24,19 @@ under-hold collection. One recorded divergence remains: OTP pauses a
 suspended process's receive timer, while DREAM lets the absolute deadline
 elapse (see the parity register).
 
+Unix `os:cmd/1,2` no longer blocks a scheduler thread while a command runs.
+The caller traps while a cancellable worker owns the shell and one merged
+stdout/stderr pipe, so other processes keep running, and a background child
+that inherits the pipe (`os:cmd("sleep 100 &")`) no longer delays the return
+past OTP's end-of-transmission marker. `max_size` bounds the bytes read
+instead of truncating a complete allocation, `infinity` imposes no fabricated
+cap, and with `exception_on_failure` the framed subshell status is decoded as
+an arbitrary-precision Erlang integer under OTP's own `max_size` re-check,
+including its `badarg` when the bound cannot contain the frame. Killing the
+caller releases the worker promptly and leaves the command to finish under a
+shared reaper. A real-BEAM differential locks the framing, bounds, status,
+scheduler-progress, and lifecycle surface against pinned OTP 29.0.5.
+
 Map term ordering now follows BEAM: two maps compare by size, then by their
 key sets in ascending term order, then by their values in ascending key order,
 with all keys compared before any value. The previous comparator reached the

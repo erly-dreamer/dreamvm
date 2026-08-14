@@ -8,7 +8,8 @@
 //! `os:cmd` option set is exactly `max_size` + `exception_on_failure` (there
 //! is no `return => binary`), unknown keys are ignored, and the command runs
 //! under an absolute `/bin/sh` wrapped as `(<cmd>\n) </dev/null` with stdin
-//! closed.
+//! closed. The wrapper's EOT frame bounds the output read independently of
+//! pipe closure, and both output streams share the same pipe.
 //!
 //! OTP sources consulted:
 //! - `lib/kernel/src/os.erl:521-621` -- `cmd/1`, `cmd/2`, `do_cmd/2`
@@ -254,7 +255,7 @@ fn cmd_2_empty_opts_behaves_like_cmd_1() {
     assert_eq!(s, "same\n");
 }
 
-/// `{max_size, N}` truncates output to N bytes.
+/// `{max_size, N}` bounds the read and returns at most N bytes.
 #[cfg(unix)]
 #[test]
 fn cmd_2_max_size_truncates_output() {
