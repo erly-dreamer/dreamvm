@@ -1022,6 +1022,11 @@ static PENDING_SPAWN_SUSPEND_BEAM: &[u8] = include_bytes!("../fixtures/pending_s
 static MAX_HEAP_SIZE_MAILBOX_ACCOUNTING_BEAM: &[u8] =
     include_bytes!("../fixtures/max_heap_size_mailbox_accounting.beam");
 
+/// Parked-receive suspension differential: nested holds cover a process
+/// already in `Waiting`, retain messages without running it, and release only
+/// after the last matching resume.
+static WAITING_SUSPEND_BEAM: &[u8] = include_bytes!("../fixtures/waiting_suspend.beam");
+
 /// Thin CallExt wrapper around the `unicode:characters_to_{binary,list}/{1,2,3}`
 /// chardata-conversion surface. Drives the conversions through the production
 /// dispatch path so DREAM's native BIFs shadow the loaded `unicode.beam` as they
@@ -2156,6 +2161,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "closure_spawn_runs" => CLOSURE_SPAWN_RUNS_BEAM,
         "pending_spawn_suspend" => PENDING_SPAWN_SUSPEND_BEAM,
         "max_heap_size_mailbox_accounting" => MAX_HEAP_SIZE_MAILBOX_ACCOUNTING_BEAM,
+        "waiting_suspend" => WAITING_SUSPEND_BEAM,
         "unicode_conv_wrapper" => UNICODE_CONV_WRAPPER_BEAM,
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
@@ -2873,6 +2879,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "update_record_test",
         "uri_string_differential",
         "wait_timeout_test",
+        "waiting_suspend",
         "writable_binary",
         "xrec_defs",
         "xrec_user",

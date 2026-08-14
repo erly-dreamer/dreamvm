@@ -6,7 +6,8 @@ use std::sync::Arc;
 use dreamvm_error::{Class as ExceptionClass, Exception, MailboxAwait};
 use dreamvm_fiber::{Desire, Resume, TimerDeadline};
 use dreamvm_interp::{
-    LatencyPolicy, ProcessImpl, SchedulingPolicy, process_code_lookup_reductions, scan_process_code,
+    InterpError, LatencyPolicy, ProcessImpl, SchedulingPolicy, process_code_lookup_reductions,
+    scan_process_code,
 };
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
 #[cfg(test)]
@@ -42,6 +43,8 @@ use super::helpers::{
     apply_nodedown_to_table, apply_nodeup_to_subscribers, build_busy_port_monitor_msg,
     collect_list_terms, forward_node_event_to_net_kernel, term_to_exit_reason_sched,
 };
+use crate::process_kernel::TaskGcOwnerParts;
+use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 use crate::{NoprocReply, Scheduler, Task};
 
 #[cfg(test)]
@@ -440,6 +443,13 @@ impl Scheduler {
                     self.sync_task_priority(&pid);
                     self.pool.wake(resident_pid);
                 }
+                ProcessStatus::Suspended => {
+                    // OTP keeps a suspended process off the ordinary run queue,
+                    // but its owning scheduler still handles process signals and
+                    // system tasks. This path never dispatches the saved BEAM
+                    // task or scans ordinary mailbox messages.
+                    self.service_suspended_process_signals(&pid);
+                }
                 ProcessStatus::TrapWaiting => {
                     // A trap-parked process must not wake on an ordinary
                     // message or DOWN signal. It resumes only when its trap
@@ -473,6 +483,233 @@ impl Scheduler {
         // next slot's wakeups reuse the allocation. If the loop body enqueued
         // fresh wakeups into the field, those are kept and this buffer dropped.
         self.kernel.table.restore_wakeups_buffer(pending);
+    }
+
+    /// Handle typed signal work for one suspended BEAM resident without
+    /// publishing its execution task.
+    ///
+    /// OTP's suspended bit prevents ordinary process execution, not signal
+    /// handling. The owner therefore folds signals at this scheduler boundary:
+    /// fatal exits take the normal auxiliary teardown path, converting signals
+    /// retain their arrival slot, and accepted system tasks run against saved
+    /// scheduler-owned state. The process remains `Suspended` unless it dies.
+    ///
+    /// OTP: `erl_process.c` `schedule()` -- `ERTS_PSFLG_ACTIVE_SYS` overrides
+    /// `ERTS_PSFLG_SUSPENDED` in the run decision, so a suspended process is
+    /// still picked for `RUNNING_SYS`, runs `erts_proc_sig_handle_incoming`
+    /// and `execute_sys_tasks`, and schedules back out without touching
+    /// Erlang code.
+    pub(super) fn service_suspended_process_signals(&mut self, pid: &DreamPid) {
+        if !self
+            .kernel
+            .table
+            .get(pid)
+            .is_some_and(|process| process.status == ProcessStatus::Suspended)
+        {
+            return;
+        }
+        let Some(resident_pid) = self.kernel.table.resident_pid(pid) else {
+            return;
+        };
+        if self.pool.get_task(&resident_pid).is_none() {
+            // A suspended resident with no interpreter task (a native host or
+            // lifecycle-only record) keeps its pre-existing owner-thread
+            // service: the taskless drain converts and applies the same signal
+            // stream without any run-queue publication.
+            self.drain_taskless_process_work(pid);
+            return;
+        }
+
+        let mut secondary_wakeups = Vec::new();
+        let scheduler_id = self.scheduler_id().get();
+        let result = {
+            let mut residents = ResidentOps::bind(&mut self.kernel.table, None);
+            let result = dreamvm_interp::service_parked_process_signals(
+                &mut residents,
+                &self.env.atom_table,
+                &mut secondary_wakeups,
+                scheduler_id,
+                pid,
+            );
+            // `accept_system_task` arms the same one-shot that makes an
+            // in-slot target yield to its scheduler boundary. This target is
+            // already off-slot and the work is served below, so consume the
+            // global one-shot before another resident can inherit it.
+            let _ = residents.take_pending_self_system_task();
+            residents.queue_wakeups(secondary_wakeups);
+            result
+        };
+
+        match result {
+            Ok(()) => {}
+            Err(InterpError::Exception(exception)) => {
+                debug_assert_eq!(exception.class, ExceptionClass::Exit);
+                let reason = OffHeapTerm::detach(&exception.value).into_term();
+                self.terminate_process_immediately(pid, ExitReason::from_exit_term(reason));
+                return;
+            }
+            Err(InterpError::DeferredMessageBuildYielded { reductions }) => {
+                self.charge_parked_system_reductions(pid, reductions);
+                ResidentOps::bind(&mut self.kernel.table, None).queue_wakeup(pid.clone());
+                return;
+            }
+            Err(other) => {
+                // Framework invariant, not a reachable bytecode state: the
+                // parked fold never enters the dispatch loop, so the only error
+                // channels `drain_signals_inner` has are the exit-exception and
+                // deferred-build-yield arms handled above. `Yielded`,
+                // `WaitingForMessage`, `Trapped`, and the other control states
+                // are produced exclusively by instruction dispatch, which this
+                // service never invokes. Reaching this arm means the signal
+                // fold itself changed shape; fail fast per
+                // `docs/stewardship/resilience.md`.
+                panic!("parked signal service returned interpreter control state: {other}")
+            }
+        }
+
+        if !self
+            .kernel
+            .table
+            .get(pid)
+            .is_some_and(|process| process.status == ProcessStatus::Suspended)
+        {
+            return;
+        }
+        self.serve_suspended_system_gc(pid, &resident_pid);
+        self.serve_suspended_system_code_checks(pid, &resident_pid);
+    }
+
+    fn charge_parked_system_reductions(&mut self, pid: &DreamPid, reductions: u32) {
+        let reductions = u64::from(reductions);
+        if reductions == 0 {
+            return;
+        }
+        self.env
+            .vm_registries
+            .runtime_metrics
+            .add_reductions(reductions);
+        if let Some(process) = self.kernel.table.get_mut(pid) {
+            process.reductions = process.reductions.saturating_add(reductions);
+        }
+    }
+
+    /// Run an accepted system GC against the complete parked interpreter root
+    /// inventory. Full X and Y extents are deliberate: no bytecode resume point
+    /// is consulted while the process is suspended, and over-retention is safe
+    /// where a guessed live bound would not be.
+    fn serve_suspended_system_gc(&mut self, pid: &DreamPid, resident_pid: &DreamPid) {
+        let requested = self
+            .kernel
+            .table
+            .get(pid)
+            .is_some_and(|process| process.flags.gc_request.is_some());
+        if !requested {
+            return;
+        }
+
+        let (stats, gc_reductions) = {
+            let owner = self
+                .kernel
+                .split_task_gc_owner(pid)
+                .expect("a parked interpreter task cannot share a native execution owner");
+            let TaskGcOwnerParts {
+                table,
+                table_authorities,
+                native_owner,
+            } = owner;
+            let Some(mut task) = self.pool.split_task_gc_roots(resident_pid) else {
+                return;
+            };
+            let Some(process) = table.get_mut(pid) else {
+                return;
+            };
+            let Some(mode) = process.take_gc_request() else {
+                return;
+            };
+            let x_extent = task.interp.x_regs.len();
+            let y_extent = task.interp.y_stack.len();
+            let root_plan = RootCountPlan::running(process, task.interp, x_extent, y_extent);
+            let (heap, scope) = RootScope::split_running(
+                process,
+                &mut task,
+                native_owner,
+                x_extent,
+                y_extent,
+                table_authorities,
+            );
+            let mut inventory = RootInventory::collect(scope, root_plan)
+                .expect("the immutable parked root plan must match enumeration");
+
+            #[cfg(not(feature = "unsafe-arena"))]
+            for root in inventory.rootset().iter() {
+                heap.alloc(root.clone());
+            }
+
+            let hook = dreamvm_gc::ForceCloseResourceDropHook;
+            let collected = match mode {
+                dreamvm_process::GcRequest::Minor => {
+                    heap.gc_minor_roots(inventory.rootset_mut(), Some(&hook))
+                }
+                dreamvm_process::GcRequest::Major => {
+                    heap.gc_major_roots(inventory.rootset_mut(), Some(&hook))
+                }
+            };
+            let gc_reductions = u32::try_from(collected.reduction_cost()).unwrap_or(u32::MAX);
+
+            #[cfg(feature = "unsafe-arena")]
+            {
+                dreamvm_gc::arm_alloc_pressure_cap(heap.young_limit(), heap.young_len());
+                dreamvm_gc::set_stack_words(task.interp.stack_words);
+            }
+            (collected, gc_reductions)
+        };
+
+        let completed = self
+            .kernel
+            .table
+            .get_mut(pid)
+            .map_or_else(Vec::new, dreamvm_process::Process::drain_pending_system_gc);
+        self.env.vm_registries.gc_accounting.record(&stats);
+        self.charge_parked_system_reductions(pid, gc_reductions);
+        for request in completed {
+            let reply = Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::known("garbage_collect")),
+                request.request_id.into_term(),
+                Term::atom(erly_symbols::Atom::known("true")),
+            ]);
+            let _ = self.kernel.table.deliver_send(
+                pid,
+                &Term::pid(request.requester),
+                &reply,
+                true,
+            );
+        }
+    }
+
+    fn serve_suspended_system_code_checks(
+        &mut self,
+        pid: &DreamPid,
+        resident_pid: &DreamPid,
+    ) {
+        let requests = ResidentOps::bind(&mut self.kernel.table, None)
+            .take_pending_system_code_checks(pid)
+            .unwrap_or_default();
+        for request in requests {
+            let module = Term::atom_indexed(request.module);
+            let (result, reductions) = self.check_process_code_from_task(resident_pid, &module);
+            self.charge_parked_system_reductions(pid, reductions);
+            let reply = Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::known("check_process_code")),
+                request.request_id.into_term(),
+                result,
+            ]);
+            let _ = self.kernel.table.deliver_send(
+                pid,
+                &Term::pid(request.requester),
+                &reply,
+                true,
+            );
+        }
     }
 
     /// Reclaim transient BEAM apply runners whose owning fiber has exited.

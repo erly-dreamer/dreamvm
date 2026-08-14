@@ -11,6 +11,19 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+Explicitly suspending a process already parked in `receive` now holds it as
+OTP does: it reports `suspended`, keeps accepting messages in order without
+running, and wakes only after the suspender's last matching resume. While
+held it still handles signals: trapped exits and monitor downs convert into
+its mailbox in arrival order, `exit(Pid, kill)` terminates it immediately,
+and `erlang:garbage_collect/1` and `check_process_code` requests are served
+against its saved state with completion replies and reduction accounting,
+all without executing its code. A real-BEAM differential locks the contract
+against pinned OTP 29.0.5, including a live heap payload surviving the
+under-hold collection. One recorded divergence remains: OTP pauses a
+suspended process's receive timer, while DREAM lets the absolute deadline
+elapse (see the parity register).
+
 Map term ordering now follows BEAM: two maps compare by size, then by their
 key sets in ascending term order, then by their values in ascending key order,
 with all keys compared before any value. The previous comparator reached the

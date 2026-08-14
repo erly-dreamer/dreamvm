@@ -1012,8 +1012,10 @@ pub enum ProcessStatus {
     /// `ProcessRareState::suspenders`; this status is the run-state projection of
     /// "total suspend count > 0". OTP keeps these as a separate
     /// `ERTS_PSFLG_SUSPENDED` flag layered over the run state plus a suspend
-    /// monitor per suspender; DREAM folds the schedulable run states into this
-    /// single status while the count map carries the per-suspender accounting.
+    /// monitor per suspender; DREAM folds `Created`, `Runnable`, `Running`, and
+    /// plain receive `Waiting` into this single status while the count map
+    /// carries the per-suspender accounting. `TrapWaiting` and `Hibernated`
+    /// retain their distinct continuation protocols.
     ///
     /// OTP: `erts_internal_suspend_process_2` / `resume_process_1` and the
     /// `ERTS_PSFLG_SUSPENDED` flag.

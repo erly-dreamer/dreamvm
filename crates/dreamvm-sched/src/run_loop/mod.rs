@@ -1452,6 +1452,9 @@ impl Scheduler {
                         self.interrupt_trap_with_exit_signal(&wake_pid);
                     }
                 }
+                Some(ProcessStatus::Suspended) => {
+                    self.service_suspended_process_signals(&wake_pid);
+                }
                 Some(_)
                     if self
                         .kernel
@@ -7117,6 +7120,332 @@ mod native_resume_probe_tests {
         assert!(
             !quiet,
             "an active msacc observer must break the batch (not quiet)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod suspended_signal_service_tests {
+    //! Owner-local signal service for a process held `Suspended` while parked
+    //! in receive.
+    //!
+    //! The BEAM-visible contract is pinned cross-engine by the
+    //! `dream_waiting_suspend_diff` differential over the real
+    //! `waiting_suspend.beam` fixture. These tests pin the scheduler-internal
+    //! invariants that differential cannot see: the system-task one-shot is
+    //! consumed by the parked serve (no leak to the next resident, no double
+    //! service), typed signals convert at their arrival slots without
+    //! publishing the saved task, a fatal exit tears the resident down without
+    //! dispatch, service reductions are charged to the parked process, and a
+    //! resume with a message already delivered under the hold publishes
+    //! exactly one runnable wake.
+
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Operand, Register};
+    use dreamvm_process::{GcRequest, MonitorObject, Signal, SystemTaskKind};
+    use erly_symbols::Atom;
+
+    fn new_scheduler() -> Scheduler {
+        Scheduler::new(AtomTable::default(), BifTable::new())
+    }
+
+    /// `receive _ -> ok end`: parks on `Wait` while the mailbox is empty,
+    /// consumes one message and returns `ok` once woken.
+    fn receiver_module(atoms: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
+        let mod_name = atoms.intern(name).expect("intern module");
+        let func = atoms.intern("run").expect("intern run");
+        let ok_idx = atoms.intern("ok").expect("intern ok");
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::LoopRec {
+                fail: Label(2),
+                dst: Register::X(0),
+            },
+            Instruction::RemoveMessage,
+            Instruction::Move {
+                src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                    ok_idx,
+                ))),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 2 },
+            Instruction::Wait { start: Label(1) },
+        ];
+        let mut label_offsets = LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: func.clone(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        );
+        (module, func)
+    }
+
+    /// Spawn the receiver and drive it into its parked `Waiting` receive so a
+    /// real interpreter task is seated for the suspension to hold.
+    fn park_receiver(sched: &mut Scheduler, name: &str) -> DreamPid {
+        let (module, func) = receiver_module(sched.atom_table(), name);
+        let pid = sched.spawn(
+            module,
+            EntryPoint {
+                function: func,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        let slot = sched.run_one();
+        assert!(
+            matches!(slot, RunResult::Waiting(ref p) if p == &pid),
+            "receiver must park on its empty receive: {slot:?}"
+        );
+        pid
+    }
+
+    fn status_of(sched: &Scheduler, pid: &DreamPid) -> Option<ProcessStatus> {
+        sched.kernel.table.get(pid).map(|p| p.status.clone())
+    }
+
+    fn reductions_of(sched: &Scheduler, pid: &DreamPid) -> u64 {
+        sched.kernel.table.get(pid).map(|p| p.reductions).unwrap_or(0)
+    }
+
+    fn tuple_tag(term: &Term) -> Option<String> {
+        match term.view() {
+            ReprView::Tuple(elems) => match elems.first().map(Term::view) {
+                Some(ReprView::Atom(a)) => Some(a.atom().as_str().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The production `erts_internal:request_system_task` route against a
+    /// suspended parked target: the owner serves the GC off-slot, replies to
+    /// the requester, consumes the armed one-shot, charges the parked process
+    /// the collection's reductions, and never publishes the saved task. A
+    /// second serve pass finds nothing (no double reply, no leaked request).
+    #[test]
+    fn suspended_service_serves_system_gc_once_and_consumes_the_one_shot() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "svc_gc_target");
+        let suspender = sched.process_table_mut().spawn(SpawnOpts::default());
+        let requester = sched.process_table_mut().spawn(SpawnOpts::default());
+
+        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
+
+        let queued = ResidentOps::bind(&mut sched.kernel.table, None).queue_system_task(
+            &target,
+            requester.clone(),
+            Term::from(42_i64),
+            SystemTaskKind::GarbageCollect {
+                mode: GcRequest::Major,
+            },
+        );
+        assert!(queued, "a live suspended target accepts the system task");
+        let reds_before = reductions_of(&sched, &target);
+
+        // The production wake route: the queued signal's wakeup is drained at
+        // the scheduler boundary and lands in the `Suspended` arm.
+        sched.drain_table_signal_wakeups();
+
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
+        assert!(
+            !sched.pool.is_in_queue(&target),
+            "a served system task must not publish the suspended task"
+        );
+        assert!(
+            !sched.kernel.table.pending_self_system_task,
+            "the parked serve must consume the system-task one-shot it armed"
+        );
+        let target_proc = sched.kernel.table.get(&target).expect("target is live");
+        assert!(
+            target_proc.flags.gc_request.is_none(),
+            "the served GC request must be cleared"
+        );
+        let expected_reply = Term::tuple(vec![
+            Term::atom(Atom::known("garbage_collect")),
+            Term::from(42_i64),
+            Term::atom(Atom::known("true")),
+        ]);
+        let replies = sched
+            .kernel
+            .table
+            .get(&requester)
+            .expect("requester is live")
+            .inbox
+            .peek_all();
+        assert_eq!(replies, vec![expected_reply.clone()]);
+        assert!(
+            reductions_of(&sched, &target) > reds_before,
+            "the collection's reduction cost is charged to the parked process"
+        );
+
+        // A second pass over the same resident must find nothing to serve.
+        sched.service_suspended_process_signals(&target);
+        let replies = sched
+            .kernel
+            .table
+            .get(&requester)
+            .expect("requester is live")
+            .inbox
+            .peek_all();
+        assert_eq!(replies, vec![expected_reply], "no double service");
+    }
+
+    /// An untrappable exit reaching a suspended parked process tears it down
+    /// immediately: no resume, no bytecode, task and table entry both gone.
+    #[test]
+    fn suspended_fatal_exit_terminates_without_running_bytecode() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "svc_kill_target");
+        let suspender = sched.process_table_mut().spawn(SpawnOpts::default());
+        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+
+        let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+        let from = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 999, 0, 0));
+        sched
+            .kernel
+            .table
+            .get_mut(&target)
+            .expect("target is live")
+            .push_signal(Signal::Exit {
+                from,
+                reason: ExitReason::Kill,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        sched.kernel.table.pending_wakeups.push(target.clone());
+        sched.drain_table_signal_wakeups();
+
+        assert!(
+            !sched.kernel.table.contains(&target),
+            "a killed suspended process leaves the table without resuming"
+        );
+        assert!(sched.pool.get_task(&target).is_none());
+        assert!(!sched.pool.is_in_queue(&target));
+    }
+
+    /// Trappable exits and monitor DOWNs fold into the suspended process's
+    /// mailbox at their arrival slots, interleaved with ordinary messages in
+    /// true arrival order, while the process stays `Suspended` and unpublished.
+    #[test]
+    fn suspended_trappable_signals_convert_in_arrival_order() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "svc_order_target");
+        let suspender = sched.process_table_mut().spawn(SpawnOpts::default());
+        let peer = sched.process_table_mut().spawn(SpawnOpts::default());
+        let mref = sched
+            .kernel
+            .table
+            .identity_domain()
+            .mint_ref([77, 0, 0])
+            .expect("mint monitor ref");
+        sched
+            .kernel
+            .table
+            .monitor(&target, &peer, mref.clone())
+            .expect("place target's monitor on the peer");
+        sched
+            .kernel
+            .table
+            .get_mut(&target)
+            .expect("target is live")
+            .flags
+            .trap_exit = true;
+        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+
+        let die = Term::atom_indexed(sched.atom_table().intern("die").expect("intern"));
+        let bye = Term::atom_indexed(sched.atom_table().intern("bye").expect("intern"));
+        {
+            let proc = sched.kernel.table.get_mut(&target).expect("target is live");
+            proc.push_signal(Signal::Exit {
+                from: peer.clone(),
+                reason: ExitReason::Abnormal(die.clone()),
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+            proc.push_with_token(Term::from(7_i64), None);
+            proc.push_signal(Signal::Down {
+                ref_id: mref,
+                object: MonitorObject::Pid(peer.clone()),
+                reason: bye,
+            });
+        }
+        sched.kernel.table.pending_wakeups.push(target.clone());
+        sched.drain_table_signal_wakeups();
+
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
+        assert!(!sched.pool.is_in_queue(&target));
+        assert!(
+            sched.kernel.table.take_pending_wakeups().is_empty(),
+            "converting signals for a held process publishes no wake"
+        );
+        let mailbox = sched
+            .kernel
+            .table
+            .get(&target)
+            .expect("target is live")
+            .inbox
+            .peek_all();
+        assert_eq!(mailbox.len(), 3, "all three arrivals are mailbox entries");
+        assert_eq!(tuple_tag(&mailbox[0]).as_deref(), Some("EXIT"));
+        assert_eq!(mailbox[1], Term::from(7_i64));
+        assert_eq!(tuple_tag(&mailbox[2]).as_deref(), Some("DOWN"));
+    }
+
+    /// A message delivered under the hold cannot wake the target; the last
+    /// resume publishes exactly one runnable wake, and the resumed receive
+    /// consumes the retained message.
+    #[test]
+    fn resume_with_message_delivered_under_hold_publishes_exactly_one_wake() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "svc_resume_target");
+        let suspender = sched.process_table_mut().spawn(SpawnOpts::default());
+        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+
+        assert!(sched.kernel.table.send(&target, Term::from(1_i64)));
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
+        assert!(
+            sched.kernel.table.pending_wakeups.is_empty(),
+            "delivery under the hold must not queue a wake"
+        );
+
+        assert_eq!(
+            sched.kernel.table.resume_target(&suspender, &target),
+            Some(0)
+        );
+        assert_eq!(
+            sched.kernel.table.pending_wakeups,
+            vec![target.clone()],
+            "the last resume queues exactly one wake"
+        );
+
+        sched.drain_table_signal_wakeups();
+        assert!(sched.pool.is_in_queue(&target));
+        assert_eq!(sched.pool.runnable_count(), 1);
+        assert!(sched.kernel.table.take_pending_wakeups().is_empty());
+
+        let slot = sched.run_one();
+        assert!(
+            matches!(slot, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &target),
+            "the resumed receive consumes the retained message: {slot:?}"
         );
     }
 }

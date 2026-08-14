@@ -1451,14 +1451,6 @@ impl ProcessBifCtx<'_> {
         }
     }
 
-    /// Fold staged cross-scheduler arrivals into the current process's inbox,
-    /// then report whether any signals are pending. In the common case (no
-    /// staged entries, no signals) this is a single keyed table lookup.
-    #[inline]
-    fn ingest_current(&mut self, fallback: &dreamvm_term::Pid) -> bool {
-        self.resident_ops.ingest_and_has_signals(fallback)
-    }
-
     /// Drain-and-forward the running process's own mailbox in receive order.
     ///
     /// This is the in-VM equivalent of OTP's `receive ... after 0`
@@ -31604,8 +31596,73 @@ fn extract_alias_reply_ref(term: &Term) -> Option<dreamvm_term::Ref> {
     }
 }
 
+struct SignalDrainCtx<'ops, 'resident> {
+    resident_ops: &'ops mut ResidentOps<'resident>,
+    atom_table: &'ops AtomTable,
+    signal_wakeups: &'ops mut Vec<dreamvm_term::Pid>,
+    scheduler_id: u32,
+}
+
+impl SignalDrainCtx<'_, '_> {
+    #[inline]
+    fn ingest_current(&mut self, pid: &dreamvm_term::Pid) -> bool {
+        self.resident_ops.ingest_and_has_signals(pid)
+    }
+}
+
 fn drain_signals(
     ctx: &mut ProcessBifCtx<'_>,
+    caller_erl_pid: &dreamvm_term::Pid,
+) -> Result<(), InterpError> {
+    let scheduler_id = ctx
+        .scheduler_info
+        .as_ref()
+        .map(|info| info.scheduler_id)
+        .unwrap_or(0);
+    drain_signals_inner(
+        &mut SignalDrainCtx {
+            resident_ops: &mut ctx.resident_ops,
+            atom_table: ctx.atom_table,
+            signal_wakeups: &mut ctx.signal_wakeups,
+            scheduler_id,
+        },
+        caller_erl_pid,
+    )
+}
+
+/// Apply process signals at a scheduler-owned parked boundary.
+///
+/// This is the signal half of the interpreter's ordinary reduction-boundary
+/// drain. It ingests and settles typed signals without inspecting ordinary
+/// mailbox messages or dispatching BEAM instructions. A suspended resident can
+/// therefore accept relationship changes, convert trappable exits and monitor
+/// downs in arrival order, or surface a fatal exit while its execution task
+/// remains parked.
+///
+/// `signal_wakeups` receives any secondary signal wakes created while applying
+/// the target's queue, such as an unlink acknowledgement. The scheduler owns
+/// publication of those wakes after this call releases resident authority.
+#[doc(hidden)]
+pub fn service_parked_process_signals(
+    resident_ops: &mut ResidentOps<'_>,
+    atom_table: &AtomTable,
+    signal_wakeups: &mut Vec<dreamvm_term::Pid>,
+    scheduler_id: u32,
+    pid: &dreamvm_term::Pid,
+) -> Result<(), InterpError> {
+    drain_signals_inner(
+        &mut SignalDrainCtx {
+            resident_ops,
+            atom_table,
+            signal_wakeups,
+            scheduler_id,
+        },
+        pid,
+    )
+}
+
+fn drain_signals_inner(
+    ctx: &mut SignalDrainCtx<'_, '_>,
     caller_erl_pid: &dreamvm_term::Pid,
 ) -> Result<(), InterpError> {
     // Combined ingest + signal check: folds cross-scheduler staged entries
@@ -32108,11 +32165,7 @@ fn drain_signals(
         // settled -- the post-fold save_ptr and mailbox length are the state the
         // parked selective receive will scan against on resume.
         if let Some((alias, converted)) = alias_trace_capture {
-            let sched = ctx
-                .scheduler_info
-                .as_ref()
-                .map(|s| s.scheduler_id)
-                .unwrap_or(0);
+            let sched = ctx.scheduler_id;
             if converted {
                 if let (Some(i), Some(snapshot)) = (
                     index,

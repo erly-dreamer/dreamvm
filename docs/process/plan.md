@@ -283,7 +283,7 @@ silent wrong behaviour ahead of loudly-missing capability, and stays clear of th
 structural work above. The [parity register](../reference/otp-parity-gaps.md) is
 the scoreboard: a gap closes when a differential against pinned OTP proves it.
 
-Seven ADDRESS rows are open and the VERIFY section is empty. Each open row
+Fifty-five ADDRESS rows are open and the VERIFY section is empty. Each open row
 carries a stated blocker rather than a deferral. Two debugger substrates - the
 suspend-point register snapshot and a frame view over DREAM's separate call and
 Y stacks - wait on the register-storage and call-convention decisions above.

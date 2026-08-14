@@ -43,6 +43,27 @@ installs the execution frame, `process_info(Pid, current_function)` reports the
 child's real entry function, including when suspend and resume both happened in
 the spawning process's scheduler slot.
 
+## Suspending a process parked in receive
+
+A process already parked in an unbounded `receive` is held too. It reports
+`suspended`, accepts incoming messages without running, and preserves their
+mailbox order. Suspend holds are nested per suspending process, so only that
+process's last matching `resume_process/1` makes the target runnable again.
+
+Being held does not silence signals. A suspended process that traps exits
+still converts incoming exits and monitor `'DOWN'` messages into its mailbox
+in arrival order; `exit(Pid, kill)` still terminates it immediately; and
+`erlang:garbage_collect(Pid)` still collects it and replies, all without
+running a single instruction of its code. This matches OTP, where suspension
+blocks ordinary execution but system work and signal handling continue.
+
+Timed receives are a current limitation of this guarantee. OTP pauses the
+receive timer while the process is suspended and restores its remaining
+duration on the last resume. DREAM currently keeps the absolute deadline
+running, so a timeout that passes during the hold can be ready immediately
+after resume. This plain parked-receive hold matches OTP; code that depends on
+a paused `receive ... after` duration does not yet have parity.
+
 ## Native code is the exception
 
 Reduction accounting works because the VM executes the bytecode and can count

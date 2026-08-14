@@ -7661,13 +7661,23 @@ impl ProcessTable {
     /// target's new total suspend count.
     ///
     /// Callers must already have verified `target` is alive and `suspender !=
-    /// target` (both `badarg` at the BIF layer). The status transition only
-    /// fires from a schedulable run state (`Created`/`Runnable`/`Running`) so a
-    /// process parked in `Waiting`/`TrapWaiting`/etc. is not yanked out of its
-    /// wait state -- matching the debugger-only contract of these BIFs (OTP's
-    /// `ERTS_PSFLG_SUSPENDED` is a separate flag layered over the run state;
-    /// DREAM's single `status` field approximates that by suspending only the
-    /// schedulable states, which is the only case the debugger exercises).
+    /// target` (both `badarg` at the BIF layer). OTP layers
+    /// `ERTS_PSFLG_SUSPENDED` over the run state, and
+    /// `erts_process_state2status` reports it ahead of `waiting`. DREAM folds
+    /// that projection into one status, so the transition covers a plain
+    /// [`ProcessStatus::Waiting`] receive as well as `Created`, `Runnable`, and
+    /// `Running`. Messages still enter the mailbox, but `Suspended` is not wake
+    /// eligible and they cannot publish a run-queue seat until the last resume.
+    ///
+    /// `TrapWaiting` and `Hibernated` remain outside this projection. Each has
+    /// a distinct continuation protocol that cannot safely be reconstructed by
+    /// the ordinary `Suspended -> Runnable` resume edge.
+    ///
+    /// OTP also pauses the process receive timer and BIF timers on the first
+    /// active suspend, then restores each saved remaining duration on the last
+    /// resume. DREAM does not yet preserve those paused durations. This method
+    /// therefore supplies exact plain parked-receive holds, not timed-receive
+    /// suspension parity.
     ///
     /// OTP: `erts_internal_suspend_process_2` (origin monitor insert/increment +
     /// `suspend_process`).
@@ -7680,7 +7690,10 @@ impl ProcessTable {
             if total == 1
                 && matches!(
                     proc.status,
-                    ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Running
+                    ProcessStatus::Created
+                        | ProcessStatus::Runnable
+                        | ProcessStatus::Running
+                        | ProcessStatus::Waiting
                 )
             {
                 proc.status = ProcessStatus::Suspended;
@@ -19070,6 +19083,58 @@ mod tests {
         full_atom_table.resolve_dist_spawn_nodedown(&peer);
         assert!(!full_atom_table.has_dist_spawn_reply_state(&requester, &request_ref));
         assert_eq!(full_atom_table.dist_spawn_cleanup_len(), 0);
+    }
+
+    // Explicit suspension.
+
+    #[test]
+    fn parked_receive_is_held_with_ordered_mailbox_until_last_resume() {
+        let mut t = table();
+        let suspender = t.spawn(SpawnOpts::default());
+        let other_suspender = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        t.get_mut(&target).unwrap().status = ProcessStatus::Waiting;
+
+        assert_eq!(t.suspend_target(&suspender, &target), 1);
+        assert_eq!(t.suspend_target(&suspender, &target), 2);
+        assert_eq!(t.suspend_target(&other_suspender, &target), 3);
+        assert_eq!(t.get(&target).unwrap().status, ProcessStatus::Suspended);
+
+        assert!(t.send(&target, Term::from(1_i64)));
+        assert!(t.send(&target, Term::from(2_i64)));
+        let target_process = t.get(&target).unwrap();
+        assert_eq!(target_process.status, ProcessStatus::Suspended);
+        assert_eq!(
+            target_process.inbox.peek_all(),
+            vec![Term::from(1_i64), Term::from(2_i64)]
+        );
+        assert!(t.take_pending_wakeups().is_empty());
+
+        assert_eq!(t.resume_target(&suspender, &target), Some(2));
+        assert_eq!(t.get(&target).unwrap().status, ProcessStatus::Suspended);
+        assert!(t.take_pending_wakeups().is_empty());
+
+        assert_eq!(t.resume_target(&suspender, &target), Some(1));
+        assert_eq!(t.get(&target).unwrap().status, ProcessStatus::Suspended);
+        assert!(t.take_pending_wakeups().is_empty());
+
+        assert_eq!(t.resume_target(&other_suspender, &target), Some(0));
+        assert_eq!(t.get(&target).unwrap().status, ProcessStatus::Runnable);
+        assert_eq!(t.take_pending_wakeups(), vec![target]);
+    }
+
+    #[test]
+    fn explicit_suspend_does_not_rewrite_special_park_protocols() {
+        for status in [ProcessStatus::TrapWaiting, ProcessStatus::Hibernated] {
+            let mut t = table();
+            let suspender = t.spawn(SpawnOpts::default());
+            let target = t.spawn(SpawnOpts::default());
+            t.get_mut(&target).unwrap().status = status.clone();
+
+            assert_eq!(t.suspend_target(&suspender, &target), 1);
+            assert_eq!(t.get(&target).unwrap().status, status);
+            assert_eq!(t.resume_target(&suspender, &target), Some(0));
+        }
     }
 
     // -----------------------------------------------------------------------

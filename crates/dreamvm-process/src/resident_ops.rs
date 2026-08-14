@@ -1834,6 +1834,11 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Suspend a co-resident target on behalf of a process.
+    ///
+    /// The backend must project a plain `Waiting` receive to `Suspended` on the
+    /// first hold. Mailbox delivery remains accepted but cannot wake the target
+    /// until the last matching resume. `TrapWaiting` and `Hibernated` retain
+    /// their separate continuation protocols.
     pub fn suspend_target(&mut self, suspender: &Pid, target: &Pid) -> u32 {
         self.backend.suspend_target(suspender, target)
     }
@@ -4335,6 +4340,51 @@ mod tests {
         assert_eq!(PID_READS.load(Ordering::Relaxed), 1);
         assert_eq!(PID_WRITES.load(Ordering::Relaxed), 1);
         assert!(table.get(&peer).unwrap().flags.trap_exit);
+    }
+
+    #[test]
+    fn callback_backend_holds_waiting_target_until_last_resume() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let suspender = table.spawn(SpawnOpts::default());
+        let target = table.spawn(SpawnOpts::default());
+        table.get_mut(&target).unwrap().status = ProcessStatus::Waiting;
+        let current_key = table.local_pid_key(&suspender).unwrap();
+        let callbacks = table_callbacks();
+
+        ResidentOps::with_callbacks(
+            &mut table,
+            &callbacks,
+            Some(CurrentResident::new(&suspender, &current_key)),
+            |ops| {
+                assert_eq!(ops.suspend_target(&suspender, &target), 1);
+                assert_eq!(ops.suspend_target(&suspender, &target), 2);
+                assert!(ops.send(&target, Term::from(1_i64)));
+                assert!(ops.send(&target, Term::from(2_i64)));
+                assert_eq!(
+                    ops.read_process(&target, |process| process.unwrap().status.clone()),
+                    ProcessStatus::Suspended
+                );
+                assert_eq!(
+                    ops.read_process(&target, |process| process.unwrap().inbox.peek_all()),
+                    vec![Term::from(1_i64), Term::from(2_i64)]
+                );
+                assert!(ops.take_pending_wakeups().is_empty());
+
+                assert_eq!(ops.resume_target(&suspender, &target), Some(1));
+                assert_eq!(
+                    ops.read_process(&target, |process| process.unwrap().status.clone()),
+                    ProcessStatus::Suspended
+                );
+                assert!(ops.take_pending_wakeups().is_empty());
+
+                assert_eq!(ops.resume_target(&suspender, &target), Some(0));
+                assert_eq!(
+                    ops.read_process(&target, |process| process.unwrap().status.clone()),
+                    ProcessStatus::Runnable
+                );
+                assert_eq!(ops.take_pending_wakeups(), vec![target.clone()]);
+            },
+        );
     }
 
     #[test]

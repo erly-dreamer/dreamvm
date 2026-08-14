@@ -881,6 +881,42 @@ An arrival that does not wake a process is still delivered when its semantics
 require delivery. Wake eligibility controls scheduling, not whether the inbox
 keeps the entry.
 
+An explicit suspend covers a process already parked in a plain BEAM receive.
+On the first total hold, `ProcessTable::suspend_target` and the call-scoped
+`ResidentOps` semantic callback project `Waiting` to `Suspended`. Messages
+continue to enter the inbox in arrival order, but cannot publish a wake while
+the hold remains. Nested holds from the same or different suspenders keep that
+status; the last matching resume changes it to `Runnable` and publishes one
+pending wake. `TrapWaiting` and `Hibernated` remain outside this projection
+because each owns a distinct continuation protocol.
+
+The future direct-store implementation has the same exact obligation.
+`LeaseResidentBackend::suspend_target` must include `Waiting` beside
+`Created`, `Runnable`, and `Running` on the first total hold, set `Suspended`,
+and return the parked peer disposition. It must retain ordered mailbox
+delivery without queue membership until the last resume, then publish exactly
+one runnable wake. This is a resident-state and queue-membership rule only; it
+grants no movement, home selection, migration, or steal authority.
+
+Receive timers remain an ADDRESS gap. OTP pauses the process timer and BIF
+timers for each active suspend monitor, then restores their saved remaining
+duration when that monitor is released. The current table keeps the receive
+timer's absolute deadline running under `Suspended`, so this scope claims
+plain parked-receive parity only.
+
+Suspension holds execution, not signal admission or signal law. The table
+keeps accepting the full signal stream for a `Suspended` resident: exits,
+DOWNs, relationship changes, and system tasks all enter the unified inbox in
+arrival order. `accept_system_task` records the pending GC or code-check
+request on the process and arms the table-global self-system-task one-shot
+exactly as it does for a running target; the owning scheduler's parked
+signal service consumes that one-shot when it serves the request off-slot,
+so the flag never leaks to another resident. The scheduler-side contract
+(arrival-order conversion for trappable signals, immediate death on an
+untrappable exit, owner-local system-task service against the saved task's
+complete roots, and no wake publication while held) is stated in
+`docs/crates/dreamvm-sched.md` and binds any future resident backend.
+
 ## Selective receive from Rust
 
 Native selective receive is represented by `MailboxAwaitState` on the owning

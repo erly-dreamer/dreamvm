@@ -842,6 +842,70 @@ completion may supply the BIF result and resume the instruction stream.
 Observable exit signals are the exception: they interrupt or terminate parked
 work through the exit path rather than leaving it stuck behind an I/O future.
 
+An already-seated BEAM process in plain receive `Waiting` is also covered by
+an explicit suspend. The first total hold projects it to `Suspended`; mailbox
+traffic remains ordered and delivered, but publishes no run-queue token. A
+nested resume leaves it parked until the final hold clears, when one wake
+returns it to `Runnable`. `TrapWaiting` and `Hibernated` remain separate
+because their continuation protocols cannot use this ordinary resume edge.
+
+The direct `ResidentStore` switch must preserve that rule in
+`LeaseResidentBackend::suspend_target`. Its first-hold match includes
+`Waiting` beside `Created`, `Runnable`, and `Running`, changes the status to
+`Suspended`, and returns `PeerDisposition::Parked`. Message admission under
+the hold retains the payload but cannot restore queue membership. The last
+resume publishes exactly one wake through the lease-owned queue authority.
+This requirement adds no movement, home, migration, or steal decision.
+
+Timed receive suspension is not covered yet. OTP pauses the process receive
+timer and restores its remaining duration after the last suspend monitor is
+released. DREAM's current absolute deadline continues while the process is
+held, so the scheduler must not treat plain parked-receive coverage as proof
+of receive-timer suspension parity.
+
+Suspension parks execution, not signal handling. The owning scheduler's wake
+drains route a signal wake for a `Suspended` task-backed resident into the
+parked signal service (`service_suspended_process_signals`), whose contract
+is:
+
+- The service folds the resident's typed signals through the interpreter's
+  ordinary signal fold (`service_parked_process_signals`) without entering the
+  dispatch loop. Trappable exits and monitor DOWNs convert into mailbox
+  messages at their arrival slots; relationship signals (link, unlink,
+  monitor, demonitor, group leader) apply as usual.
+- An untrappable exit terminates the resident immediately through the same
+  auxiliary teardown path other off-slot deaths use. No bytecode runs between
+  the signal and the death.
+- An accepted system task is served owner-locally: a requested GC collects
+  against the saved task's complete root inventory. Full X and Y extents are
+  deliberate: no bytecode resume point is consulted while parked, and
+  over-retention is safe where a guessed live bound is not.
+  `check_process_code` scans the saved frames. Completion replies are
+  delivered to the requester and the work's reduction cost is charged to the
+  parked process. Like the existing taskless off-slot collection, a parked
+  serve records GC accounting but emits no `gc_minor_start`/`gc_major_start`
+  trace pair; only the in-slot boundary collection emits those events.
+- `accept_system_task` arms the table-global self-system-task one-shot so an
+  in-slot target yields to its serve boundary. The parked serve consumes that
+  one-shot itself; leaking it would force a spurious yield on the next
+  resident to run.
+- The service never dispatches the saved BEAM task, never scans ordinary
+  mailbox messages, and publishes no run-queue token. The resident stays
+  `Suspended` unless a fatal signal removed it. Secondary wakes the fold
+  produces for other processes (an unlink acknowledgement) are published
+  through the ordinary wake queue after the fold releases resident authority.
+- A `Suspended` resident with no interpreter task keeps the pre-existing
+  taskless owner-thread drain.
+
+OTP authority: `erl_process.c` `schedule()` treats `ERTS_PSFLG_ACTIVE_SYS`
+as overriding `ERTS_PSFLG_SUSPENDED`, so a suspended process is still picked
+for `RUNNING_SYS`, runs `erts_proc_sig_handle_incoming` and
+`execute_sys_tasks`, and schedules back out without executing Erlang code.
+The resident-store reconstruction must preserve this service law unchanged:
+whichever backend owns parked residents, a suspended task-backed resident's
+signal stream is folded owner-locally with these exact conversion, death,
+system-task, one-shot, and no-publication semantics.
+
 Signals can arrive after a running process checks its queue but before it parks.
 Every receive, hibernate, and mailbox-park schedule-out path must therefore
 recheck pending signals and re-enqueue the process when needed. Removing this
