@@ -54,12 +54,12 @@ read-your-writes inside a transaction; explicit lock acquisition
 the transaction-vs-dirty isolation boundary; lock-free concurrent (disjoint-key)
 transactions.
 
-#### Contended transactions: FIXED (v0.7, 2026-07-01), steal-on-idle now DEFAULT
+#### Contended transactions: VERIFIED, with the retired migration fix preserved as history
 
 N transactions serializing on a single write-locked key commit all N byte-identical
-to OTP under `>=2` schedulers, now with **steal-on-idle migration DEFAULT ON**
-(mnesia contended-txn reproducer 48/48 at S=2 AND S=4). This previously WEDGED (a
-non-deterministic subset never committed).
+to OTP under `>=2` schedulers. The mnesia contended-transaction reproducer passed
+48/48 at S=2 and S=4 when the former migration path was enabled. This previously
+wedged when a nondeterministic subset never committed.
 
 Root cause (CORRECTED 2026-07-01): the 2026-06-29 analysis (a per-sender-pair message
 FIFO REORDER across migration) was WRONG. Instrumentation proved the wedge was TWO
@@ -72,11 +72,11 @@ local direct-push at this scheduler, missing the absent process. Both are fixed 
 regression-tested (`dreamvm-process`). See ADR 0022's "ROOT-CAUSE CORRECTION" + the
 lab notebook `docs/perf/experiments/scheduler-decoupled-delivery.md`.
 
-The v0.6 placement-only bridge (`steal_enabled` default OFF) is RETIRED. The
-ADR-0022 decoupled-delivery producer/`InboxDirectory` shipped too, and the
-directory is load-bearing (the delivery-loss reroute consults it as the
-authoritative live-residency map), even though the reorder it was designed for
-turned out not to exist.
+The process-migration and steal controls are now retired. The current pinned
+fallback admits each process to one fixed scheduler owner, while the
+decoupled-delivery producer and `InboxDirectory` continue to route sibling
+traffic to that owner. The historical failure remains useful evidence for any
+future owner-granted transfer design.
 
 ### Distributed: VERIFIED on a live 2-node DREAM cluster
 
@@ -133,7 +133,8 @@ its supervisor tree, run identically on `dreamvm escript` and OTP 29.0.1
   persistence).
 - `dream_mnesia_concurrency_diff.rs`: multi-process transaction concurrency,
   isolation, explicit locks; includes the un-`#[ignore]`d contended-txn case
-  `dream_mnesia_contended_txn_cross_scheduler_matches_otp` (`DREAM_SCHEDULERS=2`).
+  `dream_mnesia_contended_txn_multi_scheduler_matches_otp`
+  (`DREAM_SCHEDULERS=2`).
 - `dream_mnesia_frag_diff.rs`: fragmented tables (`mnesia_frag` /
   `mnesia_frag_hash`): records spread across N physical fragments keyed by
   `erlang:phash2`.
@@ -162,9 +163,9 @@ Two-node, live-daemon (`#[ignore]`, run via `just acceptance` /
 
 - ADR 0022: the contended-transaction fix. NOTE its ROOT-CAUSE CORRECTION:
   the wedge was two migration-completeness bugs (a stranded receive-after timer +
-  a migrated-away delivery loss), not the delivery reorder the ADR first assumed;
-  steal-on-idle is now default ON and the decoupled-delivery directory shipped as
-  the load-bearing residency map.
+  a migrated-away delivery loss), not the delivery reorder the ADR first assumed.
+  That migration authority is retired; the decoupled-delivery directory remains
+  the load-bearing fixed-residency map.
 - `docs/stewardship/beam-compatibility.md`: why running the real `mnesia.beam`
   makes behaviour-equivalence structural.
 - `docs/process/backlog.md` (`## mnesia` section): the live scope-lock record

@@ -44,16 +44,14 @@
 //! - **Dual-path no-loss/no-dup** (scenario D). A cross-scheduler producer stage
 //!   racing a same-scheduler direct push into one inbox delivers both exactly
 //!   once across every interleaving.
-//! - **Per-sender FIFO across a co-residency-flip migration** (scenario E, the
-//!   ADR-0014 loom-DoD #6 harness in the decoupled model). A sender that reached
-//!   the receiver cross-scheduler (staged) then migrated co-resident keeps its
-//!   send order IFF the resident path ingests before the direct push -- the
-//!   single-visibility-point mechanism `ProcessTable::deliver_to_local_pid_routed`
-//!   now enforces. A negative control pins the reorder the fold closes.
-//! - **Mixed message+signal FIFO across the flip** (scenario F). A staged message
-//!   followed by a resident signal push (link-EXIT / monitor-DOWN / exit BIF)
-//!   stays ordered [message, signal] with the fold -- the signal-vs-message fold
-//!   order at ingest, which the local signal sites now honour.
+//! - **Historical transfer FIFO across a co-residency flip** (scenario E). This
+//!   preserves the retired migration regression as evidence for a future
+//!   consuming owner-granted transfer. A negative control pins the reorder the
+//!   fold closes. Current production keeps both processes on fixed owners.
+//! - **Historical mixed message and signal FIFO across the flip** (scenario F).
+//!   A staged message followed by a resident signal push stays ordered with the
+//!   fold. Current fixed-owner signal delivery still relies on the same
+//!   signal-to-message fold, but does not perform the ownership flip.
 //! - **Lost-wakeup / scan-re-arm** (scenario G). A receiver parked in a
 //!   selective receive (save_ptr at the tail) whose only re-scan trigger is a
 //!   cross-scheduler wake, racing a producer stage + wake. Across every
@@ -405,8 +403,8 @@ fn concurrent_kill_routes_to_high_prio_and_preempts() {
 // Here the two messages come from DIFFERENT senders (producer sender 9, resident
 // sender 1), so their mutual order is unconstrained -- the property under test is
 // NO LOSS / NO DUPLICATION across every interleaving of the producer push vs. the
-// consumer's ingest + direct push. (Same-sender FIFO across the flip is scenario
-// E, which needs the migration happens-before edge.)
+// consumer's ingest + direct push. Historical same-sender FIFO across a future
+// transfer is scenario E, which needs the handoff happens-before edge.)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -443,10 +441,11 @@ fn dual_path_stage_races_direct_push_no_loss_no_dup() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario E: per-sender FIFO across a CO-RESIDENCY-FLIP migration (the ADR-0014
-// loom-DoD #6 harness, in the decoupled-delivery model). This is the mechanism
-// the production fix (`ProcessTable::deliver_to_local_pid_routed`'s
-// ingest-before-push) closes.
+// Scenario E: historical per-sender FIFO across a co-residency-flip migration.
+// The retired implementation exposed this defect. The model remains evidence
+// for a future consuming owner-granted transfer; fixed-owner production does
+// not perform the flip. The current delivery path retains the load-bearing
+// ingest-before-push mechanism.
 //
 // One sender S sends msg1 then msg2 to receiver R. Between them, S migrates onto
 // R's scheduler (cross-scheduler -> co-resident):
@@ -558,9 +557,9 @@ fn coresidency_flip_without_fold_reorders_sender_stream() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario F: MIXED message+signal FIFO across a co-residency-flip migration.
-// This is the signal-path counterpart of scenario E and covers the prior
-// dead-end the lead wanted nailed: the signal-vs-message fold order at ingest.
+// Scenario F: historical mixed message and signal FIFO across a
+// co-residency-flip migration. This is the signal-path counterpart of scenario
+// E and remains future owner-granted-transfer evidence.
 //
 // A sender S sends a MESSAGE to receiver R cross-scheduler (staged), then
 // migrates co-resident and delivers a SIGNAL to R (a link-EXIT / monitor-DOWN /
@@ -632,7 +631,7 @@ fn coresidency_flip_mixed_message_then_signal_stays_ordered() {
 //
 // This models that path faithfully against the REAL delivery ordering DREAM uses:
 //
-//   - The sender STAGES into the migration-stable producer, then POSTS the wake
+//   - The sender STAGES into the stable per-PID producer, then POSTS the wake
 //     (`ProcessTable::deliver_cross_sched_via_producer` -> `post_wake`: the
 //     stage-BEFORE-wake ordering, `Release` on the wake).
 //   - The owning scheduler, at each slot's top-of-loop, DRAINS the wake and
@@ -664,7 +663,7 @@ fn parked_receive_always_rescans_staged_message_on_wake() {
 
         let wake_w = Arc::clone(&wake);
         let sender = loom::thread::spawn(move || {
-            producer.push_message(1, 1); // stage into the migration-stable producer
+            producer.push_message(1, 1); // stage into the stable per-PID producer
             wake_w.store(true, Ordering::Release); // post the wake AFTER the stage
         });
 
@@ -768,7 +767,7 @@ fn wake_before_stage_strands_parked_receiver_negative_control() {
 // `Running` or otherwise not wake-eligible while a reply is staged.
 //
 // This models the real mechanism: a cross-scheduler sender (thread A)
-// stages the reply into the migration-stable producer and posts the payload-free
+// stages the reply into the stable per-PID producer and posts the payload-free
 // `Wake` AFTER the stage (`post_wake`, stage-before-wake, `Release`); the OWNING
 // scheduler (main thread) runs bounded slots, each of which drains the wake
 // (`ingest` + `pending_wakeups.push`), applies it against the live status (the

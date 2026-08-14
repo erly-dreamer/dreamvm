@@ -368,7 +368,8 @@ alone.
   and signals interleaved for fold order; a positions index or a separate
   signal deque would close the residual without breaking that order.
 - Re-measure newly spawned process latency on a quiet host before changing the
-  bounded park and migration handoff design.
+  current fixed-owner bounded park and owner-routed wake design. A future
+  consuming owner-granted transfer needs its own handoff measurement.
 - Treat `system_information:load_report/0`, compat-tool startup, and short-lived
   Gleam discovery invocations as Gate-2/cold-start workloads. Their common hot
   path is interpreted `erl_scan`/`erl_parse`, not separate subsystem bugs.

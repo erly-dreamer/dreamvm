@@ -13,11 +13,11 @@
 //! Two DREAM defects produced exactly that, and this test pins both:
 //!
 //! 1. `io:put_chars/2` and `io:format/3` resolved the registered device only
-//!    when it happened to be RESIDENT in the calling scheduler's own process
-//!    table. Under concurrent (`async: true`) tests the device is frequently
-//!    owned by a sibling, so the resolution failed and the write fell through
-//!    to the direct host-stderr path. Load-dependent, and invisible at one
-//!    scheduler.
+//!    through the calling scheduler's process table. A device owned by a
+//!    sibling therefore fell through to the direct host-stderr path. The
+//!    historical reproducer used redistribution to expose that placement;
+//!    this current test preserves concurrent name replacement and routing but
+//!    does not assert that a `StringIO` occupies a sibling owner.
 //! 2. `io:format/3` additionally treated `standard_error` as a fast-path atom
 //!    that never consulted `whereis` at all, so it disagreed with
 //!    `io:put_chars/2` on the same device.
@@ -112,11 +112,9 @@ fn verdict(out: &str) -> String {
 /// entry points. Each case asserts on a marker unique to itself.
 const CAPTURE_SCRIPT: &str = r#"ExUnit.start(seed: 0, colors: [enabled: false])
 
-# Spread the VM across schedulers before the captures start. Defect (1) only
-# shows once the `StringIO` a capture registers is owned by a scheduler other
-# than the one running the writer, and a bare script with a handful of live
-# processes keeps everything co-resident. A few hundred parked processes make
-# the non-resident case the common one rather than the lucky one.
+# Populate the live set before concurrent captures start. This keeps the
+# historical workload shape and stresses registry replacement and cleanup, but
+# current fixed residency does not make it a sibling-owner placement witness.
 parent = self()
 
 churn = fn ->

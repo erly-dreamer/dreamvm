@@ -47,11 +47,35 @@ compatibility backend. Comparison and rollback use repository history.
 | Term ownership | One coallocated B5 `RegionSetOwner` inside each `ProcessHeap`, plus literal owners, Fragments, and exact external manifests, owns storage. The owner has fixed direct spaces, lazy cold slots, and owner descriptors. A deferred family may use a family-specific owner-level descriptor, but its owner never enters execution-word storage. Slice 5b is heap-only; Fragment attachment is a later optional 5c schema opening. | The root inventory, one-way family bridge, C1 contract and layout packet, private term-only Slice 4 owner, append-only attachment proof, projection, immediate scan, and both Slice 5a root-adapter packets are real precursors. The safe tournament rejects every conforming safe physical composition. ADR 0049 now selects B5 as the sole physical representation and supersedes ADR 0046. The rejected B4 evidence code and tournament scaffolding are deleted. The current production core is still not embedded in `ProcessHeap`; production mailboxes remain unchanged, and `AttachedUnique` minting remains private proof machinery. | Close B5's audited durable-owner lifecycle and evidence, then perform one atomic Slice 5b cut across every running, stopped, public, detached, literal, metadata, and durable subsystem holder. It deletes generic `OffHeapTerm` and owning-`Term` conversion authority while using heap-copy-only ingress. Zero-copy attachment remains closed until a continuation packet proves and opens 5c atomically. |
 | Heap and roots | One compacting generational process heap contract, one typed `RootInventory`, and one safe production backend share identical words, roots, manifests, and behavior. A feature-gated unsafe algorithm may compete later without changing those authorities. | `RootInventory` is production authority. Collector, density, and safe-backend packets remain partial inputs to production migration. | Replace the old cons slab and stable-box ledger, prove minor, major, and full movement with the safe backend, pass the hard density gate, and delete the incompatible old arena. Unsafe backend and default-policy work belongs to continuation. |
 | Detached ownership | One canonical exact `Fragment` authority owns a self-contained graph, root offsets, typed external leases, and its exact external manifest. Heap copy is mandatory in 5b; attachment retention may open only after the independent 5c proof. Public owned Rust terms are explicit boundary values, not VM carriers. | `OffHeapTerm` remains the current generic detached owner across runtime subsystems. Fragment evidence is inactive. | Slice 5b replaces every reachable generic detached boundary and proves exact build, seal, transfer, copy, retirement, and manifest release. Continuation may optimize sharing, integration, adoption, chunking, and placement over that closed authority, but cannot retain a generic owner or conversion seam. |
-| Process authority | ADR 0043 selects one joined generation-stamped admission transaction, stable `ArrivalCell`, one-mutex `ArrivalIngress` cohort, scheduler-local indexed arena of boxed residents, whole-store-borrowing non-cloneable `RunLease`, per-sender-target ordering, and consuming owner-granted transfer. ADR 0045 selects one logical execution matrix with lazy out-of-line BEAM state. ADRs 0048 and 0051 require direct, production-first authority cuts. | The complete process-layer PID-directory lifecycle is production: one VM-shared `PidDirectory` joins nonwrapping fresh-PID allocation, `+P`, generation-stamped reserved, pending, active, moving, closing, dead, reuse, and exhaustion state, a once-installed producer, exact route pins, and weak-tombstone reclamation. Production staged delivery consumes one exact route and the receiver reclassifies its typed wake. Rust hosts now have one concrete scheduler-local attachment store keyed by VM-validated PID coordinate, directory generation, and attachment generation; it owns their pending gate, activation, drive, close, and teardown while fibers remain separate. Historical safe external evidence selects the one-mutex accepted and observed frontier and rejects a packed wake word, but production still uses `InboxProducer` and has no `ArrivalIngress`. The scheduler does not publish `Moving`; movement still uses the compatibility adapter and `MigrationOverride`. Resident flight, final ingress and wake ownership, queue authority, and transfer remain split. | First direct-cut the stable slot-id arena, membership union, boxed body, remaining attachments, scoped `ResidentOps`, `RunLease`, and owner-granted movement while retaining `InboxProducer` as the sole ingress. Then directly replace that producer and routed prompt with the selected `ArrivalIngress`. Across both cuts prove full generation validation, real mailbox fold and OTP signal behavior, growth density, wake and park, movement, transfer, and terminal close. |
+| Process authority | ADR 0043 selects one joined generation-stamped admission transaction, stable `ArrivalCell`, one-mutex `ArrivalIngress` cohort, scheduler-local indexed arena of boxed residents, whole-store-borrowing non-cloneable `RunLease`, per-sender-target ordering, and consuming owner-granted transfer. ADR 0045 selects one logical execution matrix with lazy out-of-line BEAM state. ADRs 0048 and 0051 require direct, production-first authority cuts. | The complete process-layer PID-directory lifecycle is production: one VM-shared `PidDirectory` joins nonwrapping fresh-PID allocation, `+P`, generation-stamped reserved, pending, active, moving, closing, dead, reuse, and exhaustion state, a once-installed producer, exact route pins, and weak-tombstone reclamation. Production staged delivery consumes one exact route and the receiver reclassifies its typed wake. Rust hosts now have one concrete scheduler-local attachment store keyed by VM-validated PID coordinate, directory generation, and attachment generation; it owns their pending gate, activation, drive, close, and teardown while fibers remain separate. Historical safe external evidence selects the one-mutex accepted and observed frontier and rejects a packed wake word, but production still uses `InboxProducer` and has no `ArrivalIngress`. Split-record movement is deleted; every resident stays on its admission home and `MigrationOverride` records static non-base placement only. Resident flight, final ingress and wake ownership, queue authority, and transfer remain open. | First direct-cut the stable slot-id arena, membership union, boxed body, remaining attachments, scoped `ResidentOps`, and `RunLease` while retaining `InboxProducer` and local-only residency. Then add consuming owner-granted movement and directly replace that producer and routed prompt with the selected `ArrivalIngress`. Across the cuts prove full generation validation, real mailbox fold and OTP signal behavior, growth density, wake and park, movement, transfer, and terminal close. |
 | Rust and BEAM process execution | ADR 0045 selects process-owned MFA and fun apply as an active-mode transition of one pid, resident, mailbox, lifecycle, and process-local state owner. Process call and explicit isolated eval remain distinct. | Native MFA and fun apply still create transient helper processes. Async and thread homes still remove mailbox terms through `TaskBridge`. The selected endpoint has no production adoption. | Publish and resume one native parent around interpreted or generated child execution, preserve exact roots, scheduling, cancellation, and code lifetime, then directly switch each complete process home and delete its helper and second-mailbox authority. |
 | Native statepoints | A scheduler-local running bank and compact process-owned spill use descriptor-verified explicit publication. Typed exits, effect phases, exact roots, reductions, exceptions, interrupts, and continuations reconstruct one process without replay. AOT and JIT consume one schema. Entry consumes production `RunLease`; yield or suspension returns it before publication, and resume consumes a fresh lease. | A shared static schema and verifier precursor exist. No production generated path consumes a runtime admission certificate. C1 keeps all generated execution disabled, and C3 production `RunLease` is not implemented. | After C1 and the complete C3 resident cutover, close the minimum execution-word-safe local-region product, verifier, roots, reductions, `RunLease`, yield, resume, and typed exits required by ADR 0050. Then complete the broader real `gen_server` vertical. |
 | Native code lifetime | ADR 0050 selects one `NativeCodeService` per VM as the sole bounded P3 artifact-store and P4 binding-directory authority. The code server retains generation lifecycle and each exact module/literal owner, while activations and continuations own binding leases. P3 and P4 proof work may precede C1 and C3 while unreachable. Production follows both cutovers and the initial C5 packet; later AOT enters through the same service. | ADRs 0042 and 0044 close the product, ownership, and binding contract. P1, P2, and the bounded P3 store are inactive and production-unreachable. One opaque owner is rooted per exact VM, with separate stores and accounting across VMs. The code-server generation-record and seal half of P4 is implemented and unreachable from native code. The P4 binding directory remains absent. Current default-on `LegacyPerHookBindingV1` and `LegacyOwningAbi12` remain executable until 5b. | Slice 5b first creates an interpreter-only era with a rejection-only legacy tag. Close P4 without opening production. After C1, completed C3, and minimum C5, prove the exact scheduled local-call surface under consumed `RunLease` and switch it on default-off. Route every other form to the interpreter and delete residual legacy lifetime scaffolding. |
 | Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, and density packets close correctness and representation gates. | Several precursor packets exist, but no integrated production packet spans the selected term, resident, statepoint, and binding authorities. | Run focused checks and `just gate` per coherent commit, workspace nextest after each production switch, then one final integrated preflight. Continuation begins by recording the first new quiet-host baseline. |
+
+Two pre-existing pinned-OTP differences are immediate blockers to claiming
+multi-scheduler BEAM completeness:
+
+- `erlang:trace_delivered/1` currently sends its marker directly to the caller.
+  The marker can overtake an earlier event routed to a sibling tracer or
+  deferred to a module-tracer or IP-tracer post-slot drain. Pinned OTP 29
+  `trace_delivered_1` schedules auxiliary work on the scheduler set and sends
+  the marker only after every acknowledgement. Its public contract guarantees
+  that trace messages generated up to the tracee's observed point have reached
+  the tracer, including messages sent by a tracer-module callback. Introduce
+  an owner-ordered barrier behind prior tracee work, wait for every relevant
+  scheduler and post-slot delivery lane, and cover `all` across the VM before
+  publishing the marker. Preserve OTP's `badarg` for a tracee other than `all`
+  or a current or former same-node pid.
+- Sibling `is_process_alive` currently reads only the VM-wide live set. A
+  same-owner observation can inspect queued fatal exits, but the sibling path
+  can report `true` after a fatal signal is queued and before the owner drains
+  it. Pinned OTP 29 `erts_proc_sig_send_is_alive_request` queues the request
+  behind earlier target signals and sends `{Ref, Boolean}` back to the
+  requester, using an immediate `false` reply only when the target cannot
+  accept the request. Add the equivalent owner-routed request and reply,
+  preserving that ordering and the existing internal-pid and ordinary-ref
+  validation.
 
 The execution-word decision tightens the transitional contract described by
 the term migration design. An unmigrated family may retain an old payload only
@@ -580,8 +604,9 @@ directory generation, installs a private `ArrivalCell`, and carries that
 move-only reservation through process-table or scheduler-wired host
 installation. Liveness and routes are projections of that cell. Pre-wiring
 route fill is exact-generation and one-shot, pending-spawn activation publishes
-exact-generation `Active` before its stealable queue token, file-device PID
-replies wait for scheduler publication, and migration retains the generation.
+exact-generation `Active` before its owner-local queue token, and file-device
+PID replies wait for scheduler publication. The inactive movement precursor
+retains the same generation but grants no production transfer authority.
 
 The stable cell now implements `Reserved`, `PendingSpawn`, `Active`, `Moving`,
 `Closing`, and `Dead`. Its producer is installed once. One coherent route
@@ -616,13 +641,14 @@ Earlier route pins can retain the dead cell and producer without consuming
 process admission. Same-key reuse waits until the last pin removes that exact
 tombstone, then receives a newer directory generation. Zero-pin close and
 VM-owner-first drop are explicit regressions.
-Compatibility resident flight owns the same transaction explicitly.
-Abandonment and every pre-seat failure close admission before dropping the
-process, keep `Closing` and `+P` until that destructor finishes, then publish
-`Dead` and release admission exactly once. Destination installation completes
-all fallible preparation first and transfers the process plus exact reservation
-in one allocation-free seat, so reverse local-drop order cannot terminalize a
-resident that still exists.
+The inactive resident-flight design owns the same transaction explicitly.
+Its proposed abandonment and every pre-seat failure close admission before
+dropping the process, keep `Closing` and `+P` until that destructor finishes,
+then publish `Dead` and release admission exactly once. Its destination design
+completes all fallible preparation first and transfers the process plus exact
+reservation in one allocation-free seat, so reverse local-drop order cannot
+terminalize a resident that still exists. Production does not construct this
+flight.
 The current 64-bit Linux cell is 72 bytes with 8-byte alignment and its
 live-or-dead map value is 16 bytes with 8-byte alignment, excluding the `Arc`
 control block, allocation, key, bucket, and hash-map control bytes. The selected
@@ -631,23 +657,24 @@ stays open.
 
 Feature-gated lifecycle counters join reservation, publication, close, dead,
 reclamation, lookup pins, exhaustion, physical buckets, and `+P` in one
-stopped-worker conservation query. Existing movement counters bind each
-successful begin to one exact destination activation, source restoration, or
-abandonment. Abandonment records source restoration, an already-settled race,
-or inconclusive corruption. Sticky saturation makes dependent conservation
-inconclusive rather than silently wrapping. Observational snapshots grant no
-authority.
+stopped-worker conservation query. The inactive movement proof's counters bind
+each successful begin to one exact destination activation, source restoration,
+or abandonment. Abandonment records source restoration, an already-settled
+race, or inconclusive corruption. Sticky saturation makes dependent
+conservation inconclusive rather than silently wrapping. Production exposes no
+movement counter or writer. Observational snapshots grant no authority.
 
 Production staged delivery checks physical residency first. A miss performs
 one coherent resolution, stages only through its producer, and posts one typed
 wake retaining the same observation. Receivers re-resolve, restamp superseded
-routes before action, buffer exact transit records by `ExactRouteKey`, and fail
-closed on terminal relations. The raw lane remains for coordination and
-external-completion wakes. The current scheduler handoff still uses a named
-compatibility adapter, never publishes `Moving`, and retains
-`MigrationOverride`. Resident flight, the final arrival and wake frontier,
-boxed residents, queue membership, run leases, and consuming owner-granted
-transfer remain later packets.
+routes before action, and fail closed on terminal relations. The raw lane
+remains for coordination and external-completion wakes. Split-record movement
+is deleted: a resident remains on its admission home, every physical owner
+drives its complete local event loop regardless of the reported online count,
+and `MigrationOverride` records only static non-base placement.
+Resident flight, the final arrival and wake frontier, boxed residents, queue
+membership, run leases, and consuming owner-granted transfer remain later
+packets.
 
 The [physical resident decision](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
 is now closed while production remains unchanged. `dreamvm-sched` will own one
@@ -777,8 +804,8 @@ join to the selected resident store without a parallel ingress owner.
   exact current owner.
 - [x] Move boot-driver process preparation into the private direct-admission
   candidate. Snapshot the fixed initial-call atoms and optional registered
-  `user` immediately before admission, install them with the mandatory
-  migration pin before publication, and then reuse the one existing no-error
+  `user` immediately before admission, install their fixed admission-home
+  metadata before publication, and then reuse the one existing no-error
   liveness and run-queue tail. The boot controller retains no raw table or
   `ResidentOps` mutation, and ordinary direct spawn gains no selector.
 - [x] Replace raw process-table authority in process-aware BIF and interpreter
@@ -839,10 +866,20 @@ join to the selected resident store without a parallel ingress owner.
   reservation through seating, activation, initialization, claim, or close.
   The constructor cannot receive unrestricted `&mut Scheduler`, and cleanup
   can span an already active child without becoming a second lifecycle.
+- [ ] Close the BEAM `{scheduler, N}` spawn-option gap on the final resident
+  owner. Current parsing validates `N` and then discards it, so a successful
+  option does not select the requested scheduler. The final transaction must
+  obtain target-owner Prepare before source Commit, then require target Ack
+  before the spawning process observes success. Every failure must retire the
+  private child, reservation, static route, and prepared target capacity
+  without publication residue. This belongs after the `ResidentStore` cut:
+  placement must seat the child directly in the final owner and membership
+  authority, not add a writer or rollback protocol to the `ProcessTable`
+  authority being deleted.
 - [ ] Add feature-gated aggregate child-transaction counters with the boxed
   resident and `RunLease` cutover. Count pending admission, activation
-  requests, claim delivery, consumption and loss, pending duration, gated
-  drive skips, and exact close without adding steady-state resident probes.
+  requests, claim delivery, consumption and loss, pending duration, ordinary
+  owner drive, and exact close without adding steady-state resident probes.
 - [ ] Replace raw substrate-query home routing with exhaustive typed effect,
   lifecycle, identity, VM-service, resident-inspection, and fanout operations.
   Bind each accepted request to an exact query generation and one terminal
@@ -856,14 +893,19 @@ join to the selected resident store without a parallel ingress owner.
   Specialized Rust hosts and fibers may remain pinned owners of external
   payloads, but cannot own a parallel BEAM resident lifecycle or enter movable
   flight.
-- [ ] Replace thief-selected resident movement with one consuming owner-grant
-  transfer authority. A simple correct placement and no-transfer fallback are
-  sufficient for core. Cover every currently supported movement and offline
-  terminal with bounded non-failing recovery and consuming quiescence. Final
-  thread owners terminalize and destroy pinned attachments before exit;
-  generic recovery handles only movable residents or post-terminal cleanup.
-  Pull, push, fresh-placement, balancing, and NUMA policy comparisons belong to
-  continuation.
+- [x] Delete thief-selected split-record movement and select the simple
+  local-only core fallback. Siblings retain no queue-token removal handle;
+  pull, push, fresh-child rehoming, and offline evacuation are absent. An
+  owner reported above `schedulers_online` still drives its complete local
+  event loop and admits local descendants. Static placement is the only
+  remaining `MigrationOverride` writer before exit cleanup.
+- [ ] Add resident movement only through one consuming owner-grant transfer
+  authority. The local-only fallback is sufficient for core. Cover movement
+  and offline terminals with bounded non-failing recovery and consuming
+  quiescence. Final thread owners terminalize and destroy pinned attachments
+  before exit; generic recovery handles only movable residents or
+  post-terminal cleanup. Pull, push, fresh-placement, balancing, and NUMA
+  policy comparisons belong to continuation.
 - [ ] Replace `InboxProducer` and the routed wake prompt with the selected
   `ArrivalIngress`, joined to the already authoritative `RunLease` consumer.
   Join message and signal arrival, host and distribution ingress, timers,

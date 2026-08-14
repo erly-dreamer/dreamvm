@@ -227,8 +227,7 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         | CrossSchedSignal::ResumeProcess { target, .. }
         | CrossSchedSignal::ReleaseSuspend { target, .. }
         | CrossSchedSignal::SetTraceFlags { target, .. } => Some(target),
-        CrossSchedSignal::MigrateRequest { pid, .. } => Some(pid),
-        CrossSchedSignal::AccessTimer { .. } | CrossSchedSignal::Migrate(_) => None,
+        CrossSchedSignal::AccessTimer { .. } => None,
     }
 }
 
@@ -349,21 +348,5 @@ mod tests {
             RoutedPidSignal::new(route, CrossSchedSignal::Wake { target: external }).unwrap_err(),
             RoutedPidSignalError::TargetMismatch
         );
-    }
-
-    #[test]
-    fn migration_request_is_pid_targeted_even_though_handoff_is_not() {
-        let (directory, _) = directory();
-        let route = publish(&directory);
-        let target = route.key().pid().clone();
-        let envelope = RoutedPidSignal::new(
-            route,
-            CrossSchedSignal::MigrateRequest {
-                pid: target.clone(),
-                requester_home: 1,
-            },
-        )
-        .expect("migration requests target the current PID owner");
-        assert_eq!(envelope.target(), &target);
     }
 }

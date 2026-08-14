@@ -42,13 +42,6 @@ pub struct Task<P: SchedulingPolicy> {
     /// uses it again when a yielded or woken task is enqueued.
     pub priority: Priority,
 
-    /// Owning scheduler's slot clock when the latest migration completed.
-    ///
-    /// The migration grant path uses this to keep a newly installed task on its
-    /// new scheduler long enough to make progress instead of immediately moving
-    /// it back. `None` means the task has not migrated.
-    pub migrated_at_slot: Option<u64>,
-
     /// Whether `system_profile(runnable_procs)` currently counts this task as
     /// active.
     ///
@@ -105,7 +98,6 @@ impl<P: SchedulingPolicy> Task<P> {
             interp,
             module,
             priority,
-            migrated_at_slot: None,
             profile_runnable: false,
         }
     }
@@ -120,13 +112,11 @@ impl<P: SchedulingPolicy> Task<P> {
             interp,
             module,
             priority,
-            migrated_at_slot,
             profile_runnable,
         } = self;
         let _: &Pid = pid;
         let _: &Arc<DreamModule> = module;
         let _: &Priority = priority;
-        let _: &Option<u64> = migrated_at_slot;
         let _: &bool = profile_runnable;
         TaskGcRootParts {
             interp,

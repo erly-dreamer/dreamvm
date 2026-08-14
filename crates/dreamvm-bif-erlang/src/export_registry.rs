@@ -44,9 +44,9 @@ use erly_symbols::Atom;
 /// path). Queried via the `ExportLookup` trait from `bif_function_exported`.
 ///
 /// The interior `RwLock` is shared writer / reader: registration writes;
-/// `is_exported` reads. v0.5 is single-scheduler so contention is none in
-/// practice; the lock is in place so a future multi-scheduler runtime can
-/// share one registry across cooperating schedulers without redesign.
+/// `is_exported` reads. Independent VMs own distinct registries, while sibling
+/// schedulers in one VM share this exact registry. The lock permits concurrent
+/// lookups and serializes code publication and removal across those threads.
 ///
 /// Beyond `function_exported/3`, this also serves `trace_pattern/3`'s
 /// match-count enumeration: `entries` (exported) answers the `global` scope

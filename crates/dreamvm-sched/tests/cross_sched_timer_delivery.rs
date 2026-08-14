@@ -7,15 +7,11 @@
 //! delivery resolved the destination via a BARE `ProcessTable::send` against the
 //! ARMING scheduler's table. At N=1 every local pid is self-owned so the send
 //! always hits; at N>1 the target may be owned by a SIBLING and the timeout is
-//! silently dropped. Two cases:
-//!
-//! 1. `send_after(T, Pid, Msg)` / `start_timer(T, Pid, Msg)` where `Pid` (or a
+//! silently dropped. `send_after(T, Pid, Msg)` / `start_timer(T, Pid, Msg)`
+//! where `Pid` (or a
 //!    registered name) is a process homed on another scheduler: the timer goes
 //!    into the ARMING process's home wheel, fires there, and the bare `send`
 //!    misses the sibling-owned target.
-//! 2. A self-targeted timer whose process MIGRATED (steal-on-idle) after arming:
-//!    the wheel stays on the arming scheduler; the process moved; the fire-time
-//!    `send` misses.
 //!
 //! The fix routes the fire-time delivery through `deliver_to_local_pid_routed`
 //! (the same cross-scheduler send seam `!` / `op_send` use). At N=1 (no outbox)
@@ -23,8 +19,8 @@
 //!
 //! # Determinism
 //!
-//! Two real `Scheduler`s over one shared `Environment`, steal OFF, with Q pinned
-//! to scheduler 1. A due-now timer targeting Q is armed directly in scheduler 0's
+//! Two real `Scheduler`s over one shared `Environment`, with Q fixed on
+//! scheduler 1. A due-now timer targeting Q is armed directly in scheduler 0's
 //! wheel; `expire_timers` runs on scheduler 0 (the arming side); scheduler 1
 //! drains its inbox and Q observes the timeout. No thread races.
 
@@ -107,7 +103,7 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         N,
         Arc::new(move |pid: &DreamPid| {

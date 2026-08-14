@@ -45,17 +45,17 @@ The exact consumers and deletion owners for these transport, activity,
 directory, reply, and owner-grant primitives are frozen in the
 [process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md).
 
-`MigrationOverride` is the shared physical authority for placement and
-post-migration `pid -> home` entries. `prepare_fresh_set` retains one exact
-shard and reserves a fresh map slot before returning a move-only
+`MigrationOverride` is the shared compatibility authority for a static
+non-base `pid -> home` placement. `prepare_fresh_set` retains one exact shard
+and reserves a fresh map slot before returning a move-only
 `PreparedMigrationOverride`.
 Dropping the token writes nothing; consuming it publishes without a fallible
 branch. Ordinary direct scheduler admission uses this token when the child is
 resident away from its pure PID home. This is a current-map precursor, not the
 generation-stamped route authority selected by C3. With
 `test-observability`, it counts exact directory lookups and their hit, miss,
-and empty fast-path outcomes, valid publications and replacements, and valid
-removal attempts and successful scrubs. The observer uses atomics because the
+and empty fast-path outcomes, valid fresh publications, and valid removal
+attempts and successful scrubs. The observer uses atomics because the
 directory itself is shared. A runtime owner
 reads or takes it once only after every sibling scheduler stops; per-scheduler
 copies must not be merged. The directory stores no route epoch, so the snapshot
@@ -122,7 +122,7 @@ recover those events. Generic `T` proves that this layer does not clone the
 value it receives, but cannot prove that callers did not manufacture two
 logical owners. The resident layer must provide a sealed exclusive payload.
 This substrate does not select peers, scan work, route residents, install
-scheduler policy, or replace the current thief path.
+scheduler policy, or replace the current local-only residency policy.
 
 ## Typed resources
 
@@ -695,10 +695,12 @@ provide the authority under test:
 
 Remote distribution intentionally has no resource payload representation: the
 remote VM receives an ordinary reference, and only the originating live VM can
-recover a returned identity. Process migration likewise does not serialize a
-resource; it moves the process arena and its erased `Arc` owner together. The
-matrix therefore certifies those paths at their actual ownership boundaries
-instead of inventing portable resource bytes or a hostile-tenant sandbox.
+recover a returned identity. The current scheduler keeps a resource-bearing
+resident on its admission home. A later owner-granted transfer must move the
+process arena and erased `Arc` owner together rather than serializing the
+resource. The matrix therefore certifies those paths at their actual ownership
+boundaries instead of inventing portable resource bytes or a hostile-tenant
+sandbox.
 
 Ordinary tests cover resource close/drop/downcast/poison behavior, per-VM state
 isolation, host-process-wide resource counts, queue routing, active socket modes,
@@ -722,7 +724,6 @@ The `cfg(loom)` test binaries model the shared concurrency seams:
 - `loom_pid_directory_reclamation`
 - `loom_run_transfer_lease`
 - `loom_introspect_reply`
-- `loom_migration`
 
 Run them separately because loom substitutes synchronization primitives:
 
@@ -738,19 +739,19 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_demand_cell
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_pid_directory_reclamation
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_run_transfer_lease
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_introspect_reply
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_migration
 ```
 
 `loom_current_routing_wake` is a bounded resources-side mirror because the
 production process and scheduler crates pull Tokio and cannot use loom's
 synchronization substitutions. It maps each mirrored field and transition back
 to the production record and uses the real loom-backed `cross_sched::Channel`
-for Wake transport. It proves payload and run-queue conservation for current
-stage, drain, park, migration, close, exit, stale-home, and serial-advancing id
-reuse paths. It does not claim the target route epoch or wake sequence exists.
-The exact `(id, serial)` wrap scenario instead records the smallest stale-wake
-counterexample that requires future generation authority. The detailed proof
-boundary is in `docs/design/scheduler/scheduler-migration.md`.
+for Wake transport. It proves payload and run-queue conservation for stage,
+drain, park, close, exit, serial-advancing id reuse, and stale base-home wake
+forwarding through a freshly published static placement. The modeled resident
+is admitted directly to its fixed owner and never moves. PID allocation, key
+reuse, route epochs, and wake sequences remain outside this bounded model. The
+detailed proof boundary is in
+`docs/design/scheduler/scheduler-migration.md`.
 
 `loom_owner_grant` is the bounded resources-side model for the selected
 shadow-only balancing reservation protocol. It uses the real Loom-backed
@@ -759,8 +760,8 @@ covers producer publication and drain-before-park, competing source owners,
 destination cancellation after an offer, source eligibility loss after
 acceptance, source and destination close, stale grant notification, and
 terminal generation exhaustion. The model's record-location mutex serializes
-entry into and drain from the channel-owned grant; production migration still
-needs a concrete run-lease or transfer-lease mapping before it can adopt the
+entry into and drain from the channel-owned grant; production remains
+local-only until a concrete run-lease or transfer-lease mapping can adopt the
 protocol. The exact proof boundary is in the
 [owner-granted balancing tournament](../perf/experiments/owner-granted-balancing-tournament.md).
 

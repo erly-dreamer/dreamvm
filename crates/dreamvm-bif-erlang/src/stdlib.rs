@@ -1354,12 +1354,10 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 ///   Returns the previous integer value.
 ///
 /// - `multi_scheduling` -- block / unblock multi-scheduler operation.
-///   DREAM is single-scheduler; `block` and `block_normal` return `blocked`;
-///   `unblock` and `unblock_normal` return `enabled`. This is OTP-faithful
-///   for single-scheduler nodes: `erts_block_multi_scheduling` with
-///   `num_schedulers == 1` returns `ERTS_SCHDLR_SSPND_DONE_MSCHED_BLOCKED`
-///   immediately. Callers (`cover`, `hipe`, `erts_debug`) treat `blocked` as
-///   "safe to proceed" and unblock when done.
+///   Suspension is not implemented. `block` and `block_normal` return
+///   `blocked`; `unblock` and `unblock_normal` return `enabled`. This preserves
+///   the accepted compatibility return shape but does not stop sibling
+///   schedulers.
 ///
 /// - `dirty_cpu_schedulers_online` -- set the VM's dirty-CPU compatibility
 ///   online count. Accepts positive integers no greater than either the fixed
@@ -1487,12 +1485,13 @@ pub fn bif_system_flag_2(
                 }
 
                 // ----------------------------------------------------------
-                // Scheduler-topology stubs: DREAM is single-scheduler.
+                // Multi-scheduling suspension remains unsupported.
                 // ----------------------------------------------------------
                 "multi_scheduling" => {
                     // Accepted values: block | unblock | block_normal | unblock_normal.
-                    // OTP semantics on a single-scheduler node: block* returns
-                    // `blocked` / `blocked_normal`; unblock* returns `enabled`.
+                    // Compatibility return shape only: block* returns `blocked`
+                    // / `blocked_normal`; unblock* returns `enabled`. DREAM does
+                    // not suspend sibling schedulers here.
                     // Invalid value -> badarg.
                     match value.view() {
                         ReprView::Atom(a) => match a.atom().as_str() {
@@ -1572,7 +1571,7 @@ pub fn bif_system_flag_2(
                 //
                 // OTP: `bif.c::system_flag_2` `am_schedulers_online` calls
                 // `erts_set_schedulers_online`, which validates the request,
-                // parks/unparks the delta of scheduler threads, and returns the
+                // suspends/resumes the delta of scheduler threads, and returns the
                 // PREVIOUS online count as a small integer.
                 //
                 // Validation (verified live vs the mise-pinned OTP 29.0.5 at
@@ -1586,10 +1585,10 @@ pub fn bif_system_flag_2(
                 // set 1 -> prior 2, online now 1; 0 / -1 / 5 / foo -> badarg.
                 //
                 // DREAM validates against the fixed total, stores the new online
-                // count, and returns the prior value. Scheduler drive loops read
-                // the same atomic through `run_one_gated`: surplus workers
-                // evacuate migratable work and park, while pinned residue remains
-                // serviced. Raising the count makes those workers eligible again.
+                // count, and returns the prior value. Under pinned residency it
+                // cannot suspend a complete owner, so every physical scheduler
+                // continues its ordinary drive loop. The count is reporting and
+                // configuration state until owner-granted transfer exists.
                 // `system_info(schedulers_online)` reads the live atomic, including
                 // later in this same reduction slot.
                 //
@@ -1676,10 +1675,9 @@ pub fn bif_system_flag_2(
                 // observable CPU-placement effect at N=1: OTP's own
                 // `system_info(scheduler_bindings)` reads `{unbound}` at N=1
                 // regardless of the bind type (verified live vs OTP 29.0.5). So
-                // DREAM -- single-scheduler, no OS-affinity binding -- reproduces
-                // the full N=1 observable (store / return-prior / read-back)
-                // WITHOUT needing real affinity binding, which is not observable
-                // at N=1 anyway.
+                // DREAM has no OS-affinity binding. The stored configuration
+                // reproduces the N=1 observable (store / return-prior /
+                // read-back), while N>1 placement remains unsupported.
                 //
                 // `default_bind` is NOT topology-derived: OTP `#define`s
                 // `ERTS_CPU_BIND_DEFAULT_BIND` as a compile-time alias of
@@ -9442,7 +9440,7 @@ mod phase4_iter_tests {
 
     // -- scheduler_bind_type --
     //
-    // Live OTP 29.0.5 at +S1 (DREAM's operating point -- single-scheduler, no
+    // Live OTP 29.0.5 at +S1 (the fallback test configuration, with no
     // OS-affinity binding): every valid bind-type atom is accepted, stored, and
     // the PRIOR order is returned; `system_info(scheduler_bind_type)` reflects
     // the stored value; `default_bind` reads back as
@@ -9550,9 +9548,8 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_schedulers_online_returns_prior_of_one() {
-        // DREAM is single-scheduler; the initial prior is always 1.
-        // We set 1 (the only valid value for a single-scheduler VM),
-        // which returns the previous stored value.
+        // The fallback registry has total=1 and online=1. Setting 1 returns the
+        // previous stored value.
         let prior = sysflag(atom("schedulers_online"), Term::int(1)).unwrap();
         match prior.view() {
             ReprView::Int(n) => assert!(n >= 1, "prior must be a positive integer"),
@@ -9582,17 +9579,17 @@ mod phase4_iter_tests {
     fn system_flag_schedulers_online_rejects_above_scheduler_count() {
         // OTP's erts_set_schedulers_online (erl_process.c:8245) returns
         // ERTS_SCHDLR_SSPND_EINVAL -> badarg when N > erts_no_schedulers.
-        // DREAM is single-scheduler, so any N > 1 must raise badarg rather
-        // than being silently accepted.
+        // The fallback registry has a fixed total of one, so any N > 1 must
+        // raise badarg rather than being silently accepted.
         let r = sysflag(atom("schedulers_online"), Term::int(2));
         assert!(
             r.is_err(),
-            "schedulers_online > 1 must be badarg on a single-scheduler VM"
+            "schedulers_online must not exceed the fallback total"
         );
         let r = sysflag(atom("schedulers_online"), Term::int(64));
         assert!(
             r.is_err(),
-            "schedulers_online=64 must be badarg on a single-scheduler VM"
+            "schedulers_online=64 must exceed the fallback total"
         );
     }
 
@@ -9602,8 +9599,8 @@ mod phase4_iter_tests {
         // VmRegistries with total=4, online=4 (OTP boots online==total) so the
         // BIF validates against the real total and swaps the online cell.
         // `CURRENT_VM` is thread-local and libtest runs each test on its own
-        // thread, so this never contaminates the single-scheduler tests that
-        // fall through to the total=1 fallback registries.
+        // thread, so this never contaminates tests that fall through to the
+        // total=1 fallback registries.
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
 

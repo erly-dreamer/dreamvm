@@ -38,17 +38,22 @@
 //!
 //! Set `DREAM_OTP_ROOT` or put `erl` on `PATH`.
 
-use std::sync::Arc;
+use std::convert::Infallible;
+use std::sync::{Arc, mpsc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_host_runtime::{SchedulerTopology, ShutdownOutcome, Vm, VmConfig};
+use dreamvm_host_runtime::{
+    SchedulerRuntimeService, SchedulerTopology, ShutdownOutcome, Vm, VmConfig, runtime_assembly,
+};
 use dreamvm_ir::{AtomLowerer, DreamModule};
+use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{
-    BEAM_INTERP_STACK_SIZE, BootExecutor, Scheduler, kernel_app_keys_from_code_path,
+    BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, Scheduler, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
+use dreamvm_term::{AtomIndex, Pid as DreamPid};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -67,7 +72,7 @@ fn atom(s: &str) -> Atom {
 /// IR lowering uses an empty BifTable (same pattern as the gen_event /
 /// boot_executor probes); DREAM resolves BIF calls dynamically at dispatch
 /// time against the full table the scheduler holds.
-fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
+fn lower_bytes(sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
     struct L<'a>(&'a AtomTable);
     impl AtomLowerer for L<'_> {
         fn lower_atom(&self, a: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
@@ -76,9 +81,63 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
     }
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
-    let module: DreamModule = dreamvm_ir::lower(&repr, &L(sched.atom_table()), &BifTable::new())
-        .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
+    dreamvm_ir::lower(&repr, &L(sched.atom_table()), &BifTable::new())
+        .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"))
+}
+
+fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
+    let module = lower_bytes(sched, label, bytes);
     sched.register_module(Arc::new(module));
+}
+
+/// Test-only runtime composition which admits one real BEAM process directly
+/// on the sole sibling scheduler. Ordinary BEAM children remain pinned to
+/// their parent's owner; this service does not select, move, or rebalance them.
+struct SiblingMemoryCandidateService {
+    module: Arc<DreamModule>,
+    function: AtomIndex,
+    spawn_on_drive: bool,
+    attempted: bool,
+    admitted: mpsc::SyncSender<Result<DreamPid, String>>,
+}
+
+impl SchedulerRuntimeService for SiblingMemoryCandidateService {
+    fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+        Some(Box::new(Self {
+            module: Arc::clone(&self.module),
+            function: self.function.clone(),
+            spawn_on_drive: true,
+            attempted: false,
+            admitted: self.admitted.clone(),
+        }))
+    }
+
+    fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        if !self.spawn_on_drive || self.attempted {
+            return;
+        }
+        self.attempted = true;
+        let result = scheduler
+            .try_spawn_module_arc(
+                Arc::clone(&self.module),
+                EntryPoint {
+                    function: self.function.clone(),
+                    args: Vec::new(),
+                },
+                SpawnOpts::default(),
+            )
+            .map_err(|error| error.to_string());
+        let _ = self.admitted.send(result);
+    }
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -226,14 +285,38 @@ fn memsup_largest_process_spans_every_scheduler() {
     .expect("stage os_mon callback probe");
 
     let topology = SchedulerTopology::new(2).expect("two-scheduler topology");
-    let vm = Vm::start_blocking(
+    let (admitted_tx, admitted_rx) = mpsc::sync_channel(1);
+    let config = runtime_assembly::attach_runtime_service(
         VmConfig::new()
             .scheduler_topology(topology)
             .library_dirs([otp.root().join("lib"), fixture_root.path().to_path_buf()])
             .shutdown_timeout(CONTENDED_VM_TIMEOUT)
             .start_application("os_mon"),
-    )
-    .expect("boot two-scheduler VM with os_mon");
+        move |scheduler, _runtime| {
+            let module = Arc::new(lower_bytes(
+                scheduler,
+                "os_mon_callback_probe",
+                dreamvm_test_fixtures::fixture_bytes("os_mon_callback_probe"),
+            ));
+            let function = scheduler
+                .atom_table()
+                .intern("sibling_memory_candidate")
+                .expect("candidate function atom fits the VM atom table");
+            Ok::<_, Infallible>(SiblingMemoryCandidateService {
+                module,
+                function,
+                spawn_on_drive: false,
+                attempted: false,
+                admitted: admitted_tx.clone(),
+            })
+        },
+    );
+    let vm = Vm::start_blocking(config).expect("boot two-scheduler VM with os_mon");
+
+    admitted_rx
+        .recv_timeout(CONTENDED_VM_TIMEOUT)
+        .expect("sibling runtime service reports candidate admission")
+        .expect("admit the memory candidate on scheduler 2");
 
     let result: Atom = vm
         .node()

@@ -1,11 +1,16 @@
-%% subsys_counters: N-scheduler counters:add contention storm for the rig.
+%% subsys_counters: one-owner concurrent counters:add stress for the rig.
 %%
 %% `Workers` processes each perform `PerWorker` counters:add/3 against the
-%% SAME index of one write_concurrency counter array -- the LiveView-diff
-%% shape section A flags (all ops SeqCst, no distinct write_concurrency
-%% backend). At +S1 the adds serialise on one scheduler; at +S4 the four
-%% schedulers genuinely contend on the atomic, which is the point of running
-%% this row at both scheduler counts.
+%% SAME index of one write_concurrency counter array. This is the LiveView-diff
+%% shape for section A flags (all ops SeqCst, no distinct write_concurrency
+%% backend). DREAM's fixed-residency fallback admits these ordinary children
+%% on the evaluator owner. The +S1 and +S4 rows therefore exercise the same
+%% one-owner concurrent counter correctness, with +S4 also measuring the cost
+%% of configured but idle physical owners. They do not prove N-owner atomic
+%% contention.
+%%
+%% True per-owner contention requires directed child admission after the final
+%% ResidentStore owns placement.
 %%
 %% Sum = Workers * PerWorker exactly, so the answer {Workers, PerWorker, Sum}
 %% is a deterministic differential and a lost-update check in one.

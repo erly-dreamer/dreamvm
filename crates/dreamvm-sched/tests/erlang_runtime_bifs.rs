@@ -257,7 +257,7 @@ fn drive_caller_with_shared_process_limit(
         lower(&repr, &TableLowerer(primary.atom_table()), &BifTable::new()).expect("lower caller");
     primary.register_module(std::sync::Arc::new(module.clone()));
 
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         workers,
         std::sync::Arc::new(|_: &dreamvm_term::Pid| 0),
@@ -2312,7 +2312,7 @@ fn system_flag_dirty_cpu_schedulers_online_differential_and_vm_isolation() {
     vm_b.set_scheduler_count(4);
     let module_a = install_module(&mut vm_a, &dir, "dirty_cpu_schedulers_online");
     let module_b = install_module(&mut vm_b, &dir, "dirty_cpu_schedulers_online");
-    let mut siblings = SchedulerSet::build_siblings_for(&mut vm_a, 4, false);
+    let mut siblings = SchedulerSet::build_siblings_for(&mut vm_a, 4);
     let mut vm_a_sibling = siblings.remove(0);
 
     assert_eq!(
@@ -4117,8 +4117,9 @@ fn spawn_past_process_limit_raises_system_limit() {
 }
 
 /// A multi-scheduler VM applies one `+P` count across all resident tables.
-/// Runtime helpers on idle siblings consume slots, migration cannot create a
-/// fresh allowance, and every scheduler reports the same configured limit.
+/// Runtime helpers on idle siblings consume slots, fixed residency cannot
+/// create a fresh allowance, and every scheduler reports the same configured
+/// limit.
 #[test]
 fn multi_scheduler_process_limit_counts_every_table() {
     let Some(erlc) = erlc_path() else {

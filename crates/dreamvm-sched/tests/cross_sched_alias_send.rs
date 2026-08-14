@@ -23,19 +23,21 @@
 //! (`deliver_to_local_pid_routed`).
 //!
 //! It is the concrete N>1 blocker the keystone names as 5e: Elixir's `Task.async`
-//! replies to the task's ALIAS (`Task.ref = :erlang.alias(pid)`), so a task
-//! stolen onto a sibling scheduler sent its reply to the owner's alias, the
-//! resolve missed the per-scheduler split / the bare send missed the
-//! sibling-owned owner, the reply was dropped, and `Task.await` saw only the
-//! monitor `DOWN` -> `(EXIT) normal` -- crashing `mix compile`'s PARALLEL
-//! protocol consolidation (`Task.async_stream` over all protocols) at N>1.
+//! replies to the task's ALIAS (`Task.ref = :erlang.alias(pid)`). Under the
+//! retired movement implementation, a task stolen onto a sibling scheduler
+//! sent its reply to the owner's alias, the resolve missed the per-scheduler
+//! split, and the bare send missed the sibling-owned owner. The reply was
+//! dropped, and `Task.await` saw only the monitor `DOWN` -> `(EXIT) normal`,
+//! crashing `mix compile`'s parallel protocol consolidation
+//! (`Task.async_stream` over all protocols) at N>1.
 //!
 //! # Why these tests are deterministic
 //!
-//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of_no_steal`
+//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of`
 //! over one shared `Environment`, P pinned to scheduler 0 and Q to scheduler 1
-//! (steal OFF -> neither migrates). The alias is created for P (owner on
-//! scheduler 0); the send runs on scheduler 1's `&mut ProcessTable` (Q's home);
+//! by the explicit resolver. Fixed residency keeps both processes on those
+//! owners. The alias is created for P (owner on scheduler 0); the send runs on
+//! scheduler 1's `&mut ProcessTable` (Q's home);
 //! the cross-scheduler arm enqueues onto scheduler 0's inbox; scheduler 0's
 //! `run_one` drains it into P's mailbox. Every step is explicit -- no thread
 //! races. At N=1 the same primitives take the local fast path (covered by the
@@ -116,8 +118,8 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     pid
 }
 
-/// Build a two-scheduler set with P pinned to scheduler 0 and Q to scheduler 1
-/// (steal OFF -> fixed placement). Returns the schedulers plus P and Q.
+/// Build a two-scheduler set with P fixed on scheduler 0 and Q fixed on
+/// scheduler 1. Returns the schedulers plus P and Q.
 fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     const N: usize = 2;
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -125,7 +127,7 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         N,
         Arc::new(move |pid: &dreamvm_term::Pid| {

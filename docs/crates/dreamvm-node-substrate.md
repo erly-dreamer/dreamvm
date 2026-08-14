@@ -140,13 +140,10 @@ Some erly host operations are synchronous even though their answer lives in a
 scheduler. `DreamSubstrateTx::with_query` uses `SubstrateQuery` to send a
 request and wait on a one-shot reply from a later drain pass. Process-scoped
 queries (`IsProcessAlive`, `ProcessSummary`, and `KillProcess`) follow the pid's
-current residency, including after migration. The destination scheduler is
-woken after a forwarded query. A query that reaches the announced destination
-before a migration handoff is installed waits for the handoff instead of
-reporting a false miss. Taking a scheduler offline moves its parked, migratable
-processes as well as runnable ones; a query or delivery already queued at the
-prior owner is drained as control work and forwarded without running the target
-on that offline worker.
+fixed admission owner. The destination scheduler is woken after a forwarded
+query. A worker above the reported `schedulers_online` count continues its
+complete local event loop, so a queued query or delivery is drained and applied
+without moving the target or publishing a transient owner.
 
 The other variants ask about node state. `Whereis` and `Registered` read the
 shared node name registry, and `Nodes` reads shared connection state, so any
@@ -315,17 +312,18 @@ lifecycle policy do not belong in the substrate adapter.
   aggregation and stopped-sibling failure for every distributed query shape.
 - `tests/native_timer_contract.rs` drives two real schedulers to prove
   owner-routed arming, sibling-destination delivery, and active, fired, and
-  unknown cancellation results. It also migrates the owner between arm and
-  cancellation and covers a borrowed current-thread Tokio runtime.
+  unknown cancellation results. It enters through a non-owner scheduler while
+  retaining the fixed timer owner and covers a borrowed current-thread Tokio
+  runtime.
 - `src/eval.rs`, `src/host_op.rs`, and `src/native_callback.rs` contain focused
   ownership, cancellation, acknowledgement, and token-isolation tests.
 - `dreamvm-sched` tests the drain's mapping onto real process, signal, timer,
   apply, alias, and distribution paths. Its deterministic quiescence cases
-  cover local and sibling effects, transitive exit propagation, migration with
-  an offline prior owner, stopped participants, and a node-wide aggregate held
-  open by a delayed sibling. Its online-scheduler cases prove that a parked
-  receiver and a racing process query leave an offline owner without executing
-  a process reduction there.
+  cover local and sibling effects, transitive exit propagation, fixed owners
+  above the reported online count, stopped participants, and a node-wide
+  aggregate held open by a delayed sibling. Its online-scheduler cases prove
+  that every physical owner continues timer, ingress, child-admission, and
+  runnable progress.
 - `dreamvm-host-runtime` integration tests exercise the boundary with the file,
   code, I/O, global, network-kernel, erpc, and Rust supervisor hosts.
 

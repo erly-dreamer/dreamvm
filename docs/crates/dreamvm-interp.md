@@ -329,9 +329,9 @@ Old-code frame scans also carry their own work charge. A
 instruction-pointer probe it reaches, then one reduction per 32 logical stack
 words when it proceeds to the continuation stack. A self-query charges the
 caller; a cross-process query or purge scan charges the target process that
-walks its frames. Purge candidates come from the VM-wide live-pid set; local,
-sibling-owned, and migrated targets all use the same owner-routed request and
-reply protocol. Hard purge keeps at most ten kills in flight and remains
+walks its frames. Purge candidates come from the VM-wide live-pid set; local
+and sibling-owned targets use the same owner-routed request and reply protocol.
+Hard purge keeps at most ten kills in flight and remains
 trapped until their lifecycle records have been reaped. Like OTP's code purger,
 this completion wait has no timeout; an untrappable kill must reach a terminal
 process state before the operation returns. An exit aimed at the purging caller

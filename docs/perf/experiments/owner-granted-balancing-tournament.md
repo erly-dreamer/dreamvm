@@ -2,11 +2,12 @@
 
 - **Lever**: Replace thief-selected runnable tokens with coalesced idle demand
   and owner-selected whole-record grants.
-- **Branch**: landed as a shadow-only decision packet.
-- **Status**: selected for a bounded proof, not integrated into production.
-- **Current state**: An idle scheduler steals runnable tokens, asks each token's
-  owner to migrate the records, and relies on the owner to restore declined
-  tokens. Periodic push and offline evacuation move records directly.
+- **Branch**: retained as a completed decision packet.
+- **Status**: selected for a bounded proof; its executable shadow kernel was
+  deleted after the production victim-token path was removed.
+- **Current state**: Production keeps residents on their admission home. No
+  sibling can remove another owner's queue token. The later owner-granted path
+  must move one joined boxed resident.
 - **Hypothesis**: Letting the current record owner choose one eligible process
   for known idle capacity should reduce queue repair, whole-record movement,
   and harmful migration without adding process-resident state.
@@ -42,12 +43,10 @@ physical storage, ingress, transport, and thread-transfer mappings named there.
 
 ## Fixed-work packet
 
-Run the packet with:
-
-```console
-cargo run -q -p dreamvm-sched --features balancing-tournament \
-  --example balancing_tournament_packet
-```
+The table below is the durable result of the deleted executable packet. Git
+history retains its source when reproducing the historical comparison is
+necessary. Current production evidence belongs to the local-only resident and
+later joined-transfer suites, not to a dormant second scheduler model.
 
 It evaluates the no-migration control, current victim-token path, direct owner
 grant, and reserved owner grant over these fixed scenarios:

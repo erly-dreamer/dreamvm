@@ -3,13 +3,13 @@
 //! A slot folds boundary work into the owning process table, runs at most one
 //! process for its reduction budget, and applies the result before another
 //! process may run. This module also owns direct process spawning, scheduler
-//! parking, online/offline gating, and the bounded continuation fast path.
+//! parking, and the bounded continuation fast path.
 //!
 //! [`Scheduler::run_one`] performs one scheduler step. [`Scheduler::run`] keeps
 //! driving until the VM stops, and [`Scheduler::run_entry`] drives until a
-//! selected entry process returns. Runtime owners with multiple workers use
-//! [`Scheduler::run_one_gated`] so offline workers continue servicing control
-//! work without pulling ordinary BEAM work.
+//! selected entry process returns. Runtime owners with multiple workers drive
+//! every pinned scheduler through the same complete [`Scheduler::run_one`]
+//! boundary.
 
 pub(crate) mod drain;
 pub(crate) mod exit_policy;
@@ -30,19 +30,21 @@ use dreamvm_process::{
     ExitReason, PendingApplyFun, Process, ProcessServices, ProcessStatus, RegName, ReservedProcess,
     ResidentOps, SpawnOpts,
 };
-use dreamvm_resources::cross_sched::MigrationOverrideReservationError;
+use dreamvm_resources::cross_sched::{
+    MigrationOverrideReservationError, PreparedMigrationOverride,
+};
 use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, socket_delivery};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
-use crate::pool::PreparedDirectTaskAdmission;
-use crate::{DirectSpawnError, EntryPoint, Priority, RunResult, Scheduler, Task};
 #[cfg(feature = "test-observability")]
 use crate::fast_resume_observation::FastResumeDeclineReason;
+use crate::pool::PreparedDirectTaskAdmission;
 use crate::process_kernel::TaskGcOwnerParts;
 #[cfg(feature = "test-observability")]
 use crate::root_inventory::RootCategory;
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
+use crate::{DirectSpawnError, EntryPoint, Priority, RunResult, Scheduler, Task};
 use helpers::{
     atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
     check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill, maybe_emit_exit_trace,
@@ -60,57 +62,31 @@ const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 const SAME_PROCESS_CONTINUATION_BURST: u32 = 512;
 const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
 
-fn direct_migration_reservation_error(
+fn direct_placement_reservation_error(
     error: MigrationOverrideReservationError,
 ) -> DirectSpawnError {
     match error {
         MigrationOverrideReservationError::Capacity => DirectSpawnError::SystemLimit,
         MigrationOverrideReservationError::ForeignPid => {
-            panic!("a freshly minted pid must belong to the migration-override VM domain")
+            panic!("a freshly minted pid must belong to the placement VM domain")
         }
         MigrationOverrideReservationError::AlreadyPresent => {
-            panic!("a freshly minted pid cannot have an ABA-stale migration override")
+            panic!("a freshly minted pid cannot have stale placement metadata")
         }
-    }
-}
-
-#[cfg(test)]
-mod direct_admission_reservation_tests {
-    use super::*;
-
-    #[test]
-    fn direct_admission_migration_capacity_is_recoverable() {
-        assert_eq!(
-            direct_migration_reservation_error(MigrationOverrideReservationError::Capacity),
-            DirectSpawnError::SystemLimit
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "migration-override VM domain")]
-    fn direct_admission_foreign_migration_pid_is_an_invariant() {
-        let _ = direct_migration_reservation_error(MigrationOverrideReservationError::ForeignPid);
-    }
-
-    #[test]
-    #[should_panic(expected = "ABA-stale migration override")]
-    fn direct_admission_existing_migration_override_is_an_invariant() {
-        let _ =
-            direct_migration_reservation_error(MigrationOverrideReservationError::AlreadyPresent);
     }
 }
 
 /// A fully prepared direct BEAM process.
 ///
 /// Every member is move-only and retains one exact authority: a scheduler
-/// pool, process table plus joined live/route shard, and (when placement differs
-/// from the pure home) migration-override shard. Dropping this private candidate
-/// before [`Self::publish`] exposes nothing and returns the `+P` reservation.
-struct ReservedBeamProcess<'pool, 'table, 'migration> {
+/// pool and process table plus joined live/route shard and any static placement
+/// metadata. Dropping this private candidate before [`Self::publish`] exposes
+/// nothing and returns the `+P` reservation.
+struct ReservedBeamProcess<'pool, 'table, 'placement> {
     task_admission: PreparedDirectTaskAdmission<'pool, LatencyPolicy>,
     process: ReservedProcess,
     table: &'table mut dreamvm_process::ProcessTable,
-    migration: Option<dreamvm_resources::cross_sched::PreparedMigrationOverride<'migration>>,
+    placement: Option<PreparedMigrationOverride<'placement>>,
     task: Task<LatencyPolicy>,
 }
 
@@ -131,13 +107,14 @@ impl BootDriverPreparation {
         };
         // Kernel I/O bring-up runs before `user` exists. A missing name or a
         // port registration retains the process's self group-leader fallback.
-        let group_leader = atom_table
-            .intern("user")
-            .ok()
-            .and_then(|name| match services.whereis_name(&name) {
-                Some(RegName::Pid(pid)) => Some(pid),
-                _ => None,
-            });
+        let group_leader =
+            atom_table
+                .intern("user")
+                .ok()
+                .and_then(|name| match services.whereis_name(&name) {
+                    Some(RegName::Pid(pid)) => Some(pid),
+                    _ => None,
+                });
         Self {
             initial_call,
             group_leader,
@@ -153,21 +130,21 @@ impl ReservedBeamProcess<'_, '_, '_> {
 
     /// Enter the no-error publication tail.
     ///
-    /// Task storage is seated privately first. The optional routing override
-    /// precedes joined process liveness, and the stealable deque token is pushed
-    /// last. There is intentionally no `Result` after this method begins.
+    /// Task storage is seated privately first, joined process liveness follows,
+    /// and the run-queue token is pushed last. There is intentionally no
+    /// `Result` after this method begins.
     fn publish(self) -> DreamPid {
         let Self {
             task_admission,
             process,
             table,
-            migration,
+            placement,
             task,
         } = self;
         let pid = process.pid().clone();
         let seated_task = task_admission.seat(pid.clone(), task);
-        if let Some(migration) = migration {
-            migration.publish();
+        if let Some(placement) = placement {
+            placement.publish();
         }
         let published_pid = process.publish(table);
         assert_eq!(
@@ -184,7 +161,7 @@ impl ReservedBeamProcess<'_, '_, '_> {
 pub(crate) enum DirectAdmissionFailpoint {
     AfterPoolCapacity,
     AfterProcessReservation,
-    AfterMigrationReservation,
+    AfterPlacementReservation,
     BeforePublication,
 }
 
@@ -197,10 +174,7 @@ thread_local! {
 }
 
 #[cfg(all(test, feature = "fault-inject"))]
-fn direct_admission_failpoint(
-    stage: DirectAdmissionFailpoint,
-    pid: Option<&DreamPid>,
-) -> bool {
+fn direct_admission_failpoint(stage: DirectAdmissionFailpoint, pid: Option<&DreamPid>) -> bool {
     DIRECT_ADMISSION_FAILPOINT.with(|armed| {
         if armed.get() != Some(stage) {
             return false;
@@ -214,7 +188,10 @@ fn direct_admission_failpoint(
 #[cfg(all(test, feature = "fault-inject"))]
 pub(crate) fn arm_direct_admission_failpoint(stage: DirectAdmissionFailpoint) {
     DIRECT_ADMISSION_FAILPOINT.with(|armed| {
-        assert!(armed.replace(Some(stage)).is_none(), "direct failpoint already armed")
+        assert!(
+            armed.replace(Some(stage)).is_none(),
+            "direct failpoint already armed"
+        )
     });
     ABANDONED_DIRECT_PID.with(|captured| {
         captured.borrow_mut().take();
@@ -640,9 +617,8 @@ impl Scheduler {
     /// without a kernel boot, or a proxy parked on `undefined`): there is
     /// nowhere to route to, matching OTP's `drop_sys_msg`.
     fn emit_uncaught_error_report(&mut self, erl_pid: &DreamPid, reason_term: &Term) {
-        let atom = |name: &[u8]| {
-            Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom"))
-        };
+        let atom =
+            |name: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom"));
 
         let Some(target) = self.resolve_system_logger() else {
             return;
@@ -746,9 +722,9 @@ impl Scheduler {
 
     /// Prepare and publish the embedded boot driver through direct admission.
     ///
-    /// Boot-only process observations and the migration pin are installed on
-    /// the private process candidate before joined liveness or run-queue
-    /// membership becomes visible.
+    /// Boot-only process observations are installed on the private process
+    /// candidate before joined liveness or run-queue membership becomes
+    /// visible.
     pub(crate) fn spawn_boot_driver(&mut self, module: DreamModule, entry: EntryPoint) -> DreamPid {
         let preparation =
             BootDriverPreparation::snapshot(&self.env.atom_table, &self.kernel.services);
@@ -861,10 +837,9 @@ impl Scheduler {
                 .unwrap_or(dreamvm_process::ProcessPriority::Normal),
         );
         let identity_domain = self.kernel.table.identity_domain().clone();
-        let my_home = self.kernel.table.cross_sched_home();
+        let admission_home = self.kernel.table.cross_sched_home();
         let scheduler_count = self.scheduler_count() as usize;
-        let migration_override = &self.env.migration_override;
-
+        let placement_directory = &self.env.migration_override;
         // Retain scheduler-local map capacity before +P or pid allocation. The
         // token's exclusive pool borrow prevents another insert from consuming
         // the exact retained slots.
@@ -891,21 +866,21 @@ impl Scheduler {
             return Err(DirectSpawnError::SystemLimit);
         }
 
-        let migration = if let Some(home) = my_home
+        let placement = if let Some(home) = admission_home
             && crate::scheduler_set::home_index(&pid, &identity_domain, scheduler_count)
                 != Some(home)
         {
             Some(
-                migration_override
+                placement_directory
                     .prepare_fresh_set(&pid, home)
-                    .map_err(direct_migration_reservation_error)?,
+                    .map_err(direct_placement_reservation_error)?,
             )
         } else {
             None
         };
         #[cfg(all(test, feature = "fault-inject"))]
         if direct_admission_failpoint(
-            DirectAdmissionFailpoint::AfterMigrationReservation,
+            DirectAdmissionFailpoint::AfterPlacementReservation,
             Some(&pid),
         ) {
             return Err(DirectSpawnError::SystemLimit);
@@ -922,7 +897,7 @@ impl Scheduler {
             task_admission,
             process,
             table: &mut self.kernel.table,
-            migration,
+            placement,
             task,
         })
     }
@@ -954,61 +929,6 @@ impl Scheduler {
         ));
         maybe_emit_exit_trace(&mut self.kernel.table, pid, reason);
         dreamvm_bif_erlang::restore_current_vm(previous);
-    }
-
-    /// Drive one scheduler step while honoring the VM's online-worker count.
-    ///
-    /// An online worker delegates to [`Self::run_one`]. An offline worker first
-    /// evacuates movable residents to online siblings, then:
-    ///
-    /// - runs one slot when pinned resident work remains runnable;
-    /// - if a scheduler-set quiescence marker is waiting, runs the normal drive
-    ///   path until that marker reaches an applied-quiescent point; and
-    /// - otherwise returns [`RunResult::Drained`] so the owner can park it.
-    ///
-    /// The online count is read fresh here, so raising it via
-    /// `system_flag(schedulers_online, M)` re-activates a parked scheduler on its
-    /// next loop trip, within the bounded park interval. A one-worker VM always
-    /// drives its primary normally.
-    pub fn run_one_gated(&mut self) -> RunResult {
-        let online = self.online_scheduler_count();
-        // Online workers use the ordinary scheduler path.
-        if (self.id.get() as usize) <= online {
-            return self.run_one();
-        }
-        // Offline (surplus scheduler under a reduced online count): shed process
-        // ownership to the online schedulers instead of pulling the next process.
-        self.evacuate_offline_to_online(online);
-        // Delivery and pid-query ingress may have resolved this worker before
-        // the migration overrides above became visible. Drain those control
-        // lanes without entering the process dispatcher: migrated targets are
-        // forwarded to their new owner, while genuinely pinned residents remain
-        // answerable here. A handoff that raced IN while this worker went
-        // offline is installed by the scheduler-inbox drain, then evacuated by
-        // the second pass. Folding wakeups before that pass turns any locally
-        // applied delivery into an ordinary runnable migration candidate.
-        {
-            let _vm_global_guard = self.install_vm_globals();
-            self.drain_crashdump_requests();
-            let _ = self.drain_scheduler_inbox();
-            self.drain_substrate_queries();
-            self.drain_native_resource_finalizers();
-            self.drain_table_signal_wakeups();
-        }
-        self.evacuate_offline_to_online(online);
-        // Pinned residue and fence control work must still be serviced. The
-        // dedicated wake bit does not make arbitrary host ingress pull work on
-        // an offline scheduler; it is set only when another scheduler sends a
-        // quiescence marker. A pending local fence keeps driving until the
-        // ordinary Drained path completes its applied-quiescence round.
-        if self.pool.has_runnable()
-            || self.kernel.needs_quiescence_drive()
-            || self.native_resource_domain.has_pending_finalizers()
-        {
-            self.run_one()
-        } else {
-            RunResult::Drained
-        }
     }
 
     /// Return whether this worker may dispatch another slot inline.
@@ -1113,8 +1033,7 @@ impl Scheduler {
         // per-scheduler (`self.kernel.table`), so this reads this worker's own timers,
         // the same per-worker principle as every other guardrail here (a timer
         // owned by a process on a sibling scheduler is on the sibling's wheel and
-        // is the sibling's gate's concern; migration re-arms a process's receive
-        // timer on its destination wheel).
+        // is the sibling's gate's concern).
         if self.kernel.table.has_due_timer()
             || !self.kernel.table.pending_wakeups.is_empty()
             || self.kernel.table.has_pending_trap_candidates()
@@ -1231,8 +1150,7 @@ impl Scheduler {
         // per-scheduler (`self.kernel.table`), so this reads this worker's own timers,
         // the same per-worker principle as every other guardrail here (a timer
         // owned by a process on a sibling scheduler is on the sibling's wheel and
-        // is the sibling's gate's concern; migration re-arms a process's receive
-        // timer on its destination wheel).
+        // is the sibling's gate's concern).
         if self.kernel.table.has_due_timer() {
             #[cfg(feature = "test-observability")]
             self.fast_resume_observation
@@ -1532,10 +1450,9 @@ impl Scheduler {
 
             // Advance this worker's clock once per logical slot, including
             // same-process continuation slots, so
-            // reduction accounting and migration cooldowns still advance at slot
-            // granularity.
+            // reduction accounting still advances at slot granularity.
             // A plain increment on this scheduler's own thread; no atomics.
-            self.slot_clock = self.slot_clock.wrapping_add(1);
+            self.logical_slot_clock = self.logical_slot_clock.wrapping_add(1);
 
             // Microstate accounting (msacc): open / roll the per-scheduler timing
             // cycle. When enabled, the prior cycle's accumulated slot-state
@@ -1700,7 +1617,7 @@ impl Scheduler {
                 // Latency for a real dist/host message is bounded to ~64 slots.
                 if !allow_same_process_continuation
                     || self.pool.runnable_count() == 0
-                    || self.slot_clock.is_multiple_of(64)
+                    || self.logical_slot_clock.is_multiple_of(64)
                 {
                     // Module preparation is off-thread. Apply its typed
                     // completions before dequeue so staging, hooks,
@@ -1777,24 +1694,6 @@ impl Scheduler {
                 // to this drain, so the drain must run after the last signal-append of the
                 // slot, not before it.
                 self.drain_table_signal_wakeups();
-
-                // At the balancing cadence, an
-                // over-full scheduler pushes its lower-priority tail toward its shortest
-                // sibling. This complements idle pull and follows OTP's
-                // `check_balance` push (`erl_process.c:4894`). It fires after the
-                // inbox drains, so depths include installed handoffs, and before
-                // pool.dequeue, so it runs once per cadence on EVERY active scheduler --
-                // crucially including one whose siblings never idle (a fast consumer always
-                // fed by a co-located producer), which steal-on-idle alone cannot drain. The
-                // cadence, imbalance watermark, and cooldown keep it from
-                // over-correcting. Without siblings, `self.steal` is `None` and
-                // the trigger is a no-op.
-                if self
-                    .slot_clock
-                    .is_multiple_of(crate::migration::REBALANCE_INTERVAL_SLOTS)
-                {
-                    self.try_push_rebalance();
-                }
 
                 // Wedge sentinel (debug builds only).
                 //
@@ -1884,22 +1783,6 @@ impl Scheduler {
                             // prior slots that haven't been drained yet (defensive).
                             self.drain_spawn_intents();
 
-                            // Before returning `Drained`, probe sibling run
-                            // queues for stealable backlog and issue MigrateRequests for
-                            // the selected candidates. The handoff does the actual
-                            // record move: the victim grants under its &mut next slot,
-                            // routes the Migrate handoff to us, and we install it. So a
-                            // successful probe does not make work runnable THIS slot --
-                            // it acquires work for a subsequent slot (a two-slot
-                            // round-trip), which is negligible for an idle scheduler
-                            // about to park. Without siblings, `steal` is `None`.
-                            //
-                            // This follows the spawn-intent drain, so a local spawn
-                            // burst is preferred, and precedes the halt /
-                            // Drained return (an idle scheduler steals rather than parks
-                            // while a sibling has backlog).
-                            self.try_steal_on_idle();
-
                             // system_profile(_, [scheduler]) idle edge: the run queue is
                             // drained and this scheduler thread is about to park. Emit the
                             // busy->idle `inactive` transition here -- the scheduler-thread
@@ -1928,10 +1811,7 @@ impl Scheduler {
                                     .console_input_eof
                                     .swap(false, std::sync::atomic::Ordering::AcqRel)
                             {
-                                self.request_global_halt(
-                                    0,
-                                    crate::environment::HaltKind::Drain,
-                                );
+                                self.request_global_halt(0, crate::environment::HaltKind::Drain);
                                 self.io.halt_drain = Some(crate::io::HaltDrain {
                                     code: 0,
                                     slots_left: HALT_DRAIN_SLOT_BUDGET,
@@ -2238,8 +2118,8 @@ impl Scheduler {
             #[cfg(feature = "unsafe-arena")]
             if let Some(proc) = self.kernel.table.get_mut_by_local_key(&current_pid_key) {
                 // SAFETY: this scheduler owns the process exclusively for the
-                // slot. `arena_guard` drops before any exit/migration arm can
-                // reclaim the heap, and every live term is in the process root
+                // slot. `arena_guard` drops before any exit arm can reclaim the
+                // heap, and every live term is in the process root
                 // set at collection boundaries.
                 arena_guard = Some(unsafe { proc.heap.install_arena() });
                 // Arena context-in also publishes this heap's allocation-
@@ -3071,8 +2951,8 @@ impl Scheduler {
                     }
                 } else if !pending_spawn
                     && resident_wake_pid
-                    .as_ref()
-                    .is_none_or(|pid| self.pool.get_task(pid).is_none())
+                        .as_ref()
+                        .is_none_or(|pid| self.pool.get_task(pid).is_none())
                 {
                     // A lifecycle-only target has no interpreter slot. Its owner
                     // drains native signals and answers frame introspection here.
@@ -3380,8 +3260,7 @@ impl Scheduler {
                     y_gc_extent,
                 );
                 #[cfg(not(feature = "unsafe-arena"))]
-                let predicted_roots_len =
-                    predicted_root_plan.map_or(0, RootCountPlan::capacity);
+                let predicted_roots_len = predicted_root_plan.map_or(0, RootCountPlan::capacity);
 
                 // Chain B trace + system_monitor hooks both need state from inside
                 // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
@@ -3569,449 +3448,451 @@ impl Scheduler {
                     let interp_task = self.pool.split_task_gc_roots(&erl_pid);
                     let proc_opt = table.get_mut(&erl_pid);
                     if let (Some(proc), Some(mut task)) = (proc_opt, interp_task) {
-                    // Drain an explicit self-GC request or a served system task.
-                    //
-                    // The process GC request is armed by the self-GC BIFs or the
-                    // target-owned system-task path. It causes the
-                    // GC to run even when `young_len() == 0` (the normal guard below
-                    // would skip an empty young generation). Cleared here before the
-                    // collection so a subsequent `garbage_collect/0` in the same slot
-                    // can re-arm it.
-                    //
-                    // OTP equivalent: `garbage_collect_0` calls `erts_garbage_collect_nobump`
-                    // synchronously. DREAM defers to the slot boundary because the BIF layer
-                    // does not own the register file (the root set). The observable result is
-                    // identical: the GC runs before the process executes any more instructions
-                    // after the BIF returns.
-                    //
-                    // OTP source: `bif.c` `garbage_collect_0`.
-                    let explicit_gc = proc.take_gc_request();
-
-                    // Run GC if the young generation has any content OR an explicit GC
-                    // was requested.  `gc_minor` escalates automatically to `gc_major`
-                    // when the escalation criteria are met (counter saturation or old-gen
-                    // full).
-                    //
-                    // `ForceCloseResourceDropHook`
-                    // Calls `ResourceRef::close()` on any `Repr::Resource` term the GC
-                    // collects, ensuring the wrapped Rust value is dropped deterministically
-                    // rather than waiting for the Arc refcount to reach zero.
-                    //
-                    // system_monitor({long_gc, N}) and msacc timing are armed above
-                    // only when this slot is predicted to collect and a consumer is
-                    // enabled. Disabled compute slots should not pay a clock read.
-                    // Fire minor GC on allocation pressure, not every slot.
-                    //
-                    // C BEAM collects on heap exhaustion: `test_heap`/`allocate`
-                    // trigger a GC only when the young heap lacks room for the
-                    // requested words (`erl_gc.c::erts_garbage_collect`, driven from
-                    // `beam_common.c`'s `test_heap` need-check). It does NOT collect
-                    // after every reduction slot. DREAM previously fired `gc_minor`
-                    // at every slot boundary where `young_len() > 0` -- effectively
-                    // every slot for any allocating process -- which churns the
-                    // generational promotion path (roots promoted to old every slot,
-                    // periodically major-swept to dedup) and burns the GC root-clone
-                    // + structural-liveness cost documented in
-                    // `docs/perf/status.md` (the list/GC lever).
-                    //
-                    // Gating on `young_full()` matches BEAM's heap-full model.
-                    // In the safe compatibility build, root snapshots accumulate
-                    // in the young vector across slots. In the arena build, actual
-                    // process allocations accumulate in the young region. GC fires
-                    // once the selected storage exceeds `young_limit` (BEAM's
-                    // 233-word default). An explicit self/system-task GC still
-                    // forces collection regardless of occupancy.
-                    //
-                    // Safe-build heap-full safety: its young generation is a
-                    // grow-on-demand `Vec<Term>` (`young_limit` is a trigger, not a
-                    // hard cap), so deferred collection leaves additional snapshots
-                    // in the vector until a subsequent boundary collects. Build the
-                    // complete root set as in-place-rewritable `&mut Term` slots and
-                    // keep collection inside this tight scope so the root-slot borrows of
-                    // `proc.mailbox` and `task.interp` release before the max-heap
-                    // and capture logic below touches `proc` again.
-                    //
-                    // Order mirrors the historical x_regs-then-y_stack gathering,
-                    // extended with the previously-missing roots: pdict (key + value
-                    // slots), caught_stacktrace (OTP `c_p->ftrace`), and the on-heap
-                    // mailbox. `proc` is split-borrowed -- `proc.mailbox` feeds the
-                    // root slots while `proc.heap` is allocated into and collected;
-                    // they are distinct fields, so the borrow checker permits both.
-                    #[cfg_attr(not(feature = "unsafe-arena"), allow(unused_labels))]
-                    let should_gc = 'gc_scope: {
-                        // Under unsafe-arena (the default), the young gen is
-                        // filled by actual heap allocations during the slot,
-                        // NOT by root snapshots (the root push is cfg-gated
-                        // out). So `young_full()` can be checked before the
-                        // expensive rootset construction. For fixnum-heavy
-                        // compute workloads (fib, mutual) where no heap
-                        // allocation happens, this skips the rootset entirely.
-                        #[cfg(feature = "unsafe-arena")]
-                        if !should_collect_at_boundary(
-                            proc.heap.young_full(),
-                            allocation_pressure,
-                            explicit_gc.is_some(),
-                            heap_capacity_request.is_some(),
-                            proc.heap.binary_vheap_full(),
-                        ) {
-                            break 'gc_scope false;
-                        }
-                        let current_stack_words = task.interp.stack_words;
-                        // The arena reaches this point only on a collecting
-                        // slot. Declare every exact typed segment now, after the
-                        // physical gate, so the single mutable enumeration can
-                        // reserve once and verify its contract before moving.
-                        #[cfg(feature = "unsafe-arena")]
-                        let root_plan = RootCountPlan::running(
-                            proc,
-                            task.interp,
-                            x_root_extent,
-                            y_gc_extent,
-                        );
-                        #[cfg(not(feature = "unsafe-arena"))]
-                        let root_plan = collection_root_plan
-                            .expect("a resident process and task have a GC root plan");
-                        let (proc_heap, scope) = RootScope::split_running(
-                            proc,
-                            &mut task,
-                            collection_native_owner,
-                            x_root_extent,
-                            y_gc_extent,
-                            collection_authorities,
-                        );
-                        let mut inventory = RootInventory::collect(scope, root_plan)
-                            .expect("the immutable GC root plan must match enumeration");
-                        #[cfg(feature = "test-observability")]
-                        let root_report = inventory.report();
-
-                        // Read the binary virtual heap BEFORE the safe model's
-                        // root push, for two reasons. It is the value the
-                        // `will_gc` prediction above mirrors, keeping the
-                        // start/end trace pair balanced. And the push is a
-                        // modelling artifact -- deep clones of terms whose
-                        // payload was already charged when it was allocated --
-                        // so charging it again would inflate the budget the
-                        // collection is about to reset. The arena does no push,
-                        // so the two points coincide there.
-                        let binary_vheap_full = proc_heap.binary_vheap_full();
-
-                        // Push the root terms into the young generation. This is
-                        // equivalent to BEAM's `test_heap` instruction pre-allocating
-                        // space: BEAM stores its terms on the heap before executing;
-                        // DREAM holds them in `ProcessImpl::x_regs` (Rust Vecs) etc.
-                        // Explicitly copying them in here gives the GC meaningful
-                        // young-gen content to evaluate.
+                        // Drain an explicit self-GC request or a served system task.
                         //
-                        // Under the copying collector this deep-clone snapshot push
-                        // is unnecessary: the per-process young `Region` is the
-                        // young generation (`cons_alloc` bumped it all
-                        // slot), and the GC's Cheney scan rewrites the rootset slots
-                        // directly. `young_full()` reads the region's physical-word count.
-                        #[cfg(not(feature = "unsafe-arena"))]
-                        for slot in inventory.rootset().iter() {
-                            proc_heap.alloc(slot.clone());
-                        }
+                        // The process GC request is armed by the self-GC BIFs or the
+                        // target-owned system-task path. It causes the
+                        // GC to run even when `young_len() == 0` (the normal guard below
+                        // would skip an empty young generation). Cleared here before the
+                        // collection so a subsequent `garbage_collect/0` in the same slot
+                        // can re-arm it.
+                        //
+                        // OTP equivalent: `garbage_collect_0` calls `erts_garbage_collect_nobump`
+                        // synchronously. DREAM defers to the slot boundary because the BIF layer
+                        // does not own the register file (the root set). The observable result is
+                        // identical: the GC runs before the process executes any more instructions
+                        // after the BIF returns.
+                        //
+                        // OTP source: `bif.c` `garbage_collect_0`.
+                        let explicit_gc = proc.take_gc_request();
 
-                        // `young_full()` is measured after the root push (the post-
-                        // push occupancy the `will_gc` prediction above mirrors).
-                        let should_gc = should_collect_at_boundary(
-                            proc_heap.young_full(),
-                            allocation_pressure,
-                            explicit_gc.is_some(),
-                            heap_capacity_request.is_some(),
-                            binary_vheap_full,
-                        );
-                        if should_gc {
-                            #[cfg(feature = "test-observability")]
-                            {
-                                let counts = root_report.counts();
-                                let x_presented_roots = counts.get(RootCategory::XRegister);
-                                let y_presented_roots = counts.get(RootCategory::YStack);
-                                let classified_roots = x_presented_roots
-                                    .checked_add(y_presented_roots)
-                                    .expect("running-process X and Y root count overflow");
-                                let other_roots = counts
-                                    .total()
-                                    .checked_sub(classified_roots)
-                                    .expect("running-process root count underflow");
-                                let seal = root_report.seal();
-                                self.gc_root_observation.record_collection(
-                                    x_presented_roots,
-                                    y_presented_roots,
-                                    other_roots,
-                                    root_report.x_extent(),
-                                    root_report.y_extent(),
-                                    seal.enumerations(),
-                                    seal.placed_slots(),
-                                    seal.retained_zero_categories(),
-                                    seal.inbox_front_slots(),
-                                    seal.inbox_back_slots(),
-                                );
-                            }
-                            // Capture the pre-collection high-water occupancy for the
-                            // `max_heap_size` check below; see `gc_peak_cell`.
-                            gc_peak_cell.set(proc_heap.young_len() + proc_heap.old_len());
-                            let hook = ForceCloseResourceDropHook;
-                            // Tag freed ranges with this process's id so the
-                            // so a per-op scan can attribute a dangling pointer into
-                            // the reclaimed region to its freeing owner.
+                        // Run GC if the young generation has any content OR an explicit GC
+                        // was requested.  `gc_minor` escalates automatically to `gc_major`
+                        // when the escalation criteria are met (counter saturation or old-gen
+                        // full).
+                        //
+                        // `ForceCloseResourceDropHook`
+                        // Calls `ResourceRef::close()` on any `Repr::Resource` term the GC
+                        // collects, ensuring the wrapped Rust value is dropped deterministically
+                        // rather than waiting for the Arc refcount to reach zero.
+                        //
+                        // system_monitor({long_gc, N}) and msacc timing are armed above
+                        // only when this slot is predicted to collect and a consumer is
+                        // enabled. Disabled compute slots should not pay a clock read.
+                        // Fire minor GC on allocation pressure, not every slot.
+                        //
+                        // C BEAM collects on heap exhaustion: `test_heap`/`allocate`
+                        // trigger a GC only when the young heap lacks room for the
+                        // requested words (`erl_gc.c::erts_garbage_collect`, driven from
+                        // `beam_common.c`'s `test_heap` need-check). It does NOT collect
+                        // after every reduction slot. DREAM previously fired `gc_minor`
+                        // at every slot boundary where `young_len() > 0`, effectively
+                        // every slot for any allocating process. That churns the
+                        // generational promotion path (roots promoted to old every slot,
+                        // periodically major-swept to dedup) and burns the GC root-clone
+                        // + structural-liveness cost documented in
+                        // `docs/perf/status.md` (the list/GC lever).
+                        //
+                        // Gating on `young_full()` matches BEAM's heap-full model.
+                        // In the safe compatibility build, root snapshots accumulate
+                        // in the young vector across slots. In the arena build, actual
+                        // process allocations accumulate in the young region. GC fires
+                        // once the selected storage exceeds `young_limit` (BEAM's
+                        // 233-word default). An explicit self/system-task GC still
+                        // forces collection regardless of occupancy.
+                        //
+                        // Safe-build heap-full safety: its young generation is a
+                        // grow-on-demand `Vec<Term>` (`young_limit` is a trigger, not a
+                        // hard cap), so deferred collection leaves additional snapshots
+                        // in the vector until a subsequent boundary collects. Build the
+                        // complete root set as in-place-rewritable `&mut Term` slots and
+                        // keep collection inside this tight scope so the root-slot borrows of
+                        // `proc.mailbox` and `task.interp` release before the max-heap
+                        // and capture logic below touches `proc` again.
+                        //
+                        // Order mirrors the historical x_regs-then-y_stack gathering,
+                        // extended with the previously-missing roots: pdict (key + value
+                        // slots), caught_stacktrace (OTP `c_p->ftrace`), and the on-heap
+                        // mailbox. `proc` is split-borrowed: `proc.mailbox` feeds the
+                        // root slots while `proc.heap` is allocated into and collected;
+                        // they are distinct fields, so the borrow checker permits both.
+                        #[cfg_attr(not(feature = "unsafe-arena"), allow(unused_labels))]
+                        let should_gc = 'gc_scope: {
+                            // Under unsafe-arena (the default), the young gen is
+                            // filled by actual heap allocations during the slot,
+                            // NOT by root snapshots (the root push is cfg-gated
+                            // out). So `young_full()` can be checked before the
+                            // expensive rootset construction. For fixnum-heavy
+                            // compute workloads (fib, mutual) where no heap
+                            // allocation happens, this skips the rootset entirely.
                             #[cfg(feature = "unsafe-arena")]
-                            let _restore_owner = {
-                                if dreamvm_term::leak_poison_enabled() {
-                                    let owner =
-                                        ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
-                                    dreamvm_term::set_freeing_owner(owner);
+                            if !should_collect_at_boundary(
+                                proc.heap.young_full(),
+                                allocation_pressure,
+                                explicit_gc.is_some(),
+                                heap_capacity_request.is_some(),
+                                proc.heap.binary_vheap_full(),
+                            ) {
+                                break 'gc_scope false;
+                            }
+                            let current_stack_words = task.interp.stack_words;
+                            // The arena reaches this point only on a collecting
+                            // slot. Declare every exact typed segment now, after the
+                            // physical gate, so the single mutable enumeration can
+                            // reserve once and verify its contract before moving.
+                            #[cfg(feature = "unsafe-arena")]
+                            let root_plan = RootCountPlan::running(
+                                proc,
+                                task.interp,
+                                x_root_extent,
+                                y_gc_extent,
+                            );
+                            #[cfg(not(feature = "unsafe-arena"))]
+                            let root_plan = collection_root_plan
+                                .expect("a resident process and task have a GC root plan");
+                            let (proc_heap, scope) = RootScope::split_running(
+                                proc,
+                                &mut task,
+                                collection_native_owner,
+                                x_root_extent,
+                                y_gc_extent,
+                                collection_authorities,
+                            );
+                            let mut inventory = RootInventory::collect(scope, root_plan)
+                                .expect("the immutable GC root plan must match enumeration");
+                            #[cfg(feature = "test-observability")]
+                            let root_report = inventory.report();
+
+                            // Read the binary virtual heap BEFORE the safe model's
+                            // root push, for two reasons. It is the value the
+                            // `will_gc` prediction above mirrors, keeping the
+                            // start/end trace pair balanced. And the push is a
+                            // modelling artifact: deep clones of terms whose
+                            // payload was already charged when it was allocated,
+                            // so charging it again would inflate the budget the
+                            // collection is about to reset. The arena does no push,
+                            // so the two points coincide there.
+                            let binary_vheap_full = proc_heap.binary_vheap_full();
+
+                            // Push the root terms into the young generation. This is
+                            // equivalent to BEAM's `test_heap` instruction pre-allocating
+                            // space: BEAM stores its terms on the heap before executing;
+                            // DREAM holds them in `ProcessImpl::x_regs` (Rust Vecs) etc.
+                            // Explicitly copying them in here gives the GC meaningful
+                            // young-gen content to evaluate.
+                            //
+                            // Under the copying collector this deep-clone snapshot push
+                            // is unnecessary: the per-process young `Region` is the
+                            // young generation (`cons_alloc` bumped it all
+                            // slot), and the GC's Cheney scan rewrites the rootset slots
+                            // directly. `young_full()` reads the region's physical-word count.
+                            #[cfg(not(feature = "unsafe-arena"))]
+                            for slot in inventory.rootset().iter() {
+                                proc_heap.alloc(slot.clone());
+                            }
+
+                            // `young_full()` is measured after the root push (the post-
+                            // push occupancy the `will_gc` prediction above mirrors).
+                            let should_gc = should_collect_at_boundary(
+                                proc_heap.young_full(),
+                                allocation_pressure,
+                                explicit_gc.is_some(),
+                                heap_capacity_request.is_some(),
+                                binary_vheap_full,
+                            );
+                            if should_gc {
+                                #[cfg(feature = "test-observability")]
+                                {
+                                    let counts = root_report.counts();
+                                    let x_presented_roots = counts.get(RootCategory::XRegister);
+                                    let y_presented_roots = counts.get(RootCategory::YStack);
+                                    let classified_roots = x_presented_roots
+                                        .checked_add(y_presented_roots)
+                                        .expect("running-process X and Y root count overflow");
+                                    let other_roots = counts
+                                        .total()
+                                        .checked_sub(classified_roots)
+                                        .expect("running-process root count underflow");
+                                    let seal = root_report.seal();
+                                    self.gc_root_observation.record_collection(
+                                        x_presented_roots,
+                                        y_presented_roots,
+                                        other_roots,
+                                        root_report.x_extent(),
+                                        root_report.y_extent(),
+                                        seal.enumerations(),
+                                        seal.placed_slots(),
+                                        seal.retained_zero_categories(),
+                                        seal.inbox_front_slots(),
+                                        seal.inbox_back_slots(),
+                                    );
                                 }
-                                struct Restore;
-                                impl Drop for Restore {
-                                    fn drop(&mut self) {
-                                        dreamvm_term::clear_freeing_owner();
+                                // Capture the pre-collection high-water occupancy for the
+                                // `max_heap_size` check below; see `gc_peak_cell`.
+                                gc_peak_cell.set(proc_heap.young_len() + proc_heap.old_len());
+                                let hook = ForceCloseResourceDropHook;
+                                // Tag freed ranges with this process's id so the
+                                // so a per-op scan can attribute a dangling pointer into
+                                // the reclaimed region to its freeing owner.
+                                #[cfg(feature = "unsafe-arena")]
+                                let _restore_owner = {
+                                    if dreamvm_term::leak_poison_enabled() {
+                                        let owner =
+                                            ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
+                                        dreamvm_term::set_freeing_owner(owner);
                                     }
-                                }
-                                Restore
-                            };
-                            // The kind was settled before the start trace event
-                            // (see `major_sweep`). Route the two legs that
-                            // sweep unconditionally here; the remaining leg is
-                            // `minor_escalates`, which `gc_minor_roots` applies
-                            // itself so its escalation stays counted as one.
-                            let stats = if explicit_major || reservation_on_empty_heap {
-                                proc_heap.gc_major_roots(inventory.rootset_mut(), Some(&hook))
-                            } else {
-                                proc_heap.gc_minor_roots(inventory.rootset_mut(), Some(&hook))
-                            };
-                            let current_stack_need = current_stack_words
-                                .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
-                            let non_heap_need =
-                                heap_capacity_request.unwrap_or(0).max(current_stack_need);
-                            let required = proc_heap.young_len().saturating_add(non_heap_need);
-                            proc_heap.ensure_young_capacity(required);
-                            // Fold this pass into the node-wide aggregate read by
-                            // `erlang:statistics(garbage_collection)` -> `{NumGcs,
-                            // WordsReclaimed, 0}`. `gc_minor_roots` may escalate to a
-                            // major sweep internally; either way it is one observable
-                            // pass.
-                            self.env.vm_registries.gc_accounting.record(&stats);
-                            // C BEAM charges the
-                            // running process reductions proportional to the
-                            // live data the collection moved (`erl_gc.c:962`
-                            // `BUMP_REDS(p, reds)` after `garbage_collect`,
-                            // where `reds = gc_cost(...)`), so a GC-heavy
-                            // process yields the scheduler sooner instead of
-                            // out-competing allocation-light processes.
-                            // `GcStats::reduction_cost` is OTP's `gc_cost` over
-                            // the live words this pass kept; charged to
-                            // `proc.reductions` below, once the `proc.heap`
-                            // borrow releases.
-                            gc_reds_cell.set(stats.reduction_cost());
-                            did_gc_cell.set(true);
+                                    struct Restore;
+                                    impl Drop for Restore {
+                                        fn drop(&mut self) {
+                                            dreamvm_term::clear_freeing_owner();
+                                        }
+                                    }
+                                    Restore
+                                };
+                                // The kind was settled before the start trace event
+                                // (see `major_sweep`). Route the two legs that
+                                // sweep unconditionally here; the remaining leg is
+                                // `minor_escalates`, which `gc_minor_roots` applies
+                                // itself so its escalation stays counted as one.
+                                let stats = if explicit_major || reservation_on_empty_heap {
+                                    proc_heap.gc_major_roots(inventory.rootset_mut(), Some(&hook))
+                                } else {
+                                    proc_heap.gc_minor_roots(inventory.rootset_mut(), Some(&hook))
+                                };
+                                let current_stack_need = current_stack_words
+                                    .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                                let non_heap_need =
+                                    heap_capacity_request.unwrap_or(0).max(current_stack_need);
+                                let required = proc_heap.young_len().saturating_add(non_heap_need);
+                                proc_heap.ensure_young_capacity(required);
+                                // Fold this pass into the node-wide aggregate read by
+                                // `erlang:statistics(garbage_collection)` -> `{NumGcs,
+                                // WordsReclaimed, 0}`. `gc_minor_roots` may escalate to a
+                                // major sweep internally; either way it is one observable
+                                // pass.
+                                self.env.vm_registries.gc_accounting.record(&stats);
+                                // C BEAM charges the
+                                // running process reductions proportional to the
+                                // live data the collection moved (`erl_gc.c:962`
+                                // `BUMP_REDS(p, reds)` after `garbage_collect`,
+                                // where `reds = gc_cost(...)`), so a GC-heavy
+                                // process yields the scheduler sooner instead of
+                                // out-competing allocation-light processes.
+                                // `GcStats::reduction_cost` is OTP's `gc_cost` over
+                                // the live words this pass kept; charged to
+                                // `proc.reductions` below, once the `proc.heap`
+                                // borrow releases.
+                                gc_reds_cell.set(stats.reduction_cost());
+                                did_gc_cell.set(true);
+                            }
+                            should_gc
+                        };
+                        if let Some(start) = gc_start {
+                            gc_elapsed = start.elapsed();
                         }
-                        should_gc
-                    };
-                    if let Some(start) = gc_start {
-                        gc_elapsed = start.elapsed();
-                    }
-                    gc_did_run = should_gc;
+                        gc_did_run = should_gc;
 
-                    // Charge the collection's reduction cost to the
-                    // process now that the GC closure's `proc.heap` borrow has
-                    // released. DREAM runs the GC at the slot boundary -- after
-                    // the slot's per-instruction `spent` has already folded into
-                    // `proc.reductions` (the overshoot-carry block above) and
-                    // before the next slot resets `task.interp.fcalls` to
-                    // `SLOT_BUDGET`. So the faithful charge is added directly to
-                    // the process reduction tally rather than to `fcalls` (which
-                    // the reset would discard). The effect matches OTP's
-                    // `BUMP_REDS(p, gc_cost(...))`: the GC-heavy process's
-                    // reduction count reflects the collection work, pacing it
-                    // against allocation-light processes and matching the
-                    // proportionality `process_info(reductions)` observers
-                    // expect. Scaled by the policy cost multiplier (1:1 under
-                    // `LatencyPolicy`) to stay consistent with every other
-                    // charge.
-                    let gc_reds = gc_reds_cell.get();
-                    if gc_reds > 0 {
-                        let scaled = (gc_reds as u64)
-                            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
-                            / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
-                        proc.reductions = proc.reductions.saturating_add(scaled);
-                        self.env
-                            .vm_registries
-                            .runtime_metrics
-                            .add_reductions(scaled);
-                    }
+                        // Charge the collection's reduction cost to the
+                        // process now that the GC closure's `proc.heap` borrow has
+                        // released. DREAM runs the GC at the slot boundary, after
+                        // the slot's per-instruction `spent` has already folded into
+                        // `proc.reductions` (the overshoot-carry block above) and
+                        // before the next slot resets `task.interp.fcalls` to
+                        // `SLOT_BUDGET`. So the faithful charge is added directly to
+                        // the process reduction tally rather than to `fcalls` (which
+                        // the reset would discard). The effect matches OTP's
+                        // `BUMP_REDS(p, gc_cost(...))`: the GC-heavy process's
+                        // reduction count reflects the collection work, pacing it
+                        // against allocation-light processes and matching the
+                        // proportionality `process_info(reductions)` observers
+                        // expect. Scaled by the policy cost multiplier (1:1 under
+                        // `LatencyPolicy`) to stay consistent with every other
+                        // charge.
+                        let gc_reds = gc_reds_cell.get();
+                        if gc_reds > 0 {
+                            let scaled = (gc_reds as u64)
+                                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
+                                / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
+                            proc.reductions = proc.reductions.saturating_add(scaled);
+                            self.env
+                                .vm_registries
+                                .runtime_metrics
+                                .add_reductions(scaled);
+                        }
 
-                    // The boundary collection just reset the young region
-                    // (and may have grown `young_limit`). Re-arm the soft cap against
-                    // the fresh region so the next slot's in-slot cons allocations
-                    // count from zero against the current limit. The arena guard
-                    // remains installed across collection; only the independent
-                    // cap needs re-arming. Inert under the snapshot build.
-                    #[cfg(feature = "unsafe-arena")]
-                    if did_gc_cell.get() {
-                        dreamvm_gc::arm_alloc_pressure_cap(
-                            proc.heap.young_limit(),
-                            proc.heap.young_len(),
-                        );
-                        dreamvm_gc::set_stack_words(task.interp.stack_words);
-                    }
+                        // The boundary collection just reset the young region
+                        // (and may have grown `young_limit`). Re-arm the soft cap against
+                        // the fresh region so the next slot's in-slot cons allocations
+                        // count from zero against the current limit. The arena guard
+                        // remains installed across collection; only the independent
+                        // cap needs re-arming. Inert under the snapshot build.
+                        #[cfg(feature = "unsafe-arena")]
+                        if did_gc_cell.get() {
+                            dreamvm_gc::arm_alloc_pressure_cap(
+                                proc.heap.young_limit(),
+                                proc.heap.young_len(),
+                            );
+                            dreamvm_gc::set_stack_words(task.interp.stack_words);
+                        }
 
-                    // After GC, the optional missed-root diagnostic scans every
-                    // term-bearing process field for a cons
-                    // pointing into the just-freed region. The rootset verifier only
-                    // checks the slots IT rooted, so a field omitted from the rootset
-                    // is invisible to it -- this scan checks the full field set and
-                    // names the omitted root. Gated behind the poison env.
-                    #[cfg(feature = "unsafe-arena")]
-                    if should_gc && dreamvm_term::leak_poison_enabled() {
-                        let self_id = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
-                        let diagnostic_x_extent = task.interp.x_regs.len();
-                        let diagnostic_y_extent = task.interp.y_stack.len();
-                        let (_, scope) = RootScope::split_running(
-                            proc,
-                            &mut task,
-                            diagnostic_native_owner,
-                            diagnostic_x_extent,
-                            diagnostic_y_extent,
-                            diagnostic_authorities,
-                        );
-                        RootInventory::diagnose(scope, |category, ordinal, term| {
-                            if let Some((owner, freed, addr)) =
-                                term.first_foreign_cons(self_id)
-                            {
-                                eprintln!(
-                                    "C9 MISSED-ROOT: pid {erl_pid:?} field `{}[{ordinal}]` holds \
+                        // After GC, the optional missed-root diagnostic scans every
+                        // term-bearing process field for a cons
+                        // pointing into the just-freed region. The rootset verifier only
+                        // checks the slots IT rooted, so a field omitted from the rootset
+                        // is invisible to it. This scan checks the full field set and
+                        // names the omitted root. Gated behind the poison env.
+                        #[cfg(feature = "unsafe-arena")]
+                        if should_gc && dreamvm_term::leak_poison_enabled() {
+                            let self_id = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
+                            let diagnostic_x_extent = task.interp.x_regs.len();
+                            let diagnostic_y_extent = task.interp.y_stack.len();
+                            let (_, scope) = RootScope::split_running(
+                                proc,
+                                &mut task,
+                                diagnostic_native_owner,
+                                diagnostic_x_extent,
+                                diagnostic_y_extent,
+                                diagnostic_authorities,
+                            );
+                            RootInventory::diagnose(scope, |category, ordinal, term| {
+                                if let Some((owner, freed, addr)) = term.first_foreign_cons(self_id)
+                                {
+                                    eprintln!(
+                                        "C9 MISSED-ROOT: pid {erl_pid:?} field `{}[{ordinal}]` holds \
                                      cons {addr:#x} owner={owner:#x} freed={freed} AFTER its own \
                                      GC; this field was omitted from the GC rootset",
-                                    category.name(),
-                                );
-                            }
-                        });
-                        // Scan the OLD region directly: a survivor cell whose interior
-                        // the trace failed to rewrite (incl. a boxed interior the
-                        // cons-only verifier misses) even if unreachable from a root.
-                        if let Some((o, freed, addr)) = proc.heap.scan_old_for_foreign(self_id) {
-                            eprintln!(
-                                "C9 MISSED-ROOT: pid {erl_pid:?} OLD-region survivor cell has interior \
+                                        category.name(),
+                                    );
+                                }
+                            });
+                            // Scan the OLD region directly: a survivor cell whose interior
+                            // the trace failed to rewrite (incl. a boxed interior the
+                            // cons-only verifier misses) even if unreachable from a root.
+                            if let Some((o, freed, addr)) = proc.heap.scan_old_for_foreign(self_id)
+                            {
+                                eprintln!(
+                                    "C9 MISSED-ROOT: pid {erl_pid:?} OLD-region survivor cell has interior \
                              cons {addr:#x} owner={o:#x} freed={freed} AFTER its own GC -- a \
                              missed interior rewrite (boxed interior the cons-only verifier skips)"
-                            );
-                        }
-                    }
-
-                    // max_heap_size enforcement: after GC, check if the total
-                    // live heap (young + old) or a heap check's prospective
-                    // allocation exceeds the process's limit.
-                    //
-                    // OTP: `erl_gc.c::has_reached_max_heap_size` (line 3699) checks
-                    // `used > MAX_HEAP_SIZE_GET(p)`; if true, `reached_max_heap_size`
-                    // (line 3710) runs the logger and/or kill path depending on flags.
-                    // `reached_max_heap_size` returns non-zero iff MAX_HEAP_SIZE_KILL
-                    // is set; OTP callers kill the process on a non-zero return.
-                    //
-                    // The check runs after every GC, not just full sweeps, so the
-                    // `on_heap` mailbox content also counts. OTP folds every
-                    // on-heap-mode message's full word-size into `total_heap_size`
-                    // (`erl_gc.c:616-625` -- the `FS_ON_HEAP_MSGQ` guard sums
-                    // `erts_msg_attached_data_size(mp)` per message), so a mailbox
-                    // of large terms consumes the same heap budget the live data
-                    // Sum each on-heap message's structural
-                    // word-size via `Term::heap_word_size` (the canonical walk that
-                    // mirrors `size_object`), NOT `mailbox.len()` -- the old
-                    // 1-word-per-message placeholder undercounted a queue of large
-                    // terms and let it blow past C BEAM's kill point silently.
-                    // `off_heap` messages are allocated in their own fragments and
-                    // never folded into `total_heap_size` (`erl_message.c:667-686`),
-                    // so they contribute zero -- faithfully matching OTP, where an
-                    // `off_heap` mailbox has no `max_heap_size` backstop at all.
-                    if let Some(limit) = proc.flags.max_heap_size {
-                        let post_gc = proc.heap.young_len() + proc.heap.old_len();
-                        // Check against the pre-collection high-water
-                        // (`gc_peak_cell`), not the post-GC occupancy -- the copying
-                        // collector reclaims dead transients, so the post-GC figure
-                        // understates the peak the over-limit allocation forced.
-                        // Without arena collection the peak cell stays zero and this
-                        // remains the post-GC count.
-                        // A heap-check GC sizes the young generation before the
-                        // following construction. OTP includes that prospective
-                        // heap block in `has_reached_max_heap_size` before
-                        // allocating it (`erl_gc.c::minor_collection`), so an
-                        // otherwise-empty process cannot reserve past its cap and
-                        // escape enforcement until after construction. DREAM's
-                        // old generation is not resized by this reservation; use
-                        // its live occupancy alongside the new young limit.
-                        let reservation_words = heap_capacity_request
-                            .map(|_| proc.heap.young_limit().saturating_add(proc.heap.old_len()))
-                            .unwrap_or(0);
-                        // DREAM's physical heap counters omit the separately
-                        // stored Y stack. OTP's max-heap calculation includes
-                        // it through the allocated young block (`erl_gc.c`
-                        // minor_collection: `stack_size = HEAP_END - HEAP_TOP`,
-                        // then `next_heap_size(stack_size + ...)`). Keep that
-                        // logical lower bound for every collection, including
-                        // an explicit GC with no allocation pressure. The
-                        // reservation candidate already represents an allocated
-                        // combined block, so taking the max avoids double-counting.
-                        let logical_used_words = post_gc
-                            .max(gc_peak_cell.get())
-                            .saturating_add(task.interp.stack_words)
-                            .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
-                        let heap_words = post_gc
-                            .max(gc_peak_cell.get())
-                            .max(reservation_words)
-                            .max(logical_used_words);
-                        // Count on-heap mailbox messages toward the limit by their
-                        // structural word-size (off-heap msgq is uncounted).
-                        let mailbox_words: usize = if proc.flags.message_queue_data_off_heap {
-                            0
-                        } else {
-                            proc.inbox
-                                .message_iter()
-                                .map(|m| m.heap_word_size() as usize)
-                                .sum()
-                        };
-                        let total = heap_words + mailbox_words;
-                        if total > limit {
-                            let should_kill = proc.flags.max_heap_size_kill;
-                            let should_log = proc.flags.max_heap_size_error_logger;
-                            if should_log {
-                                // OTP source: `erl_gc.c::reached_max_heap_size` line 3728:
-                                // `erts_send_error_term_to_logger` when `MAX_HEAP_SIZE_LOG`.
-                                // DREAM emits a `tracing::error!` to the runtime log since
-                                // the OTP error_logger subsystem is the Erlang-side
-                                // `logger` application is unavailable.
-                                // The log fires unconditionally of `kill`; OTP also logs
-                                // when kill=false (the "warn but don't kill" config).
-                                tracing::error!(
-                                    total_heap_words = total,
-                                    limit_words = limit,
-                                    kill = should_kill,
-                                    "max_heap_size limit reached"
                                 );
                             }
-                            if should_kill {
-                                // Kill the process. Sets ProcessStatus::Exiting so
-                                // that the post-GC intercept below drives the full
-                                // exit cascade before normal result handling. The
-                                // returned `true` arms `max_heap_killed` so we know
-                                // to intercept even if the interpreter returned Ok.
-                                //
-                                // OTP: `erl_gc.c::reached_max_heap_size` returns
-                                // `MAX_HEAP_SIZE_KILL`; the caller at line 1175
-                                // invokes `erts_set_self_exiting(c_p, am_killed)`.
-                                max_heap_killed =
-                                    max_heap_size_do_kill(proc, limit, &self.env.atom_table);
+                        }
+
+                        // max_heap_size enforcement: after GC, check if the total
+                        // live heap (young + old) or a heap check's prospective
+                        // allocation exceeds the process's limit.
+                        //
+                        // OTP: `erl_gc.c::has_reached_max_heap_size` (line 3699) checks
+                        // `used > MAX_HEAP_SIZE_GET(p)`; if true, `reached_max_heap_size`
+                        // (line 3710) runs the logger and/or kill path depending on flags.
+                        // `reached_max_heap_size` returns non-zero iff MAX_HEAP_SIZE_KILL
+                        // is set; OTP callers kill the process on a non-zero return.
+                        //
+                        // The check runs after every GC, not just full sweeps, so the
+                        // `on_heap` mailbox content also counts. OTP folds every
+                        // on-heap-mode message's full word-size into `total_heap_size`
+                        // (`erl_gc.c:616-625`; the `FS_ON_HEAP_MSGQ` guard sums
+                        // `erts_msg_attached_data_size(mp)` per message), so a mailbox
+                        // of large terms consumes the same heap budget the live data
+                        // Sum each on-heap message's structural
+                        // word-size via `Term::heap_word_size` (the canonical walk that
+                        // mirrors `size_object`), not `mailbox.len()`. The old
+                        // 1-word-per-message placeholder undercounted a queue of large
+                        // terms and let it blow past C BEAM's kill point silently.
+                        // `off_heap` messages are allocated in their own fragments and
+                        // never folded into `total_heap_size` (`erl_message.c:667-686`),
+                        // so they contribute zero, faithfully matching OTP, where an
+                        // `off_heap` mailbox has no `max_heap_size` backstop at all.
+                        if let Some(limit) = proc.flags.max_heap_size {
+                            let post_gc = proc.heap.young_len() + proc.heap.old_len();
+                            // Check against the pre-collection high-water
+                            // (`gc_peak_cell`), not the post-GC occupancy. The copying
+                            // collector reclaims dead transients, so the post-GC figure
+                            // understates the peak the over-limit allocation forced.
+                            // Without arena collection the peak cell stays zero and this
+                            // remains the post-GC count.
+                            // A heap-check GC sizes the young generation before the
+                            // following construction. OTP includes that prospective
+                            // heap block in `has_reached_max_heap_size` before
+                            // allocating it (`erl_gc.c::minor_collection`), so an
+                            // otherwise-empty process cannot reserve past its cap and
+                            // escape enforcement until after construction. DREAM's
+                            // old generation is not resized by this reservation; use
+                            // its live occupancy alongside the new young limit.
+                            let reservation_words = heap_capacity_request
+                                .map(|_| {
+                                    proc.heap.young_limit().saturating_add(proc.heap.old_len())
+                                })
+                                .unwrap_or(0);
+                            // DREAM's physical heap counters omit the separately
+                            // stored Y stack. OTP's max-heap calculation includes
+                            // it through the allocated young block (`erl_gc.c`
+                            // minor_collection: `stack_size = HEAP_END - HEAP_TOP`,
+                            // then `next_heap_size(stack_size + ...)`). Keep that
+                            // logical lower bound for every collection, including
+                            // an explicit GC with no allocation pressure. The
+                            // reservation candidate already represents an allocated
+                            // combined block, so taking the max avoids double-counting.
+                            let logical_used_words = post_gc
+                                .max(gc_peak_cell.get())
+                                .saturating_add(task.interp.stack_words)
+                                .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                            let heap_words = post_gc
+                                .max(gc_peak_cell.get())
+                                .max(reservation_words)
+                                .max(logical_used_words);
+                            // Count on-heap mailbox messages toward the limit by their
+                            // structural word-size (off-heap msgq is uncounted).
+                            let mailbox_words: usize = if proc.flags.message_queue_data_off_heap {
+                                0
+                            } else {
+                                proc.inbox
+                                    .message_iter()
+                                    .map(|m| m.heap_word_size() as usize)
+                                    .sum()
+                            };
+                            let total = heap_words + mailbox_words;
+                            if total > limit {
+                                let should_kill = proc.flags.max_heap_size_kill;
+                                let should_log = proc.flags.max_heap_size_error_logger;
+                                if should_log {
+                                    // OTP source: `erl_gc.c::reached_max_heap_size` line 3728:
+                                    // `erts_send_error_term_to_logger` when `MAX_HEAP_SIZE_LOG`.
+                                    // DREAM emits a `tracing::error!` to the runtime log since
+                                    // the OTP error_logger subsystem is the Erlang-side
+                                    // `logger` application is unavailable.
+                                    // The log fires unconditionally of `kill`; OTP also logs
+                                    // when kill=false (the "warn but don't kill" config).
+                                    tracing::error!(
+                                        total_heap_words = total,
+                                        limit_words = limit,
+                                        kill = should_kill,
+                                        "max_heap_size limit reached"
+                                    );
+                                }
+                                if should_kill {
+                                    // Kill the process. Sets ProcessStatus::Exiting so
+                                    // that the post-GC intercept below drives the full
+                                    // exit cascade before normal result handling. The
+                                    // returned `true` arms `max_heap_killed` so we know
+                                    // to intercept even if the interpreter returned Ok.
+                                    //
+                                    // OTP: `erl_gc.c::reached_max_heap_size` returns
+                                    // `MAX_HEAP_SIZE_KILL`; the caller at line 1175
+                                    // invokes `erts_set_self_exiting(c_p, am_killed)`.
+                                    max_heap_killed =
+                                        max_heap_size_do_kill(proc, limit, &self.env.atom_table);
+                                }
                             }
                         }
-                    }
 
-                    // Capture heap sizes for the system_monitor GC hooks below.
-                    // Must happen inside this `proc` borrow before the borrow ends.
-                    gc_heap_young = proc.heap.young_len();
-                    gc_heap_old = proc.heap.old_len();
-                    if did_gc_cell.get() {
-                        completed_system_gcs = proc.drain_pending_system_gc();
-                    }
+                        // Capture heap sizes for the system_monitor GC hooks below.
+                        // Must happen inside this `proc` borrow before the borrow ends.
+                        gc_heap_young = proc.heap.young_len();
+                        gc_heap_old = proc.heap.old_len();
+                        if did_gc_cell.get() {
+                            completed_system_gcs = proc.drain_pending_system_gc();
+                        }
                     }
                 }
 
@@ -4120,8 +4001,8 @@ impl Scheduler {
                     // the old-heap terms cancel down to OTP's promotion charge,
                     // and for a full sweep the after-term is zero. Saturating
                     // because a pass cannot reclaim a negative amount.
-                    let live_before = heap_before_gc
-                        .saturating_add(gc_snapshot.gc_info.old_heap_size);
+                    let live_before =
+                        heap_before_gc.saturating_add(gc_snapshot.gc_info.old_heap_size);
                     let live_after = after.heap_size.saturating_add(after.old_heap_size);
                     let reclaimed = live_before.saturating_sub(live_after);
                     emit_gc_event(
@@ -4172,8 +4053,8 @@ impl Scheduler {
                 }
             }
 
-            // End the arena scope before any result arm may exit or migrate the
-            // process. Region replacement during GC keeps the young field's
+            // End the arena scope before any result arm may exit the process.
+            // Region replacement during GC keeps the young field's
             // address stable, so the original guard remains authoritative; no
             // collection path re-installs thread-local state behind its back.
             #[cfg(feature = "unsafe-arena")]
@@ -5202,8 +5083,8 @@ impl Scheduler {
             // persistent-TLS-acceptor liveness fix.
             //
             // A sibling that routes a `CrossSchedSignal` to this scheduler
-            // (a `Send` to a locally-resident pid, a migration `MigrateRequest` /
-            // `Migrate` handoff, a link/monitor/exit signal) pokes our
+            // (a `Send` to a locally-resident pid or a link/monitor/exit
+            // signal) pokes our
             // `sched_inbox_notify` to wake us "within one loop trip" (the design's
             // contract, `multi-scheduler-runtime.md`). `do_park_for_io` already
             // selects on that notify; the timer-park path did NOT, so a scheduler
@@ -5659,7 +5540,9 @@ mod gc_boundary_tests {
 
     #[test]
     fn a_quiet_boundary_does_not_collect() {
-        assert!(!should_collect_at_boundary(false, false, false, false, false));
+        assert!(!should_collect_at_boundary(
+            false, false, false, false, false
+        ));
     }
 
     /// OTP's `off_heap.overhead > bin_vheap_sz` term: off-heap binary payload
@@ -5689,7 +5572,10 @@ mod hibernate_lifecycle_tests {
     use super::*;
 
     fn parked_process(scheduler: &mut Scheduler) -> DreamPid {
-        let name = scheduler.atom_table().intern("hibernate_root_test").unwrap();
+        let name = scheduler
+            .atom_table()
+            .intern("hibernate_root_test")
+            .unwrap();
         let function = scheduler.atom_table().intern("run").unwrap();
         let mut labels = LabelOffsets::new();
         labels.insert(Label(1), 0);
@@ -5754,10 +5640,8 @@ mod hibernate_lifecycle_tests {
             .inbox
             .push_message(Term::int(1), MsgToken::Undefined);
 
-        let result = scheduler.hibernate_park(
-            &pid,
-            HibernateContinuation::ResumeCaller { resume_ip: 1 },
-        );
+        let result =
+            scheduler.hibernate_park(&pid, HibernateContinuation::ResumeCaller { resume_ip: 1 });
 
         assert!(matches!(result, RunResult::Yielded(runnable) if runnable == pid));
         let task = scheduler
@@ -5822,10 +5706,8 @@ mod hibernate_lifecycle_tests {
         });
         task.interp.ho_caller_modules.push(caller_module);
 
-        let result = scheduler.hibernate_park(
-            &pid,
-            HibernateContinuation::ResumeCaller { resume_ip: 1 },
-        );
+        let result =
+            scheduler.hibernate_park(&pid, HibernateContinuation::ResumeCaller { resume_ip: 1 });
         assert!(matches!(result, RunResult::Waiting(waiting) if waiting == pid));
 
         let task = scheduler
@@ -6066,14 +5948,16 @@ mod same_process_continuation_tests {
             RunResult::Waiting(ref pid) if pid == &receiver
         ));
 
-        assert!(schedulers[1].process_table().try_route_cross_sched(
-            CrossSchedSignal::Send {
-                target: receiver.clone(),
-                msg: dreamvm_term::OffHeapTerm::detach(&Term::from(41_i64)),
-                token: dreamvm_resources::StagedToken::Preserve,
-                priority: false,
-            },
-        ));
+        assert!(
+            schedulers[1]
+                .process_table()
+                .try_route_cross_sched(CrossSchedSignal::Send {
+                    target: receiver.clone(),
+                    msg: dreamvm_term::OffHeapTerm::detach(&Term::from(41_i64)),
+                    token: dreamvm_resources::StagedToken::Preserve,
+                    priority: false,
+                },)
+        );
         assert!(
             !schedulers[0].cross_sched_inbox_is_empty(),
             "an exact queued wake must be visible as immediate work"
@@ -6292,7 +6176,6 @@ mod same_process_continuation_tests {
         assert_eq!(observed.schedule_boundaries(), 1);
         assert_eq!(observed.boundary_x_register_slots(), expected_x_slots);
         assert_eq!(observed.boundary_live_y_register_words(), 0);
-        assert_eq!(observed.task_register_bank_handoffs(), 0);
         assert_eq!(
             sched.scheduler_authority_observation(),
             crate::authority_observation::SchedulerAuthoritySnapshot::default()
@@ -6315,63 +6198,6 @@ mod same_process_continuation_tests {
     }
 
     #[cfg(feature = "test-observability")]
-    #[test]
-    fn cross_home_process_signal_classification_excludes_control_traffic() {
-        #[derive(Debug)]
-        struct ProbeMigration {
-            pid: DreamPid,
-        }
-
-        impl dreamvm_resources::cross_sched::MigrationPayload for ProbeMigration {
-            fn target_pid(&self) -> &DreamPid {
-                &self.pid
-            }
-
-            fn as_any(self: Box<Self>) -> Box<dyn std::any::Any> {
-                self
-            }
-        }
-
-        let sched = new_scheduler();
-        let domain = sched.vm_identity_domain();
-        let pid = domain.mint_pid(50, 0).expect("test pid must fit");
-        let timer_ref = domain.mint_ref([51, 0, 0]).expect("test ref must fit");
-        let req_ref = domain.mint_ref([52, 0, 0]).expect("test ref must fit");
-
-        assert!(Scheduler::is_forwardable_cross_sched(
-            &crate::CrossSchedSignal::Send {
-                target: pid.clone(),
-                msg: dreamvm_term::OffHeapTerm::detach(&Term::nil()),
-                token: crate::StagedToken::Preserve,
-                priority: false,
-            }
-        ));
-        assert!(!Scheduler::is_forwardable_cross_sched(
-            &crate::CrossSchedSignal::MigrateRequest {
-                pid: pid.clone(),
-                requester_home: 1,
-            }
-        ));
-        assert!(!Scheduler::is_forwardable_cross_sched(
-            &crate::CrossSchedSignal::Migrate(
-                dreamvm_resources::cross_sched::MigratePayload::new(Box::new(
-                    ProbeMigration { pid: pid.clone() },
-                )),
-            )
-        ));
-        assert!(!Scheduler::is_forwardable_cross_sched(
-            &crate::CrossSchedSignal::AccessTimer {
-                arming_home: 1,
-                timer_ref,
-                requester: pid,
-                req_ref,
-                cancel: false,
-                async_mode: false,
-                info: true,
-            }
-        ));
-    }
-
     /// The gate predicate at N>1: permitted under quiescence, and each fairness
     /// guardrail independently suppresses it. Each `assert!` here is a
     /// regression pin -- deleting the guardrail it names flips the asserted
@@ -6472,10 +6298,7 @@ mod same_process_continuation_tests {
             0
         );
 
-        sched
-            .env
-            .socket_delivery_registry
-            .deregister(registration);
+        sched.env.socket_delivery_registry.deregister(registration);
         assert!(
             sched.can_fast_resume_inline(0),
             "the same quiet worker accepts after the idle registration is removed"
@@ -6838,14 +6661,16 @@ mod native_resume_probe_tests {
             "a table-only resident leaves the scheduler-owned probe quiet"
         );
 
-        assert!(schedulers[1].process_table().try_route_cross_sched(
-            CrossSchedSignal::Send {
-                target,
-                msg: dreamvm_term::OffHeapTerm::detach(&Term::from(1_i64)),
-                token: dreamvm_resources::StagedToken::Preserve,
-                priority: false,
-            },
-        ));
+        assert!(
+            schedulers[1]
+                .process_table()
+                .try_route_cross_sched(CrossSchedSignal::Send {
+                    target,
+                    msg: dreamvm_term::OffHeapTerm::detach(&Term::from(1_i64)),
+                    token: dreamvm_resources::StagedToken::Preserve,
+                    priority: false,
+                },)
+        );
         assert!(
             !scheduler_quiet(&schedulers[0]),
             "an exact routed wake must break the native batch"

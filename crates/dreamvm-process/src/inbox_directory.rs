@@ -4,8 +4,7 @@
 //! [`crate::PidDirectory`]. [`InboxDirectory`] is the read-only assembly and
 //! diagnostic facade over the same sixteen publication shards as
 //! [`crate::LiveSet`], so fresh publication and close change route and liveness
-//! under one exact-PID lock. Migration changes the home only after validating
-//! the stable producer under that same lock.
+//! under one exact-PID lock.
 //!
 //! A single-scheduler VM does not construct this facade. Its shared directory
 //! cells therefore retain no producer routes.
@@ -139,12 +138,7 @@ mod tests {
         assert!(panicked.is_err(), "the helper thread must have panicked");
 
         assert!(live_set.contains(&target));
-        let generation = live_set.generation(&target).expect("published generation");
-        live_set
-            .prepare_route_home_update(&target, generation, &producer)
-            .expect("route update recovers the poisoned shard")
-            .publish(1);
-        assert_eq!(directory.get(&target).map(|(home, _)| home), Some(1));
+        assert_eq!(directory.get(&target).map(|(home, _)| home), Some(0));
         assert!(live_set.remove(&target));
         assert_eq!(live_set.publication_presence(&target), (false, false));
     }
@@ -184,34 +178,6 @@ mod tests {
 
         assert_eq!(live_set.publication_presence(&target), (false, false));
         assert!(directory.is_empty());
-    }
-
-    #[test]
-    fn migration_updates_home_and_rejects_a_stale_producer() {
-        let domain = VmIdentityDomain::new();
-        let (live_set, directory) = publication_views(&domain);
-        let observer = InboxDirectory::new(Arc::clone(&live_set));
-        let target = pid(&domain, 5);
-        let inbox = crate::inbox::Inbox::new();
-        let producer = inbox.producer();
-        publish(&live_set, &target, 0, Arc::clone(&producer));
-
-        let generation = live_set.generation(&target).expect("published generation");
-        live_set
-            .prepare_route_home_update(&target, generation, &producer)
-            .expect("migration retains the stable producer")
-            .publish(3);
-        assert_eq!(observer.get(&target).map(|(home, _)| home), Some(3));
-        assert_eq!(directory.len(), 1, "migration does not add a route");
-
-        let stale = crate::inbox::Inbox::new().producer();
-        assert!(matches!(
-            live_set.prepare_route_home_update(&target, generation, &stale),
-            Err(crate::live_set::RouteUpdateError::StaleProducer)
-        ));
-        let (home, found) = directory.get(&target).expect("old route retained");
-        assert_eq!(home, 3);
-        assert!(Arc::ptr_eq(&found, &producer));
     }
 
     #[test]

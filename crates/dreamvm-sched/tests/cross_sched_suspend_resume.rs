@@ -35,9 +35,10 @@
 //!
 //! # Why these tests are deterministic
 //!
-//! Real `Scheduler`s built by `SchedulerSet::build_with_home_of_no_steal` over
+//! Real `Scheduler`s built by `SchedulerSet::build_with_home_of` over
 //! one shared `Environment`, with an explicit resolver pinning the caller A to
-//! scheduler 0 and the target B to a sibling (steal OFF -> neither migrates).
+//! scheduler 0 and the target B to a sibling. Fixed residency keeps both on
+//! those owners.
 //! Driving both schedulers a bounded number of slots settles the request ->
 //! apply -> ack -> resume round-trip with no thread races. The
 //! `cross_sched_process_info_resume.rs` harness shape.
@@ -214,7 +215,7 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Arc<Mutex<HashMap<LocalPidKey, usize>>
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         n,
         Arc::new(move |pid: &dreamvm_term::Pid| {

@@ -301,7 +301,10 @@ impl CodeService for SchedulerCodeService {
         let observation = self.observation.begin_submission(&operation);
         let (reply, receive) = tokio::sync::oneshot::channel();
         {
-            let mut queue = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             queue.push(
                 caller,
                 self.owner,
@@ -734,11 +737,7 @@ fn prepare_query(
             )))
         }
         CodeServiceOperation::ModuleStatus(request) => {
-            let server = code_server_lock!(
-                code_server,
-                observation,
-                observation_kind
-            );
+            let server = code_server_lock!(code_server, observation, observation_kind);
             let records = status_records(&server);
             let mut reductions = 0u32;
             let status = |module: &Atom, reductions: &mut u32| {
@@ -770,11 +769,7 @@ fn prepare_query(
             )))
         }
         CodeServiceOperation::ModifiedModules => {
-            let server = code_server_lock!(
-                code_server,
-                observation,
-                observation_kind
-            );
+            let server = code_server_lock!(code_server, observation, observation_kind);
             let records = status_records(&server);
             let mut reductions = 0u32;
             let modified = records
@@ -910,16 +905,11 @@ fn prepare_query(
                 .unwrap_or_else(|| atom("non_existing"));
             Some(PreparedCodeOperation::Reply(code_reply(Ok(result), 1)))
         }
-        CodeServiceOperation::ReleaseInstallCheck {
-            root,
-            vsn,
-        } => {
+        CodeServiceOperation::ReleaseInstallCheck { root, vsn } => {
             let mismatch = dreamvm_config::Releases::read(&root)
                 .ok()
                 .and_then(|entries| entries.into_iter().find(|entry| entry.vsn == vsn))
-                .is_some_and(|target| {
-                    target.erts_vsn != dreamvm_interp::pinned_erts_version()
-                });
+                .is_some_and(|target| target.erts_vsn != dreamvm_interp::pinned_erts_version());
             let result = tuple(vec![
                 atom(RELEASE_INSTALL_CHECK_MARKER),
                 atom(if mismatch {
@@ -1074,20 +1064,12 @@ fn prepare_operation(
                 reductions,
             })
         }
-        CodeServiceOperation::AtomicLoad(inputs) => prepare_atomic_inputs(
-            inputs,
-            &path,
-            &atom_table,
-            &bif_table,
-            false,
-        ),
-        CodeServiceOperation::FinishLoading(inputs) => prepare_atomic_inputs(
-            inputs,
-            &path,
-            &atom_table,
-            &bif_table,
-            true,
-        ),
+        CodeServiceOperation::AtomicLoad(inputs) => {
+            prepare_atomic_inputs(inputs, &path, &atom_table, &bif_table, false)
+        }
+        CodeServiceOperation::FinishLoading(inputs) => {
+            prepare_atomic_inputs(inputs, &path, &atom_table, &bif_table, true)
+        }
         _ => Err("unrecognized code operation".to_string()),
     }
 }
@@ -1136,8 +1118,7 @@ fn prepare_atomic_inputs(
         reductions = reductions.saturating_add(1);
         let (module, prepared) = match input {
             AtomicLoadInput::Module(module) => {
-                let prepared =
-                    resolved_candidate(module.clone(), path, atom_table, bif_table);
+                let prepared = resolved_candidate(module.clone(), path, atom_table, bif_table);
                 (module, prepared)
             }
             AtomicLoadInput::Binary {
@@ -1264,7 +1245,11 @@ impl Scheduler {
             return;
         }
         let queued = {
-            let mut queue = self.env.code_operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut queue = self
+                .env
+                .code_operations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let queued = queue.claim(self.id, Arc::clone(&self.io.sched_inbox_notify));
             // Another scheduler can own the active operation. Keep the VM-wide
             // pending bit set in that case so the owner continues draining its
@@ -1382,14 +1367,10 @@ impl Scheduler {
                     // `is_concurrent_query` admits only arms that
                     // `prepare_query` answers with `Reply`; anything else means
                     // the two lists drifted apart.
-                    Ok(_) => code_reply(
-                        Err(code_service_exception("unrecognized code query")),
-                        0,
-                    ),
-                    Err(_) => code_reply(
-                        Err(code_service_exception("code query worker panicked")),
-                        0,
-                    ),
+                    Ok(_) => code_reply(Err(code_service_exception("unrecognized code query")), 0),
+                    Err(_) => {
+                        code_reply(Err(code_service_exception("code query worker panicked")), 0)
+                    }
                 };
                 #[cfg(feature = "test-observability")]
                 {
@@ -1446,7 +1427,12 @@ impl Scheduler {
 
     fn submit_code_operation(&self, id: OperationId, operation: CodeServiceOperation) {
         let code_server = Arc::clone(&self.env.code_server);
-        let path = self.env.code_path.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let path = self
+            .env
+            .code_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table = Arc::clone(&self.env.bifs.bif_table);
         let tx = self.io.code_operation_tx.clone();
@@ -1600,7 +1586,11 @@ impl Scheduler {
                 prepend,
                 reductions,
             } => {
-                let mut code_path = self.env.code_path.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut code_path = self
+                    .env
+                    .code_path
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if prepend {
                     code_path.add_patha(path);
                 } else {
@@ -1830,7 +1820,11 @@ impl Scheduler {
             let (_, generation_receipt) = server
                 .commit_staged_modules_for_publication(tokens)
                 .expect("a batch-owned staged candidate remains current");
-            let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut modules = self
+                .env
+                .modules
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             modules.commit_etf_entries_for_modules(
                 committed.iter().map(|(_, candidate)| candidate.as_ref()),
             );
@@ -2010,7 +2004,11 @@ impl Scheduler {
         let (_, generation_receipt) = server
             .commit_staged_modules_for_publication(staged)
             .expect("an atomic batch's staged candidates remain exact under the code-server lock");
-        let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut modules = self
+            .env
+            .modules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.commit_etf_entries_for_modules(
             candidates
                 .iter()
@@ -2039,11 +2037,7 @@ impl Scheduler {
         self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
     }
 
-    fn install_finish_loading(
-        &mut self,
-        candidates: Vec<PreparedCandidate>,
-        reductions: u32,
-    ) {
+    fn install_finish_loading(&mut self, candidates: Vec<PreparedCandidate>, reductions: u32) {
         let server = code_server_lock!(
             self.env.code_server,
             self.env.code_service_observation,
@@ -2123,7 +2117,11 @@ impl Scheduler {
         let (_, generation_receipt) = server
             .commit_staged_modules_for_publication(staged)
             .expect("finish_loading's staged candidates remain exact under the code-server lock");
-        let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut modules = self
+            .env
+            .modules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.commit_etf_entries_for_modules(
             candidates
                 .iter()
@@ -2208,12 +2206,6 @@ impl Scheduler {
         runner
             .local_parts(self.kernel.table.identity_domain())
             .expect("on-load runner must belong to this VM");
-        // The transaction that owns this internal runner is scheduler-local.
-        // Keep the runner resident until it exits so a sibling cannot observe
-        // its terminal RunResult without the matching ActiveOperation state.
-        if let Some(process) = self.kernel.table.get_mut(&runner) {
-            process.flags.migration_pinned = true;
-        }
         if self.pool.get_task(&runner).is_none() {
             let _ = code_server_lock!(
                 self.env.code_server,
@@ -2447,10 +2439,7 @@ mod tests {
         let error = StageModuleError::GenerationExhausted {
             module: module.clone(),
         };
-        assert_eq!(
-            stage_module_error_reason(&error),
-            "system_limit",
-        );
+        assert_eq!(stage_module_error_reason(&error), "system_limit",);
         assert_eq!(
             atomic_stage_error(&error),
             error_list(vec![(module, "system_limit")]),
@@ -2527,10 +2516,7 @@ mod tests {
             dreamvm_interp::code_service_observation::CodeServiceOperationKind::EnsureLoaded,
         );
         assert_eq!(row.submissions(), 1);
-        assert_eq!(
-            row.terminal(CodeServiceTerminal::CancelledQueued),
-            1
-        );
+        assert_eq!(row.terminal(CodeServiceTerminal::CancelledQueued), 1);
         assert!(snapshot.terminals_conserve());
     }
 

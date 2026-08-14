@@ -24,15 +24,16 @@
 //! Unlike a pid send (which routes cross-scheduler via the home encoding),
 //! `is_process_alive` is a synchronous QUERY -- it needs a boolean answer in the
 //! BIF body. The fix adds a node-global live-pid SET (insert at spawn, remove at
-//! exit; migration leaves it in place) shared into every sibling exactly like the
-//! node-global name registry / alias table; `is_alive_observed` consults it for a
-//! pid absent from the caller's table. At N=1 every pid is self-owned and present,
-//! so the set arm is never taken and the answer is byte-identical.
+//! exit) shared into every sibling exactly like the node-global name registry /
+//! alias table; fixed scheduler residence does not change that lifecycle.
+//! `is_alive_observed` consults it for a pid absent from the caller's table. At
+//! N=1 every pid is self-owned and present, so the set arm is never taken and
+//! the answer is byte-identical.
 //!
 //! # Why these tests are deterministic
 //!
 //! `two_scheds()` builds two real `Scheduler`s over one shared live set via
-//! `SchedulerSet::build_with_home_of_no_steal`. A pid live in scheduler 1's table
+//! `SchedulerSet::build_with_home_of`. A pid live in scheduler 1's table
 //! must read alive from scheduler 0's `is_alive_observed` immediately -- it is a
 //! shared structure, no slot draining needed. The N=1/2/4 sweep proves the answer
 //! is identical at every scheduler count.
@@ -119,7 +120,7 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Placement) {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let resolver_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         n,
         Arc::new(move |pid: &dreamvm_term::Pid| {

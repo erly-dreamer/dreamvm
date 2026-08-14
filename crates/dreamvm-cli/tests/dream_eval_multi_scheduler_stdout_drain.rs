@@ -9,13 +9,12 @@
 //! the producer and the io-server on the same thread, so the io-server's write
 //! drains by ordering before `halt` surfaces.
 //!
-//! At `+S N` (N > 1) the producer and the io-server can land on different
-//! scheduler threads. When `halt` is called, the VM-global halt cell is
-//! published and every scheduler winds toward `HaltRequested` at its next
-//! quiescence. If the io-server's scheduler reaches quiescence with the
-//! producer's `{io_request}` still in flight on the cross-scheduler inbox (not
-//! yet folded into the io-server's mailbox), the halt can surface before the
-//! io-server runs its write, losing the output.
+//! At `+S N` (N > 1), every physical owner observes the VM-global halt cell and
+//! winds toward `HaltRequested` at its next quiescence. Shutdown must preserve
+//! the io-server's pending writes before that terminal becomes visible. An
+//! earlier scheduler implementation could lose output during this wind-down;
+//! this launcher shape does not prove the producer and io-server occupy
+//! different owners.
 //!
 //! The same `-eval` payload, run many times at `+S 1`, `+S 4`, and `+S 8`,
 //! reaches stdout in full on every iteration. The payload is printed via
@@ -33,7 +32,7 @@ use std::process::Command;
 const PAYLOAD: &str = "DREAM_STDOUT_DRAIN_PAYLOAD_0123456789";
 
 /// Iterations per scheduler count. Repeats exercise the timing-sensitive
-/// cross-worker path without making the test prohibitively slow.
+/// shutdown path without making the test prohibitively slow.
 const ITERATIONS: usize = 15;
 
 fn dream_bin() -> PathBuf {

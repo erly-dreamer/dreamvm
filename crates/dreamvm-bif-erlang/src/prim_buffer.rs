@@ -6,8 +6,8 @@
 //!
 //! DREAM wraps the buffer state in a `Mutex<Vec<u8>>` behind a
 //! `Repr::Resource` term. The Mutex is required by `ErasedResource`'s
-//! Send+Sync bounds; in practice DREAM is single-scheduler so there is no
-//! contention.
+//! `Send + Sync` bounds and serializes byte-buffer access when the resource is
+//! shared between processes on different physical schedulers or host threads.
 //!
 //! ## NIFs implemented
 //!
@@ -95,7 +95,8 @@ fn exception_lock_order_violation() -> Exception {
 /// (`buffer_data_t`). DREAM simplifies to a single `Vec<u8>` which is
 /// semantically equivalent for the pure byte-stream operations used by
 /// `file:read_line/1` and similar. The Mutex satisfies `ErasedResource`'s
-/// `Send + Sync` requirement; single-scheduler DREAM sees no contention.
+/// `Send + Sync` requirement and protects the byte queue across scheduler
+/// threads.
 ///
 /// `external_lock` mirrors OTP's `buffer_data_t.external_lock` atomic:
 /// an advisory mutex used by callers of `try_lock/1` and `unlock/1`,

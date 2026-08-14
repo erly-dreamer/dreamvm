@@ -36,7 +36,7 @@
 //! # Why these tests are deterministic
 //!
 //! `n_scheds` builds real `Scheduler`s over an explicit per-pid home placement
-//! via `SchedulerSet::build_with_home_of_no_steal`, so "P is owned by scheduler
+//! via `SchedulerSet::build_with_home_of`, so "P is owned by scheduler
 //! 1" is a fact of the fixture rather than a race. The N=1 case is covered too:
 //! there the resident write already succeeds and no signal is ever enqueued.
 
@@ -120,7 +120,7 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Placement) {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let resolver_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         n,
         Arc::new(move |pid: &dreamvm_term::Pid| {

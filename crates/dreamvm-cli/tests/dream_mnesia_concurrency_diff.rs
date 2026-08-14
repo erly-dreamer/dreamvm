@@ -27,8 +27,8 @@
 //!   (mapped to a fixed `thisnode` atom so the probe is node-name portable; both
 //!   VMs run non-distributed as `nonode@nohost`).
 //! - **Non-contended concurrency:** 10 transactions writing disjoint keys
-//!   concurrently all commit and land their data -- the cross-scheduler send
-//!   path under independent (lock-free) transactions.
+//!   concurrently all commit and land their data. This proves multi-process
+//!   transaction and reply behavior, not cross-owner placement.
 //! - **Transaction-vs-dirty isolation:** a `dirty_read` from a concurrent
 //!   process does NOT see a write an in-flight transaction holds uncommitted
 //!   (it reads committed ETS state), and DOES see it once the transaction
@@ -38,25 +38,18 @@
 //! - **Retry-budget arity:** `transaction/2` with an integer budget and
 //!   `infinity` commits identically to `transaction/1` with no contention.
 //!
-//! ## Contended multi-writer concurrency (green via the ADR-0022 bridge)
+//! ## Contended multi-writer concurrency
 //!
 //! The *contended* multi-writer case (N transactions serializing on a single
 //! write-locked key) is also covered, by
-//! `dream_mnesia_contended_txn_cross_scheduler_matches_otp` below. Under >=2
-//! schedulers it previously wedged: some transactions never completed (DREAM did
-//! not lose updates -- the completed ones serialized correctly -- but the wedged
-//! ones never made progress). The 2026-06-29 root-cause investigation traced this
-//! NOT to a cross-scheduler wakeup gap (the bare-`receive` wakeup fires; that path
-//! is pinned by `dreamvm-sched`'s `cross_sched_bare_receive_wakeup` test) but to
-//! steal-on-idle process MIGRATION breaking per-sender-pair message FIFO: when a
-//! transaction process migrates between scheduler tables mid-protocol, its inbound
-//! messages split across the old home's forward-on-miss and the new home's direct
-//! route and reorder, corrupting mnesia's locker/tm handshake. The v0.6 fix is the
-//! ADR-0022 placement-only bridge (`dreamvm-sched`'s `steal_enabled` defaults OFF,
-//! so migration is disabled and the runtime distributes load by placement); the
-//! proper fix is ADR-0022's decoupled per-process delivery. With the bridge the
-//! contended case is deterministically byte-identical to OTP, so its reproducer is
-//! un-ignored and runs in the battery.
+//! `dream_mnesia_contended_txn_multi_scheduler_matches_otp` below. Under the
+//! retired migration implementation it previously wedged because a receive
+//! timer could remain on the old scheduler and delivery could resolve the old
+//! static home after the process moved. ADR 0022 records that historical root
+//! cause and the earlier, incorrect FIFO diagnosis. Current production keeps
+//! each transaction process on one fixed owner. This differential now proves
+//! contended multi-process progress under a multi-owner runtime; it does not
+//! prove redistribution or cross-owner placement of a transaction worker.
 //!
 //! ## Why differential, not golden
 //!
@@ -137,8 +130,8 @@ explicit_locks() ->
     p("lock_rec_write",   nodesub(mnesia:transaction(fun() -> mnesia:lock({record, el, 1}, write) end))).
 
 %% 10 transactions write disjoint keys concurrently: no lock contention, every
-%% transaction commits and lands its row. Exercises the cross-scheduler send of
-%% the {d, Result} replies back to the coordinator.
+%% transaction commits and lands its row. Exercises concurrent transaction
+%% replies back to the coordinator without assuming worker placement.
 non_contended() ->
     {atomic, ok} = mnesia:create_table(nc, [{attributes,[k,v]},{type,set}]),
     Self = self(), N = 10,
@@ -288,24 +281,14 @@ fn dream_mnesia_concurrency_matches_otp() {
 /// increment one write-locked key, so a correct VM commits all `N`
 /// (`workers_done == N`, final value `N`).
 ///
-/// This previously WEDGED under >=2 schedulers (some transactions never
-/// completed, `workers_done < N`). The 2026-06-29 root-cause investigation found
-/// it was NOT a cross-scheduler wakeup gap -- the bare-`receive` wakeup fires
-/// correctly (pinned by `dreamvm-sched`'s `cross_sched_bare_receive_wakeup` test).
-/// The wedge was steal-on-idle process MIGRATION breaking per-sender-pair message
-/// FIFO: a transaction process migrating between scheduler tables mid-protocol had
-/// its inbound messages split across the old home's forward-on-miss and the new
-/// home's direct route, reordering them and corrupting the `mnesia_locker`/
-/// `mnesia_tm` handshake.
-///
-/// Fixed for v0.6 by the ADR-0022 placement-only bridge: `dreamvm-sched`'s
-/// `steal_enabled` defaults OFF, disabling migration on every path that shares it
-/// (including this `dreamvm escript` path), so the runtime distributes load by
-/// placement and FIFO holds. The proper fix is ADR-0022's decoupled per-process
-/// delivery, after which migration re-enables and stays FIFO-safe. The test is now
-/// part of the battery (no longer `#[ignore]`d).
+/// Under the retired migration implementation this previously wedged because a
+/// receive timer could remain on the old scheduler and delivery could resolve
+/// an old static home after a process moved. Current production uses fixed
+/// residency. Running at two schedulers proves the concurrent locker protocol
+/// and global runtime topology remain compatible with OTP; it does not prove
+/// any transaction worker runs away from its admission owner.
 #[test]
-fn dream_mnesia_contended_txn_cross_scheduler_matches_otp() {
+fn dream_mnesia_contended_txn_multi_scheduler_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
@@ -323,7 +306,7 @@ fn dream_mnesia_contended_txn_cross_scheduler_matches_otp() {
         "sanity: OTP 29.0.5 did not serialize all 40 contended transactions: {otp_lines:?}"
     );
 
-    // DREAM, pinned to 2 schedulers so the cross-scheduler path is deterministic.
+    // DREAM at two physical schedulers. Worker placement is not observed.
     let dream_lines = run_driver(
         &dream_bin(),
         &["escript"],
@@ -335,7 +318,6 @@ fn dream_mnesia_contended_txn_cross_scheduler_matches_otp() {
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM contended-mnesia-transaction result diverged from OTP 29.0.5: some \
-         transactions wedged in the locker lock-grant receive (cross-scheduler \
-         wakeup loss) -- see ## mnesia backlog"
+         transactions did not complete the locker lock-grant protocol"
     );
 }

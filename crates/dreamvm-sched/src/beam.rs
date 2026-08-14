@@ -4,34 +4,33 @@
 // `ProcessTable`; `Task` carries only interpreter execution state.
 
 pub mod affinity;
+#[cfg(feature = "test-observability")]
+pub mod authority_observation;
 mod autoload;
 mod break_info;
 mod code_service;
 pub mod controllers;
 mod crashdump;
 pub mod drive_ledger;
+mod environment;
 #[cfg(feature = "test-observability")]
 pub mod fast_resume_observation;
+pub mod fiber;
 #[cfg(feature = "test-observability")]
 pub mod gc_root_observation;
-#[cfg(feature = "test-observability")]
-pub mod work_observation;
-#[cfg(feature = "test-observability")]
-pub mod authority_observation;
-#[cfg(feature = "test-observability")]
-pub mod trap_result_observation;
-mod environment;
-pub mod fiber;
 mod io;
-mod migration;
 mod module_registry;
 mod pool;
 pub mod queue;
-pub mod routing;
 mod root_inventory;
+pub mod routing;
 mod run_loop;
 pub mod scheduler_set;
 mod task;
+#[cfg(feature = "test-observability")]
+pub mod trap_result_observation;
+#[cfg(feature = "test-observability")]
+pub mod work_observation;
 
 /// Test-only re-exports of internal helpers that integration tests pin against
 /// OTP-probed shapes. Not part of the stable public API; `#[doc(hidden)]`.
@@ -56,14 +55,13 @@ pub use dreamvm_node_substrate::{
 };
 pub use environment::{BifDispatch, Environment, HaltKind};
 pub use io::SchedulerIo;
-pub(crate) use migration::MigratableProcess;
 pub use module_registry::ModuleRegistry;
 // The native callback handle is implemented in `dreamvm-node-substrate` so
 // lower-layer consumers can use it without depending on the scheduler crate.
 // Re-export it here as part of the scheduler's public surface.
 pub use dreamvm_node_substrate::{NativeCallbackError, NativeCallbackHandle};
 pub use pool::Pool;
-pub use queue::{Priority, PriorityQueue, StealHandles};
+pub use queue::{Priority, PriorityQueue, RunQueueObserver};
 pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, StagedToken};
 pub use scheduler_set::{SchedulerSet, home_index};
 pub use task::Task;
@@ -685,7 +683,7 @@ impl SchedulerId {
 // ---------------------------------------------------------------------------
 
 type ModuleDispatchSnapshot = Arc<HashMap<AtomIndex, Arc<DreamModule>>>;
-type MigrationHomeResolver = Box<dyn Fn(&DreamPid) -> Option<usize> + Send + Sync>;
+type PlacementHomeResolver = Box<dyn Fn(&DreamPid) -> Option<usize> + Send + Sync>;
 
 struct SlotContextCache {
     module_generation: u64,
@@ -699,11 +697,21 @@ impl SlotContextCache {
         let module_generation = env
             .module_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        let module_table = Arc::clone(env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table());
+        let module_table = Arc::clone(
+            env.modules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dispatch_table(),
+        );
         let init_args_generation = env
             .init_args_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        let init_args = Arc::clone(&*env.init_args.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let init_args = Arc::clone(
+            &*env
+                .init_args
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         Self {
             module_generation,
             module_table,
@@ -717,7 +725,12 @@ impl SlotContextCache {
             .module_generation
             .load(std::sync::atomic::Ordering::Acquire);
         if self.module_generation != generation {
-            self.module_table = Arc::clone(env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table());
+            self.module_table = Arc::clone(
+                env.modules
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dispatch_table(),
+            );
             self.module_generation = generation;
         }
         Arc::clone(&self.module_table)
@@ -728,7 +741,12 @@ impl SlotContextCache {
             .init_args_generation
             .load(std::sync::atomic::Ordering::Acquire);
         if self.init_args_generation != generation {
-            self.init_args = Arc::clone(&*env.init_args.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+            self.init_args = Arc::clone(
+                &*env
+                    .init_args
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             self.init_args_generation = generation;
         }
         Arc::clone(&self.init_args)
@@ -787,15 +805,13 @@ pub struct Scheduler {
     /// `erlang:system_info(scheduler_id)`.
     id: SchedulerId,
 
-    /// Monotonic per-scheduler slot counter used by the migration cooldown.
+    /// Monotonic logical-slot clock used to bound ordinary ingress latency.
     ///
-    /// Incremented once per [`Self::run_one`] call. Stamped onto a migrated task's
-    /// `migrated_at_slot` when this scheduler installs a handoff, and compared
-    /// against that stamp when this scheduler evaluates a `MigrateRequest` -- so a
-    /// just-migrated process is not re-stolen within `STEAL_COOLDOWN_SLOTS`. A
-    /// plain `u64` (single-owner, mutated only on this scheduler's thread); it is
-    /// a slot tick rather than a wall clock, so the cooldown is deterministic.
-    slot_clock: u64,
+    /// Advanced once per scheduler slot. The run loop uses the low bits to
+    /// force periodic module, distribution, host-operation, and substrate-query
+    /// drains even when local reductions stay continuously runnable. This is a
+    /// scheduler-local cadence counter, not resident movement authority.
+    logical_slot_clock: u64,
 
     /// Per-scheduler scratch backing the slot-local `ProcessBifCtx.wakeups`
     /// Vec (the in-slot BIF-output queue of message wakeups). Seeded into each
@@ -887,7 +903,7 @@ pub struct Scheduler {
     #[cfg(feature = "test-observability")]
     gc_root_observation: crate::gc_root_observation::RunningProcessGcRootCounters,
 
-    /// Scheduler-local work, queue, and migration counters.
+    /// Scheduler-local work and queue counters.
     ///
     /// The field and every recording statement are compile-time absent unless
     /// the nondefault `test-observability` feature is enabled.
@@ -900,54 +916,7 @@ pub struct Scheduler {
 
     /// Scheduler-local trap-result ownership counters.
     #[cfg(feature = "test-observability")]
-    trap_result_observation:
-        crate::trap_result_observation::TrapResultOwnershipCounters,
-
-    /// Sibling run-queue handles and cursor used by idle stealing.
-    ///
-    /// `None` when there is no sibling to steal from. [`SchedulerSet`] installs
-    /// this alongside the cross-scheduler outbox.
-    steal: Option<migration::StealState>,
-
-    /// Whether idle stealing and push rebalancing may initiate migrations.
-    ///
-    /// Enabled by default for compute and serving workloads. The inbox directory
-    /// supplies current residency for delivery and wake routing, while
-    /// migration pin checks keep scheduler-bound work resident. The CLI can turn
-    /// this off with `DREAM_SERVING_STEAL=off` for diagnosis. Both migration
-    /// mechanisms (`try_steal_on_idle` pull and `try_push_rebalance` push) read
-    /// this gate.
-    ///
-    /// A shared `Arc<AtomicBool>` lets callers change the gate while schedulers
-    /// are already running on their own OS threads.
-    /// [`Scheduler::new_sibling`] clones the `Arc`, so one gate governs a whole
-    /// `SchedulerSet` and a single [`Self::set_steal_enabled`] or
-    /// [`Self::steal_enabled_handle`] change covers the primary and every sibling.
-    /// The idle-arm probe uses `Relaxed` ordering because this is a pure on/off
-    /// policy gate with no data dependency.
-    steal_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-
-    /// Whether freshly-spawned children are distributed across sibling schedulers
-    /// at their first enqueue.
-    ///
-    /// `false` by default: a child spawned on scheduler `k` starts on `k`, and
-    /// idle siblings may redistribute it through ordinary stealing. The CLI's
-    /// `DREAM_SPAWN_PLACEMENT=1` diagnostic enables fresh-child placement to
-    /// reproduce and measure its remaining high-scheduler-count deadlock. The
-    /// diagnostic follows OTP's emigrate-at-enqueue (`select_enqueue_run_queue` ->
-    /// `erts_check_emigration_need`, `erl_process.c:6660`) applied to a child's
-    /// first enqueue. The mechanism is separate from mid-flight stealing and is
-    /// not part of the default scheduling policy.
-    spawn_placement_enabled: bool,
-
-    /// Round-robin cursor for spawn-placement balancing.
-    ///
-    /// Advanced once per freshly-spawned child that is a placement candidate, so a
-    /// spawn burst from one scheduler fans its children out evenly across the N
-    /// homes (`cursor % N`). Seeded from this scheduler's home so two schedulers
-    /// spawning concurrently start their fan-out at different siblings. A plain
-    /// `u64` (single-owner, mutated only on this scheduler's thread).
-    spawn_placement_cursor: u64,
+    trap_result_observation: crate::trap_result_observation::TrapResultOwnershipCounters,
 
     /// Per-scheduler microstate-accounting accumulator (observability: msacc).
     ///
@@ -966,32 +935,6 @@ pub struct Scheduler {
     /// `other` remainder at flush. Reset whenever msacc is found disabled so a
     /// re-enable starts a fresh cycle.
     msacc_cycle_start: Option<std::time::Instant>,
-
-    /// Exact staged-delivery wakes that arrived before an inbound migration
-    /// installed the target's records.
-    ///
-    /// The victim publishes the override before it routes the `Migrate`
-    /// handoff. A delivery may therefore stage through the stable producer and
-    /// post its exact wake to this scheduler before the resident arrives. The
-    /// override already names this home, so the receiver retains that wake
-    /// rather than applying it against an absent PID.
-    ///
-    /// The drain buffers the record by `ExactRouteKey`.
-    /// [`Self::install_migration`] seats the records, advances the compatibility
-    /// route, and reclassifies every retained observation. The buffer is drained
-    /// on every matching install, and the override is published only with a
-    /// routed handoff and scrubbed at exit.
-    ///
-    /// Empty at N=1 and on a scheduler with no in-flight inbound migration.
-    pending_migration_arrivals:
-        HashMap<dreamvm_process::ExactRouteKey, Vec<dreamvm_process::RoutedPidSignal>>,
-
-    /// Deferred PID-targeted controls which have not yet joined exact ingress.
-    pending_migration_controls: HashMap<(u32, u32), Vec<CrossSchedSignal>>,
-
-    /// Process-scoped host queries that reached their announced destination
-    /// before an in-flight migration installed the process records.
-    pending_migration_queries: HashMap<(u32, u32), Vec<dreamvm_node_substrate::SubstrateQuery>>,
 
     /// Per-scheduler async-BIF attribution slot.
     ///
@@ -1090,35 +1033,6 @@ unsafe impl Send for Scheduler {}
 fn assert_scheduler_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<Scheduler>();
-}
-
-/// A read-only snapshot of a task's interpreter *resume frame*: the exact
-/// continuation a parked (or yielded) process would re-enter on its next slot.
-///
-/// This test-support type is not part of the stable public API. It lets migration
-/// tests assert that a caller parked in a selective `receive` retains its
-/// continuation instruction and Y-register frame. The snapshot captures the
-/// interpreter state that moves with the `Task` through `Pool::pack_task` and
-/// `install_migrated`.
-#[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResumeFrameSnapshot {
-    /// Continuation instruction pointer (`ProcessImpl::ip`) -- where the process
-    /// re-enters on resume. For a parked selective `receive` this is the
-    /// `LoopRec` offset persisted at park time.
-    pub ip: usize,
-    /// Logical Y-stack depth watermark (`ProcessImpl::y_top`).
-    pub y_top: usize,
-    /// Physical Y-stack length (`y_stack.len()`).
-    pub y_len: usize,
-    /// X-register file length (`x_regs.len()`).
-    pub x_len: usize,
-    /// Per call-return frame `(return_ip, caller_y_top)` -- the call-stack shape.
-    pub call_frames: Vec<(usize, usize)>,
-    /// The reference held in `Y(0)`, if any -- the selective-receive discriminator
-    /// (the awaited `Mref`). Extracted so it can be compared across a migration
-    /// without relying on `Term` heap-identity.
-    pub y0_ref: Option<dreamvm_term::Ref>,
 }
 
 /// Checked VM policies installed before a BEAM scheduler can publish work.
@@ -1487,7 +1401,11 @@ impl Scheduler {
             term_domain_owner,
         ));
         let slot_context_cache = SlotContextCache::new(&env);
-        let native_resource_domain = env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).native_resource_domain();
+        let native_resource_domain = env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .native_resource_domain();
         native_resource_domain.bind_process_liveness(
             kernel.services.local_pid_domain(),
             kernel.table.live_set_handle(),
@@ -1526,7 +1444,7 @@ impl Scheduler {
             // The primary scheduler is 1; SchedulerSet assigns the remaining
             // one-based ids when it builds siblings.
             id: SchedulerId::FIRST,
-            slot_clock: 0,
+            logical_slot_clock: 0,
             // Empty until the first slot fills + drains them; thereafter each
             // retains its capacity across slots (clear-don't-realloc).
             wakeups_scratch: Vec::new(),
@@ -1537,11 +1455,10 @@ impl Scheduler {
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             #[cfg(feature = "test-observability")]
-            fast_resume_observation:
-                crate::fast_resume_observation::FastResumeCounters::default(),
+            fast_resume_observation: crate::fast_resume_observation::FastResumeCounters::default(),
             #[cfg(feature = "test-observability")]
-            gc_root_observation:
-                crate::gc_root_observation::RunningProcessGcRootCounters::default(),
+            gc_root_observation: crate::gc_root_observation::RunningProcessGcRootCounters::default(
+            ),
             #[cfg(feature = "test-observability")]
             work_observation: crate::work_observation::SchedulerWorkCounters::default(),
             #[cfg(feature = "test-observability")]
@@ -1550,19 +1467,8 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             trap_result_observation:
                 crate::trap_result_observation::TrapResultOwnershipCounters::default(),
-            // No siblings at construction; SchedulerSet installs the steal state
-            // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
-            steal: None,
-            // Migration is enabled by default. Siblings clone this Arc, so one
-            // policy gate controls the whole scheduler set.
-            steal_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            spawn_placement_enabled: false,
-            spawn_placement_cursor: 0,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
-            pending_migration_arrivals: HashMap::new(),
-            pending_migration_controls: HashMap::new(),
-            pending_migration_queries: HashMap::new(),
             // Current-process attribution is scheduler-local, so each
             // scheduler receives a fresh slot.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
@@ -1654,8 +1560,8 @@ impl Scheduler {
         // a different scheduler than the alias owner dropped the message,
         // crashing parallel protocol consolidation in `mix compile` at N>1.
         table.set_alias_registry(self.kernel.table.alias_registry_handle());
-        // Join the primary's node-global live-pid set. A pid homed on or stolen
-        // onto a sibling is absent from the caller's per-scheduler
+        // Join the primary's node-global live-pid set. A pid placed on a sibling
+        // is absent from the caller's per-scheduler
         // process map, so a bare `is_process_alive` read reports a false `false`.
         // Sharing the set lets a cross-scheduler liveness query (OTP's logger
         // asserts `is_process_alive(OlpPid)` on every log event) see every live
@@ -1715,7 +1621,7 @@ impl Scheduler {
             code_service,
             code_operations: crate::code_service::CodeOperationState::new(),
             id,
-            slot_clock: 0,
+            logical_slot_clock: 0,
             // Each sibling owns its own scratch (never shared with the primary
             // or other siblings): a pid pushed into a slot's ProcessBifCtx is
             // homed on this scheduler, so draining it back here is correct and
@@ -1728,11 +1634,10 @@ impl Scheduler {
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             #[cfg(feature = "test-observability")]
-            fast_resume_observation:
-                crate::fast_resume_observation::FastResumeCounters::default(),
+            fast_resume_observation: crate::fast_resume_observation::FastResumeCounters::default(),
             #[cfg(feature = "test-observability")]
-            gc_root_observation:
-                crate::gc_root_observation::RunningProcessGcRootCounters::default(),
+            gc_root_observation: crate::gc_root_observation::RunningProcessGcRootCounters::default(
+            ),
             #[cfg(feature = "test-observability")]
             work_observation: crate::work_observation::SchedulerWorkCounters::default(),
             #[cfg(feature = "test-observability")]
@@ -1741,22 +1646,8 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             trap_result_observation:
                 crate::trap_result_observation::TrapResultOwnershipCounters::default(),
-            // SchedulerSet installs the steal state after building all siblings
-            // (it needs every sibling's stealers + notifies first).
-            steal: None,
-            // Share the parent's steal gate: one `Arc<AtomicBool>` governs the
-            // whole set, so a single flip (e.g. the shim->serve handoff) covers
-            // the primary and every sibling. See the `steal_enabled` field doc.
-            steal_enabled: std::sync::Arc::clone(&self.steal_enabled),
-            spawn_placement_enabled: false,
-            // Seed the fan-out cursor from this sibling's home so concurrent
-            // spawn bursts on different schedulers start at different siblings.
-            spawn_placement_cursor: id.get() as u64,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
-            pending_migration_arrivals: HashMap::new(),
-            pending_migration_controls: HashMap::new(),
-            pending_migration_queries: HashMap::new(),
             // Each sibling owns a distinct current-process attribution slot.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
             // Not inherited from the primary: a sibling is built and moved onto
@@ -1780,23 +1671,14 @@ impl Scheduler {
         Arc::clone(&self.env)
     }
 
-    /// Clone the shared post-migration ownership directory.
+    /// Clone the shared static-placement override directory.
     ///
-    /// The one `pid -> home` directory the N schedulers coordinate on for
-    /// migration, `Arc`-shared via `Environment`. `SchedulerSet::build_with_home_of`
-    /// wraps the pure resolver with a closure that consults this; the victim
-    /// publishes `pid -> thief_home` into it when packing a process; the owning
-    /// scheduler scrubs the entry at process exit. Empty (and never consulted past
-    /// the `is_empty` guard) at N=1.
+    /// Scheduler-set assembly records a process here only when its pre-wiring
+    /// owner differs from the configured base-home resolver. Runtime execution
+    /// never changes process ownership. The owning scheduler scrubs the static
+    /// entry at process exit. The directory remains empty at `N == 1`.
     pub fn migration_override(&self) -> Arc<dreamvm_resources::cross_sched::MigrationOverride> {
         Arc::clone(&self.env.migration_override)
-    }
-
-    /// Total cross-table migrations applied across the VM since boot.
-    pub fn migration_count(&self) -> u64 {
-        self.env
-            .migration_count
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Per-VM lifecycle and trace registries.
@@ -1828,9 +1710,7 @@ impl Scheduler {
     }
 
     /// Per-VM live net-ticktime state and mutation queue.
-    pub fn net_ticktime_state(
-        &self,
-    ) -> Arc<dreamvm_resources::net_ticktime::NetTicktimeState> {
+    pub fn net_ticktime_state(&self) -> Arc<dreamvm_resources::net_ticktime::NetTicktimeState> {
         Arc::clone(&self.env.vm_registries.net_ticktime_state)
     }
 
@@ -1860,12 +1740,9 @@ impl Scheduler {
 
         let message = || {
             Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"init").expect("init atom is ascii")),
                 Term::atom(
-                    erly_symbols::Atom::from_utf8(b"init").expect("init atom is ascii"),
-                ),
-                Term::atom(
-                    erly_symbols::Atom::from_utf8(b"started")
-                        .expect("started atom is ascii"),
+                    erly_symbols::Atom::from_utf8(b"started").expect("started atom is ascii"),
                 ),
             ])
         };
@@ -1876,9 +1753,7 @@ impl Scheduler {
             };
             let target = Term::pid(local_pid);
             if let Err(error) = residents.deliver_send(&pid, &target, &message(), true) {
-                tracing::warn!(
-                    "failed to deliver {{init, started}} to a parked shell: {error:?}"
-                );
+                tracing::warn!("failed to deliver {{init, started}} to a parked shell: {error:?}");
             }
         }
     }
@@ -1961,14 +1836,14 @@ impl Scheduler {
     /// `VmRegistries`, so `statistics(run_queue_lengths | active_tasks |
     /// total_* | run_queues)` can take a live snapshot.
     ///
-    /// `entries` is one `(StealHandles, AsyncBifVmState)` pair per normal
-    /// scheduler in scheduler-id order (`1..=N`) -- the pool assembles it from
-    /// every scheduler's [`Scheduler::pool_stealers`] +
+    /// `entries` is one `(RunQueueObserver, AsyncBifVmState)` pair per normal
+    /// scheduler in scheduler-id order (`1..=N`). The pool assembles it from
+    /// every scheduler's `Scheduler::pool_run_queue_observer` and
     /// [`Scheduler::async_bif_vm_state`] once the set is wired. The installed
     /// closure reads, per scheduler:
     ///
-    ///   - `run_queue_len` = the summed length of the three crossbeam steal
-    ///     lanes (max + high + normal). `Stealer::len()` is a lock-free atomic
+    ///   - `run_queue_len` = the summed length of the three crossbeam queue
+    ///     lanes (max + high + normal). The opaque observer uses lock-free atomic
     ///     read valid from any thread, so a snapshot taken on the scheduler
     ///     running `statistics/1` observes every sibling's live queue depth. The
     ///     currently-executing process has been popped off the queue, so this is
@@ -1983,16 +1858,15 @@ impl Scheduler {
     pub fn install_run_queue_observer(
         &self,
         entries: Vec<(
-            crate::queue::StealHandles,
+            crate::queue::RunQueueObserver,
             Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
         )>,
     ) {
         let observer: dreamvm_bif_erlang::vm_registries::RunQueueObserver = Arc::new(move || {
             entries
                 .iter()
-                .map(|(stealers, vm_state)| {
-                    let len =
-                        (stealers.max.len() + stealers.high.len() + stealers.normal.len()) as u64;
+                .map(|(queue, vm_state)| {
+                    let len = queue.len() as u64;
                     let executing = vm_state.is_executing();
                     (len, executing)
                 })
@@ -2198,9 +2072,9 @@ impl Scheduler {
     /// Set the fixed total and initially-online scheduler counts at pool boot.
     ///
     /// This is the `+S N:M` counterpart of [`Self::set_scheduler_count`]. The
-    /// pool still creates all `N` scheduler workers; workers with ids above `M`
-    /// enter through [`Self::run_one_gated`] and remain parked until
-    /// `system_flag(schedulers_online, ...)` raises the online count.
+    /// pool still creates and drives all `N` scheduler workers. Workers with ids
+    /// above `M` retain complete local progress and admit local descendants under
+    /// pinned residency even while reported offline.
     /// The dirty-CPU compatibility total and online readback are initialized
     /// to the same pair. They back `system_info` / `system_flag` only and do
     /// not create or gate a separate worker topology.
@@ -2259,7 +2133,11 @@ impl Scheduler {
     ///
     /// The shared environment stores this through interior mutability.
     pub fn set_init_args(&self, init_args: dreamvm_interp::InitArgs) {
-        let mut guard = self.env.init_args.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .env
+            .init_args
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = std::sync::Arc::new(init_args);
         self.env
             .init_args_generation
@@ -2278,7 +2156,10 @@ impl Scheduler {
     pub fn init_args(
         &self,
     ) -> std::sync::RwLockReadGuard<'_, std::sync::Arc<dreamvm_interp::InitArgs>> {
-        self.env.init_args.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.env
+            .init_args
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Access the per-VM persistent-term store.
@@ -2296,17 +2177,26 @@ impl Scheduler {
     /// on-demand loads can resolve `<module>.beam` on disk. The `code:*` BIFs
     /// (`get_path`, `add_path*`) also operate on it.
     pub fn code_path_mut(&self) -> RwLockWriteGuard<'_, CodePath> {
-        self.env.code_path.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.env
+            .code_path
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Read-only access to the runtime code search path.
     pub fn code_path(&self) -> RwLockReadGuard<'_, CodePath> {
-        self.env.code_path.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.env
+            .code_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Read-only access to the runtime code-server registry.
     pub fn code_server(&self) -> MutexGuard<'_, CodeServer> {
-        self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// VM-local Rustler resource-finalizer domain.
@@ -2357,9 +2247,9 @@ impl Scheduler {
     ///
     /// Boots equal to the fixed total (`schedulers_online == schedulers`); a
     /// `system_flag(schedulers_online, M)` reduces or raises it within
-    /// `1..=schedulers`. The park-gate reads it each scheduler-thread loop trip
-    /// so a live change takes effect within one bounded park interval. Clamped
-    /// to `>= 1` (the primary is always online).
+    /// `1..=schedulers`. The count is an observable topology and future-placement
+    /// input; pinned owners still run complete local slots. Clamped to `>= 1`
+    /// (the primary is always online).
     pub fn online_scheduler_count(&self) -> usize {
         self.env
             .vm_registries
@@ -2370,22 +2260,17 @@ impl Scheduler {
 
     /// Whether this scheduler has any runnable process on its run queue.
     ///
-    /// The public view of the pool's run-queue membership -- the "does this
-    /// scheduler still have work to pull" signal the offline park-gate reports
-    /// through `run_one_gated` (pinned residue that could not evacuate keeps it
-    /// `true` so that work is serviced rather than stranded).
+    /// The public view of the pool's run-queue membership.
     pub fn has_runnable_work(&self) -> bool {
         self.pool.has_runnable()
     }
 
     /// Whether this scheduler is currently online per `schedulers_online`.
     ///
-    /// Schedulers `1..=schedulers_online` are online and pull work; a scheduler
-    /// whose id exceeds the online count is offline and parks instead of pulling
-    /// (the substrate half of `system_flag(schedulers_online, M)`). Read fresh
-    /// each loop trip, so raising the online count re-activates a parked
-    /// scheduler within one bounded park interval. The primary (`id == 1`) is
-    /// always online (`online >= 1`).
+    /// Schedulers `1..=schedulers_online` are reported online. A scheduler whose
+    /// id exceeds the count is reported offline but, under pinned residency,
+    /// still owns and drives its complete local event loop. The primary
+    /// (`id == 1`) is always online (`online >= 1`).
     pub fn is_online(&self) -> bool {
         (self.id.get() as usize) <= self.online_scheduler_count()
     }
@@ -2486,7 +2371,11 @@ impl Scheduler {
                 "loaded module breaks native imports"
             );
         }
-        let mut guard = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .env
+            .modules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if publish_etf_entries {
             // Public registration is initial assembly publication and has no
             // CodeServer producer, so it owns this successful flip.
@@ -2504,7 +2393,12 @@ impl Scheduler {
     /// `Arc`. The fiber tier's spawn path uses it to retrieve the synthetic
     /// `dreamvm_fiber:boot/1` module installed at construction.
     pub(crate) fn registered_module(&self, module: &AtomIndex) -> Option<Arc<DreamModule>> {
-        self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(module).cloned()
+        self.env
+            .modules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(module)
+            .cloned()
     }
 
     /// Drop `module` from the cross-module dispatch table (mirror of
@@ -2519,7 +2413,11 @@ impl Scheduler {
     /// `ModuleRegistry::remove` for the in-flight-snapshot / live-frame safety
     /// argument.
     pub fn unregister_module(&mut self, module: &AtomIndex) {
-        let mut guard = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .env
+            .modules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = guard.contains(module);
         guard.remove(module);
         if changed {
@@ -2541,7 +2439,13 @@ impl Scheduler {
     /// `dreamvm_boot_driver` fixture, which `Scheduler::new` registers
     /// directly into the dispatch table (bypassing the code server).
     pub fn module_table(&self) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-        Arc::clone(self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table())
+        Arc::clone(
+            self.env
+                .modules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dispatch_table(),
+        )
     }
 
     /// Report whether `module:function/arity` is currently callable.
@@ -2686,11 +2590,9 @@ impl Scheduler {
                         Some(module) => {
                             let name = module.name.atom().as_str();
                             match module.function_at_ip(task.interp.ip) {
-                                Some(func) => format!(
-                                    "{name}:{}/{}",
-                                    func.name.atom().as_str(),
-                                    func.arity
-                                ),
+                                Some(func) => {
+                                    format!("{name}:{}/{}", func.name.atom().as_str(), func.arity)
+                                }
                                 None => name.to_owned(),
                             }
                         }
@@ -2847,9 +2749,7 @@ impl Scheduler {
     /// [`FastResumeSnapshot::merge_from`](crate::fast_resume_observation::FastResumeSnapshot::merge_from)
     /// only after joining or otherwise stopping every scheduler thread.
     #[cfg(feature = "test-observability")]
-    pub fn fast_resume_observation(
-        &self,
-    ) -> crate::fast_resume_observation::FastResumeSnapshot {
+    pub fn fast_resume_observation(&self) -> crate::fast_resume_observation::FastResumeSnapshot {
         self.fast_resume_observation.snapshot()
     }
 
@@ -2882,18 +2782,16 @@ impl Scheduler {
         self.gc_root_observation.take()
     }
 
-    /// Snapshot this stopped scheduler's work and migration counters.
+    /// Snapshot this stopped scheduler's work counters.
     ///
     /// Counters are scheduler-local plain integers. Runtime owners merge
     /// sibling snapshots only after joining or otherwise stopping every worker.
     #[cfg(feature = "test-observability")]
-    pub fn scheduler_work_observation(
-        &self,
-    ) -> crate::work_observation::SchedulerWorkSnapshot {
+    pub fn scheduler_work_observation(&self) -> crate::work_observation::SchedulerWorkSnapshot {
         self.work_observation.snapshot()
     }
 
-    /// Take and reset this stopped scheduler's work and migration counters.
+    /// Take and reset this stopped scheduler's work counters.
     #[cfg(feature = "test-observability")]
     pub fn take_scheduler_work_observation(
         &mut self,
@@ -2903,8 +2801,8 @@ impl Scheduler {
 
     /// Snapshot this stopped scheduler's physical authority-boundary work.
     ///
-    /// This combines scheduler-owned routing, register-boundary, and migration
-    /// handoff counters with the pool-owned run-queue membership authority.
+    /// This combines scheduler-owned routing and register-boundary counters
+    /// with the pool-owned run-queue membership authority.
     #[cfg(feature = "test-observability")]
     pub fn scheduler_authority_observation(
         &self,
@@ -2961,7 +2859,7 @@ impl Scheduler {
             .take_cross_scheduler_activity_observation()
     }
 
-    /// Snapshot the VM-shared migration override after every sibling stops.
+    /// Snapshot the VM-shared static-placement override after every sibling stops.
     ///
     /// The directory is shared, so read this once at the VM boundary. Do not
     /// merge one snapshot per scheduler.
@@ -3094,35 +2992,13 @@ impl Scheduler {
     }
 
     /// Mutable borrow of the `ProcessTable`.
+    ///
+    /// Direct process admission through this low-level handle is valid only
+    /// before scheduler-set topology is installed. Runtime process creation
+    /// must use the scheduler's joined admission APIs so a non-default fixed
+    /// home is published in the same transaction as the resident.
     pub fn process_table_mut(&mut self) -> &mut ProcessTable {
         &mut self.kernel.table
-    }
-
-    /// Snapshot a resident task's interpreter resume frame for migration tests.
-    /// Returns `None` if the pid has no task on this
-    /// scheduler (exited, or resident on a sibling after a migration). Not a
-    /// stable API -- see [`ResumeFrameSnapshot`].
-    #[doc(hidden)]
-    pub fn debug_resume_frame(&self, pid: &DreamPid) -> Option<ResumeFrameSnapshot> {
-        pid.local_parts(self.kernel.table.identity_domain())?;
-        let resident_pid = self.kernel.table.resident_pid(pid)?;
-        let interp = &self.pool.get_task(&resident_pid)?.interp;
-        let y0_ref = interp.y_stack.first().and_then(|t| match t.view() {
-            ReprView::Ref(r) => Some(r.clone()),
-            _ => None,
-        });
-        Some(ResumeFrameSnapshot {
-            ip: interp.ip,
-            y_top: interp.y_top,
-            y_len: interp.y_stack.len(),
-            x_len: interp.x_regs.len(),
-            call_frames: interp
-                .call_stack
-                .iter()
-                .map(|f| (f.return_ip, f.caller_y_top))
-                .collect(),
-            y0_ref,
-        })
     }
 
     /// Borrow of the `RwLock<EtsRegistry>`.
@@ -3396,7 +3272,12 @@ impl Scheduler {
         process: T,
         config: crate::RootRustHostConfig,
     ) -> Result<DreamPid, crate::RootRustHostAdmissionError> {
-        self.kernel.admit_root_rust_host(process, config)
+        let placement_directory = Arc::clone(&self.env.migration_override);
+        self.kernel.admit_root_rust_host_with_static_placement(
+            process,
+            config,
+            &placement_directory,
+        )
     }
 
     /// Install the scheduler-owned, nonresident file-device mailbox driver.
@@ -3587,11 +3468,9 @@ impl Scheduler {
             .advance_to_mono_ms(deadline)
     }
 
-    /// Clone this scheduler's per-priority run-queue steal handles.
-    /// [`SchedulerSet`] collects these so the steal-on-idle
-    /// probe can reach a sibling's run queue.
-    pub fn pool_stealers(&self) -> crate::queue::StealHandles {
-        self.pool.stealers()
+    /// Clone this scheduler's opaque read-only run-queue observer.
+    pub(crate) fn pool_run_queue_observer(&self) -> crate::queue::RunQueueObserver {
+        self.pool.run_queue_observer()
     }
 
     /// Install the cross-scheduler outbox on this scheduler's `ProcessTable`.
@@ -3619,44 +3498,12 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn install_routed_cross_sched_outbox(
         &mut self,
-        senders: Vec<
-            dreamvm_resources::cross_sched::Sender<dreamvm_process::RoutedPidSignal>,
-        >,
-        migration_home: MigrationHomeResolver,
+        senders: Vec<dreamvm_resources::cross_sched::Sender<dreamvm_process::RoutedPidSignal>>,
+        placement_home: PlacementHomeResolver,
     ) {
         self.kernel
             .table
-            .install_routed_cross_sched_outbox(senders, migration_home);
-    }
-
-    /// Install the steal-on-idle state. `home` is this
-    /// scheduler's `0`-based index; `stealers` / `notifies` are the full
-    /// per-scheduler vectors (index = home) so the idle-arm probe can reach any
-    /// sibling's run queue and poke any sibling's inbox. Called once per scheduler
-    /// by [`SchedulerSet`] at N>1, after every sibling exists. At N=1 it is never
-    /// called, so the steal probe stays inert.
-    pub fn install_steal_state(
-        &mut self,
-        home: usize,
-        stealers: Vec<crate::queue::StealHandles>,
-        notifies: Vec<Arc<tokio::sync::Notify>>,
-    ) {
-        self.steal = Some(migration::StealState::new(home, stealers, notifies));
-    }
-
-    /// Pause or resume the idle-arm steal trigger. When
-    /// paused, the idle arm parks instead of probing siblings, so no new migration
-    /// is initiated. Used by deterministic settle-to-fixpoint code (and tests) that
-    /// must drain in-flight migrations without generating fresh churn. Does not tear
-    /// down the installed steal state; resuming re-arms the same probe. A no-op
-    /// effect at N=1 (the probe is already inert there).
-    pub fn set_steal_enabled(&mut self, enabled: bool) {
-        // Writes through the shared `Arc<AtomicBool>`, so on a `SchedulerSet` (whose
-        // siblings share the gate) this flips the whole set -- the settle-to-fixpoint
-        // and test callers iterate every scheduler setting the same value, which is
-        // idempotent here. `&mut self` is kept for source-compat with those callers.
-        self.steal_enabled
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+            .install_routed_cross_sched_outbox(senders, placement_home);
     }
 
     /// Defer or resume fiber-trap polling on this scheduler.
@@ -3697,41 +3544,9 @@ impl Scheduler {
         self.defer_fiber_polls
     }
 
-    /// A clone of the shared steal-enable gate (`Arc<AtomicBool>`), for a holder
-    /// that must flip steal on a scheduler already moved onto its own OS thread.
-    ///
-    /// The whole [`SchedulerSet`] shares this gate, so a host can update migration
-    /// policy after the schedulers have moved to their OS threads. The daemon uses
-    /// it to apply the configured serving policy across the set.
-    pub fn steal_enabled_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        std::sync::Arc::clone(&self.steal_enabled)
-    }
-
-    /// Enable or disable diagnostic spawn-placement balancing.
-    ///
-    /// When enabled, a freshly spawned child is distributed round-robin across
-    /// sibling schedulers at its first enqueue. The default policy leaves a child
-    /// on its spawning scheduler and lets ordinary stealing redistribute work.
-    /// This differs from [`Self::set_steal_enabled`]: placement only re-homes
-    /// never-run children, while stealing can migrate a process after it has run.
-    /// It has no effect when no sibling outbox is installed.
-    pub fn set_spawn_placement_enabled(&mut self, enabled: bool) {
-        self.spawn_placement_enabled = enabled;
-    }
-
     /// Whether this scheduler's cross-scheduler inbox is currently empty.
     pub fn cross_sched_inbox_is_empty(&self) -> bool {
         self.io.sched_inbox_rx.is_empty() && self.io.routed_pid_inbox_rx.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn raw_cross_sched_inbox_is_empty_for_test(&self) -> bool {
-        self.io.sched_inbox_rx.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn routed_pid_inbox_is_empty_for_test(&self) -> bool {
-        self.io.routed_pid_inbox_rx.is_empty()
     }
 
     /// Park the scheduler for up to `max_wait_ms` milliseconds, waking early on
@@ -4362,7 +4177,13 @@ impl Scheduler {
             // Snapshot the dispatch table (read lock, then release) rather than
             // holding the lock across the loop body -- the body only reads the
             // cloned Arc and does no further module-registry access.
-            let modules_snapshot = Arc::clone(self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table());
+            let modules_snapshot = Arc::clone(
+                self.env
+                    .modules
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dispatch_table(),
+            );
             for (_, dm) in modules_snapshot.iter() {
                 let name = dm.name.atom().as_str().to_owned();
                 if !covered.contains(&name) {
@@ -4558,15 +4379,9 @@ impl Scheduler {
             // the owner-local spawn-intent activation installs that Task;
             // classifying it as Taskless here would consume frame work through
             // the lifecycle-only fallback.
-            if self
-                .kernel
-                .table
-                .get(&pid_key)
-                .is_some_and(|process| {
-                    matches!(&process.status, ProcessStatus::Created)
-                        && process.spawn_intent.is_some()
-                })
-            {
+            if self.kernel.table.get(&pid_key).is_some_and(|process| {
+                matches!(&process.status, ProcessStatus::Created) && process.spawn_intent.is_some()
+            }) {
                 return;
             }
             self.drain_taskless_process_work(&pid);
@@ -5519,8 +5334,11 @@ mod tests {
             .process_table_mut()
             .register_name(name, taskless.clone())
             .unwrap();
-        scheduler.process_table_mut().get_mut(&taskless).unwrap().status =
-            ProcessStatus::Suspended;
+        scheduler
+            .process_table_mut()
+            .get_mut(&taskless)
+            .unwrap()
+            .status = ProcessStatus::Suspended;
         for value in [11_i64, 22] {
             assert!(scheduler.process_table_mut().deliver_external(
                 &taskless,
@@ -5729,6 +5547,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn process_exit_scrubs_static_placement_before_key_reuse() {
+        let atom_table = AtomTable::default();
+        let (module, function) = trivial_module(&atom_table, "placed_exit", 42);
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut scheduler = schedulers.remove(0);
+        let home = scheduler
+            .process_table()
+            .scheduler_home()
+            .expect("the scheduler set installs a fixed home");
+
+        let placed = loop {
+            let pid = scheduler.spawn(
+                module.clone(),
+                EntryPoint {
+                    function: function.clone(),
+                    args: vec![],
+                },
+                SpawnOpts::default(),
+            );
+            if scheduler.migration_override().get(&pid) == Some(home) {
+                break pid;
+            }
+            scheduler.terminate_process(&pid, ExitReason::Normal);
+        };
+
+        scheduler.terminate_process(&placed, ExitReason::Normal);
+        assert_eq!(
+            scheduler.migration_override().get(&placed),
+            None,
+            "the common exit boundary retires the non-default static home"
+        );
+
+        scheduler
+            .migration_override()
+            .prepare_fresh_set(&placed, home ^ 1)
+            .expect("reusing the exact placement key must find no dead resident")
+            .publish();
+        assert_eq!(scheduler.migration_override().get(&placed), Some(home ^ 1));
+        assert!(scheduler.migration_override().remove(&placed));
+        assert_eq!(scheduler.migration_override().get(&placed), None);
+    }
+
     /// Every direct-admission authority is still private at its injected stop.
     /// The process reservation may consume a monotonic pid number, but it must
     /// restore exactly the `+P` count and leave that pid undiscoverable.
@@ -5736,14 +5598,13 @@ mod tests {
     #[test]
     fn direct_admission_failpoints_leave_no_publication_residue() {
         use crate::run_loop::{
-            DirectAdmissionFailpoint, arm_direct_admission_failpoint,
-            take_abandoned_direct_pid,
+            DirectAdmissionFailpoint, arm_direct_admission_failpoint, take_abandoned_direct_pid,
         };
 
         for stage in [
             DirectAdmissionFailpoint::AfterPoolCapacity,
             DirectAdmissionFailpoint::AfterProcessReservation,
-            DirectAdmissionFailpoint::AfterMigrationReservation,
+            DirectAdmissionFailpoint::AfterPlacementReservation,
             DirectAdmissionFailpoint::BeforePublication,
         ] {
             let atom_table = AtomTable::default();
@@ -5801,10 +5662,12 @@ mod tests {
                     .has_pending_work_limited_processes(),
                 baseline_pending_limits
             );
-            assert!(scheduler
-                .process_table_mut()
-                .pids_with_spawn_intents()
-                .is_empty());
+            assert!(
+                scheduler
+                    .process_table_mut()
+                    .pids_with_spawn_intents()
+                    .is_empty()
+            );
 
             if let Some(abandoned) = take_abandoned_direct_pid() {
                 assert!(!scheduler.process_table().contains(&abandoned));
@@ -5814,7 +5677,7 @@ mod tests {
                 assert_eq!(scheduler.migration_override().get(&abandoned), None);
                 if matches!(
                     stage,
-                    DirectAdmissionFailpoint::AfterMigrationReservation
+                    DirectAdmissionFailpoint::AfterPlacementReservation
                         | DirectAdmissionFailpoint::BeforePublication
                 ) {
                     let home = scheduler
@@ -5828,7 +5691,7 @@ mod tests {
                             2,
                         ),
                         Some(home),
-                        "the migration-stage probe must retain a real override shard"
+                        "the placement-stage probe must retain a real override shard"
                     );
                 }
             } else {
@@ -5863,9 +5726,11 @@ mod tests {
             assert_eq!(scheduler.process_table().inbox_owner(&admitted), Some(home));
             assert!(scheduler.has_task(&admitted));
             assert!(scheduler.has_runnable_work());
-            assert!(scheduler
-                .process_table()
-                .has_pending_work_limited_processes());
+            assert!(
+                scheduler
+                    .process_table()
+                    .has_pending_work_limited_processes()
+            );
             let base_home = crate::scheduler_set::home_index(
                 &admitted,
                 scheduler.process_table().identity_domain(),
@@ -5910,7 +5775,10 @@ mod tests {
                 },
             );
         }));
-        assert!(panicked.is_err(), "the infallible bridge must surface failure");
+        assert!(
+            panicked.is_err(),
+            "the infallible bridge must surface failure"
+        );
         let abandoned = take_abandoned_direct_pid().expect("reserved pid was captured");
 
         assert_eq!(scheduler.process_table().live_pids(), baseline_live);
@@ -7871,10 +7739,7 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].peer_node, peer_node);
         assert_eq!(replies[0].watcher, watcher);
-        assert_eq!(
-            replies[0].watched,
-            DistMonitorTarget::Pid(target.clone())
-        );
+        assert_eq!(replies[0].watched, DistMonitorTarget::Pid(target.clone()));
         assert_eq!(replies[0].ref_, ref_);
         assert_eq!(
             sibling
@@ -10929,13 +10794,13 @@ mod tests {
     /// CROSS-SCHEDULER inbox poke, not only on a port/socket delivery.
     ///
     /// This is the multi-scheduler wakeup-loss fix. At N>1 a sibling that routes
-    /// a `CrossSchedSignal` (a `Send` to a locally-resident pid, a migration
-    /// `MigrateRequest`/`Migrate` handoff, a link/monitor/exit signal) onto this
+    /// a `CrossSchedSignal` (a send to a locally resident pid or a
+    /// link/monitor/exit signal) onto this
     /// scheduler's inbox pokes its `sched_inbox_notify` so a parked target wakes
     /// "within one loop trip" (`multi-scheduler-runtime.md`). `do_park_for_io`
     /// already selected on that notify, but `do_park_until_next_timer` did not:
     /// the `run()`/`run_entry()` Drained arm prefers `park_until_next_timer`
-    /// whenever ANY timer is pending, so a cross-scheduler send/handoff aimed at a
+    /// whenever ANY timer is pending, so a cross-scheduler send aimed at a
     /// scheduler that happened to hold a pending timer was stranded until that
     /// timer's (up to 60 s) deadline fired -- a fresh arrival routed cross-
     /// scheduler could wait out the whole timer interval before being admitted.

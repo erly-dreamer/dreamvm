@@ -445,8 +445,9 @@ pub struct VmRegistries {
     /// `erlang:system_info(schedulers_online)` reads back (bounded by
     /// [`Self::total_schedulers`]). At boot online == total (OTP's default:
     /// `schedulers_online` normally starts equal to `schedulers`; `+S N:M` may
-    /// initialize it lower. Reducing it parks surplus workers after evacuating
-    /// migratable work; pinned residue continues to be serviced.
+    /// initialize it lower. Under pinned residency this is reporting and
+    /// configuration state only: every physical owner continues its complete
+    /// event loop and admits local descendants.
     pub online_schedulers: AtomicUsize,
 
     /// The total number of normal schedulers (`+S`, `system_info(schedulers)`),
@@ -456,8 +457,8 @@ pub struct VmRegistries {
     ///
     /// `statistics(scheduler_wall_time | microstate_accounting)` enumerates
     /// this fixed total rather than [`Self::online_schedulers`]. OTP gathers a
-    /// record from every normal scheduler, including schedulers currently
-    /// offline under `+S N:M` or `system_flag(schedulers_online, M)`.
+    /// record from every normal scheduler, including schedulers whose id is
+    /// above the reported online count.
     ///
     /// The validation upper bound for `erlang:system_flag(schedulers_online, N)`:
     /// OTP's `erts_set_schedulers_online` rejects `N < 1` and
@@ -708,8 +709,8 @@ pub struct VmRegistries {
     // OTP's `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`
     // walk every run queue reading its atomic length + the executing flag
     // (`erl_process.c::erts_run_queues_len`). DREAM's per-scheduler run queues
-    // live in `dreamvm-sched` (each scheduler owns a crossbeam work-stealing
-    // deque plus its `AsyncBifVmState` "currently-running pid" cell). The
+    // live in `dreamvm-sched` (each scheduler owns an owner-only queue plus its
+    // `AsyncBifVmState` "currently-running pid" cell). The
     // scheduler pool installs a type-erased observer here at startup so the
     // `statistics/1` reader in `dreamvm-interp` -- which reaches only
     // `VmRegistries`, never the scheduler `Environment` -- can take a live
@@ -725,8 +726,8 @@ pub struct VmRegistries {
     /// `statistics/1` falls back to a single-scheduler quiescent snapshot.
     ///
     /// Read behind a `Mutex` (installed once, read per `statistics/1` call which
-    /// is not on any hot path); the closure itself reads live crossbeam
-    /// `Stealer::len()` and `AsyncBifVmState::current_pid()` atomics.
+    /// is not on any hot path); the closure itself reads the opaque live queue
+    /// observer and `AsyncBifVmState::current_pid()` atomics.
     pub run_queue_observer: std::sync::Mutex<Option<RunQueueObserver>>,
 }
 
@@ -734,7 +735,7 @@ pub struct VmRegistries {
 ///
 /// Each call returns one `(run_queue_len, executing)` per normal scheduler in
 /// scheduler-id order. Installed by `dreamvm-sched` over the per-scheduler
-/// crossbeam stealers + `AsyncBifVmState` cells; see
+/// read-only run-queue observers plus `AsyncBifVmState` cells; see
 /// [`VmRegistries::run_queue_observer`].
 pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
@@ -886,7 +887,8 @@ impl VmRegistries {
     /// Install the live per-normal-scheduler run-queue observer.
     ///
     /// Called once by the scheduler pool at startup with a closure that reads
-    /// the per-scheduler crossbeam stealers + `AsyncBifVmState` cells. Last
+    /// the per-scheduler read-only run-queue observers plus `AsyncBifVmState`
+    /// cells. Last
     /// writer wins (a re-install replaces the prior observer -- the daemon builds
     /// the pool exactly once, so this is a single write in practice). See
     /// [`Self::run_queue_observer`].

@@ -10,12 +10,12 @@
 //! transport can be tested under loom without pulling in the scheduler's Tokio
 //! dependencies. They are re-exported here as part of the scheduler-facing
 //! routing surface. The actual pid-to-residency policy belongs to
-//! [`SchedulerSet`](crate::SchedulerSet) and the VM's migration override; there
+//! [`SchedulerSet`](crate::SchedulerSet) and the VM's static placement override; there
 //! is no context-free global home function.
 
 // Re-export the cross-scheduler payload + transport from their layer-5 home so
 // callers reach the whole routing surface through `dreamvm_sched::routing`.
 pub use dreamvm_resources::cross_sched::{
-    Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, MigratePayload, MigrationOverride,
-    MigrationPayload, Receiver, Sender, StagedToken,
+    Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, MigrationOverride, Receiver,
+    Sender, StagedToken,
 };

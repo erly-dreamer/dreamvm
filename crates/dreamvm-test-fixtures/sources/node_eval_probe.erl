@@ -28,9 +28,9 @@ atom_limit() ->
     erlang:system_info(atom_limit).
 
 %% Public-embedding topology probe. The children remain runnable long enough
-%% for idle siblings to steal work, then report the scheduler which completed
-%% their reduction loop. The bit mask keeps the result independent of arrival
-%% order and avoids relying on stdlib modules in a minimal runtime bundle.
+%% to exercise repeated admission-owner slices, then report the scheduler that
+%% completed them. The mask is independent of arrival order and does not rely
+%% on stdlib modules in a minimal runtime bundle.
 scheduler_info() ->
     {erlang:system_info(schedulers), erlang:system_info(schedulers_online)}.
 

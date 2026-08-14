@@ -3,7 +3,7 @@
 //! This crate owns each process's lifecycle record, heap, unified inbox,
 //! flags, links, monitors, timers, and native park state, and provides the
 //! per-scheduler [`ProcessTable`] that coordinates spawn, message delivery,
-//! migration, registered names, aliases, and exit cleanup.
+//! static scheduler placement, registered names, aliases, and exit cleanup.
 //!
 //! Most application authors do not use this crate directly. The application
 //! API called `Node` is provided by `dreamvm-native` and is obtained from
@@ -55,7 +55,7 @@
 //! # Main entry points
 //!
 //! - [`ProcessTable`]: the per-scheduler lifecycle coordinator (spawn, send,
-//!   link, monitor, exit, names, aliases, timers, migration).
+//!   link, monitor, exit, names, aliases, timers, placement).
 //! - [`Process`]: the per-process lifecycle record (heap, inbox, flags,
 //!   links, monitors, status).
 //! - [`Inbox`]: the arrival-ordered message and signal queue.
@@ -240,13 +240,13 @@ pub use table::{
     BadSpawnOpt, DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnCleanupRegistry,
     DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOptions, DistSpawnOutcome,
     DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult,
-    DistSpawnReplyState, FastSend, LocalPidKey, MigratingProcess, NameRegError,
-    NameRegistrationFailure, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
-    PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
-    PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
-    PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
-    PendingDistUnlink, PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
-    ProcessSnapshot, ProcessTable, RegName, SendError, SpawnLimitError,
+    DistSpawnReplyState, FastSend, LocalPidKey, NameRegError, NameRegistrationFailure,
+    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
+    PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistNameMonitorBind,
+    PendingDistRelationshipNoproc, PendingDistSend, PendingDistSpawnLink, PendingDistSpawnMonitor,
+    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
+    ProcessTable, RegName, SendError, SpawnLimitError,
 };
 #[doc(hidden)]
 pub use table::{

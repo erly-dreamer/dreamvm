@@ -132,28 +132,29 @@ compute-microbench table in `status.md` next to `fib`/`sieve`.
 
 ---
 
-## Part C: R6 serving +S4 steal-on scale-out gate (PASSED + FLIPPED, 2026-07-05)
+## Part C: historical R6 serving +S4 steal-on scale-out gate
 
-**CURRENT POLICY (2026-08-02).** This section records the historical decision
-and its evidence. A later exact-work counter run exposed a severe regression:
-the current steal-on path falls from about 1,950 requests/second with stealing
-off to 485 at +S2 and 118 at +S4. The stock serving daemon therefore defaults
-stealing off again. `DREAM_SERVING_STEAL=on` continues to exercise this
-correctness gate while the idle-probe and cross-home ownership policy is
-redesigned. See
+**Historical record.** This section preserves measurements from the retired
+process-migration implementation. A later exact-work counter run exposed a
+severe regression: the steal-on path fell from about 1,950 requests/second with
+stealing off to 485 at +S2 and 118 at +S4. The runtime now uses fixed scheduler
+residency and no longer recognizes `DREAM_SERVING_STEAL`. The current acceptance
+gate checks pinned multi-owner saturation and delivery correctness without a
+resident-home witness. See
 `runs/phoenix-fixed-work-scheduler-observer-2026-08-02.md`.
 
-**DONE.** The gate passed and `serving_steal_enabled()` now defaults ON. The last
-correctness bug was a spurious `noproc` DOWN for a live migrated `{alias,demonitor}`
+The historical gate passed after repairing a spurious `noproc` DOWN for a live
+migrated `{alias,demonitor}`
 monitor target (monitor routing trusted the pure `id%N` resolver over the inbox
 directory; see the
 [root-cause note](experiments/serving-multisched-stall.md#root-cause)); fixed by
-directory-authoritative monitor routing. `crates/dreamvm-acceptance/tests/serving_saturation_steal_on.rs`
-is un-`#[ignore]`d and is now a permanent regression guard (5/5 deterministic).
-Measured scale-out (steal-on default, powersave-locked box): +S1 1584 -> +S4 7562
+directory-authoritative monitor routing. The current
+`crates/dreamvm-acceptance/tests/serving_saturation_pinned.rs` retains the
+nonmovement liveness and misroute coverage. Historical measured scale-out was
++S1 1584 -> +S4 7562
 (4.77x) -> +S8 11214 -> +S16 13407 rt/s; 0 errors at +S{1,4,8}; +S16 showed 1 error
-in 69k: a +S16 gate run is owed (the gate validates +S4). The steps below remain the
-runbook for RE-measuring the +S curve or re-running the gate.
+in 69k. The steps below reproduce the workload shape only; they do not re-enable
+the deleted movement authority.
 
 **Governor on this box:** `scaling_governor` is `powersave` and cannot be set to
 `performance` (no root), and always has been, so every measurement here is on the
@@ -161,13 +162,7 @@ same governor. The DREAM/C-BEAM ratios are directly comparable (both sides, same
 governor); the scale-out SHAPE (+S4/+S1) is also governor-consistent. These are real
 comparative numbers, not a throwaway smoke.
 
-**The flip is now the default:** serving is steal-ON by default; set
-`DREAM_SERVING_STEAL=off` for the pre-flip steal-off behaviour (diagnostics/repro).
-A migration-count wind-down line is emitted at teardown under steal-on for gate (c).
-
-```bash
-DREAM_SERVING_STEAL=on ... scripts/perf-phoenix-liveview-load.sh   # steal-ON serving
-```
+The former steal toggle and migration-count wind-down line no longer exist.
 
 **Run the saturation curve** (the rig that first exposed the stall):
 
@@ -176,7 +171,7 @@ SCHEDULERS=4 MODE=saturation CLIENTS=32 DURATION_MS=5000 \
   scripts/perf-phoenix-liveview-load.sh
 ```
 
-**What GREEN looks like (all four required):**
+**What the historical migration gate required:**
 
 1. **Nonzero rt/s** at +S4, and ABOVE the S1 dispatch floor (~1750-1900 rt/s).
    Steal-ON scale-out is only proven if +S4 > +S1; a flat curve at the floor
@@ -202,10 +197,10 @@ for S in 1 4 8 16; do
 done
 ```
 
-Record the rt/s at each +S. The re-enable checklist item (c) passes when +S4
-saturation is nonzero rt/s, 0 errors, siblings migrate, and holds across the
-layout-shake. Then (d): the +S serving curve joins the scheduler-touching
-validation set, and the serve-loop `disable_steal()` can be dropped ON MAIN.
+Record the rt/s at each +S for historical comparison. Under the current pinned
+fallback, this curve measures fixed-owner dispatch and multi-owner runtime
+saturation. It neither proves a particular request crossed homes nor authorizes
+re-enabling movement. A flat curve is not by itself a routing failure.
 
 **Arena-UAF completeness slice (run alongside, the periodic arc-A check):** the
 serving + ETS + monitor/profile ASan matrix: see
@@ -221,7 +216,7 @@ cluster-gated.
   ratios (add `mutual` / `tailchain` / `callext` rows), plus a note on the Part A
   JIT-vs-interp deltas per lever.
 - **`status.md` serving section + `experiments/serving-multisched-stall.md`:**
-  the Part C +S curve rt/s and the green/not-green verdict on the steal-ON flip.
+  the Part C +S curve and its explicitly historical movement result.
 - **`runs/<name>-<date>.md`:** the full verbatim run artifact if a deeper
   snapshot is warranted (the `runs/` convention, e.g. `app-latency-2026-06-30.md`).
 

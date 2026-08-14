@@ -63,7 +63,8 @@ pub struct SchedulerIo {
 
     /// Every scheduler's distribution inbox, indexed by scheduler home.
     /// Installed only for a multi-scheduler set and used to forward an inbound
-    /// event when its target migrated after the coordinator chose a shard.
+    /// event when its target's fixed owner differs from the coordinator's
+    /// initial shard choice.
     pub dist_inbox_routes: Option<DistInboxRoutes>,
 
     /// Wake signal for the daemon's idle select.
@@ -237,8 +238,8 @@ pub struct SchedulerIo {
     /// kill the runner by alias (`exit(runner, kill)`). Populated when the eval
     /// runner is spawned, cleared on the runner's exit or on cancel. Every entry
     /// has a matching `ApplyResultRoute::EvalAlias` keyed by the same runner;
-    /// that route is the migration pin, so the runner and both scheduler-local
-    /// registries cannot be separated. Empty for every scheduler with no
+    /// that route pins the runner to its owner, so the runner and both
+    /// scheduler-local registries cannot be separated. Empty for every scheduler with no
     /// in-flight eval.
     pub eval_runners: HashMap<Vec<u32>, DreamPid>,
 }

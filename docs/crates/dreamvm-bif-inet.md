@@ -78,8 +78,9 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   owner's mailbox through interpreter-owned mailbox helpers.
 - Deferred active-HTTP charlists are process-lifecycle state: on-heap partial
   terms are GC roots, while `message_queue_data = off_heap` builds directly in
-  independent fragments and stays outside heap/root accounting. Both pin the
-  non-`Send` owner against scheduler migration and are dropped on owner exit.
+  independent fragments and stays outside heap/root accounting. The non-`Send`
+  owner remains on its fixed admission scheduler, and both forms are dropped on
+  owner exit.
   Interpreter, native-host, taskless, and fiber owners all advance one bounded
   slice before they may observe messages behind the placeholder.
 - Closing a socket stops its reader task, removes the registry entry, and
@@ -109,8 +110,9 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   bound, so applying them afterwards is a silent no-op that shows up as a
   restarted acceptor pool failing `eaddrinuse` and as `{ipv6_v6only, true}`
   reading back `false`.
-- Socket-holder processes remain pinned while they own live classic sockets;
-  scheduler migration must not strand registry-local resources.
+- Socket-holder processes follow the runtime-wide fixed-residency rule. Their
+  registry-local resources remain with the admission scheduler until owner
+  exit.
 - Packet framing state is shared by passive receives and active readers.
   Changes to packet mode, line delimiter, header size, delivery mode, and
   active budget must be observed by subsequent reads.

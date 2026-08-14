@@ -225,15 +225,9 @@ fn embedded_vm_reports_and_stops_its_scheduler_topology() {
 
     assert_eq!(schedulers, 3);
     assert_eq!(online, 2);
-    assert_ne!(
-        scheduler_mask & 0b10,
-        0,
-        "an online sibling must execute BEAM reductions"
-    );
     assert_eq!(
-        scheduler_mask & !0b11,
-        0,
-        "the initially-offline scheduler must not execute BEAM reductions"
+        scheduler_mask, 0b1,
+        "fresh descendants remain pinned to their admission owner"
     );
     let parked_mask: i64 = vm
         .node()
@@ -244,10 +238,9 @@ fn embedded_vm_reports_and_stops_its_scheduler_topology() {
             std::time::Duration::from_secs(10),
         )
         .expect("park work across schedulers");
-    assert_ne!(
-        parked_mask & 0b10,
-        0,
-        "the graceful drain must include a sibling-owned parked process"
+    assert_eq!(
+        parked_mask, 0b1,
+        "parked descendants retain their fixed admission owner"
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

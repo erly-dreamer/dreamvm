@@ -45,7 +45,7 @@ The full v0.8 baseline currently places these rows in the 10x class:
 
 | Priority | Workload | Current signal | First attribution question |
 | ---: | --- | --- | --- |
-| 1 | Phoenix saturation | OTP/DREAM throughput is 20.40x at +S1 and 2,064x to 5,966x at +S4 through +S16 | Which serving-time steal or migration step causes the scaling reversal, and which normal-slot process or message work owns the remaining single-level gap? |
+| 1 | Phoenix saturation | The last migration-era baseline put OTP/DREAM at 20.40x at +S1 and 2,064x to 5,966x at +S4 through +S16; a current fixed-residency baseline is missing | What fixed-owner process, message, and cross-home work owns the current single-level and multi-scheduler gap? |
 | 2 | Socket receive in list mode | 48.25x instructions and 31.16x cycles | How much work belongs to byte-list construction, collection, evacuation, and promotion? |
 | 3 | Process and message protocols | Gen-server, daemon ping-pong, and daemon mixed retain roughly 10x to 16x counter gaps | Which dispatch, mailbox, ownership, continuation, timer, lookup, or cross-home step first introduces the cost? |
 | 4 | Application compilation | 18.90x application-only wall time | How much belongs to interpreter/native coverage, terms and maps, roots and GC, code loading, and code-server coordination? |
@@ -58,21 +58,21 @@ can proceed independently. Binary parsing remains an emergency acceptance and
 negative-control row, but its previous local code-generation specialization is
 closed until a new generated-body profile supplies a material ceiling.
 
-The first fixed-work observer has identified the current scaling owner.
+The first fixed-work observer identified the scaling owner in the retired
+movement implementation.
 Fast-resume attempts, accepts, and declines are exactly zero at +S1, +S2, and
 +S4, which rejects registered-socket quietness as an owner for this path.
-Disabling serving-time stealing improves DREAM 3.80x at +S2 and 16.30x at +S4,
+Disabling serving-time stealing improved DREAM 3.80x at +S2 and 16.30x at +S4,
 restoring +S1-level throughput. Serving-time steal and migration policy
-therefore owns essentially the full current scaling reversal. A separate 6.5x
+therefore owned essentially the full observed scaling reversal. A separate 6.5x
 to 7.2x fixed-work gap remains after stealing is disabled and routes to the
 normal-slot process and message ladder. A repeated +S2 fixed-work row logs
 1,492 migrations, approximately 0.466 per request, while a matched one-request
 control logs zero. This supports request-path migration churn without yet
 identifying its lifecycle step. July's healthy +S4 gate logged roughly 15,000 to
 17,000 migrations, so raw volume is not causal by itself. The observer
-throughput is diagnostic, not a replacement for the headline baseline. July
-evidence showed steal-on scale-out, so this is a regression or owner shift to
-attribute, not evidence that stealing is inherently wrong. See the
+throughput is historical evidence, not a replacement for the current
+fixed-residency baseline. See the
 [fixed-work scheduler observer](../perf/runs/phoenix-fixed-work-scheduler-observer-2026-08-02.md).
 
 The Red watchlist currently includes ring, ETF round trip, counters after the
@@ -129,8 +129,9 @@ unrelated benchmark system. The packet carries:
 - tier attempts, completions, typed rejections, deoptimizations, yields, and
   resumes;
 - allocation, clone, copy, root, collection, movement, and reclamation work;
-- queue, send, receive, wake, park, steal, migration, continuation, and exact
-  decline reasons where relevant;
+- queue, send, receive, wake, park, fixed-owner continuation, and exact decline
+  reasons where relevant. Historical packets may retain retired steal and
+  migration counters when clearly labeled;
 - native-body self samples, helper-inclusive call-chain samples, and exact
   helper invocation counts as separate views;
 - attributed, lost, and unattributed profile samples plus the maximum removable
@@ -170,21 +171,22 @@ AOT startup work.
 - [x] Add feature-gated scheduler-local fast-resume attempt, success, and exact
   first-decline counters.
 - [ ] Distinguish idle socket registration from pending socket delivery, port
-  work, runnable siblings, cross-scheduler inboxes, timers, migration, and
-  observability gates when a measured fast-resume workload requires the
-  distinction. The Phoenix path records zero attempts and does not authorize a
+  work, runnable siblings, cross-scheduler inboxes, timers, and observability
+  gates when a measured fast-resume workload requires the distinction. The
+  historical Phoenix path records zero attempts and does not authorize a
   quietness-policy change.
-- [ ] Add fixed-work queue residence, wake, park, steal, migration, local send,
-  sibling send, continuation, and switch counters one domain at a time.
+- [ ] Add fixed-work queue residence, wake, park, local send, sibling send,
+  fixed-owner continuation, and switch counters one domain at a time.
 - [ ] Build the raw send/receive through ring, gen-server, daemon, and Phoenix
   semantic ladder.
 - [x] Run the fixed-work assembled Phoenix observer before changing scheduler
-  policy. Exact zero fast-resume attempts reject the registered-socket veto;
-  the steal-off A/B identifies serving-time steal and migration as the current
-  scaling owner.
-- [ ] Split idle pull from push rebalancing and count each steal request,
-  candidate, grant, decline, handoff, requeue, and queue-residence interval on
-  the fixed-work +S2 and +S4 rows.
+  policy. Exact zero fast-resume attempts rejected the registered-socket veto;
+  the historical steal-off A/B identified the now-retired serving movement
+  path as the scaling owner in that implementation.
+- [ ] Establish the new fixed-residency +S1, +S2, and +S4 baseline with owner
+  queue residence, local and sibling delivery, wake, park, and continuation
+  counters. Do not infer current redistribution cost from the historical
+  movement packet.
 
 ### Term and GC attribution
 
@@ -288,7 +290,7 @@ Four isolated workers may own these non-overlapping lanes:
 | Scheduler and process | Scheduler-domain counters and fixed-work messaging fixtures |
 | Term and GC | Ownership and movement counters plus socket-list fixtures |
 
-Only one worker edits the JIT compiler core, scheduler migration policy,
+Only one worker edits the JIT compiler core, scheduler ownership policy,
 process table, or term representation kernel at a time. Shared contracts land
 before their parallel consumers. Cross-repository erly work uses an isolated
 erly worktree and lands there before its DREAM adapter.

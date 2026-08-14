@@ -99,8 +99,8 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     pid
 }
 
-/// Build a two-scheduler set with P pinned to scheduler 0 and Q to scheduler 1
-/// (steal OFF -> fixed placement). Returns the schedulers plus P and Q.
+/// Build a two-scheduler set with P fixed on scheduler 0 and Q fixed on
+/// scheduler 1. Returns the schedulers plus P and Q.
 fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     const N: usize = 2;
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -108,7 +108,7 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let resolver_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         N,
         Arc::new(move |pid: &DreamPid| {

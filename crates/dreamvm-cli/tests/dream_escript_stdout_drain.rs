@@ -2,11 +2,11 @@
 //! scheduler count and through both `halt/1` and `init:stop/0`.
 //!
 //! A non-interactive escript writes through the `dreamvm_user_io` process that
-//! owns `standard_io`. With multiple schedulers, the producer and I/O server can
-//! run on different workers. Shutdown must not overtake an `io_request` that is
-//! still moving between them. That race preserves an initial prefix and loses
-//! trailing lines, so this test checks every numbered line rather than only the
-//! exit status or first write.
+//! owns `standard_io`. With multiple physical owners, shutdown must not
+//! overtake pending io-server work. The historical race preserved an initial
+//! prefix and lost trailing lines, so this test checks every numbered line
+//! rather than only the exit status or first write. It does not observe or
+//! require cross-owner placement of the producer.
 //!
 //! `dream_eval_multi_scheduler_stdout_drain` locks the same drain for the
 //! `erl -noshell -eval '..., halt(0)'` launcher. This test is the ESCRIPT
@@ -22,15 +22,14 @@
 //! iterations, at `+S 1`, `+S 4`, and `+S 8`, and for both the `halt(0)` and
 //! `init:stop()` exit routes, every line must reach stdout.
 //!
-//! The line count is large enough for the producer to cross an idle-steal
-//! boundary. A handful of lines can remain on one worker and miss the
-//! cross-scheduler path entirely.
+//! The line count is large enough to keep stdout work pending while the exit
+//! route settles across the configured physical-owner topology.
 
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Lines the escript prints, enough to exercise mid-run worker migration.
+/// Lines the escript prints, enough to exercise pending output at shutdown.
 const N_LINES: usize = 500;
 
 /// Iterations per scheduler count and exit route. The timing-sensitive failure
@@ -176,13 +175,13 @@ fn escript_stdout_drains_at_single_scheduler_halt() {
 
 #[test]
 fn escript_stdout_drains_at_four_schedulers_halt() {
-    // +S 4: the producer can move to a sibling worker mid-run.
+    // +S 4: exercise the multi-owner halt path without assuming placement.
     assert_drains(4, ExitRoute::Halt);
 }
 
 #[test]
 fn escript_stdout_drains_at_eight_schedulers_halt() {
-    // +S 8: the highest fan-out here; the producer steal is most likely to fire.
+    // +S 8: the widest physical-owner topology in this test.
     assert_drains(8, ExitRoute::Halt);
 }
 

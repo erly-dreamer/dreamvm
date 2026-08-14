@@ -54,7 +54,6 @@ fn boot_controller_cannot_recover_raw_resident_authority() {
         "process_table_mut(",
         "ResidentOps::bind",
         ".initial_call =",
-        ".migration_pinned =",
         ".group_leader =",
     ] {
         assert!(
@@ -114,7 +113,6 @@ fn boot_preparation_precedes_the_single_publication_tail() {
     let table = read(root.join("crates/dreamvm-process/src/table.rs"));
     let prepare = rust_item(&table, "pub fn prepare_boot_driver(");
     assert!(prepare.contains("self.process.initial_call = initial_call.map"));
-    assert!(prepare.contains("self.process.flags.migration_pinned = true"));
     assert!(prepare.contains("self.process.group_leader = group_leader"));
     assert!(!prepare.contains("ProcessTable"));
 }

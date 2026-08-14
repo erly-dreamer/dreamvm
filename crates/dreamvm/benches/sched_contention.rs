@@ -1,36 +1,33 @@
 // Criterion benchmark: multi-scheduler throughput as scheduler count scales.
 //
-// PURPOSE -- this is a MEASUREMENT rig, not a pass/fail test. It answers one
+// PURPOSE: this is a MEASUREMENT rig, not a pass/fail test. It answers one
 // question with numbers: as DREAM runs N real scheduler threads (N=1,2,4) over
 // one shared `Arc<Environment>`, do the multi-scheduler runtime's contention
-// guards hold up? Those guards are the multi-scheduler R1-R6 + M1-M5 substrate
-// (`docs/design/scheduler/multi-scheduler-runtime.md`): the per-scheduler MPSC inbox
-// (R2), the Chase-Lev work-stealing run queue (R3), steal-on-idle migration
-// (M1-M5), and the cross-scheduler send routing (R2/R6). This rig drives them
-// under load and reports the scaling.
+// guards hold up? The current guards are the per-scheduler MPSC inbox,
+// owner-local run queue, and cross-scheduler send routing. This rig drives them
+// under fixed process residency and reports the scaling.
 //
 // It informs the CONTENTION-CLASS triggers in `docs/process/backlog.md` (the
 // "Multi-scheduler contention rig" entry): a workload whose aggregate
-// throughput FAILS to scale with N -- i.e. wall-clock for fixed per-thread work
-// RISES as threads are added -- exposes a contention guard that does not hold
-// (inbox lock thrash, steal-probe livelock, a shared atomic on the hot path).
+// throughput FAILS to scale with N, meaning wall-clock for fixed per-thread work
+// RISES as threads are added, it exposes a contention guard that does not hold
+// (inbox lock thrash or a shared atomic on the hot path).
 // Flat per-thread wall-clock as N rises = the guards hold and throughput scales.
 //
 // # The two contended workloads
 //
-//   cpu_storm  -- M always-runnable busy loops (`Label; Jump Label`) seeded one
+//   cpu_storm: M always-runnable busy loops (`Label; Jump Label`) seeded one
 //                 batch per scheduler. Each scheduler drives its OWN run queue;
-//                 the only cross-scheduler interaction is steal-on-idle when a
-//                 queue empties. This is the work-stealing-churn + per-scheduler
-//                 run-queue case. Aggregate reductions should scale ~linearly
+//                 no task transfers between queues. Aggregate reductions should
+//                 scale approximately linearly
 //                 with N (each thread is a core doing independent BEAM work). If
-//                 it does NOT, the run-queue/steal machinery is the bottleneck.
+//                 it does NOT, the owner-local run queue is the bottleneck.
 //
-//   msg_storm  -- every scheduler hosts receivers AND sends a storm of messages
+//   msg_storm: every scheduler hosts receivers AND sends a storm of messages
 //                 to receivers owned by OTHER schedulers, so every send takes the
 //                 cross-scheduler arm (routes onto a sibling's MPSC inbox, which
 //                 the sibling drains at slot entry). This is the inbox + routing
-//                 contention case -- the per-scheduler inbox is the structure
+//                 contention case. The per-scheduler inbox is the structure
 //                 that would thrash if cross-scheduler delivery does not scale.
 //
 // # What is timed
@@ -45,13 +42,13 @@
 // HOW TO READ IT: run `cargo bench -p dreamvm --bench sched_contention`. For
 // each workload compare `n1` / `n2` / `n4`. Near-equal times across N =
 // contention guards hold (throughput scales with cores). Times that climb with
-// N = a contention guard is the bottleneck -- the signal that fires the
+// N = a contention guard is the bottleneck, the signal that fires the
 // contention-class trigger and would justify a guard rework.
 //
 // DISCIPLINE: this drives REAL `Scheduler`s built by the production
 // `SchedulerSet` over real OS threads running real `.beam`-shaped bytecode
-// (constructed `DreamModule`s -- the same fixture shape the multi-scheduler
-// stress + steal-on-idle integration tests use). No mock scheduler: a bench
+// (constructed `DreamModule`s, the same fixture shape the multi-scheduler
+// stress tests use). No mock scheduler: a bench
 // over a mock would measure the mock, not the runtime.
 
 #![allow(missing_docs)]
@@ -75,7 +72,7 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
 }
 
 // ---------------------------------------------------------------------------
-// Tunables -- kept modest so the bench COMPILES + runs fast (inner-loop cost
+// Tunables: kept modest so the bench COMPILES + runs fast (inner-loop cost
 // matters; a bench nobody runs informs nothing).
 // ---------------------------------------------------------------------------
 
@@ -224,8 +221,8 @@ fn drive_fixed_slots(schedulers: Vec<Scheduler>, slots: usize) {
 // ---------------------------------------------------------------------------
 
 /// cpu_storm: N schedulers, each seeded with `BUSY_LOOPS_PER_SCHED` CPU loops.
-/// Steal-on-idle ENABLED (the production path) so the work-stealing machinery is
-/// exercised when a queue drains.
+/// Fixed residency keeps every loop on the scheduler where the benchmark
+/// admitted it.
 fn setup_cpu_storm(n: usize) -> Vec<Scheduler> {
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_map = Arc::clone(&placement);
@@ -260,16 +257,16 @@ fn setup_cpu_storm(n: usize) -> Vec<Scheduler> {
 /// msg_storm: N schedulers, each hosting `RECEIVERS_PER_SCHED` parked receivers.
 /// Pre-route `MSGS_PER_PAIR` cross-scheduler sends from every scheduler to every
 /// OTHER scheduler's receivers, so the inbox is primed full and each `run_one`
-/// drains a batch -- the cross-scheduler inbox throughput under load. Steal is
-/// DISABLED so placement is fixed (a receiver stays on its scheduler, so a
-/// sibling's send always takes the cross-scheduler arm -- the path we measure).
+/// drains a batch, measuring cross-scheduler inbox throughput under load. A
+/// receiver stays on its admission scheduler, so a sibling's send always takes
+/// the cross-scheduler arm measured here.
 fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_map = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let domain = primary.vm_identity_domain().clone();
     let resolver_domain = domain.clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         n,
         Arc::new(move |pid: &DreamPid| {

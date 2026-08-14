@@ -419,10 +419,12 @@ impl VmConfig {
 
     /// Select the BEAM scheduler workers owned by this VM.
     ///
-    /// The default is one online scheduler. Every configured worker gets a
-    /// dedicated OS thread and is joined when the VM stops or startup rolls
-    /// back. This setting controls BEAM reduction scheduling; native async,
-    /// thread, and fiber process homes retain their own execution contracts.
+    /// The default is one reported-online scheduler. Every configured worker
+    /// gets a dedicated OS thread, drives its complete local event loop, and is
+    /// joined when the VM stops or startup rolls back. Under the current pinned
+    /// fallback, the online count is observable configuration state rather than
+    /// an execution or placement gate. Native async, thread, and fiber process
+    /// homes retain their own execution contracts.
     ///
     /// Named distribution supports this topology: one coordinator owns peer
     /// connections while sibling workers publish ordered distribution work.

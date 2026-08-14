@@ -16,8 +16,8 @@ later-holder-conversion, or rejection description below is superseded.
 
 `dreamvm-process` owns DREAM's process lifecycle state and the operations that
 make processes interact: spawning, message delivery, links, monitors, exits,
-registered names, aliases, timers, suspension, hibernation, and migration
-between schedulers.
+registered names, aliases, timers, suspension, and hibernation. The scheduler
+currently keeps each resident on its admission home.
 
 The crate does not execute BEAM instructions and does not own run queues.
 `dreamvm-interp` owns registers, instruction pointers, call stacks, and CPU
@@ -89,14 +89,14 @@ the child. The child is observable as `Created` until the scheduler consumes
 that intent. Activation retains task-map and queue-membership capacity, pins
 the exact pending directory generation, seats the task and `Runnable` status
 privately, flips that cell to `Active`, and publishes `in_queue` plus the
-Chase-Lev token last. Dropping private seating before that no-error tail
-restores `Created` and removes the task exactly. A sibling thief therefore
-cannot observe runnable work while its joined cell is `PendingSpawn`.
+owner-local queue token last. Dropping private seating before that no-error tail
+restores `Created` and removes the task exactly. A sibling can observe queue
+depth but cannot remove runnable work while its joined cell is `PendingSpawn`.
 Ordinary parentless direct admission instead retains resident-map and
 conditional pending-limit capacity plus a private `Created` process while the
 scheduler prepares execution ownership. The embedded boot driver uses the
-same move-only reservation and installs its fixed initial-call observation,
-migration pin, and optional group leader while the process is still private.
+same move-only reservation and installs its fixed initial-call observation and
+optional group leader while the process is still private.
 Those fields introduce no public spawn option or postpublication table
 mutation. `reserve_existing` remains a bounded bridge for already-minted local
 runtime-helper identities, and the substrate's `local_pid` plus unbound test
@@ -108,8 +108,8 @@ exposes the producer by reference, so it adds no second hot-path reference
 count. Production cross-owner delivery consumes that resolution: a resident
 miss resolves once, stages through the selected producer, and posts one exact
 route wake carrying the same observation. Receiver schedulers re-resolve
-before acting. The scheduler handoff has not adopted `Moving` and still uses
-the compatibility adapter described below.
+before acting. Production has no scheduler handoff and does not publish
+`Moving`.
 
 Exit enters `Closing` before resident removal, closes producer admission,
 clears routing and visibility, and grants one exact cleanup owner. The removed
@@ -245,7 +245,6 @@ public surface covers:
 - local registered names and aliases;
 - suspension, resume, hibernation, flags, and process introspection;
 - receive timers and timer delivery;
-- migration handoff between scheduler tables;
 - transport-neutral pending operations for distributed targets.
 
 The selected C3 replacement and exact current entry points are tracked in the
@@ -258,22 +257,21 @@ contract to current entries and deletion owners. This scope continues to
 describe current production behavior until those rows are integrated and their
 bridges are deleted.
 
-The table also owns a `TimerWheel` for its resident processes. A migration
-moves the `Process` and its live receive timer together; leaving the timer on
-the old scheduler would make a legal receive timeout disappear.
+The table also owns a `TimerWheel` for its resident processes. Under the
+current local-only residency policy, the process and its receive timer remain
+on the same scheduler until close.
 
 Process admission is VM-wide and inseparable from the PID-directory root shared
 by sibling tables. A fresh reservation acquires one atomic `+P` slot, mints one
 nonwrapping PID, and installs one private directory generation before it returns.
 A genuine exit closes the published generation, removes the resident, publishes
 `Dead`, and returns its slot. An older route pin may retain a weak tombstone but
-cannot retain `+P`. Migration carries a lease for that exact generation;
-the compatibility-flight envelope owns its cleanup transaction rather than
-leaving it to an independently dropped PID token. Abandonment or a failed
-pre-seat install enters and seals `Closing`, destroys the retained `Process`
-while `+P` remains charged, then publishes `Dead` and releases `+P`. Successful
-installation performs every fallible preparation before an allocation-free
-process-and-reservation transfer that disarms cleanup. `ProcessLimit` is the
+cannot retain `+P`. The process-layer movement precursor retains that exact
+generation but has no production scheduler consumer. Any later resident flight
+must own the same cleanup transaction rather than leaving it to an independently
+dropped PID token. Its successful destination installation must perform every
+fallible preparation before an allocation-free resident-and-reservation
+transfer disarms cleanup. `ProcessLimit` is the
 checked nonzero value used by the embedding facade, while low-level `+P` and
 daemon configuration update the same directory-owned ceiling through
 `ProcessTable`. Independently constructed standalone tables receive separate
@@ -619,13 +617,12 @@ one wake with the same observation only after admission succeeds.
 
 The receiver re-resolves every exact wake. `Current` may apply only to the
 physical resident owner. `Superseded` is restamped and reposted before any
-resident action. Terminal classifications fail closed. During the current
-split migration, `MigrationOverride` is consulted only after physical
-residency is absent; an exact record arriving before its resident is buffered
-by `ExactRouteKey` and reclassified after seating. The raw cross-scheduler
-lane still carries scheduler and PID controls, migration, timer access,
-inspection, and external-completion wakes. Splitting or deleting those controls
-is later C3 work.
+resident action. Terminal classifications fail closed. Under local-only
+residency, `MigrationOverride` describes static non-base initial placement and
+there is no arrival-before-resident interval. The raw cross-scheduler lane still
+carries scheduler and PID controls, timer access, inspection, and
+external-completion wakes. Splitting or deleting those controls is later C3
+work.
 
 The crate-private `begin_migration` precursor consumes that complete resolution
 rather than accepting a separately supplied PID or producer. It is not exported
@@ -699,30 +696,26 @@ close or route exhaustion drains its reservation. Exit, halt, and teardown
 retain the same destructor-order guarantee.
 
 The scheduler has no `begin_migration` call site and has not adopted that
-process-private precursor. Its current split-record handoff still uses the named
-`prepare_route_home_update` compatibility adapter, which validates the
-retained generation and stable producer, pins the shard while the destination
-seats, and advances the route epoch with the home update. Exact delivery wakes
-remain safe across that split because they retain their observation and are
-reclassified at each receiver. `MigratingProcess` itself now keeps the process
-and PID reservation in one armed transaction: every validation, capacity
-reservation, route preparation, and timer preparation precedes seating; the
-allocation-free seating tail transfers both and disarms cleanup. Pre-seat
-unwind instead runs the ordinary close-before-drop transaction. The precursor
-models pending-spawn route phase preservation, but no production resident
-movement consumes it. It does not replace `MigrationOverride`, join resident
-or run-lease ownership, assign the final wake frontier, or consume
-owner-granted movement authority.
+process-private precursor. The former split-record handoff and
+`MigratingProcess` transaction are deleted. Exact delivery wakes remain safe
+because they retain their observation and are reclassified at each receiver.
+The precursor continues to model pending-spawn route phase preservation, but no
+production resident movement consumes it. It does not replace the static
+placement directory, join resident or run-lease ownership, assign the final
+wake frontier, or consume owner-granted movement authority.
 
 The inbox creates its producer lazily when a route is required, and the handle
-then remains stable while the process moves between tables. The `PidDirectory`
+then remains stable while the process remains on its admission table. The
+`PidDirectory`
 enables routes only for a scheduler set that needs cross-scheduler addressing
 and returns an `InboxDirectory` with no mutation surface. A one-scheduler VM
 still publishes the same liveness cell, but its route field remains empty and no
 producer is created. An allocated but empty producer avoids its staging lock.
-The separate sixteen-shard `MigrationOverride` remains a temporary placement
-bridge. Delivery consults it only after a physical resident miss; raw control
-routing still uses its combined home resolver.
+The separate sixteen-shard `MigrationOverride` remains a temporary static
+placement bridge. Scheduler assembly writes it only when a resident's actual
+initial home differs from the base resolver, and exit removes that entry.
+Delivery consults it only after a physical resident miss; raw control routing
+still uses its combined home resolver.
 
 The current 64-bit Linux `ArrivalCell` value is 72 bytes with 8-byte alignment,
 and the live-or-dead `PublicationEntry` map value is 16 bytes with 8-byte
@@ -987,8 +980,8 @@ disappears. The node driver consumes that existing detached owner directly; it
 does not defer the detach until the queue is drained.
 
 Sequential-trace serial state follows OTP's split representation. The
-process-local clock and last-count live in the lazy cold-state cluster and move
-with the process during scheduler migration; `SeqTraceToken` carries only the
+process-local clock and last-count live in the lazy cold-state cluster and stay
+with the process on its admission scheduler; `SeqTraceToken` carries only the
 latest event/wire snapshot. A send increments the clock without moving the
 last-count, a receive installs the arriving snapshot unchanged while updating
 the counters beneath it, and spawn inheritance seeds both child counters from
@@ -1013,10 +1006,10 @@ checked non-zero value before work begins. In a scheduler set, the reconnect
 fence remains armed until every scheduler home has applied its node-down shard.
 Applying node-down always retires pending reply ownership, even when atom
 admission prevents DREAM from constructing the local `noconnection` message.
-Pending reply ownership continues to migrate with its requester. An in-flight
-migration keeps the reconnect fence armed until the destination has observed
-node-down, closing the ordering window between the separate distribution and
-migration inboxes without pinning application work to one scheduler.
+Pending reply ownership stays with its requester on the admission scheduler.
+The reconnect fence remains armed until every scheduler home has observed
+node-down, closing the ordering window between distribution ingress and the
+owner-local process state.
 
 An inbound distributed spawn request is validated against a closed set of
 options before any child exists. Accepting an option means honouring it, so an
@@ -1036,7 +1029,7 @@ link or monitor only when a child exists; a refusal has no placeholder pid or
 parallel success flag that can contradict its payload.
 
 Locally minted identities retain their VM domain across copies, detached
-storage, scheduler migration, and wire projection. Source-erased inbound
+storage, later resident movement, and wire projection. Source-erased inbound
 values classify as local only on an exact current node-and-creation match;
 known-source cross-VM movement remains External even if visible fields happen
 to match.
@@ -1082,7 +1075,7 @@ doc-hidden higher-ranked callback constructor that is the only cross-crate
 construction surface. Every `ResidentOps` method uses that one shape. The sole
 production population remains `ProcessTable`, which implements the private
 backend directly so the returning table bind stays source-compatible during
-migration. The inactive callback path borrows a typed function table and a
+the direct storage cut. The inactive callback path borrows a typed function table and a
 caller context on the stack, then runs a continuation with `&mut ResidentOps`
 for one fresh scope. Scheduler composition will populate those callbacks from a
 scoped `&mut RunLease`; the higher-ranked scope already prevents the facade,
@@ -1092,7 +1085,7 @@ foreign VM, absent key, or mismatched pid and key before any continuation runs.
 It has no public backend trait, selector, unsafe erased pointer, per-call
 allocation, or retained backend state.
 
-The current table-backed population path is only the production migration
+The current table-backed population path is only the production cutover
 adapter. It and all production `ResidentOps::bind(ProcessTable, ...)` sites
 must disappear in the same direct switch. Concrete `ResidentStore`,
 `ResidentBody`, queue membership, `RunLease`, and quiescence types belong
@@ -1158,8 +1151,8 @@ features:
   liveness cells with empty route fields and does not construct the read-only
   inbox facade. Exact route lookup clones the cell once and borrows its producer,
   avoiding a second reference-count operation. The separate sixteen-shard
-  `MigrationOverride` remains a migration-only compatibility bridge and is not
-  touched by same-owner delivery.
+  `MigrationOverride` remains a static non-base-placement compatibility bridge
+  and is not touched by same-owner delivery.
 - Resident lookup packs a local pid's id and serial into the private
   `PackedLocalPidKey` u64 and uses an identity hasher; the node component has
   already been checked before that hot lookup. The public cached
@@ -1209,7 +1202,7 @@ shared routed-send seam. Every such attempt has exactly one outcome:
 
 - `resident_admissions` means the resident table accepted the message or its
   I/O reply slot;
-- `transfer_handoffs` means a channel or migration-stable producer accepted
+- `transfer_handoffs` means a channel or stable route producer accepted
   the transfer; and
 - `dead_target_drops` means the concrete local target was absent.
 
@@ -1293,7 +1286,7 @@ Without `unsafe-arena`, the crate forbids unsafe Rust.
 Crate tests cover pid allocation, spawn defaults and flags, pending-work limit
 bounds and composition, lifecycle cleanup, links, monitors, aliases, registered
 names, liveness, signal classification, arrival ordering, selective receive,
-staged delivery, migration, timers, and distribution handoff values. Each
+staged delivery, timers, and distribution handoff values. Each
 module with a shared lock also has a test that poisons it from a panicking
 thread and then drives the structure from the survivor.
 
@@ -1302,7 +1295,7 @@ thread and then drives the structure from the survivor.
 committed cases; entries with executable OTP expressions are regenerated with
 `cargo xtask gen-process-oracle`, while explicitly documented status cases are
 checked against pinned OTP source. Higher-level scheduler tests verify actual
-draining, waking, migration, and `.beam` execution.
+draining, waking, fixed residency, and `.beam` execution.
 
 Useful focused commands are:
 

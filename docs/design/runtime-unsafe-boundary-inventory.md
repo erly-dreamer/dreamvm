@@ -501,49 +501,6 @@ Flags: `GATED`.
   `crates/dreamvm-sched/Cargo.toml` (all `install_arena`, `young_arena`, and
   `unsafe-arena` sites).
 
-### U09: migration envelope unsafe `Send`
-
-Flags: `UNGATED`.
-
-- Current operation and invariant: `MigratableProcess` unsafely asserts `Send`
-  for one move-only envelope containing a pid, a separately boxed lifecycle
-  process, a separately boxed scheduler task, and the runnable bit. Packing is
-  allowed only when the process is quiescent and has no live non-migratable or
-  yielding BIF state; both records and their arena graph must move together.
-- Current gate and default: the unsafe implementation is unconditional in
-  `dreamvm-sched`; there is no per-crate feature gate.
-- Present owner and evidence: `dreamvm-sched::migration` owns construction and
-  unpacking. Scheduler migration tests and current field coupling are the
-  production evidence. The safe, feature-gated `run_transfer_tournament`
-  compares current split storage with the selected combined resident but has no
-  production authority. Neither is a fresh ADR 0009 certification for C3.
-- Selected future owner or capability: C3 selects one boxed process resident,
-  a single owner grant, `DemandCell`, a move-only transfer packet, and
-  `RunLease` quiescence. That packet is the one exact replacement owner.
-- Fresh evidence required: C3 requires a fresh ADR 0009 resident-transfer
-  decision before production unsafe adoption, plus Loom or equivalent
-  ownership interleavings, fault injection at every handoff, duplicate-owner
-  rejection, terminal-path cleanup, and representative local and migrated
-  density and latency measurements.
-- Deletion or recertification condition: delete this split-record envelope and
-  its unsafe `Send` when the combined boxed resident packet lands. If the final
-  packet still needs an unsafe auto-trait assertion, gate and certify that exact
-  type rather than inheriting this implementation.
-- Trust, multi-VM, and density risk: concurrent ownership is data-race and UAF
-  territory. Destination VM, process domain, and generation must match before
-  unpack; two separately allocated resident records waste density and cache
-  locality.
-- Exact source evidence: `crates/dreamvm-sched/src/migration.rs`
-  (`MigratableProcess`, its unsafe `Send`, `new`, and `MigrationPayload`
-  implementation), `crates/dreamvm-sched/src/run_loop/drain.rs`
-  (`pack_and_route_migration` and `install_migration`),
-  `crates/dreamvm-sched/src/run_transfer_tournament.rs` (`CurrentByValue`,
-  `BoxedPointerLease`, `RunLease`, transfer guards, and terminal scenarios),
-  `crates/dreamvm-resources/src/cross_sched.rs` (`MigrationPayload` and
-  `CrossSchedSignal::Migrate`),
-  `crates/dreamvm-sched/src/process_kernel.rs`, and
-  `crates/dreamvm-sched/Cargo.toml` (`run-transfer-tournament`).
-
 ### U10: whole-runtime-owner unsafe `Send` assertions
 
 Flags: `UNGATED`, `OWNER-OPEN`.
@@ -564,8 +521,8 @@ Flags: `UNGATED`, `OWNER-OPEN`.
   surviving unsafe assertion to one exact final owner or delete it.
 - Fresh evidence required: prove no interior worker alias survives relocation,
   all live fibers obey their pin, all resident grants are quiescent, and VM
-  teardown drains external owners. If movement is part of the optimized
-  resident transfer, it joins U09's fresh ADR 0009 packet.
+  teardown drains external owners. Any future owner-granted resident transfer
+  that needs unsafe code requires its own fresh ADR 0009 packet.
 - Deletion or recertification condition: revisit both implementations after
   the resident and scheduler environment split. Delete broad assertions where
   fields become independently owned; recertify only a final indivisible owner.
@@ -590,15 +547,14 @@ Flags: `UNGATED`.
   intentionally uses `deny`, not `forbid`, solely for this assertion; no
   feature disables it.
 - Present owner and evidence: `dreamvm-fiber` owns the future and ADR 0033 owns
-  its pin and drop contract. Scheduler predicates reject migration while a live
-  fiber is attached.
+  its pin and drop contract. The resident stays on its admission scheduler.
 - Selected future owner or capability: C3 retains the fiber as a pinned
   external owner beside, not inside, the generally movable resident lifecycle.
   `RunLease` and the transfer packet must refuse movement until it is absent.
 - Fresh evidence required: recertify first-poll pinning, same-thread resume and
   drop, cancellation, panic, wrong-thread leak containment, and VM close against
-  the final C3 resident. If C3 changes unsafe transfer rather than merely
-  retaining the pin, it joins U09's fresh ADR 0009 packet.
+  the final C3 resident. Any later unsafe owner-granted transfer must enter a
+  fresh ADR 0009 packet rather than inherit this row.
 - Deletion or recertification condition: retain only if the final resident has
   one explicit pin arm and teardown protocol; otherwise replace the unsafe
   assertion with a non-`Send` home-thread side owner.
@@ -610,10 +566,10 @@ Flags: `UNGATED`.
   `crates/dreamvm-fiber/src/future.rs` (`unsafe impl Send for FiberFuture` and
   poll/drop guards), `crates/dreamvm-fiber/Cargo.toml`, ADR 0033, and scheduler
   pin and owner checks in `crates/dreamvm-sched/src/process_kernel.rs`
-  (`spawn_fiber` and `drive_fibers`),
-  `crates/dreamvm-process/src/process.rs` (`Process::is_migratable`), and
-  `crates/dreamvm-sched/src/run_loop/drain.rs` (`pack_and_route_migration` and
-  `poll_fiber_trap`).
+  (`spawn_fiber` and `drive_fibers`) and
+  `crates/dreamvm-sched/src/run_loop/drain.rs` (`poll_fiber_trap`). Current
+  owner-only queues and the absence of a resident transfer API keep the fiber
+  on its admission scheduler.
 
 ### U12: type-erased native fast-resume scheduler alias
 

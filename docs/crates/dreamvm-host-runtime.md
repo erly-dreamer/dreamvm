@@ -284,12 +284,10 @@ parking is explicit in the process-home API.
 
 The native `memsup` service requests the node-wide largest process through its
 ordered effect lane. The scheduler snapshots the shared live-pid set and sends
-one asynchronous memory lookup to each pid's current owner. Owner routing
-follows migration and buffers a query that reaches the destination before the
-process records do; a process that exits after the snapshot contributes no
-value. The final lookup reduces the result and returns it as an ordinary
-service message. Neither the hosted callback nor a scheduler waits on another
-scheduler or borrows a sibling's process table.
+one asynchronous memory lookup to each pid's fixed owner. A process that exits
+after the snapshot contributes no value. The final lookup reduces the result
+and returns it as an ordinary service message. Neither the hosted callback nor
+a scheduler waits on another scheduler or borrows a sibling's process table.
 
 The native `cpu_sup` service monitors each process that requests utilization
 data. Its per-caller baseline is removed on the ordinary `DOWN` message, so
@@ -370,12 +368,14 @@ registry grow past the configured bound.
 
 BEAM-capable embedders select scheduler workers with one checked
 `SchedulerTopology` value. `SchedulerTopology::new(total)` starts every worker
-online; `with_online(total, online)` keeps the total fixed while selecting the
-initial online count. Both counts are validated before startup, and the default
-is one online worker. Each worker owns an OS thread and participates in the
-same routing, migration, quiescence, and shutdown protocol. This setting is
-specifically for BEAM reduction scheduling. Native async, thread, and fiber
-process homes keep their existing execution contracts.
+with the full reported online count; `with_online(total, online)` keeps the
+physical total fixed while selecting the initial reported online count. Both
+counts are validated before startup, and the default is one physical worker
+reported online. Under pinned residency every physical worker drives its full
+event loop, admits local descendants, and participates in fixed-owner routing,
+quiescence, and shutdown. The online count is observable configuration state,
+not a drive or placement gate. Native async, thread, and fiber process homes
+keep their existing execution contracts.
 
 The `beam` configuration additionally owns:
 

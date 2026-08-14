@@ -1074,8 +1074,8 @@ mod tests {
         transition: &DistributionWorkerTransition,
     ) -> Result<DistributionWorkerTransitionOutcome, DistributionWorkerTransitionError> {
         for _ in 0..10_000 {
-            let _ = primary.run_one_gated();
-            let _ = worker.run_one_gated();
+            let _ = primary.run_one();
+            let _ = worker.run_one();
             endpoint.drive(worker).unwrap();
             if let Some(result) = transition.try_wait() {
                 return result;
@@ -1341,8 +1341,8 @@ mod tests {
         let quiesce = bridge.quiesce().unwrap();
         let mut command = None;
         for _ in 0..10_000 {
-            let _ = primary.run_one_gated();
-            let _ = worker.run_one_gated();
+            let _ = primary.run_one();
+            let _ = worker.run_one();
             match endpoint.commands.try_recv() {
                 Ok(next) => {
                     command = Some(next);
@@ -1418,8 +1418,8 @@ mod tests {
         let quiesce = bridge.quiesce().unwrap();
         let mut applied = false;
         for _ in 0..10_000 {
-            let _ = primary.run_one_gated();
-            let _ = worker.run_one_gated();
+            let _ = primary.run_one();
+            let _ = worker.run_one();
             match endpoint.commands.try_recv() {
                 Ok(command) => {
                     assert_eq!(
@@ -1737,8 +1737,8 @@ mod tests {
 
         let mut quiesce = None;
         for _ in 0..10_000 {
-            let _ = primary.run_one_gated();
-            let _ = worker.run_one_gated();
+            let _ = primary.run_one();
+            let _ = worker.run_one();
             endpoint.drive(&mut worker).unwrap();
             match bridge.quiesce() {
                 Ok(transition) => {
@@ -1767,8 +1767,8 @@ mod tests {
         drop(bridge.quiesce().unwrap());
 
         for _ in 0..10_000 {
-            let _ = primary.run_one_gated();
-            let _ = worker.run_one_gated();
+            let _ = primary.run_one();
+            let _ = worker.run_one();
             endpoint.drive(&mut worker).unwrap();
             let state = bridge.state.lock().expect("worker bridge state poisoned");
             if !state.transition_in_flight {
@@ -1872,9 +1872,9 @@ mod tests {
         let transition = bridge.activate(&runtime, &primary).unwrap();
         let mut result = None;
         for _ in 0..10_000 {
-            let _ = primary.run_one_gated();
-            let _ = worker.run_one_gated();
-            let _ = endpointless_worker.run_one_gated();
+            let _ = primary.run_one();
+            let _ = worker.run_one();
+            let _ = endpointless_worker.run_one();
             endpoint.drive(&mut worker).unwrap();
             if let Some(outcome) = transition.try_wait() {
                 result = Some(outcome);
@@ -1927,9 +1927,9 @@ mod tests {
         let activate = bridge.activate(&runtime, &primary).unwrap();
         let mut activated = None;
         for _ in 0..10_000 {
-            let _ = primary.run_one_gated();
-            let _ = worker.run_one_gated();
-            let _ = other_worker.run_one_gated();
+            let _ = primary.run_one();
+            let _ = worker.run_one();
+            let _ = other_worker.run_one();
             endpoint.drive(&mut worker).unwrap();
             closed_endpoint.drive(&mut other_worker).unwrap();
             if let Some(outcome) = activate.try_wait() {
@@ -1947,9 +1947,9 @@ mod tests {
         let quiesce = bridge.quiesce().unwrap();
         let mut result = None;
         for _ in 0..10_000 {
-            let _ = primary.run_one_gated();
-            let _ = worker.run_one_gated();
-            let _ = other_worker.run_one_gated();
+            let _ = primary.run_one();
+            let _ = worker.run_one();
+            let _ = other_worker.run_one();
             endpoint.drive(&mut worker).unwrap();
             if let Some(outcome) = quiesce.try_wait() {
                 result = Some(outcome);

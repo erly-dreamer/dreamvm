@@ -36,18 +36,17 @@ beam = [
     "dreamvm-rust-process/beam",
 ]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module
-# + the process-crate stage hook so all four suspect-seam hooks (stage-vs-wake,
-# migration transit, status-flip-vs-wake, wake-vs-ingest) and the negative-control
-# wake-swallow exist. OFF by default -- the shipped scheduler hot path is hook-free.
-# Enabled by the real-thread stress rig
-# (`tests/serving_realthread_stress.rs`, `--features fault-inject`).
+# plus the process-crate stage hook so the retained stage, status, wake, and
+# ingest delay seams exist. OFF by default. The shipped scheduler hot path is
+# hook-free.
+# Enabled by focused scheduler fault tests.
 fault-inject = [
     "beam",
     "dreamvm-resources/fault-inject",
     "dreamvm-process/fault-inject",
 ]
-# Compile scheduler-local fast-resume, running-process GC-root, and
-# work/migration counters, then forward the process, GC, and socket-builder
+# Compile scheduler-local fast-resume, running-process GC-root, and work
+# counters, then forward the process, GC, and socket-builder
 # observers used by stopped runtime packets. All counters, recording statements,
 # and snapshot APIs are absent from ordinary builds.
 test-observability = [
@@ -57,9 +56,6 @@ test-observability = [
     "dreamvm-interp/test-observability",
     "dreamvm-process/test-observability",
 ]
-# Private RA-3 shadow kernel. It compares balancing protocols over synthetic
-# current-record ownership without changing production routing or scheduling.
-balancing-tournament = ["beam"]
 # Private RA-4 shadow kernel. It compares PID-directory and resident layouts
 # over deterministic logical work without changing production storage.
 pid-layout-tournament = ["beam"]
@@ -165,9 +161,10 @@ dreamvm-rust-process = { path = "../dreamvm-rust-process", default-features = fa
 dreamvm-etf = { path = "../dreamvm-etf", optional = true }
 erly-etf = { workspace = true, optional = true }
 erly-symbols = { workspace = true }
-# ADR 0014 R3: Chase-Lev work-stealing deque backing for the run queue. Each
-# priority level is a `Worker<ErlPid>` (owner push/pop) whose `Stealer` is held
-# for steal-on-idle at R6 (dormant at N=1). Leaf external crate -- no layer edge.
+# ADR 0014 R3: Chase-Lev deque backing for the owner-only run queue. Each
+# priority level is a `Worker<ErlPid>` whose paired observer can report depth
+# but cannot remove another scheduler's token. Leaf external crate, no layer
+# edge.
 crossbeam-deque = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -216,10 +213,6 @@ criterion = { workspace = true }
 [[bench]]
 name = "drive_pass"
 harness = false
-
-[[example]]
-name = "balancing_tournament_packet"
-required-features = ["balancing-tournament"]
 
 [[example]]
 name = "pid_layout_tournament_packet"

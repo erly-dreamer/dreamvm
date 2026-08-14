@@ -6,9 +6,9 @@
 //! produced by a sibling scheduler.
 //!
 //! This test uses two real `.beam` fixtures over a two-scheduler set with
-//! stealing disabled: `node_eval_probe:stuck/0` parks the profiler on scheduler
-//! 1, and `fairness_balanced:spin/1` runs on scheduler 2. It then checks that
-//! both profile emitters reach the profiler:
+//! explicit fixed owners: `node_eval_probe:stuck/0` parks the profiler on
+//! scheduler 1, and `fairness_balanced:spin/1` runs on scheduler 2. It then
+//! checks that both profile emitters reach the profiler:
 //!
 //! - `{profile, Worker, active | inactive, Where, Timestamp}`
 //! - `{profile, scheduler, 2, active | inactive, Count, Timestamp}`
@@ -89,7 +89,7 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(atoms, bifs);
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         2,
         Arc::new(move |pid: &DreamPid| {

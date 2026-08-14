@@ -2249,6 +2249,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "unsafe-arena")]
     fn assert_singleton(term: &Term, expected: i64) {
         let (head, tail) = term.as_cons().expect("root remains a cons after collection");
         assert_eq!(head.as_int(), Some(expected));

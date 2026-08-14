@@ -413,9 +413,9 @@ impl DaemonGuard {
     }
 
     /// Orderly SIGTERM this daemon and wait for it to exit (up to ~5s), so its
-    /// teardown-time diagnostics (e.g. the scheduler wind-down migration-count
-    /// line) are flushed to the captured log before the caller reads it. Falls
-    /// back to SIGKILL if it lingers. Idempotent: a second call is a no-op.
+    /// teardown-time diagnostics are flushed to the captured log before the
+    /// caller reads it. Falls back to SIGKILL if it lingers. Idempotent: a
+    /// second call is a no-op.
     #[cfg(unix)]
     pub fn terminate_and_wait(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -925,17 +925,13 @@ fn start_no_dist_acceptance_daemon(
 }
 
 /// A single dist-less serving daemon booted at an explicit `+S N` scheduler
-/// count with `DREAM_SERVING_STEAL=on` (steal-on-idle serving), its stdout+stderr
-/// captured to a log file the caller can grep.
+/// count, with its stdout and stderr captured to a log file the caller can
+/// inspect.
 ///
-/// This shape runs a multi-scheduler (`+S N`) serving daemon whose shutdown
-/// migration-count line
-/// (`daemon_cmd.rs`, emitted at teardown when `N > 1` under `DREAM_SERVING_STEAL=on`)
-/// is readable, so a test can assert that work migrated off the boot scheduler
-/// and scan for the misrouted-reply signature. It matches
-/// [`start_single_daemon_no_dist_with_acceptance_app`] except it (a) forces the
-/// scheduler count via `DREAM_SCHEDULERS`, (b) opts serving into steal-on-idle via
-/// `DREAM_SERVING_STEAL=on`, and (c) captures the daemon's log into
+/// This shape runs a multi-scheduler (`+S N`) serving daemon and makes its
+/// delivery diagnostics readable. It matches
+/// [`start_single_daemon_no_dist_with_acceptance_app`] except it forces the
+/// scheduler count via `DREAM_SCHEDULERS` and captures the daemon's log into
 /// `<tempdir>/daemon.log` via `DREAM_LOG_FILE` (the `tracing` file sink, opened in
 /// Rust). An fd-1 `> log 2>&1` redirect came back EMPTY on this serve-loop path
 /// because the endpoint boot reopens fd 1; `DREAM_LOG_FILE` bypasses fd 1 entirely.
@@ -947,12 +943,12 @@ pub struct CapturedDaemon {
     pub log_path: PathBuf,
 }
 
-/// Boot a dist-less steal-ON serving daemon at `+S schedulers` with captured
-/// output.
+/// Boot a dist-less pinned-residency serving daemon at `+S schedulers` with
+/// captured output.
 ///
 /// Returns `None` (a clean SKIP) when the acceptance ebins or the release
-/// binary are missing -- same contract as the other starters.
-pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDaemon> {
+/// binary are missing, matching the other starters.
+pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<CapturedDaemon> {
     let ebins = match acceptance_ebins() {
         Some(e) => e,
         None => {
@@ -987,8 +983,8 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
 
     // `DREAM_SCHEDULERS` sets the daemon's BEAM-scheduler thread count (release
     // builds honour it directly; see `resolve_scheduler_count`). The saturation
-    // gate needs N>1 so the serve loop builds a real sibling set and steal-on-idle
-    // can migrate connection handlers off the boot scheduler.
+    // gate needs N>1 to exercise the multi-owner runtime. It does not assert the
+    // home of any particular serving process.
     let sched = schedulers.max(1).to_string();
 
     let check = Command::new(&bin)
@@ -999,13 +995,8 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
         .arg(&sys_config)
         .arg("--check")
         .env("DREAM_SCHEDULERS", &sched)
-        .env("DREAM_SERVING_STEAL", "on")
-        // The gate's correctness signals -- the scheduler wind-down migration
-        // count (a `daemon_note!` = `tracing::info!`) AND the migration diagnostics
-        // -- are emitted at `info`. Without `DREAM_LOG=info` the wind-down line
-        // never lands in the captured log, so `parse_migration_count` finds nothing
-        // and the gate cannot prove migration happened (gate (c) goes vacuous). Set
-        // it for BOTH the `--check` probe and the real launch below.
+        // The gate scans delivery diagnostics emitted at `info`. Set this for
+        // both the `--check` probe and the real launch below.
         .env("DREAM_LOG", "info")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1020,16 +1011,16 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
         }
     }
 
-    // Capture via `DREAM_LOG_FILE`, NOT an fd-1 `> log 2>&1` redirect. On the
+    // Capture via `DREAM_LOG_FILE`, not an fd-1 `> log 2>&1` redirect. On the
     // serve-loop / `--sys-config` / endpoint boot path the daemon's fd 1 is
     // reopened (embedded-OTP io-tree / discard sink), so a stdout redirect comes
-    // back EMPTY -- the documented "KNOWN GATE-USABILITY DEFECT". `DREAM_LOG_FILE`
+    // back empty. `DREAM_LOG_FILE`
     // routes the `tracing` fmt layer to a file opened directly in Rust (bypassing
-    // fd 1 entirely), so it reliably captures BOTH the wind-down migration line
-    // (now a `tracing::info!`, daemon_cmd.rs) AND the bridged OTP/Elixir Logger
-    // events (the misroute `handle_info` warning + the `removed_failing_handler`
-    // cascade route through `backend::emit -> bridge_to_tracing`). A direct spawn
-    // makes the recorded child PID the VM -- SIGTERM reaps the node.
+    // fd 1 entirely), so it reliably captures the bridged OTP/Elixir Logger
+    // events. The misroute `handle_info` warning and the
+    // `removed_failing_handler` cascade route through
+    // `backend::emit -> bridge_to_tracing`. A direct spawn makes the recorded
+    // child PID the VM, so SIGTERM reaps the node.
     let log_path = dir.path().join("daemon.log");
     let child = Command::new(&bin)
         .arg("daemon")
@@ -1038,9 +1029,8 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
         .arg("--sys-config")
         .arg(&sys_config)
         .env("DREAM_SCHEDULERS", &sched)
-        .env("DREAM_SERVING_STEAL", "on")
-        // `info` so the wind-down migration line + the Logger misroute events are
-        // emitted; `DREAM_LOG_FILE` so they land in a readable file the gate parses.
+        // `info` emits Logger misroute events. `DREAM_LOG_FILE` puts them in a
+        // readable file for the gate.
         .env("DREAM_LOG", "info")
         .env("DREAM_LOG_FILE", &log_path)
         .stdin(Stdio::null())

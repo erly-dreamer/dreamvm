@@ -7,6 +7,11 @@
 //! one FIFO successor. This probe drives those public observables against the
 //! `mise.toml`-pinned OTP 29.0.5 rather than inferring parity from internal
 //! readiness-task structure.
+//!
+//! The workers are ordinary concurrent BEAM children and remain on their
+//! admitting owner under fixed residency. Cross-owner queue parity awaits the
+//! documented directed-spawn admission seam; this differential makes no
+//! scheduler-placement claim.
 
 mod support;
 
@@ -43,12 +48,9 @@ pair() ->
     ok = socket:close(L),
     {A, C}.
 
-spawn_on(Scheduler, Fun) ->
-    spawn_opt(Fun, [{scheduler, Scheduler}]).
-
 await_armed(Id) ->
     receive
-        {armed, Id, Pid, Info, Scheduler} -> {Pid, Info, Scheduler}
+        {armed, Id, Pid, Info} -> {Pid, Info}
     after 3000 -> error({arm_timeout, Id})
     end.
 
@@ -67,7 +69,7 @@ early_selected(Id) ->
 recv_worker(Socket, Id, Parent) ->
     Result = socket:recv(Socket, 1, [], nowait),
     {select, Info = {select_info, recv, Handle}} = Result,
-    Parent ! {armed, Id, self(), Info, erlang:system_info(scheduler_id)},
+    Parent ! {armed, Id, self(), Info},
     receive
         {cancel, Id} ->
             Parent ! {cancelled, Id, self(), socket:cancel(Socket, Info)},
@@ -84,10 +86,10 @@ recv_worker(Socket, Id, Parent) ->
 reader_fifo() ->
     {A, C} = pair(),
     Parent = self(),
-    R1 = spawn_on(1, fun() -> recv_worker(A, 1, Parent) end),
-    {R1, _, _} = await_armed(1),
-    R2 = spawn_on(2, fun() -> recv_worker(A, 2, Parent) end),
-    {R2, _, _} = await_armed(2),
+    R1 = spawn(fun() -> recv_worker(A, 1, Parent) end),
+    {R1, _} = await_armed(1),
+    R2 = spawn(fun() -> recv_worker(A, 2, Parent) end),
+    {R2, _} = await_armed(2),
     #{num_readers := Armed} = socket:info(A),
     ok = socket:send(C, <<"a">>),
     R1 = await_selected(1),
@@ -105,10 +107,10 @@ reader_fifo() ->
 reader_cancel() ->
     {A, C} = pair(),
     Parent = self(),
-    R1 = spawn_on(1, fun() -> recv_worker(A, 1, Parent) end),
-    {R1, Info1, _} = await_armed(1),
-    R2 = spawn_on(2, fun() -> recv_worker(A, 2, Parent) end),
-    {R2, _, _} = await_armed(2),
+    R1 = spawn(fun() -> recv_worker(A, 1, Parent) end),
+    {R1, Info1} = await_armed(1),
+    R2 = spawn(fun() -> recv_worker(A, 2, Parent) end),
+    {R2, _} = await_armed(2),
     R1 ! {cancel, 1},
     Cancel = receive {cancelled, 1, R1, C0} -> C0 after 3000 -> timeout end,
     #{num_readers := AfterCancel} = socket:info(A),
@@ -124,9 +126,9 @@ reader_exit() ->
     {A, C} = pair(),
     Parent = self(),
     {R1, M1} = spawn_monitor(fun() -> recv_worker(A, 1, Parent) end),
-    {R1, _, _} = await_armed(1),
-    R2 = spawn_on(2, fun() -> recv_worker(A, 2, Parent) end),
-    {R2, _, _} = await_armed(2),
+    {R1, _} = await_armed(1),
+    R2 = spawn(fun() -> recv_worker(A, 2, Parent) end),
+    {R2, _} = await_armed(2),
     exit(R1, kill),
     receive {'DOWN', M1, process, R1, killed} -> ok after 3000 -> error(no_down) end,
     timer:sleep(20),
@@ -152,7 +154,7 @@ connect(Address) ->
 
 accept_worker(L, Id, Parent) ->
     {select, Info = {select_info, accept, Handle}} = socket:accept(L, nowait),
-    Parent ! {armed, Id, self(), Info, erlang:system_info(scheduler_id)},
+    Parent ! {armed, Id, self(), Info},
     receive
         {cancel, Id} ->
             Parent ! {cancelled, Id, self(), socket:cancel(L, Info)},
@@ -168,10 +170,10 @@ accept_worker(L, Id, Parent) ->
 acceptor_fifo() ->
     {L, Address} = listener(),
     Parent = self(),
-    A1 = spawn_on(1, fun() -> accept_worker(L, 1, Parent) end),
-    {A1, _, _} = await_armed(1),
-    A2 = spawn_on(2, fun() -> accept_worker(L, 2, Parent) end),
-    {A2, _, _} = await_armed(2),
+    A1 = spawn(fun() -> accept_worker(L, 1, Parent) end),
+    {A1, _} = await_armed(1),
+    A2 = spawn(fun() -> accept_worker(L, 2, Parent) end),
+    {A2, _} = await_armed(2),
     #{num_acceptors := Armed} = socket:info(L),
     C1 = connect(Address),
     A1 = await_selected(1),
@@ -189,10 +191,10 @@ acceptor_fifo() ->
 acceptor_cancel() ->
     {L, Address} = listener(),
     Parent = self(),
-    A1 = spawn_on(1, fun() -> accept_worker(L, 1, Parent) end),
-    {A1, _, _} = await_armed(1),
-    A2 = spawn_on(2, fun() -> accept_worker(L, 2, Parent) end),
-    {A2, _, _} = await_armed(2),
+    A1 = spawn(fun() -> accept_worker(L, 1, Parent) end),
+    {A1, _} = await_armed(1),
+    A2 = spawn(fun() -> accept_worker(L, 2, Parent) end),
+    {A2, _} = await_armed(2),
     A1 ! {cancel, 1},
     Cancel = receive {cancelled, 1, A1, C0} -> C0 after 3000 -> timeout end,
     #{num_acceptors := AfterCancel} = socket:info(L),
@@ -209,8 +211,7 @@ send_worker(Socket, Data, Id, Parent) ->
             {select, {I = {select_info, {send, _}, H}, R}} -> {I, H, R};
             {select, I = {select_info, {send, _}, H}} -> {I, H, Data}
         end,
-    Parent ! {armed_send, Id, self(), Info, Rest,
-              erlang:system_info(scheduler_id)},
+    Parent ! {armed_send, Id, self(), Info, Rest},
     receive
         {'$socket', Socket, select, Handle} -> Parent ! {selected_send, Id, self()};
         {'$socket', Socket, abort, {Handle, Why}} ->
@@ -246,11 +247,11 @@ writer_fifo() ->
     Parent = self(),
     Data1 = binary:copy(<<"A">>, 512 * 1024),
     Data2 = binary:copy(<<"B">>, 128 * 1024),
-    W1 = spawn_on(1, fun() -> send_worker(C, Data1, 1, Parent) end),
-    receive {armed_send, 1, W1, _, _, _} -> ok
+    W1 = spawn(fun() -> send_worker(C, Data1, 1, Parent) end),
+    receive {armed_send, 1, W1, _, _} -> ok
     after 5000 -> error(writer1_not_blocked) end,
-    W2 = spawn_on(2, fun() -> send_worker(C, Data2, 2, Parent) end),
-    receive {armed_send, 2, W2, _, _, _} -> ok
+    W2 = spawn(fun() -> send_worker(C, Data2, 2, Parent) end),
+    receive {armed_send, 2, W2, _, _} -> ok
     after 5000 -> error(writer2_not_queued) end,
     #{num_writers := Armed} = socket:info(C),
     Drainer = spawn(fun() ->
@@ -282,10 +283,10 @@ writer_fifo() ->
 close_abort() ->
     {A, C} = pair(),
     Parent = self(),
-    R1 = spawn_on(1, fun() -> recv_worker(A, 1, Parent) end),
-    {R1, _, _} = await_armed(1),
-    R2 = spawn_on(2, fun() -> recv_worker(A, 2, Parent) end),
-    {R2, _, _} = await_armed(2),
+    R1 = spawn(fun() -> recv_worker(A, 1, Parent) end),
+    {R1, _} = await_armed(1),
+    R2 = spawn(fun() -> recv_worker(A, 2, Parent) end),
+    {R2, _} = await_armed(2),
     ok = socket:close(A),
     B1 = receive {aborted, 1, R1, Why1} -> Why1 after 3000 -> timeout end,
     B2 = receive {aborted, 2, R2, Why2} -> Why2 after 3000 -> timeout end,
@@ -303,10 +304,10 @@ controller_exit() ->
         {controlled_pair, Controller, A0, C0} -> {A0, C0}
     after 3000 -> error(controller_pair_timeout)
     end,
-    R1 = spawn_on(1, fun() -> recv_worker(A, 1, Parent) end),
-    {R1, _, _} = await_armed(1),
-    R2 = spawn_on(2, fun() -> recv_worker(A, 2, Parent) end),
-    {R2, _, _} = await_armed(2),
+    R1 = spawn(fun() -> recv_worker(A, 1, Parent) end),
+    {R1, _} = await_armed(1),
+    R2 = spawn(fun() -> recv_worker(A, 2, Parent) end),
+    {R2, _} = await_armed(2),
     Controller ! stop,
     receive {'DOWN', Monitor, process, Controller, normal} -> ok
     after 3000 -> error(controller_down_timeout)

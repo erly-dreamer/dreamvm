@@ -10,10 +10,8 @@
 //!
 //! - a control inbox and wake notification for each scheduler;
 //! - owner-routed host and process queries;
-//! - one migration-stable inbox directory for process messages and signals;
-//! - a base pid-home resolver plus residency overrides for migrated or
-//!   otherwise non-default residents;
-//! - optional run-queue stealing and migration support; and
+//! - one stable inbox directory for process messages and signals;
+//! - a base pid-home resolver plus static overrides for non-default residents;
 //! - VM-wide scheduler counts, run-queue observation, and quiescence tracking.
 //!
 //! # Ownership and lifecycle
@@ -26,24 +24,20 @@
 //! A runtime owner consumes the set with [`SchedulerSet::into_schedulers`] and
 //! moves each scheduler to its dedicated OS thread. The set does not run or join
 //! those threads. The owner must keep every worker driving scheduler control
-//! work through startup rollback, shutdown, and drain, including workers that
-//! are offline for ordinary BEAM reductions. The shared halt state coordinates
-//! VM-wide termination; dropping one worker is not a VM shutdown protocol.
+//! work through startup rollback, shutdown, and drain, including workers above
+//! the reported online count. Under pinned residency those workers must run
+//! complete local slots. The shared halt state coordinates VM-wide termination;
+//! dropping one worker is not a VM shutdown protocol.
 //!
-//! # Routing and migration
+//! # Routing and placement
 //!
 //! The production base home is [`home_index`], `pid.id() % N`. Actual residency
-//! may differ: processes created before sibling wiring and processes moved by
-//! load balancing have entries in the shared residency override directory.
+//! may differ for processes created before sibling wiring. Those processes have
+//! entries in the shared static-placement override directory.
 //! Process messages and signals use a stable per-process inbox producer, so
 //! delivery remains addressable while the lifecycle and interpreter records
-//! move between scheduler-owned tables. Scheduler control work uses the current
-//! owner and waits for or follows an in-progress handoff.
-//!
-//! Migration runs only at scheduler boundaries. The old owner removes the
-//! process and task records, and the new owner installs both before making the
-//! process runnable. Enabling stealing wires both idle pulls and bounded
-//! rebalancing; disabling it is useful for tests that require fixed placement.
+//! remain in their original scheduler-owned tables. Scheduler control work uses
+//! that fixed owner.
 //!
 //! # Invariants and errors
 //!
@@ -51,12 +45,12 @@
 //! runtime assembly APIs. User configuration must be validated before reaching
 //! them. A custom home resolver must return an index in the scheduler set and
 //! must agree with the caller's initial placement. Only the owning scheduler may
-//! mutate a process or task; a missing owner, duplicate installation, or invalid
-//! handoff is an internal runtime error rather than a recoverable user failure.
+//! mutate a process or task. A missing owner, duplicate installation, or invalid
+//! routing topology is an internal runtime error rather than a recoverable user
+//! failure.
 
 use std::sync::Arc;
 
-use crate::queue::StealHandles;
 use crate::{Scheduler, SchedulerId};
 
 use dreamvm_resources::cross_sched::{CrossSchedSignal, Sender as CrossSchedSender};
@@ -71,8 +65,8 @@ use erly_symbols::Pid as ErlPid;
 /// placement must never infer local authority from visible node text.
 ///
 /// This is a placement default, not an authoritative residency lookup: the
-/// scheduler set consults its shared override directory after a process moves
-/// or starts somewhere else.
+/// scheduler set consults its shared static-placement directory when a process
+/// starts somewhere else.
 ///
 /// At `n == 1`, every pid owned by `domain` resolves to index `0`.
 ///
@@ -94,16 +88,14 @@ pub struct SchedulerSet {
     schedulers: Vec<Scheduler>,
     /// Wake notifications for scheduler control inboxes, in scheduler-ID order.
     notifies: Vec<Arc<tokio::sync::Notify>>,
-    /// Run-queue steal handles in scheduler-ID order.
-    stealers: Vec<StealHandles>,
 }
 
 impl SchedulerSet {
-    /// Build a scheduler set with every worker initially online.
+    /// Build a scheduler set with every worker reported online.
     ///
     /// `primary` supplies the shared VM environment and becomes scheduler 1.
     /// The method creates `n - 1` siblings, assigns IDs in ascending order, and
-    /// wires routing, observation, and load balancing. With `n == 1`, it retains
+    /// wires routing and observation. With `n == 1`, it retains
     /// only the primary and does not install sibling transports.
     ///
     /// # Panics
@@ -113,13 +105,15 @@ impl SchedulerSet {
         Self::build_with_online(primary, n, n)
     }
 
-    /// Build `total` scheduler workers with only `online` initially online.
+    /// Build `total` scheduler workers with `online` reported online.
     ///
     /// This is the low-level form of `+S N:M`. All workers and their control
-    /// lanes exist immediately. [`Scheduler::run_one_gated`] prevents workers
-    /// above `online` from running ordinary BEAM reductions, but they must still
-    /// be driven so they can process evacuation, topology, fence, and shutdown
-    /// work. [`Self::build`] is the all-online convenience form.
+    /// lanes exist immediately. Workers above `online` remain complete owners
+    /// under the pinned-residency fallback and must still be driven so timers,
+    /// ingress, local residue, topology, fences, and shutdown make progress.
+    /// The online count is reported faithfully but cannot suspend an owner
+    /// before owner-granted transfer exists. [`Self::build`] is the all-online
+    /// convenience form.
     ///
     /// # Panics
     ///
@@ -143,14 +137,13 @@ impl SchedulerSet {
                     .expect("scheduler placement only accepts pids owned by this VM")
             }),
             true,
-            true,
         )
     }
 
     /// Build an all-online scheduler set with a custom base-home resolver.
     ///
     /// `home_of` maps a VM-domain pid to a zero-based scheduler index. The
-    /// scheduler set wraps it with the migration override directory, but it
+    /// scheduler set wraps it with the static-placement override directory, but it
     /// does not publish initial overrides for processes that already exist.
     /// The caller must make the resolver agree with that initial placement.
     ///
@@ -166,30 +159,9 @@ impl SchedulerSet {
         n: usize,
         home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
     ) -> Self {
-        // The custom resolver owns initial placement, so no automatic residency
-        // overrides are published. Migration still writes later overrides.
-        Self::build_inner(primary, n, n, home_of, true, false)
-    }
-
-    /// Build an all-online set with a custom resolver and fixed placement.
-    ///
-    /// This has the same resolver contract as [`Self::build_with_home_of`], but
-    /// does not install the idle-pull or periodic-push balancing state. Tests use
-    /// it when a process must remain on a known scheduler so a cross-scheduler
-    /// delivery path stays observable.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `n` is zero. A resolver result outside `0..n` violates the
-    /// routing contract and may panic when used.
-    pub fn build_with_home_of_no_steal(
-        primary: Scheduler,
-        n: usize,
-        home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
-    ) -> Self {
-        // Custom initial placement; migration support remains available to
-        // explicitly routed control work, but balancing is not installed.
-        Self::build_inner(primary, n, n, home_of, false, false)
+        // The custom resolver owns initial placement, so no automatic static
+        // overrides are published.
+        Self::build_inner(primary, n, n, home_of, false)
     }
 
     fn build_inner(
@@ -197,7 +169,6 @@ impl SchedulerSet {
         n: usize,
         online: usize,
         home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
-        enable_steal: bool,
         publish_residency: bool,
     ) -> Self {
         assert!(n >= 1, "scheduler count must be >= 1");
@@ -209,8 +180,8 @@ impl SchedulerSet {
         primary.set_scheduler_counts(n as u32, online as u32);
 
         // The base resolver describes initial placement. The shared override
-        // directory is authoritative after migration or any other explicit
-        // re-homing. Exit cleanup removes stale entries.
+        // directory records only pre-wiring residents whose actual owner does
+        // not match that resolver. Exit cleanup removes stale entries.
         let override_dir = primary.migration_override();
         let pure_resolver = Arc::clone(&home_of);
         let home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync> =
@@ -225,18 +196,11 @@ impl SchedulerSet {
             schedulers.push(sibling);
         }
 
-        let (notifies, stealers) = wire_schedulers(
-            &mut schedulers,
-            &home_of,
-            enable_steal,
-            publish_residency,
-            n,
-        );
+        let notifies = wire_schedulers(&mut schedulers, &home_of, publish_residency, n);
 
         let set = SchedulerSet {
             schedulers,
             notifies,
-            stealers,
         };
         set.install_run_queue_observer();
         set
@@ -247,30 +211,25 @@ impl SchedulerSet {
     /// This is the borrowed-primary counterpart of [`Self::build`]. It returns
     /// schedulers 2 through `n` in ID order while the caller retains scheduler 1,
     /// which is useful when boot code must keep driving the primary on the
-    /// current thread. Routing, residency, observation, and optional balancing
-    /// are wired across the primary and every returned sibling before this method
-    /// returns.
+    /// current thread. Routing, residency, and observation are wired across the
+    /// primary and every returned sibling before this method returns.
     ///
-    /// Set `enable_steal` to install idle pulls and bounded push rebalancing. At
-    /// `n == 1`, the method returns an empty vector and leaves sibling routing
+    /// At `n == 1`, the method returns an empty vector and leaves sibling routing
     /// uninstalled.
     ///
     /// # Panics
     ///
     /// Panics when `n` is zero.
-    pub fn build_siblings_for(
-        primary: &mut Scheduler,
-        n: usize,
-        enable_steal: bool,
-    ) -> Vec<Scheduler> {
-        Self::build_siblings_for_with_online(primary, n, n, enable_steal)
+    pub fn build_siblings_for(primary: &mut Scheduler, n: usize) -> Vec<Scheduler> {
+        Self::build_siblings_for_with_online(primary, n, n)
     }
 
     /// Borrowed-primary form of [`Self::build_with_online`].
     ///
-    /// All `n` workers are assembled, but only the first `online` may initially
-    /// run ordinary BEAM reductions. The caller retains the primary and receives
-    /// the remaining workers in scheduler-ID order.
+    /// All `n` workers are assembled and the first `online` are reported online.
+    /// Under pinned residency every physical worker still runs its complete local
+    /// event loop. The caller retains the primary and receives the remaining
+    /// workers in scheduler-ID order.
     ///
     /// # Panics
     ///
@@ -279,7 +238,6 @@ impl SchedulerSet {
         primary: &mut Scheduler,
         n: usize,
         online: usize,
-        enable_steal: bool,
     ) -> Vec<Scheduler> {
         assert!(n >= 1, "scheduler count must be >= 1");
         assert!(online >= 1, "online scheduler count must be >= 1");
@@ -293,8 +251,8 @@ impl SchedulerSet {
         // reads the same total and online counts from the shared environment.
         primary.set_scheduler_counts(n as u32, online as u32);
 
-        // Use the production base resolver, with actual residency taking
-        // precedence after migration or explicit placement.
+        // Use the production base resolver, with static pre-wiring placement
+        // taking precedence when the resident already has a different owner.
         let domain = primary.vm_identity_domain().clone();
         let pure: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync> =
             Arc::new(move |pid: &DreamPid| {
@@ -316,22 +274,19 @@ impl SchedulerSet {
             all.extend(siblings.iter_mut());
             // The primary may already contain boot processes. Publish overrides
             // for any resident whose default pid home names another scheduler.
-            wire_scheduler_refs(
-                &mut all,
-                &home_of,
-                enable_steal,
-                /* publish_residency */ true,
-                n,
-            );
+            wire_scheduler_refs(&mut all, &home_of, /* publish_residency */ true, n);
         }
         // The observer reads every run queue and current-slot state in
         // scheduler-ID order for VM-wide scheduler statistics.
         let mut rq_entries = Vec::with_capacity(n);
-        rq_entries.push((primary.pool_stealers(), primary.async_bif_vm_state()));
+        rq_entries.push((
+            primary.pool_run_queue_observer(),
+            primary.async_bif_vm_state(),
+        ));
         rq_entries.extend(
             siblings
                 .iter()
-                .map(|s| (s.pool_stealers(), s.async_bif_vm_state())),
+                .map(|s| (s.pool_run_queue_observer(), s.async_bif_vm_state())),
         );
         primary.install_run_queue_observer(rq_entries);
         siblings
@@ -353,7 +308,7 @@ impl SchedulerSet {
     /// Clone the control-inbox wake notification for zero-based scheduler `i`.
     ///
     /// Producers notify this handle after queueing scheduler-owned work so a
-    /// parked or offline worker can service control traffic promptly.
+    /// parked worker can service control traffic promptly.
     ///
     /// # Panics
     ///
@@ -362,25 +317,17 @@ impl SchedulerSet {
         Arc::clone(&self.notifies[i])
     }
 
-    /// Borrow every scheduler's run-queue steal handles in scheduler-ID order.
-    ///
-    /// These handles expose queue candidates only. Ownership moves through the
-    /// migration request and handoff protocol before a sibling may run a process.
-    pub fn sibling_stealers(&self) -> &[StealHandles] {
-        &self.stealers
-    }
-
     /// Install the per-scheduler run-queue observer for
     /// `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`.
     ///
-    /// Gathers one `(StealHandles, AsyncBifVmState)` pair per scheduler in ID
+    /// Gathers one `(RunQueueObserver, AsyncBifVmState)` pair per scheduler in ID
     /// order and installs the closure into the shared VM registries. See
     /// [`Scheduler::install_run_queue_observer`].
     fn install_run_queue_observer(&self) {
         let entries = self
             .schedulers
             .iter()
-            .map(|s| (s.pool_stealers(), s.async_bif_vm_state()))
+            .map(|s| (s.pool_run_queue_observer(), s.async_bif_vm_state()))
             .collect();
         self.schedulers[0].install_run_queue_observer(entries);
     }
@@ -398,7 +345,7 @@ impl SchedulerSet {
     /// Consume the set and return its schedulers in ID order.
     ///
     /// Runtime owners move each scheduler to its dedicated thread and remain
-    /// responsible for driving offline control work, coordinating the shared
+    /// responsible for driving every physical worker, coordinating the shared
     /// halt and shutdown state, and joining every worker. A scheduler that has
     /// polled a fiber must also be destroyed on its owning thread.
     pub fn into_schedulers(self) -> Vec<Scheduler> {
@@ -414,15 +361,14 @@ impl SchedulerSet {
 fn wire_schedulers(
     schedulers: &mut [Scheduler],
     home_of: &Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
-    enable_steal: bool,
     publish_residency: bool,
     n: usize,
-) -> (Vec<Arc<tokio::sync::Notify>>, Vec<StealHandles>) {
+) -> Vec<Arc<tokio::sync::Notify>> {
     let mut refs: Vec<&mut Scheduler> = schedulers.iter_mut().collect();
-    wire_scheduler_refs(&mut refs, home_of, enable_steal, publish_residency, n)
+    wire_scheduler_refs(&mut refs, home_of, publish_residency, n)
 }
 
-/// Install the shared routing, delivery, wake, residency, and balancing state.
+/// Install the shared routing, delivery, wake, and residency state.
 ///
 /// `scheds` is in scheduler-ID order, so each index is also that scheduler's
 /// routing index. A one-scheduler slice needs no sibling transports and is left
@@ -430,20 +376,17 @@ fn wire_schedulers(
 fn wire_scheduler_refs(
     scheds: &mut [&mut Scheduler],
     home_of: &Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
-    enable_steal: bool,
     publish_residency: bool,
     n: usize,
-) -> (Vec<Arc<tokio::sync::Notify>>, Vec<StealHandles>) {
+) -> Vec<Arc<tokio::sync::Notify>> {
     // Collect every endpoint before installation because each scheduler needs
     // the complete vector to address its siblings.
     let senders: Vec<CrossSchedSender<CrossSchedSignal>> = scheds
         .iter()
         .map(|s| s.cross_sched_inbox_sender())
         .collect();
-    let routed_senders: Vec<CrossSchedSender<dreamvm_process::RoutedPidSignal>> = scheds
-        .iter()
-        .map(|s| s.routed_pid_inbox_sender())
-        .collect();
+    let routed_senders: Vec<CrossSchedSender<dreamvm_process::RoutedPidSignal>> =
+        scheds.iter().map(|s| s.routed_pid_inbox_sender()).collect();
     let dist_routes: Vec<_> = scheds
         .iter()
         .map(|scheduler| (scheduler.dist_inbox_sender(), scheduler.dist_inbox_notify()))
@@ -454,7 +397,6 @@ fn wire_scheduler_refs(
         .iter()
         .map(|scheduler| scheduler.substrate_query_sender())
         .collect();
-    let stealers: Vec<StealHandles> = scheds.iter().map(|s| s.pool_stealers()).collect();
     let host_op_senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>> =
         scheds.iter().map(|s| s.raw_host_op_sender()).collect();
     let quiescence_wakes: Vec<_> = scheds
@@ -504,10 +446,10 @@ fn wire_scheduler_refs(
                 senders_for_i,
                 Box::new(move |pid: &DreamPid| resolver(pid)),
             );
-            let migration_override = sched.migration_override();
+            let placement_override = sched.migration_override();
             sched.install_routed_cross_sched_outbox(
                 routed_senders.clone(),
-                Box::new(move |pid| migration_override.get(pid)),
+                Box::new(move |pid| placement_override.get(pid)),
             );
             sched
                 .process_table_mut()
@@ -540,16 +482,9 @@ fn wire_scheduler_refs(
                         n.notify_one();
                     }
                 }));
-            // Balancing needs the complete run-queue and wake vectors. A worker
-            // skips its own index when probing siblings. Fixed-placement tests
-            // disable this state while keeping routing and migration available.
-            if enable_steal {
-                sched.install_steal_state(i, stealers.clone(), notifies.clone());
-            }
-
             // Production builders publish overrides for processes placed before
             // sibling wiring when their actual owner differs from `pid.id() % N`.
-            // Later spawns and migrations maintain their own residency entries.
+            // Later spawns publish their owner directly.
             // Custom-resolver builders skip this step because the caller owns the
             // agreement between initial placement and its resolver. Default-home
             // residents need no override, keeping the common lookup inexpensive.
@@ -566,14 +501,17 @@ fn wire_scheduler_refs(
                         continue;
                     };
                     if home_index(&pid_term, &domain, n) != Some(i) {
-                        override_dir.set(pid_term, i);
+                        override_dir
+                            .prepare_fresh_set(&pid_term, i)
+                            .expect("a pre-wired resident must have one fresh static home")
+                            .publish();
                     }
                 }
             }
         }
     }
 
-    (notifies, stealers)
+    notifies
 }
 
 #[cfg(test)]
@@ -745,11 +683,11 @@ mod tests {
         let scheduler = primary();
         let env = scheduler.arc_environment();
         assert!(scheduler.request_global_halt(7, crate::environment::HaltKind::Drain));
-        assert!(!scheduler.request_global_halt(
-            9,
-            crate::environment::HaltKind::Immediate
-        ));
-        assert_eq!(env.halt_cell.get(), Some((7, crate::environment::HaltKind::Drain)));
+        assert!(!scheduler.request_global_halt(9, crate::environment::HaltKind::Immediate));
+        assert_eq!(
+            env.halt_cell.get(),
+            Some((7, crate::environment::HaltKind::Drain))
+        );
         let closing = env.term_domain_lifecycle_snapshot();
         assert_eq!(closing.phase, TermPublicationPhase::Closing);
         assert_eq!(closing.close_transitions, 1);
@@ -920,96 +858,6 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_quarantine_crosses_pending_reply_migration_handoff() {
-        use dreamvm_process::{
-            DistSpawnCleanupState, DistSpawnReplyState, DistributedSpawnCleanupLimit, SpawnOpts,
-        };
-        use dreamvm_term::{OffHeapTerm, Term};
-        use erly_symbols::NodeName;
-
-        let mut primary = primary();
-        primary.process_table_mut().set_dist_spawn_cleanup_limit(
-            DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
-        );
-        let mut set = SchedulerSet::build(primary, 2);
-        let requester = set.schedulers[0]
-            .process_table_mut()
-            .spawn(SpawnOpts::default());
-        let domain = set.schedulers[0].vm_identity_domain().clone();
-        let request_ref = domain.mint_ref([10, 0, 0]).expect("valid request ref");
-        let peer = NodeName::parse("peer@host").expect("valid peer node");
-        assert!(
-            set.schedulers[0]
-                .process_table_mut()
-                .record_dist_spawn_reply_state(
-                    &requester,
-                    request_ref.clone(),
-                    DistSpawnReplyState {
-                        peer_node: peer.clone(),
-                        reply_tag: OffHeapTerm::detach(&Term::from(0i64)),
-                        no_smsg: false,
-                        no_emsg: false,
-                        link: true,
-                        monitor: true,
-                        monitor_tag: None,
-                    },
-                )
-        );
-
-        let cleanup = || DistSpawnCleanupState {
-            peer_node: peer.clone(),
-            link: true,
-            monitor: true,
-            abandoned: true,
-            exit_reason: None,
-        };
-        assert!(set.schedulers[0].process_table().record_dist_spawn_cleanup(
-            domain.mint_pid(100, 0).expect("valid local pid"),
-            domain.mint_ref([11, 0, 0]).expect("valid local ref"),
-            cleanup(),
-        ));
-        assert!(
-            !set.schedulers[0].process_table().record_dist_spawn_cleanup(
-                domain.mint_pid(101, 0).expect("valid local pid"),
-                domain.mint_ref([12, 0, 0]).expect("valid local ref"),
-                cleanup(),
-            )
-        );
-
-        let migrating = set.schedulers[0]
-            .process_table_mut()
-            .pack_for_migration(&requester)
-            .expect("pending reply ownership remains migratable");
-        for scheduler in &mut set.schedulers {
-            scheduler
-                .process_table_mut()
-                .resolve_dist_spawn_nodedown(&peer);
-            scheduler
-                .process_table()
-                .drop_dist_spawn_cleanup_for_node(&peer);
-        }
-        assert!(
-            set.schedulers[0]
-                .process_table()
-                .dist_spawn_cleanup_peer_quarantined(&peer)
-        );
-
-        set.schedulers[1]
-            .process_table_mut()
-            .install_migrated(migrating);
-        assert!(
-            !set.schedulers[1]
-                .process_table()
-                .has_dist_spawn_reply_state(&requester, &request_ref)
-        );
-        assert!(
-            !set.schedulers[0]
-                .process_table()
-                .dist_spawn_cleanup_peer_quarantined(&peer)
-        );
-    }
-
-    #[test]
     fn n4_set_builds_all_workers_but_starts_two_online() {
         let set = SchedulerSet::build_with_online(primary(), 4, 2);
         assert_eq!(set.len(), 4);
@@ -1055,7 +903,7 @@ mod tests {
     #[test]
     fn build_siblings_for_wires_borrowed_primary_like_build() {
         let mut prim = primary();
-        let siblings = SchedulerSet::build_siblings_for(&mut prim, 4, /* enable_steal */ true);
+        let siblings = SchedulerSet::build_siblings_for(&mut prim, 4);
 
         assert_eq!(siblings.len(), 3, "n=4 yields 3 siblings");
         let ids: Vec<u32> = siblings.iter().map(|s| s.scheduler_id().get()).collect();
@@ -1091,7 +939,7 @@ mod tests {
     #[test]
     fn build_siblings_for_is_inert_at_n1() {
         let mut prim = primary();
-        let siblings = SchedulerSet::build_siblings_for(&mut prim, 1, true);
+        let siblings = SchedulerSet::build_siblings_for(&mut prim, 1);
         assert!(siblings.is_empty(), "n=1 yields no siblings");
         assert!(
             !prim.process_table().has_cross_sched_outbox(),

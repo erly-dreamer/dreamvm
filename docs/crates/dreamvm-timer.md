@@ -73,7 +73,7 @@ multi-scheduler VM,
 `set_arming_home` stores the owning scheduler as a one-based value in the low
 16-bit thread-id field of the ref's second id word, matching OTP's
 `erts_set_ref_numbers`. `arming_home_of_ref` recovers the zero-based scheduler
-index so a read or cancellation issued after process migration can be routed
+index so a read or cancellation issued from a sibling scheduler can be routed
 back to the wheel that owns the timer. A single-scheduler VM leaves the field
 at zero. The third id word remains available for the counter's high 32 bits.
 The current runtime configuration caps scheduler count at 1024, safely below

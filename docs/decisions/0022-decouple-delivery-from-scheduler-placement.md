@@ -2,6 +2,14 @@
 
 ## Status
 
+**CURRENT STATUS (2026-08-14).** Process migration, steal controls, and the
+serving opt-in described by the older amendments below are retired. The current
+pinned fallback gives each PID generation one fixed scheduler owner. The
+retained decision is the decoupled-delivery producer and directory law, which
+routes sibling traffic to that owner and preserves publication-before-wake. A
+future consuming owner-granted transfer must satisfy ADR 0043 before it can
+change that fixed residence.
+
 **AMENDED BY ADR 0043 (2026-08-08).** The retained decision is that delivery
 addressing is independent of scheduler placement, a PID generation has one
 stable cross-thread admission authority, publication precedes wake, and BEAM
@@ -16,12 +24,14 @@ its queue-membership token before minting `RunLease` and republishes at most one
 token after mutation, or stages locally until dequeue. The current producer and
 ingest behavior remains production reality until C3 lands.
 
-**LANDED (2026-07-01). `steal_enabled` is now default ON; the placement-only
-bridge is retired.** Merged to `main` with the decoupled-delivery producer +
-`InboxDirectory` infra. Validated green with steal ON: mnesia contended-txn 48/48
-at S=2 AND S=4, full `cargo test --workspace` 632/0, the REAL multi-node serving/
-LiveView acceptance, and a measured compute-parallel scaling win (flat curve ->
-2.3x at +S4). Lab notebook: `docs/perf/experiments/scheduler-decoupled-delivery.md`.
+**HISTORICAL LANDING RECORD (2026-07-01).** That implementation made
+`steal_enabled` default on and retired its earlier placement-only bridge. It
+landed the decoupled-delivery producer and `InboxDirectory` infrastructure.
+The contemporary validation covered the mnesia contended transaction at S=2
+and S=4, the workspace tests, the multi-node serving and LiveView acceptance,
+and a measured compute-parallel scaling win from a flat curve to 2.3x at +S4.
+The lab notebook is
+`docs/perf/experiments/scheduler-decoupled-delivery.md`.
 
 **SERVING POLICY AMENDMENT (2026-08-02).** The scheduler mechanism and compute
 default remain available, but the stock serving daemon now leaves stealing
@@ -29,8 +39,8 @@ off. An exact 3,200-request Phoenix run fell from about 1,950 requests/second
 with stealing off to 485 at +S2 and 118 at +S4 with stealing on. The runtime
 observer attributed the added work to cross-home delivery, detach, and idle
 probe paths; sharding the quiescence activity generation did not remove the
-reversal. `DREAM_SERVING_STEAL=on` remains the explicit correctness and
-diagnostic path while that policy is redesigned.
+reversal. At that time, `DREAM_SERVING_STEAL=on` remained the explicit
+correctness and diagnostic path while that policy was redesigned.
 
 **ROOT-CAUSE CORRECTION (important: this ADR's Context/Decision analysis below was
 WRONG about WHY steal-on wedged).** This ADR assumed the mnesia wedge was a
@@ -205,7 +215,7 @@ ADR lands.
 IMPLEMENTATION NOTE: the bridge MUST live at the `dreamvm-sched` `steal_enabled`
 default, NOT the `daemon_cmd` `set_steal_enabled` subcommand toggle: the wedge
 surfaces on the `dreamvm escript`/compute path (verified 2026-06-29:
-`dream_mnesia_contended_txn_cross_scheduler_matches_otp` runs via `dreamvm escript`,
+`dream_mnesia_contended_txn_multi_scheduler_matches_otp` runs via `dreamvm escript`,
 which uses the builder default, so flipping only the daemon toggle leaves it
 wedging 34/40). Cost: the lost parallel-compute steal-scaling is v0.7 perf
 territory (dispatch-cliff-bound regardless of steal). Sequence: take the bridge

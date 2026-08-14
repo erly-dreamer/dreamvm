@@ -30,13 +30,13 @@
 //!
 //! # Why these tests are deterministic
 //!
-//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of_no_steal`
+//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of`
 //! over one shared `Environment`, with an explicit placement resolver that pins
-//! P to scheduler 0 and Q to scheduler 1 (steal OFF, so neither migrates). The
-//! signal-producing primitive (`do_exit_2` / `exit_process`) runs on scheduler
-//! 0's `&mut ProcessTable`; the cross-scheduler arm enqueues onto scheduler 1's
-//! inbox; scheduler 1's `run_one` drains it and applies it under its own `&mut`.
-//! Every step is explicit -- no thread races.
+//! P to scheduler 0 and Q to scheduler 1. Fixed residency keeps both on those
+//! owners. The signal-producing primitive (`do_exit_2` / `exit_process`) runs
+//! on scheduler 0's `&mut ProcessTable`; the cross-scheduler arm enqueues onto
+//! scheduler 1's inbox; scheduler 1's `run_one` drains it and applies it under
+//! its own `&mut`. Every step is explicit and has no thread races.
 //!
 //! At N=1 the same primitives take the local fast path (no outbox installed);
 //! the existing `signal_propagation_oracle.rs` + `monitor_link_signal_battery.rs`
@@ -61,9 +61,8 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
         .expect("placement only tracks pids owned by this VM")
 }
 
-/// A module whose single 0-arity function parks forever in `receive` -- a live
-/// table entry with a mailbox + signal queue, never self-consuming. (The
-/// `migration_handoff.rs` `recv_loop` shape.)
+/// A module whose single 0-arity function parks forever in `receive`: a live
+/// table entry with a mailbox and signal queue that never self-consumes.
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
     let mod_name = atoms
         .intern(&format!("xsig_recv_{suffix}"))
@@ -117,8 +116,8 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     pid
 }
 
-/// Build a two-scheduler set with P pinned to scheduler 0 and Q to scheduler 1
-/// (steal OFF -> fixed placement). Returns the schedulers plus P and Q.
+/// Build a two-scheduler set with P fixed on scheduler 0 and Q fixed on
+/// scheduler 1. Returns the schedulers plus P and Q.
 fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     const N: usize = 2;
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -126,7 +125,7 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let resolver_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         N,
         Arc::new(move |pid: &DreamPid| {
@@ -404,7 +403,7 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
 /// `deliver_send` resolves the registered name to Q's pid via the node-global
 /// registry (shared since chunk 5c), but then delivered it with a BARE
 /// `send_with_token` against the CALLER's per-scheduler table. At N>1, Q is
-/// sibling-owned (or mid-migration), so the bare lookup MISSES, `deliver_send`
+/// sibling-owned, so the bare lookup MISSES, `deliver_send`
 /// returns `Ok(None)`, and -- because the target term is an atom -- the `!`
 /// operator / `erlang:send` BIF raises `error:badarg`. This is the
 /// `erlang:send(mnesia_tm, {delete_transaction, ...}) -> badarg` crash the +S4/+S8

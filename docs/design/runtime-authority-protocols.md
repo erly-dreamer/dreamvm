@@ -500,16 +500,16 @@ destructor, may the exact close owner publish `Dead` and release `+P`. The panic
 may resume after that obligation is settled. This ordering prevents same-key
 reuse from racing old process or resource destruction.
 
-The current compatibility handoff is not the selected resident-transfer
-authority, but it obeys the same terminal ordering. Its `MigratingProcess`
-envelope owns the process and exact PID reservation as one armed transaction.
-Abandonment or any pre-seat failure claims and seals `Closing` before dropping
-the process, contains destructor unwind until `Dead` and `+P` settle, and then
-resumes the panic when no earlier unwind is active. A successful install
-completes validation, capacity reservation, route preparation, and timer
-preparation first, then seats the process and commits its PID reservation in an
-allocation-free tail that disarms envelope cleanup. No independently dropped
-reservation may publish `Dead` ahead of its process owner.
+The former compatibility `MigratingProcess` handoff is deleted. It transferred
+split process and task records and therefore cannot serve as the selected
+resident-transfer authority. A future transfer packet must own the complete
+resident and exact PID reservation as one armed transaction. Abandonment or a
+pre-seat failure must claim and seal `Closing` before dropping the resident,
+contain destructor unwind until `Dead` and `+P` settle, and resume a panic only
+after that obligation is complete. Successful installation must finish all
+fallible validation, storage, route, and timer preparation before an infallible
+seat-and-publish tail disarms packet cleanup. No independently dropped
+reservation may publish `Dead` ahead of its resident owner.
 
 ## Sender-target ordering and local arrival
 
@@ -565,19 +565,19 @@ The current `SubstrateQuery` variants have these exhaustive target contracts:
 
 Each accepted query binds a non-wrapping query generation to one reply
 terminal. Success, stale or dead target, cancellation, receiver drop,
-scheduler close, and VM teardown consume it once. Movement either admits a
-targeted query through `ArrivalCell` or buffers it by exact VM, PID, directory,
-and route generation. Numeric scheduler home is never query authority. Effect
-ordering uses the applicable sender-target lane and transfer fence. Diagnostic
+scheduler close, and VM teardown consume it once. A targeted query enters its
+exact `ArrivalCell`; it is not buffered for resident movement. Numeric
+scheduler home is never query authority. Effect ordering uses the applicable
+sender-target lane. Diagnostic
 fanout declares a snapshot boundary, accounts for one contribution per owner,
 and returns an explicit terminal result instead of a plausible partial view.
 
 Stable lifecycle, identity, registry, and topology reads do not require a
 resident lease. Resident summaries and memory contributions do. The production
 replacement deletes raw `SubstrateQuery::process_target` routing,
-`SubstrateQueryRouter`, `pending_migration_queries`, and duplicate BEAM and
-native table-apply authority. The query enum may remain a transport shape only
-when it no longer chooses authority.
+`SubstrateQueryRouter`, and duplicate BEAM and native table-apply authority.
+The query enum may remain a transport shape only when it no longer chooses
+authority.
 
 ## Stage, wake, drain, and park protocol
 

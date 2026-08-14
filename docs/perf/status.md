@@ -219,9 +219,10 @@ warm page cache and is not a first-access latency guarantee.
 
 ## Scheduler scaling
 
-The current Phoenix saturation curve uses the locked assembled Tokenboard
-host, 32 clients, pipeline depth 8, and matched scheduler counts. Every
-request completed without an error.
+The last migration-era Phoenix saturation curve used the locked assembled
+Tokenboard host, 32 clients, pipeline depth 8, and matched scheduler counts.
+Every request completed without an error. It is retained as historical evidence
+until a fixed-residency campaign replaces it.
 
 | Schedulers | DREAM requests/s | Scale from DREAM +S1 | OTP requests/s | OTP/DREAM throughput |
 | ---: | ---: | ---: | ---: | ---: |
@@ -230,26 +231,26 @@ request completed without an error.
 | 8 | 39.1 | 0.02x | 221,034.8 | 5,653.06x |
 | 16 | 33.2 | 0.01x | 198,055.1 | 5,965.52x |
 
-This is a real reversal from the older scaling result, not a missing or failed
-measurement. A retained +S4 diagnostic found normal VM operation, zero request
-errors, short handler body times, and 325 cross-scheduler migrations. A
-requested two-second load took 9.3 seconds to drain.
+This table records the retired migration implementation. It is a real reversal
+from the older scaling result, not a missing or failed measurement. A +S4
+diagnostic found normal VM operation, zero request errors, short handler body
+times, and 325 cross-scheduler migrations. A requested two-second load took 9.3
+seconds to drain. Current fixed-residency measurements must be recorded as a new
+campaign rather than compared as if movement were still enabled.
 
 The subsequent
 [fixed-work scheduler observer](runs/phoenix-fixed-work-scheduler-observer-2026-08-02.md)
 executes exactly 3,200 round trips per VM. Fast-resume attempts, accepts, and
 declines are all zero at +S1, +S2, and +S4, which rejects the registered-socket
 fast-resume veto as the owner of this Phoenix path. Disabling serving-time
-stealing restores +S2 and +S4 to approximately +S1 throughput, identifying
-serving-time steal and migration policy as the owner of essentially the full
-current scaling reversal. A separate approximately 6.5x to 7.2x fixed-work gap
+stealing restored +S2 and +S4 to approximately +S1 throughput, identifying the
+retired serving-time steal and migration policy as the owner of essentially the
+full observed reversal. A separate approximately 6.5x to 7.2x fixed-work gap
 remains for the normal-slot process and message ladder. A repeated +S2 row logs
 1,492 migrations, approximately 0.466 per request, while a matched one-request
 control logs zero. July's healthy +S4 gate logged roughly 15,000 to 17,000
-migrations, so raw volume is not causal by itself. The observer rates are
-diagnostic and do not replace the headline table above. July evidence showed
-steal-on scale-out, so the current result is a regression or owner shift to
-attribute, not evidence that stealing is inherently wrong.
+migrations, so raw volume was not causal by itself. The observer rates are
+historical diagnostics and do not replace a new pinned-residency baseline.
 
 The current mixed application basket also completed with zero errors at +S1,
 +S4, and +S32. Its aggregate latency ratios are 2.21, 2.10, and 2.09. Fanout

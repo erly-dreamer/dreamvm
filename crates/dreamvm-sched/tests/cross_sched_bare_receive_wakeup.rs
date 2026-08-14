@@ -22,24 +22,20 @@
 //! This machinery is already correct. A 2026-06-28 investigation of the
 //! contended-`mnesia`-transaction wedge under `>=2` schedulers
 //! (`dreamvm-cli/tests/dream_mnesia_concurrency_diff.rs`,
-//! `dream_mnesia_contended_txn_cross_scheduler_matches_otp`) confirmed the wedge
-//! is NOT a cross-scheduler wakeup loss -- migrated processes parked on a bare
-//! `receive` ARE woken by sibling sends and re-dispatched. The wedge's root cause
-//! is a separate per-sender FIFO break in steal-on-idle process *migration* (the
-//! design's deferred cross-table-migration follow-on, ADR 0014 "After R6"). This
-//! test pins the wakeup path so that diagnosis stays honest: a future change that
-//! silently breaks the sibling-send wakeup makes THIS test go red, distinct from
-//! the migration-FIFO work.
+//! `dream_mnesia_contended_txn_multi_scheduler_matches_otp`) confirmed the wedge
+//! is not a cross-scheduler wakeup loss. A process parked on a bare `receive`
+//! is woken by a sibling send and re-dispatched on its fixed admission scheduler.
+//! This test pins that path directly so a later delivery change cannot silently
+//! strand a message behind a parked resident.
 //!
 //! # Why it is deterministic
 //!
 //! Two real `Scheduler`s over one shared `Environment`, built by
-//! `SchedulerSet::build_with_home_of_no_steal` with an explicit placement
-//! resolver pinning P to scheduler 0 and Q to scheduler 1 (steal OFF, so neither
-//! migrates). Every step is an explicit `run_one` -- no thread races. The
-//! real-thread park/`Notify` blocking is covered separately by
-//! `multi_scheduler_stress.rs`; here the correctness-critical half (delivery +
-//! `Waiting -> Runnable` enqueue) is exercised by stepping the owning scheduler.
+//! `SchedulerSet::build_with_home_of` with an explicit placement
+//! resolver pinning P to scheduler 0 and Q to scheduler 1. Every step is an
+//! explicit `run_one`, with no thread races. A second test below moves the
+//! owner into the real multithreaded runtime park and routes an actual sibling
+//! message while it sleeps. Together they pin both delivery and event wakeup.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -160,7 +156,7 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let resolver_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         N,
         Arc::new(move |pid: &DreamPid| {
@@ -257,4 +253,82 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
         ),
         other => panic!("P returned an unexpected value (expected the sent atom): {other:?}"),
     }
+}
+
+/// An actual sibling route must interrupt the owning scheduler's idle park.
+///
+/// The launcher boot process currently owns every BEAM child it admits, so a
+/// command-line timing probe cannot manufacture this split under fixed
+/// residency. This owner-aware test gives scheduler 0 the parked victim and
+/// scheduler 1 the sender, then parks scheduler 0 with a deliberately large
+/// cap. The real routed send must poke `sched_inbox_notify` and return well
+/// before that cap. OTP's corresponding route wakes `scheduler_wait` through
+/// `smp_notify_inc_runq` and `erts_sched_finish_poke`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_owner_park_wakes_on_actual_sibling_route() {
+    use std::time::{Duration, Instant};
+
+    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let resolver_placement = Arc::clone(&placement);
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let resolver_domain = primary.vm_identity_domain().clone();
+    let set = SchedulerSet::build_with_home_of(
+        primary,
+        2,
+        Arc::new(move |pid: &DreamPid| {
+            *resolver_placement
+                .lock()
+                .expect("placement poisoned")
+                .get(&local_pid_key(pid, &resolver_domain))
+                .unwrap_or(&0)
+        }),
+    );
+    let mut scheds = set.into_schedulers();
+
+    let victim = spawn_parked_receiver(&mut scheds[SCHED_P], "parked_event_victim");
+    placement.lock().unwrap().insert(
+        local_pid_key(&victim, scheds[SCHED_P].vm_identity_domain()),
+        SCHED_P,
+    );
+    let sender = spawn_parked_receiver(&mut scheds[SCHED_Q], "parked_event_sender");
+    placement.lock().unwrap().insert(
+        local_pid_key(&sender, scheds[SCHED_Q].vm_identity_domain()),
+        SCHED_Q,
+    );
+
+    let mut owner = scheds.remove(SCHED_P);
+    let mut sibling = scheds.remove(0);
+    let runtime = tokio::runtime::Handle::current();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let parked = tokio::task::spawn_blocking(move || {
+        let _runtime = runtime.enter();
+        let started = Instant::now();
+        started_tx.send(()).expect("test observes park start");
+        owner.park_for_io_public(2_000);
+        (owner, started.elapsed())
+    });
+
+    started_rx.await.expect("owner entered its park task");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let payload = Term::atom_indexed(atom_idx("park_event_wake"));
+    let routed = sibling
+        .process_table_mut()
+        .deliver_send(&sender, &Term::pid(victim.clone()), &payload, true)
+        .expect("sibling send has a valid target");
+    assert_eq!(routed, Some(victim.clone()));
+
+    let (mut owner, elapsed) = tokio::time::timeout(Duration::from_millis(1_000), parked)
+        .await
+        .expect("the inbox notify must beat the two-second park cap")
+        .expect("owner park task must not panic");
+    assert!(
+        elapsed < Duration::from_millis(1_000),
+        "the routed sibling event took {elapsed:?} to wake its owner"
+    );
+
+    let value = run_until_exit_value(&mut owner, &victim);
+    assert!(
+        matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "park_event_wake"),
+        "the woken owner must apply the exact routed event"
+    );
 }

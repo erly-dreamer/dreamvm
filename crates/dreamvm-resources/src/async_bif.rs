@@ -7,9 +7,9 @@
 //! resources. Scheduler statistics use the executing flag.
 //!
 //! The state is scheduler-local even when several schedulers share an OS
-//! thread. Installing it at the run-loop boundary prevents work stealing or
-//! thread reuse from leaking attribution between schedulers or VMs. Off-slot
-//! callers use a per-thread fallback for isolated tests.
+//! thread. Installing it at the run-loop boundary prevents sequential
+//! scheduler slots or thread reuse from leaking attribution between schedulers
+//! or VMs. Off-slot callers use a per-thread fallback for isolated tests.
 //!
 //! Pending BIF futures do not live here. They belong to the process and are
 //! polled by the scheduler.

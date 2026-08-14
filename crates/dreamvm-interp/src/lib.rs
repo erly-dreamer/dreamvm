@@ -13435,9 +13435,9 @@ fn with_leaf_jit_hook<R>(f: impl FnOnce(&dyn LeafJitHook) -> R) -> Option<R> {
 ///   receivers/routes/halt-drain, and the shared `env`, none of which is
 ///   `&mut`-aliased during a slot. The pointer is produced with
 ///   `ptr::addr_of!` so intervening `&mut self` between install and deref does
-///   not invalidate it. Sibling schedulers only touch the stealable run-queue
-///   deque and the MPSC inboxes (both concurrency-safe), never the plain
-///   `in_queue` set this reads.
+///   not invalidate it. Sibling schedulers may inspect the opaque run-queue
+///   observer and publish through the MPSC inboxes, but only the resident owner
+///   mutates the deque and the plain `in_queue` set this reads.
 ///
 /// This lives behind the `unsafe-jit` feature (default-on) as part of the JIT
 /// hook path; the per-crate gate is satisfied by that feature.

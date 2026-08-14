@@ -340,7 +340,7 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
 #[test]
 fn pid_queries_follow_the_target_to_its_resident_scheduler() {
     let primary = scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 1));
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 1));
     let mut schedulers = set.into_schedulers();
 
     let target = spawn_parked_receiver(&mut schedulers[1]);
@@ -466,7 +466,7 @@ fn pid_queries_follow_the_target_to_its_resident_scheduler() {
 #[test]
 fn shared_name_queries_are_node_wide_without_pid_routing() {
     let primary = scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 1));
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 1));
     let mut schedulers = set.into_schedulers();
     let sibling_key = schedulers[1]
         .process_table_mut()
@@ -519,11 +519,7 @@ fn shared_name_queries_are_node_wide_without_pid_routing() {
 #[test]
 fn memory_query_aggregates_every_scheduler_table() {
     let primary = scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(
-        primary,
-        2,
-        Arc::new(|pid| pid.id() as usize % 2),
-    );
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|pid| pid.id() as usize % 2));
     let mut schedulers = set.into_schedulers();
 
     schedulers[0]
@@ -570,7 +566,7 @@ fn memory_query_aggregates_every_scheduler_table() {
 #[test]
 fn memory_query_does_not_return_a_partial_total_after_sibling_shutdown() {
     let primary = scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let stopped = schedulers.pop().expect("second scheduler");
     drop(stopped);
@@ -596,11 +592,7 @@ fn memory_query_does_not_return_a_partial_total_after_sibling_shutdown() {
 #[test]
 fn process_break_queries_aggregate_every_scheduler_table_in_otp_order() {
     let primary = scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(
-        primary,
-        2,
-        Arc::new(|pid| pid.id() as usize % 2),
-    );
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|pid| pid.id() as usize % 2));
     let mut schedulers = set.into_schedulers();
 
     let first = schedulers[0]
@@ -683,7 +675,7 @@ fn process_break_queries_aggregate_every_scheduler_table_in_otp_order() {
 #[test]
 fn process_break_queries_do_not_return_partial_lists_after_sibling_shutdown() {
     let primary = scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let stopped = schedulers.pop().expect("second scheduler");
     drop(stopped);
@@ -725,7 +717,7 @@ fn process_break_queries_do_not_return_partial_lists_after_sibling_shutdown() {
 #[test]
 fn process_break_queries_tolerate_dropped_replies() {
     let primary = scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
 
     let (proc_reply, proc_rx) = channel();
@@ -757,11 +749,7 @@ fn process_break_queries_tolerate_dropped_replies() {
 #[test]
 fn system_info_sums_process_totals_without_multiplying_shared_state() {
     let primary = scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(
-        primary,
-        2,
-        Arc::new(|pid| pid.id() as usize % 2),
-    );
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|pid| pid.id() as usize % 2));
     let mut schedulers = set.into_schedulers();
     schedulers[0]
         .process_table_mut()
@@ -809,7 +797,7 @@ fn system_info_sums_process_totals_without_multiplying_shared_state() {
 #[test]
 fn system_info_does_not_return_partial_totals_after_sibling_shutdown() {
     let primary = scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let stopped = schedulers.pop().expect("second scheduler");
     drop(stopped);
@@ -835,11 +823,7 @@ fn system_info_does_not_return_partial_totals_after_sibling_shutdown() {
 #[test]
 fn ets_and_port_break_views_follow_their_node_wide_ownership() {
     let primary = named_scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(
-        primary,
-        2,
-        Arc::new(|pid| pid.id() as usize % 2),
-    );
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|pid| pid.id() as usize % 2));
     let mut schedulers = set.into_schedulers();
 
     // ETS is one registry shared through the scheduler environment. Creating
@@ -926,7 +910,7 @@ fn ets_and_port_break_views_follow_their_node_wide_ownership() {
 #[test]
 fn ets_and_port_break_views_fail_after_sibling_shutdown() {
     let primary = named_scheduler();
-    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let stopped = schedulers.pop().expect("second scheduler");
     drop(stopped);

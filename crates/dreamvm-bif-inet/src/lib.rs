@@ -150,11 +150,7 @@ pub use socket_nif::make_sendfile_file_handle;
 // Called from the scheduler's process-exit path.
 pub use tcp::{TcpRegistry, clear_current_tcp_registry, set_current_tcp_registry};
 pub use tcp::{close_owned_sockets_for_owner, close_owned_sockets_for_owner_with_reason};
-// True iff the pid owns a live TCP socket or listener. The scheduler uses this
-// to keep registry-local resources on their home scheduler.
-pub use tcp::any_socket_owned_by;
-// UDP ownership queries and the per-VM registry installed by the scheduler.
-pub use udp::any_udp_owned_by;
+// Per-VM UDP registry installed by the scheduler.
 pub use udp::{UdpRegistry, clear_current_udp_registry, set_current_udp_registry};
 // Hidden test support for exercising scheduler pinning against the real
 // listener registry.

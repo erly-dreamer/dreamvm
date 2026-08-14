@@ -16,7 +16,7 @@ use dreamvm_ir::{
     lower,
 };
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
-use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term};
 
 const PURGER_HOME: usize = 0;
@@ -105,7 +105,7 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         3,
         Arc::new(move |pid| {
@@ -334,68 +334,6 @@ fn check_process_code_detects_an_old_frame_on_a_sibling_scheduler() {
 }
 
 #[test]
-fn hard_purge_follows_a_holder_that_migrated_to_another_sibling() {
-    const MIGRATED_HOME: usize = 2;
-    let mut scenario = stage_old_frame_on_sibling();
-
-    scenario.schedulers[HOLDER_HOME]
-        .cross_sched_inbox_sender()
-        .send(CrossSchedSignal::MigrateRequest {
-            pid: scenario.holder.clone(),
-            requester_home: MIGRATED_HOME,
-        });
-    let _ = scenario.schedulers[HOLDER_HOME].run_one();
-    for _ in 0..8 {
-        let _ = scenario.schedulers[MIGRATED_HOME].run_one();
-        if scenario.schedulers[MIGRATED_HOME]
-            .process_table()
-            .get(&scenario.holder)
-            .is_some()
-        {
-            break;
-        }
-    }
-    assert!(
-        scenario.schedulers[HOLDER_HOME]
-            .process_table()
-            .get(&scenario.holder)
-            .is_none(),
-        "the old owner must release the migrated holder"
-    );
-    assert!(
-        scenario.schedulers[MIGRATED_HOME]
-            .process_table()
-            .get(&scenario.holder)
-            .is_some(),
-        "the new owner must install the migrated holder"
-    );
-    assert_eq!(
-        scenario.schedulers[PURGER_HOME]
-            .migration_override()
-            .get(&scenario.holder),
-        Some(MIGRATED_HOME)
-    );
-
-    let module = Term::atom_indexed(scenario.module_name.clone());
-    let verdict = run_driver(&mut scenario, "do_purge", vec![module]);
-
-    assert_eq!(atom_name(&verdict), Some("true"));
-    assert!(
-        !scenario.schedulers[MIGRATED_HOME]
-            .process_table()
-            .is_alive(&scenario.holder),
-        "hard purge must not return before the migrated old-code holder is reaped"
-    );
-    assert!(
-        !scenario.schedulers[PURGER_HOME]
-            .process_table()
-            .live_set_handle()
-            .contains(&scenario.holder),
-        "hard-purge completion must publish the migrated victim as dead VM-wide"
-    );
-}
-
-#[test]
 fn hard_purge_kills_an_old_frame_holder_on_a_sibling_scheduler() {
     let mut scenario = stage_old_frame_on_sibling();
     let module = Term::atom_indexed(scenario.module_name.clone());
@@ -558,7 +496,7 @@ fn process_born_after_candidate_snapshot_enters_the_current_generation() {
     let mut primary = Scheduler::new(atoms, BifTable::new());
     let old = Arc::new(old);
     primary.register_module(Arc::clone(&old));
-    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_pid| HOLDER_HOME));
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_pid| HOLDER_HOME));
     let mut schedulers = set.into_schedulers();
     schedulers[PURGER_HOME].register_module(Arc::new(current));
 

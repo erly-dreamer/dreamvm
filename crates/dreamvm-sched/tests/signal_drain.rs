@@ -746,7 +746,6 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
     // process record with no interpreter Task.
     let requester = sched.process_table_mut().spawn(SpawnOpts::default());
     let target = sched.process_table_mut().spawn(SpawnOpts::default());
-    assert!(sched.debug_resume_frame(&target).is_none());
 
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
     let checked_module = sched

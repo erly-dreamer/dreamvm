@@ -144,7 +144,7 @@ declare_resident_semantic_callbacks! {
         ) -> (usize, bool, bool, bool);
         fn target_is_home_local(target: &Pid) -> bool;
         fn timer_is_sibling_owned(arming_home: usize) -> bool;
-        fn route_migration_to(home: usize, signal: CrossSchedSignal) -> bool;
+        fn route_control_to_home(home: usize, signal: CrossSchedSignal) -> bool;
         fn has_due_timer() -> bool;
         fn has_pending_trap_candidates() -> bool;
         fn has_pending_wakeups() -> bool;
@@ -733,8 +733,8 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::cross_sched_home(self).is_some_and(|current| current != arming_home)
     }
 
-    fn route_migration_to(&self, home: usize, signal: CrossSchedSignal) -> bool {
-        ProcessTable::route_migration_to(self, home, signal)
+    fn route_control_to_home(&self, home: usize, signal: CrossSchedSignal) -> bool {
+        ProcessTable::route_control_to_home(self, home, signal)
     }
 
     fn has_due_timer(&self) -> bool {
@@ -3312,7 +3312,7 @@ impl<'a> ResidentOps<'a> {
         async_mode: bool,
         info: bool,
     ) -> bool {
-        self.backend.route_migration_to(
+        self.backend.route_control_to_home(
             arming_home,
             CrossSchedSignal::AccessTimer {
                 arming_home,

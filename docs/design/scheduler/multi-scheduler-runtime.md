@@ -12,7 +12,7 @@ not block a scheduler.
 This page describes the current runtime. [ADR 0014](../../decisions/0014-multi-scheduler-runtime.md)
 records the decision to use dedicated scheduler threads, and
 [ADR 0022](../../decisions/0022-decouple-delivery-from-scheduler-placement.md) records the
-migration-stable delivery model. The crate-level ownership rules live in the
+placement-independent delivery model. The crate-level ownership rules live in the
 [`dreamvm-sched` scope](../../crates/dreamvm-sched.md).
 [ADR 0043](../../decisions/0043-join-pid-admission-resident-and-transfer-authority.md)
 owns the replacement contract and explicitly retains this thread topology.
@@ -42,14 +42,15 @@ schedulers over one `Arc<Environment>` and one pid generator. Each scheduler
 has a one-based `SchedulerId`, its own `ProcessTable`, run queues, I/O state,
 slot counters, caches, and profiling state. Atoms, code, ETS, persistent terms,
 native imports, resource registries, runtime metrics, scheduler counts, the
-halt latch, and the migration directory are VM-wide.
+halt latch, and the static placement directory are VM-wide.
 
 The scheduler count comes from `+S`; without an explicit value, release builds
-use the host's available parallelism. `+S N:M` creates `N` schedulers and starts
-`M` online. Unconfigured debug test binaries use a smaller default so a
-workspace test run does not multiply its thread count by the host CPU count.
-`erlang:system_info(schedulers)` and `schedulers_online` read these per-VM
-values.
+use the host's available parallelism. `+S N:M` creates and drives `N` physical
+schedulers and reports `M` online. Under pinned residency that online count is
+configuration state, not an execution or placement gate. Unconfigured debug
+test binaries use a smaller default so a workspace test run does not multiply
+its thread count by the host CPU count. `erlang:system_info(schedulers)` and
+`schedulers_online` read these per-VM values.
 
 One scheduler is also the lifecycle coordinator. It owns boot and shutdown
 coordination while sibling schedulers run the same slot state machine on their
@@ -89,11 +90,11 @@ The main ownership boundaries are:
 | --- | --- |
 | `Environment` | Shared by `Arc`; mutable services provide their own narrow synchronization. |
 | `ProcessTable` and `Pool` | Owned by one scheduler thread; never concurrently mutated. |
-| Run queues | One FIFO Chase-Lev worker per scheduling lane; siblings hold steal handles. |
+| Run queues | One owner-only FIFO queue set per scheduler; siblings cannot remove entries. |
 | Process mailbox and signal state | Owned with `Process`; remote producers stage through the process inbox. |
 | Scheduler inboxes | Multi-producer transport, single-consumer drain by the owning scheduler. |
 | `PortTable` | Owned by one scheduler; port-owning processes remain pinned. |
-| Async BIF and VM context | Installed for one scheduler slot and cleared before ownership can move. |
+| Async BIF and VM context | Installed for one scheduler slot and cleared before the next slot. |
 
 The scheduler crate's lock order is documented in its scope file. New shared
 state must fit that order rather than introducing an ad hoc path into a sibling
@@ -102,64 +103,35 @@ table.
 ## Run queues and process placement
 
 The run queue has separate max, high, and combined normal/low lanes. Each lane
-uses `crossbeam_deque::Worker::new_fifo`, preserving owner-side FIFO behavior
-while allowing a sibling to take work from the steal end. Priority selection
-and the normal/low rotation remain DREAM policy above the deque.
+is owner-only and preserves FIFO behavior. Priority selection and the
+normal/low rotation remain DREAM policy above the queue.
 
-A child starts on the spawning scheduler. Idle schedulers probe siblings for
-stealable work before parking. Busy schedulers also push a bounded amount of
-movable work toward shorter queues. Watermarks, cooldowns, round-robin victim
-selection, and batch limits keep shallow queues from continually exchanging the
-same processes.
+A child starts on the spawning scheduler and remains there. When that physical
+owner differs from the PID's base home, the scheduler publishes one static
+placement override before making the resident active. Exit removes that
+override. Idle schedulers park only after checking their own runnable work and
+ordinary event sources; they neither steal nor push resident work.
 
-Fresh-child distribution and mid-flight migration are separate policies.
-Fresh-child distribution is disabled in the stock daemon because a new child
-can already inherit scheduler-bound state. Mid-flight stealing is enabled for
-eligible compute work. The stock serving daemon disables it after fixed-work
-Phoenix measurements exposed a severe scaling reversal; use
-`DREAM_SERVING_STEAL=on` for the explicit correctness and diagnostic path.
+Thread-bound continuations, fibers, ports, sockets, timers, and other resident
+state therefore remain with the same owner for their lifetime. Cross-scheduler
+producers route messages and controls to that fixed owner rather than changing
+residency.
 
-`Process::is_migratable()` provides the lifecycle gate. The scheduler adds
-task and resource checks. The following processes stay pinned:
+## Fixed residency and future transfer
 
-- system processes and processes explicitly marked as pinned;
-- processes with an active trap or non-`Send` CPU continuation;
-- fibers, whose stacks are thread-bound after first poll;
-- introspection participants while a stable snapshot is in progress;
-- port owners, because their `PortTable` is scheduler-owned.
+Current production does not move live residents between schedulers. The per-VM
+placement directory records only a non-base admission home and removes it on
+exit. Reducing `schedulers_online` does not evacuate or suspend a physical
+owner: every worker continues its complete event loop, admits local
+descendants, and participates in shutdown.
 
-Socket delivery follows current residency through the VM registry and does not
-by itself pin a process.
-
-## Migration
-
-Migration moves ownership; it does not share a process record. An idle
-scheduler requests work from a busy sibling. At a slot boundary, the victim
-removes the eligible `Process` and `Task`, sends both by value through the
-migration channel, and reconciles the stolen queue token. The destination
-installs the records at its own slot boundary before running the process.
-
-The per-VM residency directory maps a pid to its current scheduler. Initial
-placement is derived from the pid and scheduler count; migration publishes an
-override. Routing that races ahead of a handoff is held until installation,
-then replayed in arrival order. Exit removes the residency entry.
-
-Taking a scheduler offline uses the same ownership protocol. The worker
-evacuates movable residents and continues to service control work needed by
-the VM-wide settle fence. Pinned work prevents a scheduler from being treated
-as fully evacuated until it reaches a valid stopping point. In the C3 target,
-a thread-affine host or fiber resident never enters flight. Before its final
-thread exits, that owner closes admission, terminalizes the resident, and
-destroys the attachment on the permitted thread. A generic recovery scheduler
-may receive movable cleanup only after that terminal and cannot resurrect a
-pinned payload.
-
-The detailed handoff state machine is in
-[Scheduler migration](scheduler-migration.md).
+The selected future owner-granted transfer protocol is described in
+[Scheduler migration](scheduler-migration.md). That design is not current
+runtime authority.
 
 ## Message and signal delivery
 
-Every process has a migration-stable `Arc<InboxProducer>`. The inbox directory
+Every process has a stable `Arc<InboxProducer>`. The inbox directory
 maps the pid to that producer and its current scheduler. A sender on another
 scheduler stages the message or signal in the producer and posts a wake hint to
 the recorded owner. The owner drains staged entries into its local process
@@ -167,15 +139,15 @@ state.
 
 Co-resident sends can use the direct path, but they first ingest staged entries
 from the same producer. That single visibility point preserves per-sender order
-when either process migrates and a pair changes between local and remote
-delivery. A direct kill uses the high-priority signal lane and may deliberately
-overtake ordinary messages, matching BEAM signal semantics.
+when a pair changes between local and remote delivery. A direct kill uses the
+high-priority signal lane and may deliberately overtake ordinary messages,
+matching BEAM signal semantics.
 
 That paragraph describes current production, which over-serializes unrelated
 senders through one producer. ADR 0043 retains BEAM FIFO for each
 sender-target pair, not a global wall-clock order. C3 owner-local arrival need
 not drain unrelated remote staging. A consuming transfer fence instead orders
-causally prior same-lane work before a migrated sender runs or a migrated target
+causally prior same-lane work before a future transferred sender runs or target
 uses a path-changing direct arrival.
 
 Links, monitors, demonitoring, exits, group-leader changes, aliases, and host
@@ -186,7 +158,7 @@ Distribution uses a separate event inbox. The primary scheduler owns the peer
 pool and inbound coordinator; each sibling has a lightweight runtime service
 that publishes ordered sends, relationship operations, distributed-spawn work,
 and auto-connect requests to it between scheduler slots. Pid-targeted
-completions use the migration-stable producer and re-check the current owner.
+completions use the stable producer and re-check the fixed owner.
 Registered-name work resolves through the VM-wide registry before taking that
 same route.
 
@@ -195,8 +167,8 @@ state, while `net_kernel` and off-VM completion remain primary-owned and run
 once. Distribution is a foundation service: it starts before application
 services and shuts down after them, so worker operations queued during a
 graceful stop can still drain before peers, the listener, and EPMD are released.
-Real two-worker named-node tests cover connection, relationship, migration,
-lifecycle, and shutdown behavior.
+Real two-worker named-node tests cover connection, relationship, fixed-owner
+routing, lifecycle, and shutdown behavior.
 
 An unnamed CLI VM uses the same ownership rule for on-demand distribution.
 Assembly gives each sibling a dormant command endpoint but creates no
@@ -268,14 +240,13 @@ Blocking module preparation likewise runs away from scheduler threads. Its
 typed completion returns through a scheduler-owned inbox and wakes the owner;
 the scheduler applies publication and `on_load` state at a slot boundary.
 
-An idle scheduler checks local work, pending completions, and siblings before
-parking. Its wake edges include:
+An idle scheduler checks local work and pending completions before parking. Its
+wake edges include:
 
 - cross-scheduler and module-preparation inbox work;
 - distribution and host events;
 - socket and port delivery;
 - receive timers and other deadlines;
-- a sibling advertising stealable work;
 - shutdown and halt requests.
 
 The park has a bounded backstop, but ordinary internal completions have an
@@ -283,22 +254,20 @@ event-driven wake. Correctness must not depend on waiting for the backstop.
 
 ## Correctness invariants
 
-- A process lives in exactly one scheduler table, or in one explicit migration
-  handoff between tables.
+- A process lives in exactly one scheduler table for its lifetime.
 - Only the owning scheduler mutates a process or task.
 - Atom, code, ETS, persistent-term, and identity state is shared consistently
   across the VM.
-- One sender's signals to one target reach it in BEAM order across migration;
+- One sender's signals to one target reach its fixed owner in BEAM order;
   unrelated senders have no global wall-clock order.
-- A queue token is consumed exactly once; current refused or failed migration
-  restores runnable work to the victim. C3 lease minting also withdraws that
-  token before any resident mutation and republishes at most one afterward.
+- A queue token is consumed exactly once. C3 lease minting will also withdraw
+  that token before any resident mutation and republish at most one afterward.
 - Reduction-counted preemption and per-process accounting do not depend on the
   process's current scheduler.
 - Trap futures and fiber stacks never move after acquiring thread-bound state;
   their final thread terminalizes and destroys them before it exits.
-- A VM-wide halt, stop, or settle request reaches every online and offline
-  worker without leaving a waiter blocked.
+- A VM-wide halt, stop, or settle request reaches every physical worker without
+  leaving a waiter blocked, regardless of its reported online state.
 - One-scheduler mode uses the same ownership and delivery rules without paying
   for sibling routing on the local fast path.
 
@@ -313,9 +282,9 @@ ownership transitions that bytecode cannot force deterministically.
 
 The concurrency coverage includes:
 
-- loom models for scheduler inbox delivery and migration-stable process inboxes;
+- loom models for scheduler inbox delivery and stable process inboxes;
 - concurrent producer/drain tests for loss, duplication, and per-sender order;
-- real-thread migration, online-scheduler, and serving stress tests;
+- real-thread fixed-owner publication, reported-online, and serving tests;
 - process-placement and wakeup regression tests under shared Tokio runtimes;
 - node-wide introspection tests across sibling process tables;
 - full application and distribution acceptance coverage at supported scheduler
@@ -333,12 +302,10 @@ suite deliberately uses a small scheduler default.
   stop/reset, peer node-down, dormancy, same-name restart, and
   publication-order coverage. Other embedded compositions must install and
   drive an equivalent owner explicitly.
-- Port-owning processes stay pinned until ports have an ownership-transfer
-  protocol. This is a performance limitation, not a message-correctness gap.
-- Fibers and active trap continuations stay pinned by design.
-- The balancing policy is intentionally smaller than OTP's full migration-path
-  machinery. Extend it only when a fairness or throughput measurement identifies
-  a topology the current steal/push policy handles poorly.
+- Every process remains pinned until owner-granted transfer is implemented.
+  This is a performance limitation, not a message-correctness gap.
+- Fibers and active trap continuations require a thread-affine transfer or
+  terminalization law even after general transfer exists.
 - Same-process schedulers share allocator, native code, Tokio, CPU, OOM, and
   abort domains. Scheduler ownership is not a security or hostile-tenant
   boundary.

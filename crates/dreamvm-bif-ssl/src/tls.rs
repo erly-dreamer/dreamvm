@@ -4662,46 +4662,6 @@ pub fn close_owned_sockets_for_owner(
     closed
 }
 
-/// Whether `owner` currently owns any live TLS socket or listener resource.
-///
-/// This is the TLS counterpart of
-/// `dreamvm_bif_inet::any_socket_owned_by`.
-///
-/// A TLS connection's reader task and acceptor are bound to the origin scheduler
-/// exactly as a plain TCP socket's are, so a process holding one must not be
-/// stolen onto a sibling (re-homing severs the connection). The scheduler's
-/// migration-grant predicate ANDs this with the TCP/UDP socket-pins, the
-/// port-pin, and `Process::is_migratable`. Same owner-match scan as
-/// [`close_owned_sockets_for_owner`]; short-circuits on the first match.
-///
-/// # Panics
-///
-/// Panics if `registry`'s socket or listener mutex is poisoned, which only
-/// happens if a prior holder of that lock panicked while it was held.
-pub fn any_socket_owned_by(registry: &TlsRegistry, owner: &dreamvm_term::Pid) -> bool {
-    let owns_socket = registry
-        .sockets
-        .lock()
-        .expect("tls socket registry poisoned")
-        .values()
-        .any(|res| {
-            res.with_value(|ss| ss.owner().as_ref() == Some(owner))
-                .unwrap_or(false)
-        });
-    if owns_socket {
-        return true;
-    }
-    registry
-        .listeners
-        .lock()
-        .expect("tls listener registry poisoned")
-        .values()
-        .any(|res| {
-            res.with_value(|ls| ls.owner().as_ref() == Some(owner))
-                .unwrap_or(false)
-        })
-}
-
 // ---------------------------------------------------------------------------
 // ssl:peercert/1
 // ---------------------------------------------------------------------------

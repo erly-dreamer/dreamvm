@@ -15,15 +15,15 @@
   throughput tournament.
 - **Sub-chunks**:
   - Observe immutable and mutable resident-map probes at `LocalPidMap`.
-  - Observe override lookup, publication, replacement, and removal at
+  - Observe override lookup, prepared publication, and removal at
     `MigrationOverride`.
   - Observe activity-generation advances, accepted delivery stages, initial
     exact wakes, and classified reposts at `CrossSchedOutbox`.
   - Observe exact route classifications and their applied, reposted, buffered,
     or fail-closed actions at the scheduler inbox, plus queue-membership
     coalescing at `Pool`.
-  - Observe schedule-boundary register extents and migration moves of the whole
-    `Task` register bank.
+  - Observe schedule-boundary register extents of the resident `Task` register
+    bank.
 - **Attribution target**: A later matched packet will sum stopped process and
   scheduler snapshots, take the shared activity and override snapshots once,
   and normalize the families by useful process slots or completed workload

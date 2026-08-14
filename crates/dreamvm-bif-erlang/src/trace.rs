@@ -2739,9 +2739,12 @@ pub fn bif_erlang_trace_info(
 
 /// `erlang:trace_delivered(Tracee) -> Ref`.
 ///
-/// DREAM: single-scheduler -- all trace events are synchronous, so delivery
-/// is guaranteed before this BIF returns.  Mint a Ref, send
-/// `{trace_delivered, Tracee, Ref}` to the caller, return Ref.
+/// DREAM currently mints a Ref and immediately enqueues
+/// `{trace_delivered, Tracee, Ref}` to the caller. This does not wait for trace
+/// events routed to a sibling tracer or deferred to the module-tracer or
+/// IP-tracer post-slot drains, so the marker can overtake earlier trace work.
+/// Pinned OTP sends the marker only after its scheduler delivery barrier has
+/// completed.
 ///
 /// OTP source: `erlang.erl::trace_delivered/1` (NIF in OTP 27+).
 #[dreamvm_bif_macro::bif(

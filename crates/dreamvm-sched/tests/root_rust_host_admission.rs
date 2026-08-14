@@ -8,10 +8,12 @@ use std::sync::{Arc, Barrier};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_process::{
-    PendingMessageTracker, PendingWorkLimit, PendingWorkLimits, RegName, SpawnOpts,
+    ExitReason, PendingMessageTracker, PendingWorkLimit, PendingWorkLimits, RegName, SpawnOpts,
 };
 use dreamvm_rust_process::RustProcess;
-use dreamvm_sched::{RootRustHostAdmissionError, RootRustHostConfig, Scheduler, SchedulerSet};
+use dreamvm_sched::{
+    RootRustHostAdmissionError, RootRustHostConfig, Scheduler, SchedulerSet, home_index,
+};
 use dreamvm_term::Term;
 
 struct RootProbe {
@@ -32,6 +34,52 @@ impl RustProcess for RootProbe {
 
     fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
         Vec::new()
+    }
+}
+
+#[test]
+fn sibling_root_host_publishes_and_retires_its_exact_static_home() {
+    const N: usize = 2;
+
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = primary.vm_identity_domain().clone();
+    let mut schedulers = SchedulerSet::build(primary, N).into_schedulers();
+    let mut owner = schedulers.remove(1);
+    let sibling = schedulers.remove(0);
+    let placement = owner.migration_override();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut admitted = Vec::new();
+
+    let routed = loop {
+        let pid = owner
+            .admit_root_rust_host(
+                RootProbe {
+                    tracker: PendingMessageTracker::new(),
+                    drops: Arc::clone(&drops),
+                },
+                RootRustHostConfig::new(SpawnOpts::default(), "placed_root"),
+            )
+            .expect("root host admission");
+        if home_index(&pid, &domain, N) != Some(1) {
+            break pid;
+        }
+        admitted.push(pid);
+        assert!(
+            admitted.len() < 64,
+            "the test PID stream must exercise a non-default scheduler home"
+        );
+    };
+
+    assert_eq!(placement.get(&routed), Some(1));
+    assert_eq!(owner.process_table().resolve_home(&routed), Some(1));
+    assert_eq!(sibling.process_table().resolve_home(&routed), Some(1));
+    assert!(owner.process_table().contains(&routed));
+    assert!(!sibling.process_table().contains(&routed));
+
+    owner.terminate_process(&routed, ExitReason::Kill);
+    assert_eq!(placement.get(&routed), None);
+    for pid in admitted {
+        owner.terminate_process(&pid, ExitReason::Kill);
     }
 }
 

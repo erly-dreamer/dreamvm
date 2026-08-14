@@ -18,10 +18,10 @@ use crate::live_set::LifecycleObservation;
 use crate::live_set::RouteMigrationAbandonment;
 use crate::live_set::{
     ClosingProcessPublication, DirectoryGeneration, PendingSpawnActivationError,
-    PreparedPendingSpawnActivation, PreparedProcessPublication, PreparedRouteHomeUpdate,
-    PreparedRouteMigrationActivation, PreparedRouteMigrationRestoration, PublicationPhase,
-    ResolvedRoute, ResolvedRoutePhase, RouteEpoch, RouteMigrationError, RouteUpdateError,
-    SharedLiveSet, StartedRouteMigration, new_shared,
+    PreparedPendingSpawnActivation, PreparedProcessPublication, PreparedRouteMigrationActivation,
+    PreparedRouteMigrationRestoration, PublicationPhase, ResolvedRoute, ResolvedRoutePhase,
+    RouteEpoch, RouteMigrationError, RouteUpdateError, SharedLiveSet, StartedRouteMigration,
+    new_shared,
 };
 use crate::pid_gen::{PidAllocationError, PidGenerator};
 use crate::process_limit::{ProcessAdmission, ProcessAdmissionReservation};
@@ -194,24 +194,6 @@ impl PidDirectory {
     ) -> Result<(), PidRouteUpdateError> {
         self.live_set
             .seed_initial_route(pid, generation, home, producer)
-            .map_err(Into::into)
-    }
-
-    /// Temporary adapter for the current scheduler's split-record handoff.
-    ///
-    /// C3-D2 follow-up scheduler commits replace this with [`Self::begin_migration`]
-    /// and [`PidMigration::prepare_activation`]. Keeping the seam named avoids
-    /// silently claiming production adoption while still advancing epochs for
-    /// old-scheduler home changes. Epoch exhaustion terminalizes routing in
-    /// `Closing`; resident cleanup must then finish the ordinary close ledger.
-    pub(crate) fn prepare_route_home_update(
-        &self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
-        producer: &Arc<InboxProducer>,
-    ) -> Result<PreparedRouteHomeUpdate<'_>, PidRouteUpdateError> {
-        self.live_set
-            .prepare_route_home_update(pid, generation, producer)
             .map_err(Into::into)
     }
 
@@ -390,15 +372,6 @@ impl PidDirectory {
             .prepare_pending_spawn_activation(pid, generation)
             .map(|inner| PendingSpawnActivation { inner })
             .map_err(Into::into)
-    }
-
-    pub(crate) fn retain_migration(self: &Arc<Self>, pid: &Pid) -> Option<MigrationPidReservation> {
-        let generation = self.live_set.generation(pid)?;
-        Some(MigrationPidReservation {
-            owner: Arc::clone(self),
-            pid: pid.clone(),
-            generation,
-        })
     }
 }
 
@@ -1276,20 +1249,14 @@ pub enum PidRouteUpdateError {
     ForeignPid,
     /// The exact local PID has no published directory record.
     NotLive,
-    /// A migration update found no route on the live record.
-    MissingRoute,
     /// The one-shot initial route was already filled.
     RouteAlreadyPresent,
     /// The supplied directory generation no longer names the live record.
     StaleGeneration,
-    /// A migration update supplied a different producer from the stable one.
-    StaleProducer,
     /// Cross-scheduler routes have not been enabled for this VM.
     RoutesDisabled,
     /// A scheduler home cannot be represented by the checked u16 topology.
     HomeOutOfRange,
-    /// The current route epoch is terminal and cannot advance.
-    RouteEpochExhausted,
     /// The packed route state failed total validation.
     CorruptState,
 }
@@ -1342,13 +1309,10 @@ impl std::fmt::Display for PidRouteUpdateError {
         let message = match self {
             Self::ForeignPid => "the pid belongs to a different VM identity domain",
             Self::NotLive => "the pid has no live directory generation",
-            Self::MissingRoute => "the live pid has no cross-scheduler route",
             Self::RouteAlreadyPresent => "the live pid already has a route",
             Self::StaleGeneration => "the supplied directory generation is stale",
-            Self::StaleProducer => "the route update supplied a stale inbox producer",
             Self::RoutesDisabled => "cross-scheduler routes are disabled",
             Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
-            Self::RouteEpochExhausted => "the route epoch is exhausted",
             Self::CorruptState => "the packed route state is invalid",
         };
         f.write_str(message)
@@ -1362,13 +1326,10 @@ impl From<RouteUpdateError> for PidRouteUpdateError {
         match value {
             RouteUpdateError::ForeignPid => Self::ForeignPid,
             RouteUpdateError::NotLive => Self::NotLive,
-            RouteUpdateError::MissingRoute => Self::MissingRoute,
             RouteUpdateError::RouteAlreadyPresent => Self::RouteAlreadyPresent,
             RouteUpdateError::StaleGeneration => Self::StaleGeneration,
-            RouteUpdateError::StaleProducer => Self::StaleProducer,
             RouteUpdateError::RoutesDisabled => Self::RoutesDisabled,
             RouteUpdateError::HomeOutOfRange => Self::HomeOutOfRange,
-            RouteUpdateError::RouteEpochExhausted => Self::RouteEpochExhausted,
             RouteUpdateError::CorruptState => Self::CorruptState,
         }
     }
@@ -1440,46 +1401,6 @@ impl std::fmt::Debug for FreshPidReservation {
     }
 }
 
-/// Process-private generation ownership while a resident is between tables.
-///
-/// This token cannot terminalize independently. Its enclosing compatibility
-/// flight either transfers it with the seated process or explicitly begins a
-/// close transaction before destroying that process.
-pub(crate) struct MigrationPidReservation {
-    owner: Arc<PidDirectory>,
-    pid: Pid,
-    generation: DirectoryGeneration,
-}
-
-impl MigrationPidReservation {
-    pub(crate) fn belongs_to(&self, owner: &Arc<PidDirectory>) -> bool {
-        Arc::ptr_eq(&self.owner, owner)
-    }
-
-    pub(crate) fn pid(&self) -> &Pid {
-        &self.pid
-    }
-
-    pub(crate) fn generation(&self) -> DirectoryGeneration {
-        self.generation
-    }
-
-    /// Transfer the exact generation back to a seated resident.
-    pub(crate) fn commit(self) {}
-
-    /// Claim the exact generation for compatibility-flight cleanup.
-    ///
-    /// The enclosing flight must obtain this transaction before dropping its
-    /// process record. No fallback `Drop` path releases admission: an internal
-    /// protocol bug therefore fails closed instead of declaring a still-owned
-    /// process dead.
-    pub(crate) fn begin_close(self) -> ClosingPid {
-        self.owner
-            .begin_close_exact(&self.pid, Some(self.generation), true)
-            .expect("a compatibility flight retains its exact close authority")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1512,29 +1433,16 @@ mod tests {
     #[test]
     fn route_re_resolution_tracks_current_superseded_and_dead_states() {
         let directory = directory(4);
-        let (pid, generation, producer) = publish_routed(&directory, 2, PublicationPhase::Active);
+        let (pid, _, _) = publish_routed(&directory, 2, PublicationPhase::Active);
         let observed = directory.resolve_route(&pid).expect("active route");
         assert_eq!(
             directory.re_resolve_route(&observed),
             crate::PidRouteRelation::Current
         );
 
-        directory
-            .prepare_route_home_update(&pid, generation, &producer)
-            .expect("compatible route update")
-            .publish(7);
-        let current = directory.resolve_route(&pid).expect("updated route");
-        assert_eq!(
-            directory.re_resolve_route(&observed),
-            crate::PidRouteRelation::Superseded {
-                current: current.clone()
-            }
-        );
-        assert_eq!(current.state(), ResolvedPidRouteState::Active { home: 7 });
-
         assert!(directory.remove(&pid));
         assert_eq!(
-            directory.re_resolve_route(&current),
+            directory.re_resolve_route(&observed),
             crate::PidRouteRelation::NotLive
         );
     }
@@ -1630,18 +1538,6 @@ mod tests {
         );
 
         let old = observed.clone();
-        let generation = old.key().directory_generation();
-        let producer = Arc::clone(old.producer());
-        directory
-            .prepare_route_home_update(&pid, generation, &producer)
-            .expect("epoch update")
-            .publish(1);
-        let future = directory.resolve_route(&pid).expect("new epoch");
-        assert_eq!(
-            classify_re_resolution(&future, Ok(old.clone())),
-            crate::PidRouteRelation::FutureEpoch
-        );
-
         let mut corrupt = old.clone();
         corrupt.state = ResolvedPidRouteState::Active { home: 9 };
         assert_eq!(
@@ -1735,34 +1631,6 @@ mod tests {
 
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(64))]
-
-        #[test]
-        fn later_active_epochs_are_superseded_and_reverse_observations_are_future(
-            updates in 1_u8..=12,
-            homes in proptest::collection::vec(proptest::arbitrary::any::<u16>(), 12),
-        ) {
-            let directory = directory(1);
-            let (pid, generation, producer) =
-                publish_routed(&directory, 0, PublicationPhase::Active);
-            let old = directory.resolve_route(&pid).unwrap();
-            for home in homes.into_iter().take(usize::from(updates)) {
-                directory
-                    .prepare_route_home_update(&pid, generation, &producer)
-                    .unwrap()
-                    .publish(usize::from(home));
-            }
-            let current = directory.resolve_route(&pid).unwrap();
-            prop_assert_eq!(
-                classify_re_resolution(&old, Ok(current.clone())),
-                crate::PidRouteRelation::Superseded {
-                    current: current.clone()
-                }
-            );
-            prop_assert_eq!(
-                classify_re_resolution(&current, Ok(old)),
-                crate::PidRouteRelation::FutureEpoch
-            );
-        }
 
         #[test]
         fn same_epoch_phase_relation_is_closed(
@@ -2156,27 +2024,6 @@ mod tests {
     }
 
     #[test]
-    fn temporary_route_home_adapter_advances_the_epoch() {
-        let directory = directory(1);
-        let (pid, generation, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
-        let old = directory.resolve_route(&pid).unwrap();
-        directory
-            .prepare_route_home_update(&pid, generation, &producer)
-            .unwrap()
-            .publish(1);
-        let current = directory.resolve_route(&pid).unwrap();
-        assert_eq!(
-            current.key().route_epoch().get(),
-            old.key().route_epoch().get() + 1
-        );
-        assert_eq!(current.state(), ResolvedPidRouteState::Active { home: 1 });
-        assert_eq!(
-            directory.begin_migration(old, 2).unwrap_err(),
-            PidMigrationError::StaleEpoch
-        );
-    }
-
-    #[test]
     fn movement_declines_stale_foreign_and_invalid_inputs_without_mutation() {
         let directory = directory(2);
         let (pid, generation, _) = publish_routed(&directory, 3, PublicationPhase::Active);
@@ -2357,27 +2204,6 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_home_update_enters_the_same_terminal_close_protocol() {
-        let directory = directory(1);
-        let (pid, generation, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
-        directory.live_set.set_route_epoch(&pid, RouteEpoch::MAX);
-
-        assert_eq!(
-            directory
-                .prepare_route_home_update(&pid, generation, &producer)
-                .err(),
-            Some(PidRouteUpdateError::RouteEpochExhausted)
-        );
-        assert!(!directory.live_set.contains(&pid));
-        assert_eq!(
-            directory.reserve_fresh().unwrap_err(),
-            PidReserveError::ProcessLimit
-        );
-        assert!(directory.remove(&pid));
-        assert!(directory.reserve_fresh().is_ok());
-    }
-
-    #[test]
     fn dead_lookup_pin_blocks_key_reuse_without_holding_process_admission() {
         let directory = directory(2);
         let (pid, generation, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
@@ -2540,7 +2366,7 @@ mod tests {
 
     #[cfg(feature = "test-observability")]
     #[test]
-    fn old_move_pin_blocks_reuse_and_cannot_release_the_later_generation() {
+    fn retained_transfer_reservation_blocks_reuse_and_cannot_release_the_later_generation() {
         let directory = directory(1);
         let routes = directory.enable_inbox_routes();
         let (pid, old_generation, _) = publish_routed(&directory, 0, PublicationPhase::Active);
@@ -2551,7 +2377,7 @@ mod tests {
         assert_eq!(
             directory.reserve_existing(pid.clone()).unwrap_err(),
             PidReserveError::Publication,
-            "the old movement pin prevents generation reuse"
+            "the retained transfer reservation prevents generation reuse"
         );
         drop(old_migration);
         assert!(!directory.live_set.directory_entry_exists(&pid));

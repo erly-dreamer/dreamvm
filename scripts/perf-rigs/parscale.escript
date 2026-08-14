@@ -3,9 +3,10 @@
 %% Compute-parallel scaling repro for R6 #31.
 %% N top-level workers, each the root of a binary tree of depth D; every node
 %% does W busy iterations. All N roots are born on the escript-main scheduler
-%% (the clump); steal-on must spread them, and each node spawns its children on
-%% whatever scheduler it lands on (the dynamic secondary-clump the flat microbench
-%% does not model). Prints wall-clock ms to drain the whole forest.
+%% (the clump). The retired steal-on experiment used this shape to measure
+%% redistribution and secondary child clumps. Under current fixed residency it
+%% remains a historical negative control. Prints wall-clock ms to drain the
+%% whole forest.
 main([NS, DS, WS]) ->
     N = list_to_integer(NS),
     D = list_to_integer(DS),

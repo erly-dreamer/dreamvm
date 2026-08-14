@@ -77,9 +77,9 @@ throughput gap.
 
 Everything above runs through `dreamvm run`, which enters the outer scheduler
 loop and hoists the VM-global thread-local install out of the per-slot path.
-The daemon does not: its worker loops enter through `run_one_gated` ->
-`run_one`, which installs and clears the whole registry set on every process
-slot. A 200-process ring passing 400,000 messages under `+S 4` spends 7.0% of
+The daemon does not: its worker loops call `run_one`, which installs and clears
+the whole registry set on every process slot. A 200-process ring passing
+400,000 messages under `+S 4` spends 7.0% of
 cycles in `install_vm_globals` and 6.4% in `VmGlobalGuard::drop`, both
 children-inclusive, 13.4% together, and the largest single item in that
 profile.

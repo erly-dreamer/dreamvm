@@ -2879,61 +2879,12 @@ pub fn close_owned_sockets_for_owner_with_reason(
     closed
 }
 
-/// Whether `owner` currently owns a live TCP socket or listener resource.
-///
-/// A process holding an in-flight serving socket (a tunnel listener/acceptor or a
-/// connected socket) must NOT be stolen onto a sibling scheduler, because the
-/// socket's reader task and async-accept completion routing are bound to its
-/// origin scheduler -- re-homing the process severs the socket and the forwarded
-/// connection is refused (`forwarded_tcpip={error,econnrefused}` /
-/// `{error,timeout}` at N>1). The scheduler's migration-grant predicate combines
-/// this with the port pin (`PortTable::any_owned_by`) and
-/// `Process::is_migratable`, so a
-/// socket-holder stays pinned to its home while a pure-compute process is still
-/// freely stolen (the parallelism win is preserved).
-///
-/// Same owner-match scan + cost as [`close_owned_sockets_for_owner`] (O(n) over
-/// the live tables, keyed by `Arc`-pointer not owner); migration grants are rare
-/// (one per stolen candidate), so the scan is off the hot path. Short-circuits
-/// on the first match. A socket handed off via `controlling_process/2` is
-/// attributed to its NEW owner, so the pin follows the live controlling process.
-///
-/// # Panics
-///
-/// Panics if `registry`'s socket or listener mutex is poisoned, which only
-/// happens if a prior holder of that lock panicked while it was held.
-pub fn any_socket_owned_by(registry: &TcpRegistry, owner: &dreamvm_term::Pid) -> bool {
-    let owns_socket = registry
-        .sockets
-        .lock()
-        .expect("TCP socket registry poisoned")
-        .values()
-        .any(|res| {
-            res.with_value(|ss| ss.owner().as_ref() == Some(owner))
-                .unwrap_or(false)
-        });
-    if owns_socket {
-        return true;
-    }
-    registry
-        .listeners
-        .lock()
-        .expect("TCP listener registry poisoned")
-        .values()
-        .any(|res| {
-            res.with_value(|ls| ls.owner().as_ref() == Some(owner))
-                .unwrap_or(false)
-        })
-}
-
 /// Test-support: bind a fresh listener on an ephemeral loopback port and
 /// register it in `registry` under `owner`, returning the listener resource
 /// `Term`. The cross-crate analogue of the in-module
-/// `register_listener_owned` test helper, exposed so the `dreamvm-sched`
-/// migration-pin integration test can seed a real socket-holder
-/// against the production resource table. NOT a production API -- it exists only
-/// to make the socket-holder pin testable end-to-end through the real registry
-/// rather than a mock.
+/// `register_listener_owned` test helper. It exists so cross-crate ownership
+/// tests can seed a real socket holder against the production resource table
+/// rather than a mock. It is not a production API.
 #[doc(hidden)]
 pub fn test_register_listener_owned(registry: &TcpRegistry, owner: dreamvm_term::Pid) -> Term {
     let listener = tokio::runtime::Builder::new_current_thread()

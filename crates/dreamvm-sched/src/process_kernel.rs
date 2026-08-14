@@ -32,6 +32,7 @@ use dreamvm_process::{
     NameRegError, PendingWorkDefaultsStore, PendingWorkLimits, ProcessLimit, ProcessServices,
     ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
+use dreamvm_resources::cross_sched::{MigrationOverride, MigrationOverrideReservationError};
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(test)]
@@ -123,6 +124,10 @@ pub enum RootRustHostAdmissionError {
         existing: Option<RegName>,
     },
 }
+
+/// A static-home publication could not retain its final directory slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NativePlacementCapacity;
 
 /// Scheduler-owned operations for the nonresident file-device driver.
 ///
@@ -538,6 +543,53 @@ fn assert_process_kernel_is_send() {
 }
 
 impl ProcessKernel {
+    /// Publish one completely prepared native resident with its fixed home.
+    ///
+    /// The optional directory is present only in a BEAM scheduler set. Its
+    /// fallible reservation happens while the process remains private. The
+    /// consuming tail publishes the fixed-home record before the resident, so
+    /// a PID cannot escape without coherent control routing.
+    pub(crate) fn publish_reserved_native_process<F>(
+        &mut self,
+        reserved: dreamvm_process::ReservedProcess,
+        placement_directory: Option<&MigrationOverride>,
+        before_publish: F,
+    ) -> Result<(DreamPid, bool), NativePlacementCapacity>
+    where
+        F: FnOnce(),
+    {
+        let pid = reserved.pid().clone();
+        let placement = if let (Some(directory), Some(home)) =
+            (placement_directory, self.table.cross_sched_home())
+            && self.table.resolve_home(&pid) != Some(home)
+        {
+            Some(
+                directory
+                    .prepare_fresh_set(&pid, home)
+                    .map_err(|error| match error {
+                        MigrationOverrideReservationError::Capacity => NativePlacementCapacity,
+                        MigrationOverrideReservationError::ForeignPid => {
+                            panic!("a reserved native pid must belong to the placement VM domain")
+                        }
+                        MigrationOverrideReservationError::AlreadyPresent => {
+                            panic!("a reserved native pid cannot retain stale placement metadata")
+                        }
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        before_publish();
+        let placement_published = placement.is_some();
+        if let Some(placement) = placement {
+            placement.publish();
+        }
+        let published = reserved.publish(&mut self.table);
+        debug_assert_eq!(published, pid);
+        Ok((pid, placement_published))
+    }
+
     /// Split the table from lifetime-bound native-owner absence evidence.
     ///
     /// The exhaustive kernel projection is a compile-time tripwire: adding a
@@ -617,7 +669,7 @@ impl ProcessKernel {
     ///
     /// The counter exists only in scheduler unit tests. Production builds have
     /// neither the field nor the recording statement.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "unsafe-arena"))]
     pub(crate) const fn native_gc_owner_proof_checks(&self) -> u64 {
         self.native_gc_owner_proof_checks
     }
@@ -965,12 +1017,6 @@ impl ProcessKernel {
         Arc::clone(&self.quiescence_wake)
     }
 
-    #[cfg(feature = "beam")]
-    pub(crate) fn needs_quiescence_drive(&self) -> bool {
-        self.quiescence_wake.swap(false, Ordering::AcqRel)
-            || !self.pending_quiescence_acks.is_empty()
-    }
-
     /// Forward a substrate timer operation to the scheduler that owns its
     /// wheel. Returns `None` after a successful forward and the original value
     /// when this scheduler should apply it locally.
@@ -1090,11 +1136,12 @@ impl ProcessKernel {
     /// Snapshot the VM's live pids and route one memory lookup to each current
     /// owner for `memsup`'s largest-process reduction.
     ///
-    /// Pid-targeted queries reuse the ordinary migration route. A lookup sent
-    /// during a handoff is forwarded by the old owner or buffered by the new
-    /// owner until installation, so a process cannot disappear merely because
-    /// it moved between scheduler tables. Exits after the snapshot contribute
-    /// `None`, matching OTP's `processes()` followed by `process_info/2` scan.
+    /// Pid-targeted queries use the exact live coordination owner before the
+    /// static or base placement fallback. Each lookup reaches the process's
+    /// fixed owner, including before static initial placement is published or
+    /// when it differs from the base pid resolver. Exits after the snapshot
+    /// contribute `None`, matching OTP's `processes()` followed by
+    /// `process_info/2` scan.
     #[cfg(feature = "beam")]
     pub(crate) fn fanout_largest_process_memory(
         &self,
@@ -1116,7 +1163,7 @@ impl ProcessKernel {
             return true;
         }
         for pid in pids {
-            let Some(home) = self.table.resolve_home(&pid) else {
+            let Some(home) = self.table.coordination_owner_home(&pid) else {
                 // The process exited after the live-set snapshot and before
                 // owner resolution. OTP's processes()/process_info scan skips
                 // the same race.
@@ -1397,13 +1444,26 @@ impl ProcessKernel {
         process: T,
         config: RootRustHostConfig,
     ) -> Result<DreamPid, RootRustHostAdmissionError> {
-        self.admit_root_rust_host_with(process, config, || {})
+        self.admit_root_rust_host_with(process, config, None, || {})
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn admit_root_rust_host_with_static_placement<
+        T: dreamvm_rust_process::RustProcess,
+    >(
+        &mut self,
+        process: T,
+        config: RootRustHostConfig,
+        placement_directory: &MigrationOverride,
+    ) -> Result<DreamPid, RootRustHostAdmissionError> {
+        self.admit_root_rust_host_with(process, config, Some(placement_directory), || {})
     }
 
     fn admit_root_rust_host_with<T, F>(
         &mut self,
         process: T,
         config: RootRustHostConfig,
+        placement_directory: Option<&MigrationOverride>,
         before_publish: F,
     ) -> Result<DreamPid, RootRustHostAdmissionError>
     where
@@ -1430,8 +1490,9 @@ impl ProcessKernel {
             .prepare_active(Box::new(host), generation)
             .map_err(|_| RootRustHostAdmissionError::AttachmentCapacity)?;
 
-        before_publish();
-        let published = reserved.publish(&mut self.table);
+        let (published, placement_published) = self
+            .publish_reserved_native_process(reserved, placement_directory, before_publish)
+            .map_err(|_| RootRustHostAdmissionError::ProcessLimit)?;
         debug_assert_eq!(published, pid);
         let attachment = self.host_attachments.install_prepared_active(prepared);
 
@@ -1443,6 +1504,15 @@ impl ProcessKernel {
                 .host_attachments
                 .take_unstarted_active(&pid, generation, attachment)
                 .expect("a rejected root name retains its exact unstarted attachment");
+            if placement_published {
+                let static_placement_directory = placement_directory
+                    .expect("a published static placement retains its directory");
+                let removed = static_placement_directory.remove(&pid);
+                assert!(
+                    removed,
+                    "a rejected root host retains its published static placement"
+                );
+            }
             self.exit_process(&pid, ExitReason::Normal);
             drop(host);
             return Err(RootRustHostAdmissionError::Name { reason, existing });
@@ -1725,7 +1795,6 @@ impl ProcessKernel {
             .expect("a freshly spawned fiber has a resident VM identity");
         if let Some(process) = self.table.get_mut(&pid) {
             process.flags.is_fiber = true;
-            process.flags.migration_pinned = true;
             process.status = ProcessStatus::TrapWaiting;
         }
         self.fibers.insert(
@@ -1754,7 +1823,6 @@ impl ProcessKernel {
             "a reserved fiber remains PendingSpawn until its execution owner is seated"
         );
         process.flags.is_fiber = true;
-        process.flags.migration_pinned = true;
         let replaced = self.fibers.insert(
             pid,
             NativeFiber {
@@ -4319,6 +4387,23 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "beam")]
+    fn install_nondefault_static_placement(kernel: &mut ProcessKernel) -> Arc<MigrationOverride> {
+        let placement = Arc::new(MigrationOverride::new(
+            kernel.table.identity_domain().clone(),
+        ));
+        let resolver = Arc::clone(&placement);
+        let (sender, _receiver) = dreamvm_resources::cross_sched::Channel::<
+            dreamvm_resources::cross_sched::CrossSchedSignal,
+        >::new();
+        kernel.table.install_cross_sched_outbox(
+            0,
+            vec![sender],
+            Box::new(move |pid| resolver.get(pid).unwrap_or(1)),
+        );
+        placement
+    }
+
     impl Drop for EffectDropProbe {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -4411,6 +4496,8 @@ mod tests {
             ProcessLimit::new(1).unwrap(),
             PendingWorkLimits::new(),
         );
+        #[cfg(feature = "beam")]
+        let placement = install_nondefault_static_placement(&mut kernel);
         let name = kernel
             .atom_table
             .intern("unwind_root")
@@ -4421,6 +4508,10 @@ mod tests {
                 probe,
                 RootRustHostConfig::new(SpawnOpts::default(), "unwind_probe")
                     .registered(name.clone()),
+                #[cfg(feature = "beam")]
+                Some(&placement),
+                #[cfg(not(feature = "beam"))]
+                None,
                 || panic!("injected root-host preparation unwind"),
             );
         }));
@@ -4433,6 +4524,11 @@ mod tests {
         assert!(tracker.is_empty());
         assert_eq!(exits.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+        #[cfg(feature = "beam")]
+        assert!(
+            placement.is_empty(),
+            "unwinding after static-home preparation publishes no route"
+        );
         assert!(
             kernel
                 .admit_root_rust_host(
@@ -4460,13 +4556,15 @@ mod tests {
             .table
             .register_name(name.clone(), holder.clone())
             .expect("first holder registers");
+        #[cfg(feature = "beam")]
+        let placement = install_nondefault_static_placement(&mut kernel);
         let (probe, tracker, exits, drops) = root_admission_probe(true);
         let limits = PendingWorkLimits::new().with_pending_messages(
             dreamvm_process::PendingWorkLimit::new(1).expect("positive limit"),
         );
 
         assert_eq!(
-            kernel.admit_root_rust_host(
+            kernel.admit_root_rust_host_with(
                 probe,
                 RootRustHostConfig::new(
                     SpawnOpts {
@@ -4476,6 +4574,11 @@ mod tests {
                     "collision_probe",
                 )
                 .registered(name.clone()),
+                #[cfg(feature = "beam")]
+                Some(&placement),
+                #[cfg(not(feature = "beam"))]
+                None,
+                || {},
             ),
             Err(RootRustHostAdmissionError::Name {
                 reason: NameRegError::NameAlreadyRegistered,
@@ -4489,12 +4592,22 @@ mod tests {
         assert!(tracker.is_empty());
         assert_eq!(exits.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+        #[cfg(feature = "beam")]
+        assert!(
+            placement.is_empty(),
+            "name rollback removes the candidate's published fixed home"
+        );
 
         assert!(
             kernel
-                .admit_root_rust_host(
+                .admit_root_rust_host_with(
                     root_admission_probe(false).0,
                     RootRustHostConfig::new(SpawnOpts::default(), "replacement"),
+                    #[cfg(feature = "beam")]
+                    Some(&placement),
+                    #[cfg(not(feature = "beam"))]
+                    None,
+                    || {},
                 )
                 .is_ok(),
             "collision rollback returns the candidate's +P slot"

@@ -10,7 +10,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::NodeSubstrate;
@@ -77,7 +77,7 @@ fn two_schedulers() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let placement = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         2,
         Arc::new(move |pid: &DreamPid| {
@@ -100,7 +100,7 @@ fn two_schedulers() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 }
 
 #[test]
-fn cancellation_uses_the_arming_wheel_after_the_owner_migrates() {
+fn cancellation_uses_the_arming_wheel_from_a_sibling_host_lane() {
     let (mut schedulers, owner, dest) = two_schedulers();
     let mut substrate = substrate_on_destination(&schedulers);
     let (arm_tx, arm_rx) = std::sync::mpsc::channel();
@@ -110,7 +110,7 @@ fn cancellation_uses_the_arming_wheel_after_the_owner_migrates() {
             owner_for_arm.to_erly(),
             dest.to_erly(),
             60_000,
-            EtfTerm::Atom(Atom::known("migration")),
+            EtfTerm::Atom(Atom::known("cross_scheduler")),
             true,
         );
         arm_tx
@@ -129,22 +129,8 @@ fn cancellation_uses_the_arming_wheel_after_the_owner_migrates() {
         Some(OWNER_HOME)
     );
 
-    schedulers[OWNER_HOME]
-        .cross_sched_inbox_sender()
-        .send(CrossSchedSignal::MigrateRequest {
-            pid: owner.clone(),
-            requester_home: DEST_HOME,
-        });
-    let _ = schedulers[OWNER_HOME].run_one();
-    for _ in 0..8 {
-        let _ = schedulers[DEST_HOME].run_one();
-    }
-    assert!(schedulers[OWNER_HOME].process_table().get(&owner).is_none());
-    assert!(schedulers[DEST_HOME].process_table().get(&owner).is_some());
-    assert_eq!(
-        schedulers[DEST_HOME].migration_override().get(&owner),
-        Some(DEST_HOME)
-    );
+    assert!(schedulers[OWNER_HOME].process_table().get(&owner).is_some());
+    assert!(schedulers[DEST_HOME].process_table().get(&owner).is_none());
 
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
     let cancel = std::thread::spawn(move || {

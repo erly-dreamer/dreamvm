@@ -1,11 +1,11 @@
-//! Bounded Loom proof for DREAM's current routing and wake records.
+//! Bounded Loom proof for DREAM's fixed-residency routing and wake records.
 //!
 //! The production `InboxProducer`, `InboxDirectory`, process status, and task
 //! pool live above this crate and pull Tokio into their dependency graph. That
 //! graph cannot compile with loom's synchronization substitutions. This harness
 //! therefore mirrors only their concurrency-sensitive records beside the real
 //! loom-backed [`Channel`]: the stable producer queue and close bit, the exact
-//! `(id, serial)` directory key, the unversioned migration override, and the
+//! `(id, serial)` directory key, fresh static non-base placement, and the
 //! scheduler owner's status and queue-membership decisions.
 //!
 //! Run with:
@@ -15,9 +15,9 @@
 //!   --test loom_current_routing_wake
 //! ```
 //!
-//! No route epoch, wake sequence, publication frontier, or resident generation
-//! appears here because the current runtime has none. The exact-key wrap test
-//! records that boundary as a counterexample rather than inventing authority.
+//! The production PID directory owns generation-stamped admission. This model
+//! is intentionally narrower: it proves the compatibility wake path around a
+//! single exact key and does not model PID allocation or key reuse.
 
 #![cfg(loom)]
 
@@ -99,8 +99,8 @@ struct DirectoryEntry {
 /// One-shard bounded mirror of `InboxDirectory`.
 ///
 /// The production map has several independent shards. One key and one lock are
-/// sufficient to exercise publication, stale clone, migration refresh, exit
-/// removal, and serial-changing id reuse without adding unrelated permutations.
+/// sufficient to exercise publication, stale clone, exit removal, and
+/// serial-changing id reuse without adding unrelated permutations.
 struct Directory {
     entries: RwLock<HashMap<LocalPidKey, DirectoryEntry>>,
 }
@@ -135,15 +135,16 @@ impl Directory {
     }
 }
 
-/// One-shard bounded mirror of the current `MigrationOverride`.
+/// One-shard bounded mirror of fresh static non-base placement.
 ///
-/// Values are only homes. Deliberately absent: route epoch, owner epoch, or any
-/// other version that the current directory does not store.
-struct RouteOverrides {
+/// Production prepares capacity before admission and publishes exactly once.
+/// Fallible preparation is outside this wake-order model, so `publish_fresh`
+/// asserts the same no-replacement invariant at the publication boundary.
+struct StaticPlacements {
     homes: RwLock<HashMap<LocalPidKey, usize>>,
 }
 
-impl RouteOverrides {
+impl StaticPlacements {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             homes: RwLock::new(HashMap::new()),
@@ -153,16 +154,18 @@ impl RouteOverrides {
     fn get(&self, key: LocalPidKey) -> Option<usize> {
         self.homes
             .read()
-            .expect("override read lock")
+            .expect("placement read lock")
             .get(&key)
             .copied()
     }
 
-    fn set(&self, key: LocalPidKey, home: usize) {
-        self.homes
+    fn publish_fresh(&self, key: LocalPidKey, home: usize) {
+        let replaced = self
+            .homes
             .write()
-            .expect("override write lock")
+            .expect("placement write lock")
             .insert(key, home);
+        assert!(replaced.is_none(), "static placement must publish fresh");
     }
 }
 
@@ -256,15 +259,15 @@ fn wake_channels() -> ([Sender<Wake>; 2], [Receiver<Wake>; 2]) {
 
 /// Drain one owner's current wake batch.
 ///
-/// A nonresident key with a different override is a stale-home wake and is
-/// forwarded. A nonresident key whose override names this owner is retained as
-/// an inbound-migration arrival. With no override it is an exited exact pid and
-/// is dropped. This is the current scheduler drain classification.
+/// A nonresident key with a different static placement is a stale-base-home
+/// wake and is forwarded. A nonresident key whose placement names this owner is
+/// retained until the already-admitted resident is seated. With no placement
+/// it is an exited exact pid and is dropped.
 fn drain_home(
     home: usize,
     receiver: &Receiver<Wake>,
     senders: &[Sender<Wake>; 2],
-    overrides: &RouteOverrides,
+    placements: &StaticPlacements,
     resident: &mut Option<Resident>,
     inbound: &mut Vec<Wake>,
 ) {
@@ -275,7 +278,7 @@ fn drain_home(
             process.apply_wake();
             continue;
         }
-        match overrides.get(wake.target) {
+        match placements.get(wake.target) {
             Some(current) if current != home => senders[current].send(wake),
             Some(current) if current == home => inbound.push(wake),
             _ => {}
@@ -298,7 +301,7 @@ fn stage_drain_and_park_conserve_payload_and_one_queue_token() {
         let producer = StableProducer::new();
         let directory = Directory::new();
         directory.set(key, 0, Arc::clone(&producer));
-        let overrides = RouteOverrides::new();
+        let placements = StaticPlacements::new();
         let (senders, receivers) = wake_channels();
 
         let sender_directory = Arc::clone(&directory);
@@ -321,7 +324,7 @@ fn stage_drain_and_park_conserve_payload_and_one_queue_token() {
             0,
             &receivers[0],
             &senders,
-            &overrides,
+            &placements,
             &mut resident,
             &mut inbound,
         );
@@ -339,7 +342,7 @@ fn stage_drain_and_park_conserve_payload_and_one_queue_token() {
                 0,
                 &receivers[0],
                 &senders,
-                &overrides,
+                &placements,
                 &mut resident,
                 &mut inbound,
             );
@@ -358,120 +361,109 @@ fn stage_drain_and_park_conserve_payload_and_one_queue_token() {
 }
 
 #[test]
-fn stale_home_wake_and_migration_install_conserve_payload_and_queue_token() {
+fn stale_base_home_wake_and_fresh_non_base_seating_conserve_payload_and_queue_token() {
     bounded_model(|| {
         let key = LocalPidKey::new(17, 0);
         let producer = StableProducer::new();
         let directory = Directory::new();
-        directory.set(key, 0, Arc::clone(&producer));
-        let overrides = RouteOverrides::new();
+        let placements = StaticPlacements::new();
+
+        // Static placement is prepared and published before the exact live
+        // route. The process is admitted directly to home 1 and never moves.
+        placements.publish_fresh(key, 1);
+        directory.set(key, 1, Arc::clone(&producer));
         let (senders, receivers) = wake_channels();
 
         let sender_directory = Arc::clone(&directory);
-        let sender_wakes = [senders[0].clone(), senders[1].clone()];
+        let stale_base_wake = senders[0].clone();
         let sender = loom::thread::spawn(move || {
-            // The cloned route may remain home 0 after the records start moving.
-            let stale_or_current = sender_directory.get(key).expect("live route");
-            let admitted = stale_or_current.producer.stage(MESSAGE);
+            let route = sender_directory.get(key).expect("live route");
+            assert_eq!(route.home, 1, "the published owner remains fixed");
+            let admitted = route.producer.stage(MESSAGE);
             if admitted {
-                sender_wakes[stale_or_current.home].send(Wake { target: key });
+                // A compatibility caller may still derive the pure PID home.
+                // The owner drain forwards this stale base-home wake through
+                // the already-published static placement.
+                stale_base_wake.send(Wake { target: key });
             }
             admitted
         });
 
-        let mut old = Some(Resident::new(key, Arc::clone(&producer), Status::Waiting));
-        let mut old_inbound = Vec::new();
-        let mut new_inbound = Vec::new();
+        let mut base_resident = None;
+        let mut base_inbound = Vec::new();
+        let mut owner_resident = None;
+        let mut owner_inbound = Vec::new();
 
-        // A wake that wins before packing is folded into the record that moves.
+        // The stale wake may reach either drain before home 1 seats its already
+        // admitted resident. Home 1 retains it by exact key until seating.
         drain_home(
             0,
             &receivers[0],
             &senders,
-            &overrides,
-            &mut old,
-            &mut old_inbound,
+            &placements,
+            &mut base_resident,
+            &mut base_inbound,
         );
-
-        // Current source ordering: remove the records, publish the unversioned
-        // home override, then route the handoff. The stable producer moves with
-        // the resident record while the directory still names the old home.
-        let mut moving = old.take().expect("source record");
-        overrides.set(key, 1);
-
-        // A stale old-home wake is forwarded. If it reaches the announced
-        // destination before seating, the destination retains it by exact key.
-        drain_home(
-            0,
-            &receivers[0],
-            &senders,
-            &overrides,
-            &mut old,
-            &mut old_inbound,
-        );
-        let mut new = None;
         drain_home(
             1,
             &receivers[1],
             &senders,
-            &overrides,
-            &mut new,
-            &mut new_inbound,
+            &placements,
+            &mut owner_resident,
+            &mut owner_inbound,
         );
 
-        // Destination install refreshes the same stable producer, seats the
-        // record, replays retained wakes, then ingests unconditionally. These
-        // are the current conservation points that make a stale Wake harmless.
-        directory.set(key, 1, Arc::clone(&producer));
-        moving.in_queue = moving.status == Status::Runnable;
-        new = Some(moving);
-        for wake in std::mem::take(&mut new_inbound) {
+        owner_resident = Some(Resident::new(key, producer, Status::Waiting));
+        for wake in std::mem::take(&mut owner_inbound) {
             if wake.target == key {
-                new.as_mut().expect("installed record").apply_wake();
+                owner_resident
+                    .as_mut()
+                    .expect("seated resident")
+                    .apply_wake();
             }
         }
-        let installed = new.as_mut().expect("installed record");
+        let installed = owner_resident.as_mut().expect("seated resident");
         if installed.ingest() != 0 {
             installed.apply_wake();
         }
 
         assert!(sender.join().expect("sender panicked"));
 
-        // Settle a route cloned before installation and a route cloned after it.
+        // Settle a stale wake that lost both pre-seating drains.
         for _ in 0..2 {
             drain_home(
                 0,
                 &receivers[0],
                 &senders,
-                &overrides,
-                &mut old,
-                &mut old_inbound,
+                &placements,
+                &mut base_resident,
+                &mut base_inbound,
             );
             drain_home(
                 1,
                 &receivers[1],
                 &senders,
-                &overrides,
-                &mut new,
-                &mut new_inbound,
+                &placements,
+                &mut owner_resident,
+                &mut owner_inbound,
             );
         }
 
-        let installed = new.expect("destination record");
+        let installed = owner_resident.expect("home 1 resident");
         assert_eq!(installed.inbox, vec![MESSAGE], "payload is conserved once");
         assert_eq!(installed.status, Status::Runnable);
-        assert!(
-            installed.in_queue,
-            "the destination retains one queue token"
-        );
+        assert!(installed.in_queue, "the owner retains one queue token");
         assert_eq!(installed.wake_enqueues, 1, "one queue token is published");
         assert!(
-            installed.wake_coalesces <= 2,
+            installed.wake_coalesces <= 1,
             "redundant wakes only coalesce"
         );
-        assert!(old.is_none());
-        assert!(old_inbound.is_empty());
-        assert!(new_inbound.is_empty());
+        assert!(
+            base_resident.is_none(),
+            "the base home never owns the process"
+        );
+        assert!(base_inbound.is_empty());
+        assert!(owner_inbound.is_empty());
     });
 }
 
@@ -484,7 +476,7 @@ fn close_exit_and_serial_advance_isolate_stale_route_from_reused_id() {
         let directory = Directory::new();
         directory.set(old_key, 0, Arc::clone(&old_producer));
         let stale_route = directory.get(old_key).expect("old route");
-        let overrides = RouteOverrides::new();
+        let placements = StaticPlacements::new();
         let (senders, receivers) = wake_channels();
 
         let wake_tx = senders[0].clone();
@@ -513,7 +505,7 @@ fn close_exit_and_serial_advance_isolate_stale_route_from_reused_id() {
             0,
             &receivers[0],
             &senders,
-            &overrides,
+            &placements,
             &mut replacement,
             &mut inbound,
         );
@@ -532,54 +524,5 @@ fn close_exit_and_serial_advance_isolate_stale_route_from_reused_id() {
         assert!(!replacement.in_queue);
         assert_eq!(replacement.wake_enqueues, 0);
         assert!(inbound.is_empty());
-    });
-}
-
-#[test]
-fn exact_pid_key_wrap_exposes_missing_future_generation_authority() {
-    bounded_model(|| {
-        let wrapped_key = LocalPidKey::new(29, u32::MAX);
-        let old_producer = StableProducer::new();
-        let directory = Directory::new();
-        directory.set(wrapped_key, 0, Arc::clone(&old_producer));
-        let overrides = RouteOverrides::new();
-        let (senders, receivers) = wake_channels();
-
-        assert!(old_producer.stage(MESSAGE));
-        senders[0].send(Wake {
-            target: wrapped_key,
-        });
-        assert_eq!(old_producer.close_and_drain(), vec![MESSAGE]);
-        directory.remove(wrapped_key);
-
-        // After the current generator's 32-bit serial wraps, the visible key is
-        // exact-key-identical. With no separate directory generation or wake
-        // sequence, the old payload-free wake is indistinguishable from a wake
-        // for the replacement and schedules it spuriously.
-        let replacement_producer = StableProducer::new();
-        directory.set(wrapped_key, 0, Arc::clone(&replacement_producer));
-        let mut replacement = Some(Resident::new(
-            wrapped_key,
-            replacement_producer,
-            Status::Waiting,
-        ));
-        let mut inbound = Vec::new();
-        drain_home(
-            0,
-            &receivers[0],
-            &senders,
-            &overrides,
-            &mut replacement,
-            &mut inbound,
-        );
-
-        let replacement = replacement.expect("replacement process");
-        assert!(replacement.inbox.is_empty(), "old payload was exit-owned");
-        assert_eq!(
-            replacement.wake_enqueues, 1,
-            "counterexample: exact PID key reuse lets an old wake schedule the replacement"
-        );
-        assert_eq!(replacement.status, Status::Runnable);
-        assert!(replacement.in_queue);
     });
 }

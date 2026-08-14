@@ -791,8 +791,8 @@ impl DistEvent {
     /// pid rather than a registered name, alias, or node-wide resource.
     ///
     /// A coordinator may use this to choose an initial scheduler. The receiving
-    /// scheduler resolves ownership again before applying the event so a
-    /// concurrent migration cannot strand the delivery.
+    /// scheduler resolves ownership again before applying the event so static
+    /// non-base placement cannot strand the delivery.
     pub fn target_pid(&self) -> Option<&Pid> {
         match self {
             Self::Send { to, .. }

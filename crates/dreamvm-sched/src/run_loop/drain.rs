@@ -9,12 +9,12 @@ use dreamvm_interp::{
     LatencyPolicy, ProcessImpl, SchedulingPolicy, process_code_lookup_reductions, scan_process_code,
 };
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
+#[cfg(test)]
+use dreamvm_node_substrate::ResidentHostOp;
 use dreamvm_node_substrate::{
     BreakInfoKind, HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError,
     ProcessEffectOutcome, SendDest, SpawnReplyResponse, SubstrateQuery,
 };
-#[cfg(test)]
-use dreamvm_node_substrate::ResidentHostOp;
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
 use dreamvm_process::{
@@ -23,9 +23,9 @@ use dreamvm_process::{
     MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken, OffVmRemoteAction,
     OffVmRemoteChannelTarget, OutgoingMonitorTarget, PendingDistDemonitor, PendingDistExit,
     PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSend,
-    PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor, ProcessStatus,
-    PidRouteRelation, RegName, ResolvedPidRoute, ResolvedPidRouteState, RoutedPidSignal,
-    ResidentOps, SeqTraceToken, SpawnOpts,
+    PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor, PidRouteRelation,
+    ProcessStatus, RegName, ResidentOps, ResolvedPidRoute, ResolvedPidRouteState, RoutedPidSignal,
+    SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery};
@@ -42,7 +42,7 @@ use super::helpers::{
     apply_nodedown_to_table, apply_nodeup_to_subscribers, build_busy_port_monitor_msg,
     collect_list_terms, forward_node_event_to_net_kernel, term_to_exit_reason_sched,
 };
-use crate::{NoprocReply, Priority, Scheduler, Task};
+use crate::{NoprocReply, Scheduler, Task};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +60,8 @@ thread_local! {
     static PENDING_SPAWN_ACTIVATION_PROBE:
         std::cell::RefCell<Option<PendingSpawnActivationProbe>> =
         const { std::cell::RefCell::new(None) };
+    static FORCE_PENDING_PLACEMENT_CAPACITY_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -85,6 +87,27 @@ pub(crate) fn arm_pending_spawn_activation_probe(
         );
     });
     PendingSpawnActivationProbeGuard
+}
+
+#[cfg(test)]
+struct PendingPlacementCapacityFailureGuard;
+
+#[cfg(test)]
+impl Drop for PendingPlacementCapacityFailureGuard {
+    fn drop(&mut self) {
+        FORCE_PENDING_PLACEMENT_CAPACITY_FAILURE.set(false);
+    }
+}
+
+#[cfg(test)]
+fn force_pending_placement_capacity_failure() -> PendingPlacementCapacityFailureGuard {
+    FORCE_PENDING_PLACEMENT_CAPACITY_FAILURE.set(true);
+    PendingPlacementCapacityFailureGuard
+}
+
+#[cfg(test)]
+fn pending_placement_capacity_failure_is_forced() -> bool {
+    FORCE_PENDING_PLACEMENT_CAPACITY_FAILURE.get()
 }
 
 #[cfg(test)]
@@ -150,27 +173,6 @@ fn node_name_atom(node: &NodeName) -> Atom {
     node.as_str()
         .parse()
         .expect("a validated node name always fits in a BEAM atom")
-}
-
-/// Whether a scheduler-local apply route binds `pid` to its current owner.
-///
-/// Every route key is the transient runner whose exit consumes the route. A
-/// module-tracer `enabled/3` route additionally retains the tracee: the
-/// `remove` verdict updates that process through the same scheduler's table.
-fn apply_result_routes_pin_pid(
-    routes: &std::collections::HashMap<(u32, u32), crate::io::ApplyResultRoute>,
-    pid: &DreamPid,
-    identity_domain: &dreamvm_term::VmIdentityDomain,
-) -> bool {
-    pid.local_parts(identity_domain)
-        .is_some_and(|key| routes.contains_key(&key))
-        || routes.values().any(|route| {
-            matches!(
-                route,
-                crate::io::ApplyResultRoute::ModuleTraceEnabled(payload)
-                    if payload.tracee == *pid
-            )
-        })
 }
 
 impl Scheduler {
@@ -369,11 +371,8 @@ impl Scheduler {
             let Some(resident_pid) = self.kernel.table.resident_pid(&pid) else {
                 continue;
             };
-            let Some((status, wake_eligible, pending_spawn)) = self
-                .kernel
-                .table
-                .get(&pid)
-                .map(|process| {
+            let Some((status, wake_eligible, pending_spawn)) =
+                self.kernel.table.get(&pid).map(|process| {
                     (
                         process.status.clone(),
                         process.wake_eligible(),
@@ -913,8 +912,8 @@ impl Scheduler {
             &mut ResidentOps::bind(&mut self.kernel.table, None),
         )
         .unwrap_or_else(|_| {
-                    Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"))
-                });
+            Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"))
+        });
         #[cfg(feature = "unsafe-arena")]
         let value = value.copy_into(&mut dreamvm_term::Arena::off_heap());
         value
@@ -1164,7 +1163,11 @@ impl Scheduler {
             return (false_atom(), 0);
         };
         let old = {
-            let guard = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.entry(name_idx.atom()).and_then(|e| e.old.clone())
         };
         let Some(old) = old else {
@@ -1196,8 +1199,7 @@ impl Scheduler {
             }
             PidRouteRelation::Superseded { current } => {
                 #[cfg(feature = "test-observability")]
-                self.authority_observation
-                    .record_routed_wake_superseded();
+                self.authority_observation.record_routed_wake_superseded();
                 let (_, signal) = routed.into_parts();
                 let restamped = RoutedPidSignal::new(current, signal)
                     .expect("a classified route advance retains the exact target");
@@ -1222,8 +1224,7 @@ impl Scheduler {
             }
             PidRouteRelation::FutureEpoch => {
                 #[cfg(feature = "test-observability")]
-                self.authority_observation
-                    .record_routed_wake_future_epoch();
+                self.authority_observation.record_routed_wake_future_epoch();
             }
             PidRouteRelation::CorruptTransition => {
                 #[cfg(feature = "test-observability")]
@@ -1245,14 +1246,10 @@ impl Scheduler {
             if force_repost {
                 let Some(home) = Self::resolved_route_home(routed.route()) else {
                     #[cfg(feature = "test-observability")]
-                    self.authority_observation
-                        .record_routed_wake_unroutable();
+                    self.authority_observation.record_routed_wake_unroutable();
                     return;
                 };
-                let posted = self
-                    .kernel
-                    .table
-                    .repost_routed_pid_signal(home, routed);
+                let posted = self.kernel.table.repost_routed_pid_signal(home, routed);
                 self.record_routed_wake_repost_result(posted);
             } else {
                 #[cfg(feature = "test-observability")]
@@ -1262,39 +1259,14 @@ impl Scheduler {
             return;
         }
 
-        // The current migration split publishes `MigrationOverride` before its
-        // resident handoff and updates the exact route only after seating. It is
-        // consulted solely after physical residency is absent. The exact route
-        // remains attached while the hint is forwarded or buffered.
         let Some(local_home) = self.kernel.table.cross_sched_home() else {
             #[cfg(feature = "test-observability")]
-            self.authority_observation
-                .record_routed_wake_unroutable();
+            self.authority_observation.record_routed_wake_unroutable();
             return;
         };
-        if let Some(override_home) = self.env.migration_override.get(&target) {
-            if override_home != local_home {
-                let posted = self
-                    .kernel
-                    .table
-                    .repost_routed_pid_signal(override_home, routed);
-                self.record_routed_wake_repost_result(posted);
-                return;
-            }
-            let key = routed.route().key().clone();
-            self.pending_migration_arrivals
-                .entry(key)
-                .or_default()
-                .push(routed);
-            #[cfg(feature = "test-observability")]
-            self.authority_observation.record_routed_wake_buffer();
-            return;
-        }
-
         let Some(observed_home) = Self::resolved_route_home(routed.route()) else {
             #[cfg(feature = "test-observability")]
-            self.authority_observation
-                .record_routed_wake_unroutable();
+            self.authority_observation.record_routed_wake_unroutable();
             return;
         };
         if observed_home != local_home {
@@ -1305,8 +1277,7 @@ impl Scheduler {
             self.record_routed_wake_repost_result(posted);
         } else {
             #[cfg(feature = "test-observability")]
-            self.authority_observation
-                .record_routed_wake_unroutable();
+            self.authority_observation.record_routed_wake_unroutable();
         }
     }
 
@@ -1315,8 +1286,7 @@ impl Scheduler {
         if posted {
             self.authority_observation.record_routed_wake_repost();
         } else {
-            self.authority_observation
-                .record_routed_wake_unroutable();
+            self.authority_observation.record_routed_wake_unroutable();
         }
         #[cfg(not(feature = "test-observability"))]
         let _ = posted;
@@ -1348,12 +1318,7 @@ impl Scheduler {
             dreamvm_resources::fault_inject::Point::BeforeWakeIngest,
         );
         self.kernel.table.ingest(&key);
-        #[cfg(not(feature = "fault-inject"))]
-        self.kernel.table.pending_wakeups.push(target.clone());
-        #[cfg(feature = "fault-inject")]
-        if !dreamvm_resources::fault_inject::swallow_migration_wakes() {
-            self.kernel.table.pending_wakeups.push(target);
-        }
+        self.kernel.table.pending_wakeups.push(target);
     }
 
     /// Apply one raw scheduler-control or compatibility record.
@@ -1363,16 +1328,9 @@ impl Scheduler {
     /// records and external-completion wakes until the later control cutover.
     /// A record whose target has already exited is a silent no-op.
     pub(crate) fn apply_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
-        // A raw PID-targeted record can arrive after its target migrated to a sibling.
-        // Forward it one hop to the pid's new home rather than dropping it. The
-        // override directory
-        // (published by the victim when it packed the process) makes
-        // `home_is_local` report `false` for a just-migrated pid; that is the
-        // signal to forward. `Migrate` and `MigrateRequest` are scheduler
-        // controls rather than process-targeted records, so they are excluded.
-        //
-        // A single-scheduler VM has no migration override, so this guard never
-        // forwards there.
+        // A raw PID-targeted record routed to the wrong scheduler is reposted to
+        // the PID's fixed admission home. A single-scheduler VM has no sibling
+        // route, so this guard is inert there.
         if Self::is_forwardable_cross_sched(&signal) {
             #[cfg(feature = "test-observability")]
             let is_wake = matches!(&signal, CrossSchedSignal::Wake { .. });
@@ -1385,13 +1343,9 @@ impl Scheduler {
             }
             let target = target_pid.clone();
             if !self.kernel.table.home_is_local(&target) {
-                // The pid is no longer owned here. If a sibling now owns it (the
-                // override published a new home -> `try_route_cross_sched` enqueues
-                // onto that sibling's inbox and returns `true`), the signal is
-                // forwarded one hop. If `try_route_cross_sched` returns `false` the
-                // pid is genuinely gone (a remote-node or dead pid, not a migration
-                // miss) and the signal is dropped -- OTP's "signal to a dead
-                // process" no-op.
+                // If a sibling owns it, `try_route_cross_sched` enqueues onto
+                // that sibling's inbox. If routing returns false the pid is gone
+                // or remote, preserving OTP's dead-process no-op.
                 //
                 // The forward carries its own wake: `try_route_cross_sched`
                 // pokes the destination's `sched_inbox_notify` on both the
@@ -1405,73 +1359,15 @@ impl Scheduler {
                 }
                 return;
             }
-            // The target's home is this scheduler, but its records may not yet be
-            // resident because a `Migrate` handoff is in flight to us. The victim
-            // us and lost the inbox race to this deliverable signal. The victim
-            // publishes the override before routing the `Migrate`, so
-            // a replier could resolve us and enqueue its reply ahead of the records'
-            // arrival. Applying it now would send to an absent pid and drop
-            // it (the caller then waits out the gen_server:call timeout). Instead,
-            // it. Buffering lets `install_migration` flush the signals in order
-            // the instant the records seat, so the reply lands in the freshly
-            // installed mailbox. The discriminator is precise: a buffered signal is
-            // one whose target the override homes HERE but is absent -- which only
-            // happens during an inbound migration (the override is scrubbed at exit,
-            // so a genuinely-dead pid has no override -> it takes the pure resolver
-            // and, if that names us, falls through below to the OTP dead-pid no-op).
-            if self.is_inbound_migration_target(&target) {
-                #[cfg(feature = "test-observability")]
-                self.authority_observation
-                    .record_inbound_migration_retry();
-                let key = self
-                    .local_pid_registry_key(&target)
-                    .expect("an inbound migration target belongs to this VM");
-                self.pending_migration_controls
-                    .entry(key)
-                    .or_default()
-                    .push(signal);
-                return;
-            }
         }
         self.apply_local_cross_sched_signal(signal);
     }
 
-    /// Whether a cross-scheduler signal targets a process and can be
-    /// forwarded one hop if that process just migrated) vs. a signal that acts on
-    /// this scheduler regardless of any pid's residency. Migration control
-    /// (`Migrate` / `MigrateRequest`) and `AccessTimer` (routed by the arming
-    /// scheduler's home to consult its wheel, so its `requester` pid must not be
-    /// forwarded), which are never forwarded.
+    /// Whether a cross-scheduler signal targets a process and can be reposted.
+    /// `AccessTimer` is routed by the arming scheduler's home to consult its
+    /// wheel, so its requester pid must not redirect it.
     pub(super) fn is_forwardable_cross_sched(signal: &CrossSchedSignal) -> bool {
-        !matches!(
-            signal,
-            CrossSchedSignal::Migrate(_)
-                | CrossSchedSignal::MigrateRequest { .. }
-                | CrossSchedSignal::AccessTimer { .. }
-        )
-    }
-
-    /// Whether `target` is moving to this scheduler but its records have not yet
-    /// arrived.
-    ///
-    /// This is true when the migration override names this scheduler but the
-    /// records are not (yet) resident in this table. The override is published by
-    /// the victim only when it routes a `Migrate` handoff toward us, and
-    /// scrubbed at process exit -- so an override entry naming this home for an
-    /// absent pid is exactly "a `Migrate` for this pid is in flight to us." A
-    /// genuinely dead pid has no override entry, so it is not an
-    /// inbound-migration target and the deliverable signal for it takes OTP's
-    /// dead-process no-op instead of being buffered. The caller has already
-    /// confirmed `home_is_local(target)` is true (the home check that gates the
-    /// buffer), so this only adds the residency + override-direction refinement.
-    fn is_inbound_migration_target(&self, target: &DreamPid) -> bool {
-        // Residency-first: a resident target is delivered locally (never buffered).
-        if self.kernel.table.owns(target) {
-            return false;
-        }
-        // Absent + the override homes it here -> an inbound `Migrate` is pending.
-        self.env.migration_override.get(target) == self.kernel.table.cross_sched_home()
-            && self.kernel.table.cross_sched_home().is_some()
+        !matches!(signal, CrossSchedSignal::AccessTimer { .. })
     }
 
     /// Validate an in-VM pid before using it as a scheduler-local table
@@ -1479,11 +1375,6 @@ impl Scheduler {
     fn local_pid_key(&self, pid: &DreamPid) -> Option<DreamPid> {
         pid.local_parts(self.kernel.table.identity_domain())?;
         Some(pid.clone())
-    }
-
-    /// Derive a scheduler-local registry key for a VM-owned pid.
-    fn local_pid_registry_key(&self, pid: &DreamPid) -> Option<(u32, u32)> {
-        pid.local_parts(self.kernel.table.identity_domain())
     }
 
     /// Whether a reference belongs to this VM.
@@ -1509,11 +1400,11 @@ impl Scheduler {
         pid.local_parts(self.kernel.table.identity_domain())
     }
 
-    /// Apply a cross-scheduler signal whose target is owned by *this* table
+    /// Apply a cross-scheduler signal whose target is owned by *this* table.
     /// The forward-on-miss guard in
     /// [`Self::apply_cross_sched_signal`] has already re-routed any signal for a
-    /// just-migrated pid, so every arm here either delivers locally or no-ops on a
-    /// genuinely dead pid.
+    /// sibling-owned pid, so every arm here either delivers locally or no-ops
+    /// on a genuinely dead pid.
     fn apply_local_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
         match signal {
             CrossSchedSignal::Send {
@@ -1529,7 +1420,7 @@ impl Scheduler {
                 // the `{io_reply, Ref, _}` intercept that fills a pending
                 // `io_reply_waiters` trap slot and short-circuits the mailbox push.
                 // The bare `send` skips that intercept, so a cross-scheduler
-                // io_reply (a producer stolen onto a sibling, its `user` /
+                // io_reply (a producer statically placed on a sibling, its `user` /
                 // `standard_error` io-server replying from the primary) would land
                 // in the mailbox and never resolve the producer's
                 // `NativeOutcome::Trap` -- the producer hangs in `TrapWaiting` and
@@ -1821,14 +1712,14 @@ impl Scheduler {
             }
 
             // The wakeup half of ADR-0022 decoupled delivery. Entries were staged
-            // DIRECTLY into `target`'s migration-stable producer by the sender;
+            // directly into `target`'s stable producer by the sender;
             // this hint says "ingest and schedule it." `ingest` folds the staged
             // messages/signals into the inbox in arrival order and runs the
             // io_reply intercept; then `target` is marked runnable. Idempotent and
             // order-free: a redundant or stale `Wake` just re-ingests an (empty)
             // producer, so it can never reorder the delivered stream. The
             // forward-on-miss guard above already re-routed a `Wake` whose target
-            // migrated away, so here the target is resident (or a genuinely dead
+            // belongs to another fixed owner, so here the target is resident (or a genuinely dead
             // pid, for which `ingest` is a no-op and the wakeup harmlessly finds
             // no process).
             CrossSchedSignal::Wake { target } => {
@@ -2136,11 +2027,10 @@ impl Scheduler {
                 self.kernel.table.release_suspend_of(&suspender, &target);
             }
 
-            // For cross-scheduler `cancel_timer` and `read_timer`, the caller's
-            // process migrated away from the scheduler that armed the timer, so it
-            // routed the access to us (the arming home, resolved from the ref's
-            // word-one thread-id field). Consult that scheduler's wheel using the same
-            // `TimerWheel::cancel` or `read` operation as the local BIF path.
+            // For cross-scheduler `cancel_timer` and `read_timer`, the caller
+            // routes access to the scheduler that armed the timer, resolved
+            // from the ref's word-one thread-id field. Consult that scheduler's
+            // wheel using the same operation as the local BIF path.
             CrossSchedSignal::AccessTimer {
                 arming_home: _,
                 timer_ref,
@@ -2197,672 +2087,14 @@ impl Scheduler {
                     self.route_introspect_reply_back(&requester, &req_ref, result);
                 }
             }
-
-            // A sibling has asked this scheduler to hand off `pid`. We are at a slot boundary
-            // under our own `&mut`, so this is the lawful point to remove the
-            // records. Grant iff the process is still local, eligible
-            // (`is_migratable` + not port-pinned), and has a live task; otherwise
-            // silently decline so the requester can probe again. On grant, pack both
-            // records, publish the override before releasing
-            // the `&mut` so a racing send forwards correctly, and route the
-            // `Migrate` handoff onto the thief's inbox.
-            CrossSchedSignal::MigrateRequest {
-                pid,
-                requester_home,
-            } => {
-                #[cfg(feature = "test-observability")]
-                self.work_observation.record_migration_request();
-                #[cfg(feature = "test-observability")]
-                let granted = self.grant_migration(pid, requester_home);
-                #[cfg(feature = "test-observability")]
-                if granted {
-                    self.work_observation.record_migration_grant();
-                    self.work_observation.record_pull_migration_routed();
-                } else {
-                    self.work_observation.record_migration_decline();
-                }
-                #[cfg(not(feature = "test-observability"))]
-                self.grant_migration(pid, requester_home);
-            }
-
-            // This scheduler receives a migration handoff and installs the
-            // packed records under its own mutable access.
-            // The opaque payload is downcast back to the concrete
-            // `MigratableProcess`; the `Process` goes into our table, the `Task`
-            // into our pool (enqueued iff it was runnable). The override already
-            // names us as the new home (the victim published it when packing), so
-            // subsequent sends route here directly.
-            CrossSchedSignal::Migrate(payload) => {
-                self.install_migration(payload);
-            }
         }
     }
 
-    /// Probe siblings for backlog and request eligible processes from a victim.
+    /// Drain the [`HostOp`] effect channel under scheduler ownership.
     ///
-    /// Called from the `None`-from-dequeue arm of [`Self::run_one`], before the
-    /// scheduler parks. Probes siblings round-robin (the bounded probe budget +
-    /// randomised start live in [`StealState::probe_for_victim`]); on a hit, routes
-    /// one `MigrateRequest` per candidate to the victim's inbox (the victim grants
-    /// each under its `&mut` next slot via [`Self::grant_migration`], applying the
-    /// eligibility + cooldown + port-pin guards, and routes the `Migrate` handoff
-    /// back to us). Pokes the victim's inbox notify so a parked victim wakes and
-    /// services the requests promptly.
-    ///
-    /// The records are not acquired this slot: the handoff is a slot-boundary
-    /// exchange (request now, grant next slot, install the slot after). For an idle
-    /// scheduler about to park, that two-slot latency is negligible and far cheaper
-    /// than synchronizing mutable scheduler state across threads. With no
-    /// siblings, `self.steal` is `None` and this is a no-op.
-    ///
-    /// [`StealState::probe_for_victim`]: crate::migration::StealState::probe_for_victim
-    pub(crate) fn try_steal_on_idle(&mut self) {
-        // Steal can be paused (e.g. a deterministic settle-to-fixpoint that must
-        // not introduce new migration churn, or the daemon's shim->serve handoff).
-        // When paused the idle arm just parks. Shared `Arc<AtomicBool>`, so a flip
-        // from another thread is observed here.
-        if !self
-            .steal_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return;
-        }
-        // N=1 (or un-wired): no steal state, no sibling -- inert.
-        let Some(steal) = self.steal.as_mut() else {
-            return;
-        };
-        #[cfg(feature = "test-observability")]
-        self.work_observation.record_idle_steal_probe();
-        // This scheduler's own home (for the requester_home on each request).
-        let Some(my_home) = self.kernel.table.cross_sched_home() else {
-            return;
-        };
-        let Some((victim_home, candidates)) = steal.probe_for_victim() else {
-            return; // no sibling has stealable backlog -- park.
-        };
-        #[cfg(feature = "test-observability")]
-        self.work_observation
-            .record_idle_steal_candidates(candidates.len());
-        // Issue one MigrateRequest per candidate onto the victim's inbox. The
-        // victim grants the eligible ones next slot (each under its &mut) and
-        // routes the Migrate handoff back to us. `route_migration_to` addresses the
-        // victim's inbox by home index directly (the request targets the victim,
-        // the pid's current owner).
-        for pid in candidates {
-            let request = CrossSchedSignal::MigrateRequest {
-                pid,
-                requester_home: my_home,
-            };
-            self.kernel.table.route_migration_to(victim_home, request);
-        }
-        // Poke the victim so it services the request without waiting for its
-        // normal park interval.
-        if let Some(steal) = &self.steal {
-            steal.notify_home(victim_home);
-        }
-    }
-
-    /// Push work from an over-full scheduler toward its shortest sibling.
-    ///
-    /// This complements [`Self::try_steal_on_idle`]'s pull. Stealing
-    /// fires only from the idle arm, so busy siblings cannot pull this scheduler's
-    /// backlog away. This
-    /// trigger, fired on the [`REBALANCE_INTERVAL_SLOTS`] cadence from `run_one`'s
-    /// epilogue, drains that backlog: when this scheduler's run queue is over-full
-    /// relative to its shortest sibling (by more than [`PUSH_IMBALANCE_WATERMARK`]),
-    /// it sheds a bounded batch of its lower-priority tail toward that sibling.
-    ///
-    /// Unlike stealing, where the thief asks the victim to pack via a
-    /// `MigrateRequest` round-trip (only the victim can lawfully remove the records
-    /// from its mutable tables), the push initiator owns the records. It packs
-    /// directly under its own mutable access and
-    /// routes one `Migrate` handoff per candidate via
-    /// [`Self::pack_and_route_migration`]. The same
-    /// record-move as steal, one fewer hop.
-    ///
-    /// The shared steal-cooldown pin keeps a
-    /// just-arrived process is not immediately pushed back out -- the
-    /// `pack_and_route_migration` callee does not check it (the pull path checks it
-    /// in `grant_migration` before calling through), so this trigger checks it per
-    /// candidate before packing and re-enqueues a cooled-down one. With no
-    /// siblings, `self.steal` is `None` and this is a no-op.
-    ///
-    /// [`REBALANCE_INTERVAL_SLOTS`]: crate::migration::REBALANCE_INTERVAL_SLOTS
-    /// [`PUSH_IMBALANCE_WATERMARK`]: crate::migration::PUSH_IMBALANCE_WATERMARK
-    pub(crate) fn try_push_rebalance(&mut self) {
-        // Same pause gate as steal: a deterministic settle-to-fixpoint must not
-        // introduce fresh migration churn.
-        if !self
-            .steal_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return;
-        }
-        // N=1 (or un-wired): no steal state, no sibling -- inert.
-        if self.steal.is_none() {
-            return;
-        }
-        let Some(_my_home) = self.kernel.table.cross_sched_home() else {
-            return;
-        };
-        #[cfg(feature = "test-observability")]
-        self.work_observation.record_push_rebalance_probe();
-        let push = self
-            .steal
-            .as_mut()
-            .and_then(|steal| steal.probe_for_push_target());
-        let Some((target_home, candidates)) = push else {
-            return; // not over-full, or no shorter sibling -- nothing to push.
-        };
-        #[cfg(feature = "test-observability")]
-        self.work_observation
-            .record_push_rebalance_candidates(candidates.len());
-        for pid in candidates {
-            // Scheduler-local ownership pin: the pull/grant path enforces the
-            // same predicate, but push packs directly and must check it here.
-            // Re-enqueue the popped token (same repair as the cooldown skip).
-            if self.holds_scheduler_local_state(&pid) {
-                self.requeue_declined_steal(&pid);
-                continue;
-            }
-            // Do not push a process that arrived within the cooldown window;
-            // process that arrived here within STEAL_COOLDOWN_SLOTS -- it is
-            // pinned-by-recency so the push cannot ping-pong it straight back out.
-            // The push probe's `Stealer::steal` already popped its run-queue token,
-            // so a skipped candidate must be re-enqueued to restore it (the same
-            // token-repair the pull-decline path uses).
-            if let Some(t) = self.pool.get_task(&pid)
-                && let Some(migrated_at) = t.migrated_at_slot
-                && self.slot_clock.saturating_sub(migrated_at)
-                    < crate::migration::STEAL_COOLDOWN_SLOTS
-            {
-                self.requeue_declined_steal(&pid);
-                continue;
-            }
-            // Pack and route the handoff to the target sibling. Publishing the
-            // override makes subsequent sends resolve the new owner.
-            #[cfg(feature = "test-observability")]
-            if self.pack_and_route_migration(pid, target_home) {
-                self.work_observation.record_push_migration_routed();
-            }
-            #[cfg(not(feature = "test-observability"))]
-            self.pack_and_route_migration(pid, target_home);
-        }
-        // Poke the target so a parked sibling wakes and drains the handoffs within
-        // one loop trip (the same wakeup poke the steal/grant paths use).
-        if let Some(steal) = &self.steal {
-            steal.notify_home(target_home);
-        }
-    }
-
-    /// Evacuate this scheduler's movable resident processes onto online
-    /// schedulers when it has gone offline (`schedulers_online` reduced below
-    /// this scheduler's id) -- the substrate half of
-    /// `system_flag(schedulers_online, M)`.
-    ///
-    /// OTP's `erts_set_schedulers_online` suspends a surplus scheduler and
-    /// evacuates its run queue onto an online run queue so no process is
-    /// stranded on the inactive scheduler (`erl_process.c`, `evacuate_run_queue`
-    /// then `check_balance`). DREAM's run-queue entry is only a pid -- the
-    /// `Process` and `Task` records live in this scheduler's tables. Waiting
-    /// processes therefore remain ingress authorities even though they have no
-    /// run-queue entry: delivery wakes and pid-scoped queries continue to route
-    /// to their table. A coherent evacuation must move every eligible resident's
-    /// records, which is exactly the
-    /// [`pack_and_route_migration`](Self::pack_and_route_migration) handoff the
-    /// steal / push paths already use. This reuses it: every movable resident
-    /// with an execution task is packed and routed to an online scheduler,
-    /// round-robin across the online homes `0..online`, publishing the migration
-    /// override so subsequent delivery and queries find the moved process. A
-    /// process that cannot migrate (system process, port owner, fiber, or
-    /// mid-trap/introspection process -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue)
-    /// stays this scheduler's responsibility; the caller keeps servicing any
-    /// runnable pinned residue (see [`run_one_gated`](Scheduler::run_one_gated))
-    /// rather than parking on top of it, so it is never stranded.
-    ///
-    /// `online` is the current online count (`>= 1`, always at least the
-    /// primary). Inert at `N == 1` / un-wired (no cross-scheduler outbox: a
-    /// process cannot be routed anywhere), where a scheduler is never offline.
-    /// Unlike the steal and push paths, this is not gated on `steal_enabled`: an
-    /// offline scheduler must shed its work regardless of whether opportunistic
-    /// stealing is enabled for the run (serving disables steal but still honours
-    /// `schedulers_online`).
-    pub(crate) fn evacuate_offline_to_online(&mut self, online: usize) {
-        debug_assert!(online >= 1, "at least the primary is always online");
-        // Un-wired (N=1): no sibling to route to. A scheduler is never offline
-        // here, so this is defensive -- nothing to evacuate.
-        if self.kernel.table.cross_sched_home().is_none() {
-            return;
-        }
-        // Snapshot every movable resident before mutating because packing removes
-        // records). Task-less native/system placeholders cannot execute BEAM on
-        // another scheduler and are deliberately retained. Filtering here also
-        // avoids removing and reinstalling a declined task-less record on every
-        // offline control turn.
-        let residents: Vec<_> = self
-            .kernel
-            .table
-            .iter_pids()
-            .filter_map(|pid| {
-                self.kernel
-                    .table
-                    .get(&pid)
-                    .map(|process| process.pid.clone())
-            })
-            .filter(|pid| self.pool.get_task(pid).is_some())
-            .filter(|pid| {
-                self.kernel
-                    .table
-                    .get(pid)
-                    .is_some_and(dreamvm_process::Process::is_migratable)
-            })
-            .filter(|pid| !self.holds_scheduler_local_state(pid))
-            .collect();
-        // Round-robin the online homes `0..online`. This scheduler's own home is
-        // `id - 1 >= online` (it is offline), so a round-robin over `0..online`
-        // never targets self.
-        for (i, pid) in residents.into_iter().enumerate() {
-            let dest_home = i % online;
-            // The pid moves off its previous home, so sends must follow it to
-            // `dest_home`. Pinned or ineligible
-            // processes are re-enqueued locally by this call (declined), so they
-            // remain runnable here for the caller to service.
-            #[cfg(feature = "test-observability")]
-            if self.pack_and_route_migration(pid, dest_home) {
-                self.work_observation.record_offline_migration_routed();
-            }
-            #[cfg(not(feature = "test-observability"))]
-            self.pack_and_route_migration(pid, dest_home);
-        }
-    }
-
-    /// Whether `pid` owns state that is bound to this scheduler and therefore
-    /// must not migrate -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue.
-    ///
-    /// Port owners stay with their per-scheduler `PortTable`. A transient apply
-    /// runner stays with its `apply_result_routes` entry: completion consumes
-    /// that scheduler-local route, and moving only the process would strand the
-    /// caller. While a module tracer's `enabled/3` callback is live, its tracee
-    /// also stays local because a `remove` verdict clears process trace flags
-    /// through this scheduler's `ProcessTable`.
-    ///
-    /// Sockets are not pinned here. There is one shared multi-thread Tokio runtime;
-    /// scheduler threads only enter it, so no
-    /// scheduler owns an I/O driver, and every reader/accept/recv future is
-    /// `handle.spawn`ed onto that shared runtime independent of any scheduler.
-    /// Active-mode delivery (`socket_delivery_registry`) and async-accept
-    /// completion are drained per-scheduler FILTERED on actual residency
-    /// (prove `owner.local_parts(table.identity_domain())`, then query residency
-    /// with the retained owner identity), so they FOLLOW the process across a
-    /// re-home -- no delivery is lost. The one genuinely
-    /// scheduler-bound case, an in-flight trap on a `TrapWaiting` process, is
-    /// already pinned by [`Process::is_migratable`] (status `!= TrapWaiting`),
-    /// which `grant_migration` ANDs in. So connection handlers now redistribute
-    /// across schedulers -- the mechanism that lets per-connection serving work
-    /// scale beyond the acceptor scheduler. See
-    /// `docs/perf/experiments/scheduler-socket-pin.md` for the supporting analysis.
-    fn holds_scheduler_local_state(&self, pid: &DreamPid) -> bool {
-        self.kernel
-            .table
-            .resident_pid(pid)
-            .is_some_and(|pid| self.io.port_table.any_owned_by(&pid).unwrap_or(false))
-            || apply_result_routes_pin_pid(
-                &self.io.apply_result_routes,
-                pid,
-                self.kernel.table.identity_domain(),
-            )
-            // Relationship setup and teardown are published by the current
-            // worker. Do not hand the process to another scheduler until that
-            // publication has happened: the coordinator FIFO must observe
-            // setup before a later teardown or process-exit operation produced
-            // by the new owner.
-            || self
-                .kernel
-                .table
-                .pending_dist_links
-                .iter()
-                .any(|entry| entry.local == *pid)
-            || self
-                .kernel
-                .table
-                .pending_dist_unlinks
-                .iter()
-                .any(|entry| entry.local == *pid)
-            || self
-                .kernel
-                .table
-                .pending_dist_monitors
-                .iter()
-                .any(|entry| entry.watcher == *pid)
-            || self
-                .kernel
-                .table
-                .pending_dist_demonitors
-                .iter()
-                .any(|entry| entry.watcher == *pid)
-            || self
-                .kernel
-                .table
-                .pending_dist_spawn_requests
-                .iter()
-                .any(|entry| entry.from == *pid)
-            || self
-                .kernel
-                .table
-                .pending_dist_spawn_links
-                .iter()
-                .any(|entry| entry.requester == *pid)
-            || self
-                .kernel
-                .table
-                .pending_dist_spawn_req_replies
-                .iter()
-                .any(|entry| entry.result.as_ref() == Some(pid))
-    }
-
-    /// Grant a migration request while holding the victim scheduler's state.
-    ///
-    /// This packs the process and task, publishes the new owner, and routes the
-    /// handoff. It silently declines when the process is absent, ineligible,
-    /// scheduler-bound, inside the migration cooldown, or has no executable task.
-    /// Publishing the override in the same mutable window as record removal lets
-    /// racing sends resolve either the old owner with forwarding or the new owner.
-    fn grant_migration(&mut self, pid: DreamPid, requester_home: usize) -> bool {
-        if self.local_pid_key(&pid).is_none() {
-            return false;
-        }
-        // A declined request must not strand the process. The thief's steal
-        // probe used `Stealer::steal()` to select this candidate, which pops the
-        // pid's token off this scheduler's run-queue deque. If we then decline (pin
-        // / cooldown / ineligible), the records are still in our tables but the
-        // run-queue token is gone -- the process would never be scheduled again.
-        // So every "stays local" decline path re-enqueues the pid (idempotent via
-        // the pool's in_queue set) to restore the token. The records were never
-        // removed on these paths (or are re-installed first), so this is a safe
-        // run-queue repair, not a double-enqueue.
-        //
-        // Scheduler-local resources and completion routes are the direct
-        // analogue of OTP's ERTS_RUNQ_BOUND_FLAG. Socket work uses the shared
-        // runtime and is not pinned here; a process suspended in an I/O trap is
-        // already rejected by `Process::is_migratable`.
-        if self.holds_scheduler_local_state(&pid) {
-            self.requeue_declined_steal(&pid);
-            return false;
-        }
-        // A task that
-        // migrated here within STEAL_COOLDOWN_SLOTS is pinned-by-recency -- refuse
-        // to hand it straight back, breaking the steal-back ping-pong. Checked
-        // before packing the lifecycle record; the process never leaves the table
-        // on this path) and re-enqueued so the stolen token is restored.
-        if let Some(t) = self.pool.get_task(&pid)
-            && let Some(migrated_at) = t.migrated_at_slot
-            && self.slot_clock.saturating_sub(migrated_at) < crate::migration::STEAL_COOLDOWN_SLOTS
-        {
-            self.requeue_declined_steal(&pid);
-            return false;
-        }
-        // Pack and route the handoff to the thief. The override directory is
-        // published before the handoff so sends can find the new owner.
-        self.pack_and_route_migration(pid, requester_home)
-    }
-
-    /// Pack a process's two records and route the migration handoff to
-    /// `dest_home`.
-    ///
-    /// Lifts the `Process` (lifecycle) + `Task` (execution) out of this
-    /// scheduler's tables under its `&mut`, packs them into a
-    /// [`MigratableProcess`](crate::MigratableProcess), and routes a
-    /// `CrossSchedSignal::Migrate` onto `dest_home`'s inbox (poking its notify).
-    /// A declined pack (ineligible / no task) restores the run-queue token so the
-    /// process is not stranded.
-    ///
-    /// The override is published before routing, so a concurrent send observes
-    /// either the old home and forwards on miss or the new home directly.
-    fn pack_and_route_migration(&mut self, pid: DreamPid, dest_home: usize) -> bool {
-        let Some(key) = self.local_pid_key(&pid) else {
-            return false;
-        };
-        // CPU continuations may retain process-arena terms through the internal
-        // non-Send continuation trait. Keep that task on its current scheduler
-        // until the continuation completes; it remains runnable and can be
-        // stolen normally afterward. This check must happen before either the
-        // lifecycle record or task is removed.
-        if self
-            .pool
-            .get_task(&pid)
-            .is_some_and(|task| task.interp.yielding_bif.is_some())
-        {
-            self.requeue_declined_steal(&pid);
-            return false;
-        }
-        // Pack the lifecycle record (eligibility-checked inside pack_for_migration).
-        // None here means the pid is absent (already gone -- nothing to restore) or
-        // ineligible (`is_migratable` false: system / trap / mid-introspect). For an
-        // ineligible-but-present process we restore the run-queue token; an absent
-        // pid is a no-op (reenqueue checks the task exists).
-        let Some(process) = self.kernel.table.pack_for_migration(&key) else {
-            self.requeue_declined_steal(&pid);
-            return false;
-        };
-        // Pack the execution record. If there is no task (a task-less Rust-side
-        // process), re-install the process and decline -- a process with no BEAM
-        // task cannot be meaningfully migrated to run BEAM code on the thief.
-        let Some(task) = self.pool.pack_task(&pid) else {
-            self.kernel.table.install_migrated(process);
-            return false;
-        };
-        #[cfg(feature = "test-observability")]
-        self.authority_observation
-            .record_task_register_bank_handoff(task.interp.x_regs.len(), task.interp.y_top);
-        // The process was on our run queue iff pack_task scrubbed it from there;
-        // a migrated process from the run queue is runnable. We resolve runnable
-        // from the lifecycle status (Runnable / Running both resume on the thief).
-        let runnable = matches!(
-            process.status,
-            dreamvm_process::ProcessStatus::Runnable | dreamvm_process::ProcessStatus::Running
-        );
-        // Publish the override before routing the handoff, so any send that races
-        // the in-flight handoff can resolve the new home.
-        self.env.migration_override.set(pid.clone(), dest_home);
-        // Pack and route the handoff onto the destination's inbox.
-        let payload = crate::MigratableProcess::new(pid, process, task, runnable);
-        let signal = CrossSchedSignal::Migrate(
-            dreamvm_resources::cross_sched::MigratePayload::new(Box::new(payload)),
-        );
-        // The destination's inbox is reached the same way every cross-sched signal
-        // is: via the outbox `senders[dest_home]`. `route_migration_to` enqueues
-        // directly (the target home is the destination, not the pid's resolved home).
-        self.kernel.table.route_migration_to(dest_home, signal);
-        // Wakeup poke: nudge the destination's inbox notify so a parked destination
-        // wakes and drains the handoff within one loop trip instead of the full park
-        // interval. A missed poke costs at most
-        // one park interval, never a hang -- the bounded-latency posture.
-        if let Some(steal) = &self.steal {
-            steal.notify_home(dest_home);
-        }
-        true
-    }
-
-    /// Restore the run-queue token removed while selecting a migration candidate.
-    ///
-    /// The thief's steal probe pops a candidate's token off this scheduler's
-    /// run-queue deque (`Stealer::steal`) to *select* it; if the resulting
-    /// `MigrateRequest` is then declined (port-pin / cooldown / ineligible), the
-    /// records remain in this scheduler's tables but the run-queue token is gone --
-    /// the process would silently stop being scheduled. This re-enqueues the pid so
-    /// it runs again here. Idempotent (the pool's `in_queue` set dedups, so if the
-    /// token was not actually removed, or a wakeup already re-enqueued it, this is a
-    /// no-op) and a no-op for an absent pid or a parked (`Waiting`) one that should
-    /// stay off the run queue.
-    fn requeue_declined_steal(&mut self, pid: &DreamPid) {
-        // Only re-enqueue a process that should be on the run queue: it has a task
-        // here and its lifecycle status is Runnable (a parked/Waiting or exiting
-        // process must not be forced back onto the queue). A busy candidate the
-        // thief selected was Runnable in the deque, so this restores exactly the
-        // token the steal removed.
-        let is_runnable = self
-            .kernel
-            .table
-            .get(pid)
-            .map(|p| p.status == ProcessStatus::Runnable)
-            .unwrap_or(false);
-        if is_runnable && self.pool.get_task(pid).is_some() {
-            // Use `reenqueue_stolen`, not `reenqueue`: the thief's raw
-            // `Stealer::steal()` removed the deque token but left `in_queue`
-            // claiming the pid is queued, so the dedup-guarded `reenqueue` would
-            // no-op and the process would stay stranded. `reenqueue_stolen` clears
-            // the stale claim and forces the token back onto the deque.
-            self.pool.reenqueue_stolen(pid);
-            #[cfg(feature = "test-observability")]
-            self.work_observation.record_migration_token_restore();
-        }
-    }
-
-    /// Install a migrated process in the destination scheduler.
-    ///
-    /// Downcasts the opaque payload back to the concrete `MigratableProcess`,
-    /// seats the `Process` in this table and the `Task` in this pool, and enqueues
-    /// the pid on the run queue iff it was runnable. The override already points
-    /// here (the victim published it), so this scheduler is now the authoritative
-    /// home.
-    fn install_migration(&mut self, payload: dreamvm_resources::cross_sched::MigratePayload) {
-        // The fault-injection build can stall before the destination seats the records,
-        // stretching the transit window during which the process is resident in
-        // neither table (packed off the victim, not yet installed here). A racing
-        // reply + wake must be buffered / forwarded and flushed correctly across this
-        // widened gap.
-        #[cfg(feature = "fault-inject")]
-        dreamvm_resources::fault_inject::point(
-            dreamvm_resources::fault_inject::Point::MigrationTransit,
-        );
-        let boxed = payload.into_inner().as_any();
-        let Ok(records) = boxed.downcast::<crate::MigratableProcess>() else {
-            debug_assert!(false, "Migrate payload was not a MigratableProcess");
-            return;
-        };
-        let crate::MigratableProcess {
-            pid,
-            process,
-            task,
-            runnable,
-        } = *records;
-        let Some(key) = self.local_pid_key(&pid) else {
-            return;
-        };
-        self.kernel.table.install_migrated(*process);
-        // Stamp the install slot so the steal-cooldown guard keeps this
-        // freshly-arrived process pinned-by-recency (it cannot be re-stolen for
-        // STEAL_COOLDOWN_SLOTS), breaking the steal-back ping-pong.
-        self.pool
-            .install_migrated(pid.clone(), *task, runnable, self.slot_clock);
-        // Reclassify exact wakes which reached the announced destination before
-        // its resident. They are keyed by the observation which selected the
-        // stable producer. Seating advances the compatibility route, so an old
-        // observation is restamped and reposted before it can act locally.
-        let exact_keys: Vec<_> = self
-            .pending_migration_arrivals
-            .keys()
-            .filter(|key| key.pid() == &pid)
-            .cloned()
-            .collect();
-        for exact_key in exact_keys {
-            if let Some(buffered) = self.pending_migration_arrivals.remove(&exact_key) {
-                for signal in buffered {
-                    self.apply_routed_pid_signal(signal);
-                }
-            }
-        }
-        let migration_key = self
-            .local_pid_registry_key(&pid)
-            .expect("an installed migration belongs to this VM");
-        if let Some(buffered) = self.pending_migration_controls.remove(&migration_key) {
-            for signal in buffered {
-                self.apply_local_cross_sched_signal(signal);
-            }
-        }
-        if let Some(buffered) = self.pending_migration_queries.remove(&migration_key) {
-            for query in buffered {
-                self.apply_substrate_query(query);
-            }
-        }
-        // Decoupled-delivery arrival ingest (ADR 0022): a message may have been
-        // STAGED into this process's migration-stable producer during the in-flight
-        // window (after `pack_for_migration` removed it from the victim but before
-        // it seated here), with its `Wake` hint posted to the now-stale
-        // pre-migration home -- so neither delivered here nor buffered above. The
-        // payload is safe in the producer regardless; ingest it now that the
-        // records are seated + queue a wakeup, so a parked receiver whose message
-        // raced the handoff is delivered-to and woken rather than stranded. The
-        // directory home only refreshes at this install, so ingesting on arrival is
-        // what closes the stale-home Wake window. Idempotent (an empty producer is a
-        // no-op; the wakeup gates on status).
-        let ingested_arrival = self.kernel.table.ingest_with_activity(&key);
-        // A handoff can also carry work already folded into the lifecycle
-        // record (notably an exit signal accepted by the prior owner before it
-        // packed the process). Wake for that carried observable work as well as
-        // newly-ingested staging. Do not wake solely because an old unmatched
-        // message remains below a selective-receive save pointer: that process
-        // was legitimately parked before migration and should stay parked.
-        let carried_arrival = self.kernel.table.get(&key).is_some_and(|process| {
-            process.inbox.has_unscanned_message() || !process.inbox.signal_is_empty()
-        });
-        let needs_wake = ingested_arrival || carried_arrival;
-        // Default build: install_migration's needed re-wake is hook-free.
-        // Under `fault-inject` the negative-control swallow (see the `Wake`-drain arm
-        // above) can drop it, leaving a reply ingested during the transit window
-        // stranded -- the rig's teeth check.
-        #[cfg(not(feature = "fault-inject"))]
-        if needs_wake {
-            self.kernel.table.pending_wakeups.push(pid.clone());
-        }
-        #[cfg(feature = "fault-inject")]
-        if needs_wake && !dreamvm_resources::fault_inject::swallow_migration_wakes() {
-            self.kernel.table.pending_wakeups.push(pid);
-        }
-        // Count migrations so fairness checks can detect a livelocking policy.
-        #[cfg(feature = "test-observability")]
-        self.work_observation.record_migration_installed();
-        self.env
-            .migration_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Drain the [`HostOp`] effect channel and apply every queued op under the
-    /// scheduler's `&mut ProcessTable`.
-    ///
-    /// The host drive task runs on Tokio and therefore cannot hold mutable
-    /// process-table state. Each state-mutating
-    /// `NodeSubstrate` op becomes a typed [`HostOp`] queued in the process
-    /// kernel. This drain applies it on the scheduler thread, where the mutable
-    /// process table is available.
-    ///
-    /// Called at slot entry from [`Self::run_one`], ordered alongside
-    /// [`Self::drain_dist_inbox`] and before `pool.dequeue`. Non-blocking:
-    /// `try_recv` returns immediately when the channel is empty, so a scheduler
-    /// without hosts or application handles does not block here.
-    ///
-    /// # The op -> primitive mapping
-    ///
-    /// Each variant maps onto an existing scheduler primitive:
-    ///
-    /// - [`HostOp::Reply`] and [`HostOp::Send`] -> ordinary send delivery.
-    /// - [`HostOp::Register`] / [`HostOp::Unregister`] -> `register_name` /
-    ///   `unregister_name`.
-    /// - [`HostOp::TerminateLocal`] -> `exit_process(_, Normal)` for a `None`
-    ///   reason (orderly teardown), or `exit_process(_, Abnormal(reason))` for a
-    ///   `Some(term)` reason.
-    /// - [`HostOp::Monitor`] / [`HostOp::Demonitor`] -> the local monitor
-    ///   primitives / the remote dist-monitor queues.
-    /// - [`HostOp::Link`] / [`HostOp::Unlink`] -> `link` / `unlink`.
-    /// - [`HostOp::MonitorNodes`] -> the full-info topology subscription and
-    ///   connected-node snapshot.
-    /// - [`HostOp::Exit`] -> a `Signal::Exit` into the target's queue.
-    /// - [`HostOp::SpawnReply`] -> the `pending_dist_spawn_req_replies` queue.
-    ///
-    /// Send and reply effects use `ProcessTable::deliver_send`, which owns
-    /// local and remote routing. A target owned by another scheduler therefore
-    /// crosses the same inbox as a BEAM `!`, rather than being dropped from the
-    /// draining scheduler's local table.
+    /// Host drive tasks cannot hold mutable process-table state. Each queued
+    /// effect is therefore applied here at the slot boundary, before dequeue.
+    /// The channel is non-blocking when no host work is pending.
     pub(super) fn drain_host_ops(&mut self) {
         for op in self.kernel.take_host_ops() {
             self.apply_host_op(op);
@@ -3132,10 +2364,7 @@ impl Scheduler {
                     if ticket.claim() {
                         if crate::spawn_child::child_close_matches(self, &pid, generation, kind) {
                             self.reap_pending_fiber_bootstrap(&pid);
-                            self.terminate_process_immediately(
-                                &pid,
-                                reason.into_exit_reason(),
-                            );
+                            self.terminate_process_immediately(&pid, reason.into_exit_reason());
                         }
                         ticket.complete();
                     }
@@ -3149,9 +2378,8 @@ impl Scheduler {
                     reply,
                 } => {
                     let mut owner_close = if reply.is_closed() {
-                        runtime_slot.claim_close_for_owner(
-                            crate::spawn_child::ChildCloseReason::Kill,
-                        )
+                        runtime_slot
+                            .claim_close_for_owner(crate::spawn_child::ChildCloseReason::Kill)
                     } else {
                         let result = match runtime_slot.run_while_armed(|| {
                             crate::spawn_child::activate_child(
@@ -3228,10 +2456,7 @@ impl Scheduler {
                         &drive_gate,
                     ) {
                         let _ = cleanup.send(crate::SpawnChildRequest::release_drive(
-                            pid,
-                            generation,
-                            kind,
-                            drive_gate,
+                            pid, generation, kind, drive_gate,
                         ));
                     }
                 }
@@ -3241,10 +2466,7 @@ impl Scheduler {
                     kind,
                 } => {
                     let _ = crate::spawn_child::release_child_startup_wait(
-                        self,
-                        &pid,
-                        generation,
-                        kind,
+                        self, &pid, generation, kind,
                     );
                 }
                 crate::spawn_child::SpawnChildRequestKind::FinishReady {
@@ -3261,9 +2483,9 @@ impl Scheduler {
                         .directory_generation(&pid)
                         == Some(generation);
                     if reply.is_closed() {
-                        if let Some(close) = runtime_slot.claim_close_for_owner(
-                            crate::spawn_child::ChildCloseReason::Kill,
-                        ) {
+                        if let Some(close) = runtime_slot
+                            .claim_close_for_owner(crate::spawn_child::ChildCloseReason::Kill)
+                        {
                             if current {
                                 self.reap_pending_fiber_bootstrap(&pid);
                                 self.terminate_process_immediately(
@@ -3328,11 +2550,10 @@ impl Scheduler {
     /// worker. Cross-worker ordering requires the scheduler-set quiescence
     /// fence.
     ///
-    /// Pid-scoped queries use the same residency resolver as process signals.
-    /// A query for an inbound migration target waits with the handoff; a query
-    /// routed to another owner leaves this scheduler's batch. Node-wide query
-    /// variants perform their own sibling fan-out and merge. A dropped reply
-    /// receiver is benign because the caller no longer needs the answer.
+    /// Pid-scoped queries use the same fixed-home resolver as process signals.
+    /// A query routed to another owner leaves this scheduler's batch. Node-wide
+    /// query variants perform their own sibling fan-out and merge. A dropped
+    /// reply receiver is benign because the caller no longer needs the answer.
     pub(super) fn drain_substrate_queries(&mut self) {
         for mut query in self.kernel.take_queries() {
             let process_target = query.process_target().and_then(|pid| {
@@ -3340,28 +2561,18 @@ impl Scheduler {
                     .map(|_| pid.clone())
             });
             if let Some(pid) = process_target.as_ref()
-                && pid
-                    .local_parts(self.kernel.table.identity_domain())
-                    .is_some()
+                && !self.kernel.table.home_is_local(pid)
             {
-                if self.is_inbound_migration_target(pid) {
-                    let key = self
-                        .local_pid_registry_key(pid)
-                        .expect("an inbound migration query target belongs to this VM");
-                    self.pending_migration_queries
-                        .entry(key)
-                        .or_default()
-                        .push(query);
+                let Some(home) = self.kernel.table.coordination_owner_home(pid) else {
+                    // A live Moving precursor has no production coordination
+                    // owner. Drop the query fail-closed rather than applying it
+                    // against this sibling's absent resident.
                     continue;
-                }
-                if !self.kernel.table.home_is_local(pid)
-                    && let Some(home) = self.kernel.table.resolve_home(pid)
-                {
-                    let Some(local_query) = self.kernel.route_substrate_query(home, query) else {
-                        continue;
-                    };
-                    query = local_query;
-                }
+                };
+                let Some(local_query) = self.kernel.route_substrate_query(home, query) else {
+                    continue;
+                };
+                query = local_query;
             }
             self.apply_substrate_query(query);
         }
@@ -3395,11 +2606,14 @@ impl Scheduler {
                 let _ = reply.send(canonical);
             }
             SubstrateQuery::Whereis { name, reply } => {
-                let resolved =
-                    match self.kernel.services.whereis_name(&AtomIndex::pack(name, 0, 0)) {
-                        Some(dreamvm_process::RegName::Pid(p)) => Some(p),
-                        _ => None,
-                    };
+                let resolved = match self
+                    .kernel
+                    .services
+                    .whereis_name(&AtomIndex::pack(name, 0, 0))
+                {
+                    Some(dreamvm_process::RegName::Pid(p)) => Some(p),
+                    _ => None,
+                };
                 let _ = reply.send(resolved);
             }
             SubstrateQuery::BreakInfo {
@@ -4285,7 +3499,12 @@ impl Scheduler {
         function: erly_symbols::Atom,
         args: Vec<Term>,
     ) {
-        let reply = self.io.native_apply_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&token);
+        let reply = self
+            .io
+            .native_apply_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&token);
         let Some(reply) = reply else {
             // No pending sender: the native caller dropped the receiver before
             // the drain (or a duplicate token). Nothing to resume.
@@ -4324,7 +3543,12 @@ impl Scheduler {
     /// `(lambda function, env)` entry, so no new closure-entry machinery is
     /// introduced here.
     fn apply_host_apply_fun_native(&mut self, token: u64, fun: Term, args: Vec<Term>) {
-        let reply = self.io.native_apply_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&token);
+        let reply = self
+            .io
+            .native_apply_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&token);
         let Some(reply) = reply else {
             // No pending sender: the native caller dropped the receiver before
             // the drain (or a duplicate token). Nothing to resume.
@@ -4344,7 +3568,12 @@ impl Scheduler {
         // resolution needs the lambda's `MakeFun3` in the loaded module. Embedded
         // mode keeps the no-autoload contract (caller pre-loads).
         if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-            && !self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&closure.module)
+            && !self
+                .env
+                .modules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&closure.module)
         {
             let _ = self.ensure_module_loaded(&closure.module);
         }
@@ -4408,7 +3637,12 @@ impl Scheduler {
         // Embedded mode keeps the no-autoload semantics (caller pre-loads).
         if !native_target
             && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-            && !self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&module_idx)
+            && !self
+                .env
+                .modules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&module_idx)
         {
             let _ = self.ensure_module_loaded(&module_idx);
         }
@@ -4440,12 +3674,7 @@ impl Scheduler {
                     self.build_undef_exception(&module_idx, &function_idx, &args);
                 match route {
                     crate::io::ApplyResultRoute::EvalAlias { alias } => {
-                        self.deliver_eval_raise(
-                            alias,
-                            ExceptionClass::Error,
-                            reason,
-                            stacktrace,
-                        );
+                        self.deliver_eval_raise(alias, ExceptionClass::Error, reason, stacktrace);
                     }
                     crate::io::ApplyResultRoute::FiberEval { fiber } => {
                         self.deliver_fiber_eval_raise(
@@ -4878,8 +4107,8 @@ impl Scheduler {
     ///
     /// Native effects act on behalf of the process named by `from`. Using
     /// `deliver_send` preserves its send tracing and sequence-trace token while
-    /// routing local pids, registered names, aliases, and migrated processes to
-    /// their current owner. Remote targets enter the same distribution queue as
+    /// routing local pids, registered names, and aliases to their fixed owner.
+    /// Remote targets enter the same distribution queue as
     /// a BEAM `!` operation.
     fn apply_host_send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
         let target = match dest {
@@ -4933,12 +4162,15 @@ impl Scheduler {
                 }
             }
             SendDest::RemotePid(target) => {
-                self.kernel.table.pending_dist_sends.push(PendingDistSend::new(
-                    DistSendTarget::Pid(target),
-                    from,
-                    msg,
-                    None,
-                ));
+                self.kernel
+                    .table
+                    .pending_dist_sends
+                    .push(PendingDistSend::new(
+                        DistSendTarget::Pid(target),
+                        from,
+                        msg,
+                        None,
+                    ));
             }
             SendDest::RemoteName { node, name } => {
                 let name = self.kernel.table.intern_atom_for_dist(&name);
@@ -4946,23 +4178,29 @@ impl Scheduler {
                     .kernel
                     .table
                     .intern_atom_for_dist(&node_name_atom(&node));
-                self.kernel.table.pending_dist_sends.push(PendingDistSend::new(
-                    DistSendTarget::RegName { name, node },
-                    from,
-                    msg,
-                    None,
-                ));
+                self.kernel
+                    .table
+                    .pending_dist_sends
+                    .push(PendingDistSend::new(
+                        DistSendTarget::RegName { name, node },
+                        from,
+                        msg,
+                        None,
+                    ));
             }
             SendDest::AliasRef { alias_ref } => {
-                self.kernel.table.pending_dist_sends.push(PendingDistSend::new(
-                    DistSendTarget::AliasRef {
-                        alias: alias_ref,
-                        priority: false,
-                    },
-                    from,
-                    msg,
-                    None,
-                ));
+                self.kernel
+                    .table
+                    .pending_dist_sends
+                    .push(PendingDistSend::new(
+                        DistSendTarget::AliasRef {
+                            alias: alias_ref,
+                            priority: false,
+                        },
+                        from,
+                        msg,
+                        None,
+                    ));
             }
             SendDest::LocalAliasRef { alias_ref } => {
                 self.kernel
@@ -5042,7 +4280,7 @@ impl Scheduler {
     /// Deliver a direct `exit/2` signal from one native process.
     ///
     /// A missing local target is a successful no-op. A sibling target uses the
-    /// migration-stable signal route, and a remote target is queued as
+    /// stable signal route, and a remote target is queued as
     /// `DOP_EXIT2` when this VM has distribution identity. This is the same
     /// distinction OTP makes in `send_exit_signal_bif`: target liveness is not
     /// an acknowledgement, but a runtime with no distribution carrier cannot
@@ -5135,7 +4373,9 @@ impl Scheduler {
 
         match &target {
             OutgoingMonitorTarget::Pid(pid)
-                if pid.local_parts(self.kernel.table.identity_domain()).is_none() =>
+                if pid
+                    .local_parts(self.kernel.table.identity_domain())
+                    .is_none() =>
             {
                 if NodeName::parse(pid.node_atom().as_str()).is_ok() {
                     self.kernel
@@ -5178,12 +4418,9 @@ impl Scheduler {
                 }
             }
         }
-        self.kernel.table.demonitor_target(
-            &watcher_key,
-            &target,
-            &MonitorRef(ref_),
-            false,
-        )
+        self.kernel
+            .table
+            .demonitor_target(&watcher_key, &target, &MonitorRef(ref_), false)
     }
 
     fn apply_process_link(
@@ -5573,11 +4810,10 @@ impl Scheduler {
         use dreamvm_process::signal_queue::Signal;
 
         for event in events {
-            // The distribution coordinator's initial shard choice races process
-            // migration. Re-resolve at the owning-scheduler boundary and forward
-            // the complete event -- including trace tokens and detached payloads
-            // -- before materializing any process-local terms. The destination
-            // repeats this check, so a second migration cannot strand the event.
+            // Re-resolve the distribution coordinator's initial shard choice at
+            // the owning-scheduler boundary and forward the complete event,
+            // including trace tokens and detached payloads, before materializing
+            // any process-local terms.
             if self.forward_dist_event_to_current_owner(&event) {
                 continue;
             }
@@ -5710,10 +4946,7 @@ impl Scheduler {
                     let routed = to
                         .local_parts(self.kernel.table.identity_domain())
                         .is_some()
-                        && self
-                            .kernel
-                            .table
-                            .try_route_cross_sched(routed_monitor);
+                        && self.kernel.table.try_route_cross_sched(routed_monitor);
                     if routed {
                         continue;
                     }
@@ -5752,10 +4985,7 @@ impl Scheduler {
                     let routed = to
                         .local_parts(self.kernel.table.identity_domain())
                         .is_some()
-                        && self
-                            .kernel
-                            .table
-                            .try_route_cross_sched(routed_demonitor);
+                        && self.kernel.table.try_route_cross_sched(routed_demonitor);
                     if routed {
                         continue;
                     }
@@ -5936,10 +5166,7 @@ impl Scheduler {
                                 from: by.clone(),
                                 mref: ref_.clone(),
                             };
-                            let routed = self
-                                .kernel
-                                .table
-                                .try_route_cross_sched(routed_monitor);
+                            let routed = self.kernel.table.try_route_cross_sched(routed_monitor);
                             if routed {
                                 // Registered names are node-global, so the name
                                 // can resolve to a process owned by a sibling
@@ -6546,7 +5773,7 @@ impl Scheduler {
     }
 
     /// Route an inbound named-monitor cancellation to the process selected at
-    /// monitor time, following that process across scheduler migration.
+    /// monitor time.
     fn route_inbound_dist_name_demonitor(&mut self, target: DreamPid, mref: DreamRef) {
         if target
             .local_parts(self.kernel.table.identity_domain())
@@ -6558,10 +5785,7 @@ impl Scheduler {
             target: target.clone(),
             mref: mref.clone(),
         };
-        let routed = self
-            .kernel
-            .table
-            .try_route_cross_sched(routed_demonitor);
+        let routed = self.kernel.table.try_route_cross_sched(routed_demonitor);
         if routed {
             return;
         }
@@ -7094,12 +6318,10 @@ impl Scheduler {
             #[cfg(feature = "unsafe-arena")]
             drop(arena_guard);
             for send in resume_sends {
-                let _ = self.kernel.table.deliver_send(
-                    &send.from,
-                    &send.to,
-                    &send.message,
-                    true,
-                );
+                let _ = self
+                    .kernel
+                    .table
+                    .deliver_send(&send.from, &send.to, &send.message, true);
             }
             match poll_result {
                 std::task::Poll::Pending => {
@@ -7934,13 +7156,10 @@ impl Scheduler {
         match server {
             FiberCallTarget::Pid(server_pid) if remote => {
                 let caller_proc = self.kernel.table.get_mut(caller)?;
-                caller_proc
-                    .rare_mut()
-                    .monitors_out
-                    .insert(
-                        mref_term.clone(),
-                        OutgoingMonitorTarget::Pid(server_pid.clone()),
-                    );
+                caller_proc.rare_mut().monitors_out.insert(
+                    mref_term.clone(),
+                    OutgoingMonitorTarget::Pid(server_pid.clone()),
+                );
                 self.kernel
                     .table
                     .pending_dist_monitors
@@ -8641,10 +7860,10 @@ impl Scheduler {
         #[cfg(feature = "unsafe-arena")]
         drop(arena_guard);
         for send in resume_sends {
-            let _ =
-                self.kernel
-                    .table
-                    .deliver_send(&send.from, &send.to, &send.message, true);
+            let _ = self
+                .kernel
+                .table
+                .deliver_send(&send.from, &send.to, &send.message, true);
         }
 
         if let std::task::Poll::Ready(outcome) = poll_result {
@@ -8837,13 +8056,6 @@ impl Scheduler {
         // mutation-driven, so the empty slot path does not scan every process.
         let pids_with_intents: Vec<DreamPid> = self.kernel.table.pids_with_spawn_intents();
 
-        // Multi-scheduler M3: the children this drain freshly enqueues onto the
-        // local run queue. After the drain, a child whose pid-id home resolves to
-        // a sibling is re-homed there (spawn-placement re-homing) -- collected here
-        // so the re-home pass runs after every child has its `Task` installed.
-        // Empty (and the re-home pass inert) at N=1.
-        let mut freshly_spawned: Vec<DreamPid> = Vec::new();
-
         for pid in pids_with_intents {
             let Some(pid_identity) = self.kernel.table.resident_pid(&pid) else {
                 continue;
@@ -8909,7 +8121,12 @@ impl Scheduler {
                     // (same gate as the `ModuleNotLoaded` dispatch handler).
                     if !native_target
                         && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-                        && !self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&intent_module)
+                        && !self
+                            .env
+                            .modules
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains(&intent_module)
                     {
                         let _ = self.ensure_module_loaded(&intent_module);
                     }
@@ -8991,10 +8208,13 @@ impl Scheduler {
                     };
 
                     // Build the pid term from the process table.
-                    let pid_term = match self.kernel.table.get(&pid) {
-                        Some(p) => p.pid.clone(),
-                        None => continue,
-                    };
+                    let pid_term = self
+                        .kernel
+                        .table
+                        .get(&pid)
+                        .expect("a consumed spawn intent retains its resident process")
+                        .pid
+                        .clone();
 
                     // Build the ProcessImpl for the spawned process.
                     let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term.clone());
@@ -9014,7 +8234,7 @@ impl Scheduler {
                         .table
                         .get(&pid)
                         .map(|p| crate::queue::Priority::from_process_priority(p.flags.priority))
-                        .unwrap_or(Priority::Normal);
+                        .expect("a consumed spawn intent retains its process priority");
 
                     // Build the Task and enqueue at the process's priority.
                     // Arc::clone is a cheap refcount bump; all processes running
@@ -9022,10 +8242,36 @@ impl Scheduler {
                     let task =
                         Task::new(pid_term.clone(), interp, Arc::clone(&module), proc_priority);
 
-                    // Bind the activation to the exact generation published by
-                    // this pending spawn. The directory token pins that cell
-                    // while pool capacity is retained and execution state is
-                    // seated privately. No PID-only/idempotent activation can
+                    let task_admission = match self.pool.prepare_pending_spawn_task_admission() {
+                        Ok(admission) => admission,
+                        Err(_) => {
+                            // The child PID was already returned to its
+                            // parent. A recoverable pool-capacity failure
+                            // therefore closes that published child through
+                            // its ordinary lifecycle and returns `+P`, rather
+                            // than leaving a taskless Created record.
+                            self.terminate_process_immediately(
+                                &pid,
+                                ExitReason::Abnormal(Term::atom(Atom::known("system_limit"))),
+                            );
+                            continue;
+                        }
+                    };
+                    let static_placement = self
+                        .kernel
+                        .table
+                        .cross_sched_home()
+                        .filter(|home| self.kernel.table.resolve_home(&pid) != Some(*home));
+                    // Resolve caller-supplied placement policy before retaining
+                    // either publication write guard. A custom home resolver is
+                    // allowed to inspect the PID directory, so invoking it while
+                    // the exact activation shard is write-locked would permit a
+                    // same-thread reentrant deadlock.
+                    //
+                    // Bind activation only after every callback-driven lookup.
+                    // The token then pins the exact generation while placement
+                    // capacity is retained and execution state is seated
+                    // privately. No PID-only/idempotent activation can
                     // accidentally bless a later or already-active record.
                     let pid_directory = self.kernel.table.pid_directory_handle();
                     let generation = pid_directory
@@ -9034,15 +8280,22 @@ impl Scheduler {
                     let directory_activation = pid_directory
                         .prepare_pending_spawn_activation(&pid, generation)
                         .expect("a pending spawn activates only its exact pending cell");
-                    let task_admission =
-                        match self.pool.prepare_pending_spawn_task_admission() {
-                            Ok(admission) => admission,
-                            Err(_) => {
-                                // The child PID was already returned to its
-                                // parent. A recoverable pool-capacity failure
-                                // therefore closes that published child through
-                                // its ordinary lifecycle and returns `+P`, rather
-                                // than leaving a taskless Created record.
+                    let placement_directory = Arc::clone(&self.env.migration_override);
+                    let placement = if let Some(home) = static_placement {
+                        #[cfg(test)]
+                        let prepared = if pending_placement_capacity_failure_is_forced() {
+                            Err(dreamvm_resources::cross_sched::MigrationOverrideReservationError::Capacity)
+                        } else {
+                            placement_directory.prepare_fresh_set(&pid, home)
+                        };
+                        #[cfg(not(test))]
+                        let prepared = placement_directory.prepare_fresh_set(&pid, home);
+                        match prepared {
+                            Ok(placement) => Some(placement),
+                            Err(
+                                dreamvm_resources::cross_sched::MigrationOverrideReservationError::Capacity,
+                            ) => {
+                                drop(task_admission);
                                 drop(directory_activation);
                                 self.terminate_process_immediately(
                                     &pid,
@@ -9050,11 +8303,25 @@ impl Scheduler {
                                 );
                                 continue;
                             }
-                        };
-
-                    let Some(proc) = self.kernel.table.get_mut(&pid) else {
-                        continue;
+                            Err(
+                                dreamvm_resources::cross_sched::MigrationOverrideReservationError::ForeignPid,
+                            ) => {
+                                panic!("a pending child must belong to the placement VM domain")
+                            }
+                            Err(
+                                dreamvm_resources::cross_sched::MigrationOverrideReservationError::AlreadyPresent,
+                            ) => {
+                                panic!("a pending child cannot have stale placement metadata")
+                            }
+                        }
+                    } else {
+                        None
                     };
+
+                    let proc =
+                        self.kernel.table.get_mut(&pid).expect(
+                            "a prepared pending-spawn activation retains its resident process",
+                        );
                     // Persist the spawn MFA as `initial_call` for
                     // `process_info(Pid, initial_call)`. OTP records
                     // this in `rp->u.initial` at spawn time
@@ -9077,8 +8344,8 @@ impl Scheduler {
                     // Seat the Task and Runnable process state privately while
                     // the exact directory cell is still PendingSpawn. Then
                     // publish that cell Active, followed by `in_queue` and the
-                    // Chase-Lev token at the FRONT of the priority lane. A
-                    // sibling thief cannot observe the child before Active.
+                    // owner-local token at the FRONT of the priority lane. No
+                    // observer can remove the child before Active.
                     //
                     // The child runs before any process that was already runnable
                     // when the spawn intent was drained.
@@ -9105,6 +8372,9 @@ impl Scheduler {
                         &pid,
                         seated_task.process_status(),
                     );
+                    if let Some(placement) = placement {
+                        placement.publish();
+                    }
                     directory_activation.publish();
                     #[cfg(test)]
                     pending_spawn_activation_failpoint(
@@ -9113,9 +8383,6 @@ impl Scheduler {
                         seated_task.process_status(),
                     );
                     seated_task.publish_front();
-                    // M3: this child is now a candidate for spawn-placement
-                    // re-homing (re-homed below iff its pid-id home is a sibling).
-                    freshly_spawned.push(pid);
                 }
                 dreamvm_process::SpawnIntent::BadArityFun { closure } => {
                     // `spawn_opt(Fun, _)` with mismatched arity: exit the
@@ -9163,8 +8430,7 @@ impl Scheduler {
                     let badfun_atom = dreamvm_term::Term::atom(
                         erly_symbols::Atom::from_utf8(b"badfun").expect("badfun is a valid atom"),
                     );
-                    let inner =
-                        dreamvm_term::Term::tuple(vec![badfun_atom, tuple.into_term()]);
+                    let inner = dreamvm_term::Term::tuple(vec![badfun_atom, tuple.into_term()]);
 
                     // Stacktrace `[{erlang, apply, 2, []}]`: the single frame OTP
                     // attaches to the `apply/2` badfun raise.
@@ -9183,101 +8449,6 @@ impl Scheduler {
                     let stacktrace = dreamvm_term::Term::cons(frame, dreamvm_term::Term::nil());
                     let reason = dreamvm_term::Term::tuple(vec![inner, stacktrace]);
                     self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
-                }
-            }
-        }
-
-        // Multi-scheduler R6: make routing agree with where a child ACTUALLY
-        // lives. A BEAM `spawn` creates its child on THIS scheduler (the one
-        // running the spawning code -- "spawn placement is local at R6"), but
-        // the pure `pid.id() % N` resolver names a possibly-different home. That
-        // disagreement silently drops every cross-scheduler signal aimed at a
-        // locally-spawned child: the sender routes by the resolver to the wrong
-        // sibling, whose table does not contain the child, so the signal (a
-        // message, a monitor DOWN, a gen_server reply) is dropped -- the
-        // multi-scheduler inbound-IO stall (ADR 0014). The Phoenix/ThousandIsland
-        // serving chain spawns its acceptor and per-connection handler processes
-        // this way, so the request never completes.
-        //
-        // Publish each freshly-spawned child's REAL home (this scheduler's home
-        // index) into the shared override directory, so the wrapped resolver
-        // (`override.get(pid).unwrap_or(pure)`) routes every scheduler's signals
-        // to where the child resides. The entry is scrubbed on the child's exit
-        // (`exit_policy.rs`), keeping the directory bounded. This is the
-        // residency-truth analogue of OTP's per-process scheduler binding: a
-        // process stays put unless explicitly migrated, and every scheduler
-        // resolves its owner correctly.
-        //
-        // Distribution across cores: multi-scheduler M6 spawn-placement balancing.
-        // A BEAM `spawn` creates its child on THIS scheduler; static placement
-        // (the M3 default) keeps it here, which piles every per-connection handler
-        // of an accept-on-one-scheduler serving workload onto the acceptor's
-        // scheduler while the other N-1 sit idle (DREAM does not scale with cores
-        // on the Phoenix/ThousandIsland saturation workload). OTP balances at the
-        // SAME point: `select_enqueue_run_queue` calls `erts_check_emigration_need`
-        // on every enqueue (incl. a fresh process's first), emigrating an unbound
-        // process toward a less-loaded run queue (`erl_process.c:6660`). M6 applies
-        // that emigrate-at-first-enqueue to DREAM.
-        //
-        // An ordinary freshly-spawned bytecode child has run zero instructions,
-        // so the record move carries no scheduler-bound execution state. A native
-        // BIF entry may already have installed a trap; `is_migratable` pins that
-        // child here and the local override published below keeps routing coherent.
-        // This makes M6 safe + load-spreading for workloads whose spawned
-        // children inherit no I/O resource (the ring/spawn/compute trees). It is
-        // NOT safe for the SERVING connection-handler, though: ThousandIsland
-        // hands the accepted connection SOCKET to the handler it spawns, so that
-        // "fresh" child DOES carry a socket resource bound to the acceptor's
-        // scheduler -- re-homing it severs the socket and the connection stalls
-        // (measured at `+S 32`). So
-        // the serving daemon keeps M6 OFF (`daemon_cmd.rs`); enabling it is for
-        // resource-free spawn workloads only, until the inherited socket resource
-        // can migrate with the process (the sequenced R6 plan, ADR 0014 "After
-        // R6"). This is the same async-I/O-migration hazard that keeps the daemon's
-        // steal-on-idle trigger off, surfacing at spawn time.
-        //
-        // When placement is OFF (default / N=1 / the daemon) the child stays local,
-        // and we
-        // publish `child -> my_home` so the pure `pid.id() % N` resolver agrees
-        // with where it actually lives (the M3 residency-coherence fix). When ON,
-        // each fresh child is re-homed round-robin across the N schedulers; a child
-        // routed to a sibling is packed + handed off here (its first slot runs on
-        // the sibling), spreading the burst across cores. A child whose round-robin
-        // target IS this scheduler stays put (the local override publish). Inert at
-        // N=1 (no outbox -> `cross_sched_home` is `None`).
-        if let Some(my_home) = self.kernel.table.cross_sched_home() {
-            let n = self.scheduler_count() as usize;
-            for child in std::mem::take(&mut freshly_spawned) {
-                let Some(child_pid) = self.kernel.table.resident_pid(&child) else {
-                    continue;
-                };
-                let target = if self.spawn_placement_enabled && n > 1 {
-                    let t = (self.spawn_placement_cursor % n as u64) as usize;
-                    self.spawn_placement_cursor = self.spawn_placement_cursor.wrapping_add(1);
-                    t
-                } else {
-                    my_home
-                };
-                if target == my_home {
-                    // Stays local: keep routing coherent with actual residency.
-                    self.env.migration_override.set(child_pid.clone(), my_home);
-                } else {
-                    // Re-home to a sibling. `pack_and_route_migration` packs the
-                    // (pristine) records and routes the handoff; it declines + keeps
-                    // local for an ineligible child (a system process is
-                    // `!is_migratable`), restoring the run-queue token. A declined
-                    // child is left with NO override entry, so the pure resolver
-                    // would name `pid.id() % N` -- possibly wrong. Publish the local
-                    // override FIRST so a decline leaves coherent routing; the
-                    // successful handoff path overwrites it with the sibling home.
-                    self.env.migration_override.set(child_pid.clone(), my_home);
-                    #[cfg(feature = "test-observability")]
-                    if self.pack_and_route_migration(child_pid, target) {
-                        self.work_observation
-                            .record_spawn_placement_migration_routed();
-                    }
-                    #[cfg(not(feature = "test-observability"))]
-                    self.pack_and_route_migration(child_pid, target);
                 }
             }
         }
@@ -9534,16 +8705,12 @@ fn ram_reply_payload(reply: &dreamvm_port::RamReply, binary_mode: bool) -> Term 
 }
 
 #[cfg(test)]
-mod migration_locality_tests {
+mod resident_locality_tests {
     use std::cell::RefCell;
-    use std::collections::HashMap;
     use std::rc::Rc;
 
-    use crossbeam_deque::Steal;
     use super::*;
-    use crate::io::{
-        ApplyResultRoute, FiberResolvedOperation, FiberResolverPayload, ModuleTracePayload,
-    };
+    use crate::io::ModuleTracePayload;
 
     fn dream_pid(domain: &VmIdentityDomain, id: u32) -> DreamPid {
         domain
@@ -9624,7 +8791,7 @@ mod migration_locality_tests {
     }
 
     #[test]
-    fn spawn_intent_drain_reaches_both_private_publication_failpoints_before_stealing() {
+    fn spawn_intent_drain_reaches_both_private_publication_failpoints_before_queueing() {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
@@ -9649,23 +8816,18 @@ mod migration_locality_tests {
         let generation = directory
             .directory_generation(&child)
             .expect("pending child generation");
-        let failpoint_thief = scheduler.pool_stealers().max;
-        let published_thief = scheduler.pool_stealers().max;
         let observations = Rc::new(RefCell::new(Vec::new()));
         let captured = Rc::clone(&observations);
         let expected = child.clone();
         let probe_directory = Arc::clone(&directory);
         let probe = arm_pending_spawn_activation_probe(move |point, pid, status| {
             assert_eq!(pid, &expected);
-            let queue_empty = matches!(failpoint_thief.steal(), Steal::Empty);
             let active = point == PendingSpawnActivationFailpoint::AfterDirectoryActivation
                 && matches!(
                     probe_directory.prepare_pending_spawn_activation(pid, generation),
                     Err(dreamvm_process::PidActivationError::NotPendingSpawn)
                 );
-            captured
-                .borrow_mut()
-                .push((point, status, queue_empty, active));
+            captured.borrow_mut().push((point, status, active));
         });
 
         scheduler.drain_spawn_intents();
@@ -9677,23 +8839,121 @@ mod migration_locality_tests {
                 (
                     PendingSpawnActivationFailpoint::AfterPrivateSeat,
                     ProcessStatus::Runnable,
-                    true,
                     false,
                 ),
                 (
                     PendingSpawnActivationFailpoint::AfterDirectoryActivation,
                     ProcessStatus::Runnable,
                     true,
-                    true,
                 ),
             ]
         );
-        match published_thief.steal() {
-            Steal::Success(stolen) => assert_eq!(stolen, child),
-            Steal::Empty | Steal::Retry => {
-                panic!("the final queue tail must publish the active child")
-            }
-        }
+        assert!(
+            scheduler.pool.has_runnable(),
+            "the final queue tail must publish the active child locally"
+        );
+    }
+
+    #[test]
+    fn pending_child_placement_capacity_failure_closes_before_activation() {
+        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
+
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let (home_zero_tx, _home_zero_rx) = Channel::<CrossSchedSignal>::new();
+        let (home_one_tx, _home_one_rx) = Channel::<CrossSchedSignal>::new();
+        scheduler.install_cross_sched_outbox(1, vec![home_zero_tx, home_one_tx], Box::new(|_| 0));
+        let module = scheduler.atom_table().intern("erlang").unwrap();
+        let function = scheduler.atom_table().intern("node").unwrap();
+        let child = scheduler
+            .process_table_mut()
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                dreamvm_process::SpawnIntent::Mfa {
+                    module,
+                    function,
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending child admission");
+        let directory = scheduler.process_table().pid_directory_handle();
+        let failure = force_pending_placement_capacity_failure();
+
+        scheduler.drain_spawn_intents();
+        drop(failure);
+
+        assert!(scheduler.process_table().get(&child).is_none());
+        assert!(!scheduler.pool.has_task(&child));
+        assert!(scheduler.migration_override().is_empty());
+        assert!(!scheduler.process_table().live_set_handle().contains(&child));
+        assert_eq!(
+            directory.resolve_route(&child).unwrap_err(),
+            dreamvm_process::PidMigrationError::RoutesDisabled
+        );
+    }
+
+    #[test]
+    fn pending_child_resolves_reentrant_static_placement_before_activation_lock() {
+        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let live_set = scheduler.process_table().live_set_handle();
+        let resolver_calls = Arc::new(AtomicUsize::new(0));
+        let resolver_live_set = Arc::clone(&live_set);
+        let calls = Arc::clone(&resolver_calls);
+        let (home_zero_tx, _home_zero_rx) = Channel::<CrossSchedSignal>::new();
+        let (home_one_tx, _home_one_rx) = Channel::<CrossSchedSignal>::new();
+        scheduler.install_cross_sched_outbox(
+            1,
+            vec![home_zero_tx, home_one_tx],
+            Box::new(move |pid| {
+                // This is a supported custom-resolver observation. Placement
+                // resolution must not retain the directory shard write lock,
+                // or this same-shard read deadlocks on the scheduler thread.
+                assert!(resolver_live_set.contains(pid));
+                calls.fetch_add(1, Ordering::Relaxed);
+                0
+            }),
+        );
+        let module = scheduler.atom_table().intern("erlang").unwrap();
+        let function = scheduler.atom_table().intern("node").unwrap();
+        let child = scheduler
+            .process_table_mut()
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                dreamvm_process::SpawnIntent::Mfa {
+                    module,
+                    function,
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending child admission");
+        let calls_before_drain = resolver_calls.load(Ordering::Relaxed);
+
+        // Bound a lock-order regression rather than letting this test wedge the
+        // entire test binary if placement ever moves beneath activation again.
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            scheduler.drain_spawn_intents();
+            let _ = done_tx.send(scheduler);
+        });
+        let scheduler = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reentrant placement resolution must not deadlock");
+        worker.join().expect("placement drain worker");
+
+        assert!(resolver_calls.load(Ordering::Relaxed) > calls_before_drain);
+        assert_eq!(scheduler.migration_override().get(&child), Some(1));
+        assert!(scheduler.pool.has_task(&child));
+        assert!(scheduler.process_table().live_set_handle().contains(&child));
     }
 
     /// A published BEAM child remains pending-spawn work until its
@@ -9808,8 +9068,14 @@ mod migration_locality_tests {
         // additional slot and require every failed child to return that slot.
         scheduler.process_table().set_max_processes(2);
 
-        let module = scheduler.atom_table().intern("missing_spawn_module").unwrap();
-        let function = scheduler.atom_table().intern("missing_spawn_function").unwrap();
+        let module = scheduler
+            .atom_table()
+            .intern("missing_spawn_module")
+            .unwrap();
+        let function = scheduler
+            .atom_table()
+            .intern("missing_spawn_function")
+            .unwrap();
         let closure = Term::fun(dreamvm_term::FunClosure {
             module: module.clone(),
             function: function.clone(),
@@ -9841,12 +9107,8 @@ mod migration_locality_tests {
 
             // Re-publication is idempotent. One consumed intent owns one
             // canonical close even when multiple producers nominate the pid.
-            scheduler
-                .process_table_mut()
-                .publish_spawn_intent(&child);
-            scheduler
-                .process_table_mut()
-                .publish_spawn_intent(&child);
+            scheduler.process_table_mut().publish_spawn_intent(&child);
+            scheduler.process_table_mut().publish_spawn_intent(&child);
             scheduler.drain_spawn_intents();
             scheduler.drain_spawn_intents();
 
@@ -9856,114 +9118,10 @@ mod migration_locality_tests {
             );
             assert!(!scheduler.pool.has_task(&child));
             assert!(
-                !scheduler
-                    .process_table()
-                    .live_set_handle()
-                    .contains(&child),
+                !scheduler.process_table().live_set_handle().contains(&child),
                 "canonical close must remove failed children from the live set"
             );
         }
-    }
-
-    fn route_cases(
-        domain: &VmIdentityDomain,
-        tracee: &DreamPid,
-    ) -> Vec<(&'static str, ApplyResultRoute)> {
-        let (native_reply, _native_receiver) = tokio::sync::oneshot::channel();
-        vec![
-            (
-                "device",
-                ApplyResultRoute::Device {
-                    device_pid: dream_pid(domain, 20),
-                    token: 1,
-                },
-            ),
-            (
-                "native",
-                ApplyResultRoute::Native {
-                    reply: native_reply,
-                },
-            ),
-            (
-                "fiber resolver",
-                ApplyResultRoute::FiberResolver(Box::new(FiberResolverPayload {
-                    fiber: dream_pid(domain, 21),
-                    operation: FiberResolvedOperation::Send {
-                        msg: dreamvm_term::OffHeapTerm::detach(&Term::atom(Atom::known("hello"))),
-                    },
-                })),
-            ),
-            (
-                "fiber eval",
-                ApplyResultRoute::FiberEval {
-                    fiber: dream_pid(domain, 22),
-                },
-            ),
-            (
-                "module tracer enabled",
-                ApplyResultRoute::ModuleTraceEnabled(Box::new(ModuleTracePayload {
-                    module: Atom::known("tracer"),
-                    tracee: tracee.clone(),
-                    state: OffHeapTerm::detach(&Term::nil()),
-                    tag: OffHeapTerm::detach(&Term::nil()),
-                    term: OffHeapTerm::detach(&Term::nil()),
-                    opts: OffHeapTerm::detach(&Term::nil()),
-                })),
-            ),
-            ("discard", ApplyResultRoute::Discard),
-            (
-                "eval alias",
-                ApplyResultRoute::EvalAlias {
-                    alias: dream_reference(domain, 1),
-                },
-            ),
-        ]
-    }
-
-    #[test]
-    fn every_apply_result_route_pins_its_runner() {
-        let domain = VmIdentityDomain::new();
-        let tracee = dream_pid(&domain, 30);
-        let unrelated = dream_pid(&domain, 31);
-
-        for (index, (name, route)) in route_cases(&domain, &tracee).into_iter().enumerate() {
-            let runner = dream_pid(&domain, 100 + index as u32);
-            let runner_key = runner
-                .local_parts(&domain)
-                .expect("the runner belongs to this VM");
-            let routes = HashMap::from([(runner_key, route)]);
-            assert!(
-                apply_result_routes_pin_pid(&routes, &runner, &domain),
-                "{name} runner must stay with its scheduler-local completion route"
-            );
-            assert!(
-                !apply_result_routes_pin_pid(&routes, &unrelated, &domain),
-                "{name} must not pin an unrelated process"
-            );
-        }
-    }
-
-    #[test]
-    fn module_trace_enabled_route_also_pins_its_tracee() {
-        let domain = VmIdentityDomain::new();
-        let tracee = dream_pid(&domain, 40);
-        let runner = dream_pid(&domain, 41);
-        let (_, route) = route_cases(&domain, &tracee)
-            .into_iter()
-            .find(|(name, _)| *name == "module tracer enabled")
-            .expect("module tracer route case");
-        let runner_key = runner
-            .local_parts(&domain)
-            .expect("the runner belongs to this VM");
-        let routes = HashMap::from([(runner_key, route)]);
-
-        assert!(apply_result_routes_pin_pid(&routes, &runner, &domain));
-        assert!(apply_result_routes_pin_pid(&routes, &tracee, &domain));
-        assert!(!apply_result_routes_pin_pid(
-            &routes,
-            &dream_pid(&domain, 42),
-            &domain,
-        ));
     }
 
     #[test]
@@ -9990,45 +9148,6 @@ mod migration_locality_tests {
             retained.local_parts(&domain).is_some(),
             "cross-slot tracer payload must retain exact VM provenance"
         );
-    }
-
-    #[test]
-    fn unpublished_remote_monitor_lifecycle_pins_its_watcher() {
-        let mut scheduler = Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
-        let watcher = scheduler.process_table_mut().spawn(Default::default());
-        let target = DreamPid::external(ErlPid::new(Atom::known("peer@host"), 9, 0, 1));
-        let ref_ = scheduler
-            .vm_identity_domain()
-            .mint_ref([71, 0, 0])
-            .expect("valid local ref");
-        assert!(!scheduler.holds_scheduler_local_state(&watcher));
-
-        scheduler
-            .process_table_mut()
-            .pending_dist_monitors
-            .push(PendingDistMonitor {
-                watcher: watcher.clone(),
-                target: DistMonitorTarget::Pid(target.clone()),
-                ref_: ref_.clone(),
-            });
-        assert!(scheduler.holds_scheduler_local_state(&watcher));
-        scheduler.process_table_mut().take_pending_dist_monitors();
-        assert!(!scheduler.holds_scheduler_local_state(&watcher));
-
-        scheduler
-            .process_table_mut()
-            .pending_dist_demonitors
-            .push(PendingDistDemonitor {
-                watcher: watcher.clone(),
-                target: DistMonitorTarget::Pid(target),
-                ref_,
-            });
-        assert!(scheduler.holds_scheduler_local_state(&watcher));
-        scheduler.process_table_mut().take_pending_dist_demonitors();
-        assert!(!scheduler.holds_scheduler_local_state(&watcher));
     }
 
     #[test]
@@ -10090,124 +9209,8 @@ mod migration_locality_tests {
         assert_eq!(elements.len(), 5);
         assert_eq!(elements[1], Term::reference(ackless_ref));
         assert_eq!(elements[3], Term::pid(remote));
-        assert!(matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection"));
-    }
-
-    #[test]
-    fn unpublished_distributed_spawn_lifecycle_pins_its_local_owner() {
-        let mut scheduler = Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
+        assert!(
+            matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
         );
-        let requester = scheduler.process_table_mut().spawn(Default::default());
-        let child = scheduler.process_table_mut().spawn(Default::default());
-        let remote_requester = DreamPid::external(ErlPid::new(Atom::known("peer@host"), 7, 0, 1));
-        let remote_child = DreamPid::external(ErlPid::new(Atom::known("peer@host"), 8, 0, 1));
-        let request_ref = scheduler
-            .vm_identity_domain()
-            .mint_ref([73, 0, 0])
-            .expect("valid local ref");
-        let peer = NodeName::parse("peer@host").unwrap();
-
-        scheduler
-            .process_table_mut()
-            .pending_dist_spawn_requests
-            .push(dreamvm_process::PendingDistSpawnRequest {
-                target_node: peer.clone(),
-                from: requester.clone(),
-                group_leader: requester.clone(),
-                module: Atom::known("erlang"),
-                function: Atom::known("node"),
-                arity: 0,
-                args: dreamvm_term::OffHeapTerm::detach(&Term::nil()),
-                request_ref: request_ref.clone(),
-                options: dreamvm_term::OffHeapTerm::detach(&Term::cons(
-                    Term::atom(Atom::known("link")),
-                    Term::nil(),
-                )),
-            });
-        assert!(scheduler.holds_scheduler_local_state(&requester));
-        scheduler
-            .process_table_mut()
-            .take_pending_dist_spawn_requests();
-        assert!(!scheduler.holds_scheduler_local_state(&requester));
-
-        scheduler.process_table_mut().pending_dist_spawn_links.push(
-            dreamvm_process::PendingDistSpawnLink {
-                peer_node: peer.clone(),
-                requester: requester.clone(),
-                child: remote_child,
-                outcome: dreamvm_process::DistSpawnLinkOutcome::Bind,
-            },
-        );
-        assert!(scheduler.holds_scheduler_local_state(&requester));
-        scheduler
-            .process_table_mut()
-            .take_pending_dist_spawn_links();
-        assert!(!scheduler.holds_scheduler_local_state(&requester));
-
-        scheduler
-            .process_table_mut()
-            .pending_dist_spawn_req_replies
-            .push(dreamvm_process::PendingDistSpawnReply {
-                peer_node: peer,
-                to: remote_requester,
-                request_id: request_ref,
-                result: Some(child.clone()),
-                error_reason: String::new(),
-                link_setup: true,
-                monitor_setup: false,
-            });
-        assert!(scheduler.holds_scheduler_local_state(&child));
-        scheduler
-            .process_table_mut()
-            .take_pending_dist_spawn_req_replies();
-        assert!(!scheduler.holds_scheduler_local_state(&child));
-    }
-
-    #[test]
-    fn unpublished_remote_name_monitor_lifecycle_pins_its_watcher() {
-        let mut scheduler = Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
-        let watcher = scheduler.process_table_mut().spawn(Default::default());
-        let remote_node = Atom::known("peer@host");
-        let watched_name = Atom::known("registered_worker");
-        let ref_ = scheduler
-            .vm_identity_domain()
-            .mint_ref([72, 0, 0])
-            .expect("valid local ref");
-        assert!(!scheduler.holds_scheduler_local_state(&watcher));
-
-        scheduler
-            .process_table_mut()
-            .pending_dist_monitors
-            .push(PendingDistMonitor {
-                watcher: watcher.clone(),
-                target: DistMonitorTarget::Name {
-                    node: remote_node.clone(),
-                    name: watched_name.clone(),
-                },
-                ref_: ref_.clone(),
-            });
-        assert!(scheduler.holds_scheduler_local_state(&watcher));
-        scheduler.process_table_mut().take_pending_dist_monitors();
-        assert!(!scheduler.holds_scheduler_local_state(&watcher));
-
-        scheduler
-            .process_table_mut()
-            .pending_dist_demonitors
-            .push(PendingDistDemonitor {
-                watcher: watcher.clone(),
-                target: DistMonitorTarget::Name {
-                    node: remote_node,
-                    name: watched_name,
-                },
-                ref_,
-            });
-        assert!(scheduler.holds_scheduler_local_state(&watcher));
-        scheduler.process_table_mut().take_pending_dist_demonitors();
-        assert!(!scheduler.holds_scheduler_local_state(&watcher));
     }
 }

@@ -1,6 +1,7 @@
 # 0033: The fiber tier (one audited `unsafe impl Send` + the fiber park arms)
 
-Status: Accepted (implemented with increments D3.1-D3.4)
+Status: Accepted (implemented with increments D3.1-D3.4; fixed-residency
+amendment 2026-08-14)
 Date: 2026-07-12
 
 Relates to: ADR 0029 (the v0.8 interop architecture: the fiber tier
@@ -42,13 +43,11 @@ the workspace `forbid` to `deny` for exactly that module, the
 `dreamvm-term` kernel precedent). Soundness rests on two auditable
 invariants:
 
-1. **Polls happen on the pinned thread.** A fiber process is
-   structurally unmigratable: it is permanently `TrapWaiting`, which
-   `Process::is_migratable()` already pins, and BOTH migration exits
-   (`grant_migration` pull, `try_push_rebalance` push) route through
-   that one predicate. Belt-and-braces: fiber spawn ALSO sets
-   `flags.migration_pinned` (pins even a hypothetically-`Runnable`
-   fiber) and `flags.is_fiber`. A test pins both arms.
+1. **Polls happen on the pinned thread.** Current production has no resident
+   steal, push, or handoff authority. A fiber remains on its static admission
+   home for its complete lifetime, and only that scheduler owns its queue and
+   drives it. Fiber spawn sets `flags.is_fiber`, and the hard thread stamp
+   checks every poll independently of scheduling policy.
    **Amended 2026-07-12: see "Amendment: R5 pins a Scheduler, not a
    thread" below. The R5 pin alone does NOT establish this.**
 2. **Drops happen on the pinned thread.** Exits route through the
@@ -199,10 +198,10 @@ fibers panic IN the poll) and becomes `exit`-class
 - The fiber tier ships at experimental stability with ONE audited
   unsafe assertion, no new trap/resolution seams, and BEAM-faithful
   receive/exit semantics.
-- The `is_migratable` predicate is now load-bearing for memory safety
-  (not just scheduling correctness); any future migration path MUST
-  route through it. The thread-stamps are the tripwire, and they are
-  HARD asserts, so the tripwire fires in release too.
+- Fixed residency and owner-only queue mutation keep every fiber on its
+  admission scheduler. Any future owner-granted transfer must classify fibers
+  as immovable and terminalize them on that owner. The thread stamps remain
+  the independent tripwire and are hard assertions in release builds.
 - **A host that relocates its `Scheduler` between OS threads MUST defer
   fiber polls across the move** (`set_defer_fiber_polls` /
   `claim_fiber_home_thread`; see the amendment). Any new drive path that

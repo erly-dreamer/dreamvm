@@ -1144,85 +1144,6 @@ impl ProcessPublication {
         Ok(())
     }
 
-    fn prepare_route_home_update(
-        &self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
-        producer: &Arc<InboxProducer>,
-    ) -> Result<PreparedRouteHomeUpdate<'_>, RouteUpdateError> {
-        let key = self.local_key(pid).ok_or(RouteUpdateError::ForeignPid)?;
-        let guard = self.shards[shard_of_key(key)]
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.routes_enabled.load(Ordering::Acquire) {
-            return Err(RouteUpdateError::RoutesDisabled);
-        }
-        let cell = guard
-            .entries
-            .get(&key)
-            .and_then(PublicationEntry::live)
-            .cloned()
-            .ok_or(RouteUpdateError::NotLive)?;
-        if cell.generation != generation {
-            return Err(RouteUpdateError::StaleGeneration);
-        }
-        let next_epoch = {
-            let mut state = cell
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let decoded = cell
-                .decode(&state)
-                .map_err(|_| RouteUpdateError::CorruptState)?;
-            if !matches!(decoded.phase, ArrivalPhase::Active) {
-                return Err(RouteUpdateError::NotLive);
-            }
-            let Some(current_producer) = cell.producer() else {
-                return Err(RouteUpdateError::MissingRoute);
-            };
-            if !Arc::ptr_eq(current_producer, producer) {
-                return Err(RouteUpdateError::StaleProducer);
-            }
-            let Some(next_epoch) = decoded.epoch.checked_next() else {
-                let producer = Arc::clone(current_producer);
-                state.control = state.control.with_phase(ArrivalPhase::Closing);
-                state.source_phase = Some(PublicationPhase::Active);
-                state.clear_route();
-                state.close_claimed = false;
-                drop(state);
-                drop(guard);
-                match self.seal_closing_producer(
-                    key,
-                    &cell,
-                    PublicationPhase::Active,
-                    Some(producer),
-                ) {
-                    Some(ClosingSealState::Closing { claimed: _ })
-                    | Some(ClosingSealState::Dead) => {}
-                    None => return Err(RouteUpdateError::CorruptState),
-                }
-                #[cfg(feature = "test-observability")]
-                {
-                    self.lifecycle_counters
-                        .increment(&self.lifecycle_counters.route_exhaustions);
-                    self.lifecycle_counters
-                        .increment(&self.lifecycle_counters.close_begins);
-                }
-                if let Some(domain) = self.native_resource_domain.get() {
-                    domain.process_exited(pid);
-                }
-                return Err(RouteUpdateError::RouteEpochExhausted);
-            };
-            next_epoch
-        };
-        Ok(PreparedRouteHomeUpdate {
-            guard,
-            key,
-            cell,
-            next_epoch,
-        })
-    }
-
     #[cfg(test)]
     fn publication_presence(&self, pid: &Pid) -> (bool, bool) {
         let Some(key) = self.local_key(pid) else {
@@ -1469,13 +1390,10 @@ pub(crate) enum PublicationReservationError {
 pub(crate) enum RouteUpdateError {
     ForeignPid,
     NotLive,
-    MissingRoute,
     RouteAlreadyPresent,
     StaleGeneration,
-    StaleProducer,
     RoutesDisabled,
     HomeOutOfRange,
-    RouteEpochExhausted,
     CorruptState,
 }
 
@@ -1636,15 +1554,6 @@ pub(crate) struct PreparedProcessPublication {
     published: bool,
 }
 
-/// A validated migration-home update which retains the exact publication
-/// shard until the destination finishes seating the resident.
-pub(crate) struct PreparedRouteHomeUpdate<'a> {
-    cell: Arc<ArrivalCell>,
-    guard: RwLockWriteGuard<'a, PublicationShard>,
-    key: LocalLivePidKey,
-    next_epoch: RouteEpoch,
-}
-
 /// An exact phase-preserving `Moving -> destination` transition.
 #[must_use = "a prepared migration remains Moving until published"]
 pub(crate) struct PreparedRouteMigrationActivation<'a> {
@@ -1674,26 +1583,6 @@ pub(crate) struct PreparedPendingSpawnActivation<'a> {
     cell: Arc<ArrivalCell>,
     guard: RwLockWriteGuard<'a, PublicationShard>,
     key: LocalLivePidKey,
-}
-
-impl PreparedRouteHomeUpdate<'_> {
-    pub(crate) fn publish(self, home: usize) {
-        let home = checked_route_home(home)
-            .expect("a scheduler home passed to the route adapter must fit in u16");
-        let current = self
-            .guard
-            .entries
-            .get(&self.key)
-            .and_then(PublicationEntry::live)
-            .expect("a prepared migration route remains present while locked");
-        assert!(Arc::ptr_eq(current, &self.cell));
-        let mut state = self
-            .cell
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.control = state.control.with_route(home).with_epoch(self.next_epoch);
-    }
 }
 
 impl PreparedRouteMigrationActivation<'_> {
@@ -1987,16 +1876,6 @@ impl LiveSet {
     ) -> Result<(), RouteUpdateError> {
         self.publication
             .seed_initial_route(pid, generation, home, producer)
-    }
-
-    pub(crate) fn prepare_route_home_update(
-        &self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
-        producer: &Arc<InboxProducer>,
-    ) -> Result<PreparedRouteHomeUpdate<'_>, RouteUpdateError> {
-        self.publication
-            .prepare_route_home_update(pid, generation, producer)
     }
 
     pub(crate) fn route_len(&self) -> usize {
@@ -2594,11 +2473,6 @@ mod tests {
         assert_eq!(
             set.seed_initial_route(&target, generation, 1, Arc::clone(&producer)),
             Err(RouteUpdateError::CorruptState)
-        );
-        assert_eq!(
-            set.prepare_route_home_update(&target, generation, &producer)
-                .err(),
-            Some(RouteUpdateError::CorruptState)
         );
         assert_eq!(
             set.prepare_pending_spawn_activation(&target, generation)

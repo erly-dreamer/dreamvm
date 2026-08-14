@@ -104,19 +104,6 @@ struct SchedulerWorkReport {
     empty_run_queue_polls: u64,
     park_attempts: u64,
     cross_home_process_signals: u64,
-    idle_steal_probes: u64,
-    idle_steal_candidates: u64,
-    push_rebalance_probes: u64,
-    push_rebalance_candidates: u64,
-    migration_requests: u64,
-    migration_grants: u64,
-    migration_declines: u64,
-    pull_migrations_routed: u64,
-    push_migrations_routed: u64,
-    offline_migrations_routed: u64,
-    spawn_placement_migrations_routed: u64,
-    migrations_installed: u64,
-    migration_token_restores: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -329,13 +316,6 @@ fn fast_resume_report(snapshot: FastResumeSnapshot) -> FastResumeReport {
 }
 
 fn scheduler_work_report(snapshot: SchedulerWorkSnapshot) -> SchedulerWorkReport {
-    assert_eq!(
-        snapshot.migration_requests(),
-        snapshot
-            .migration_grants()
-            .saturating_add(snapshot.migration_declines()),
-        "migration requests must equal grants plus declines"
-    );
     SchedulerWorkReport {
         useful_process_slots: snapshot.useful_process_slots(),
         normal_process_slots: snapshot.normal_process_slots(),
@@ -344,19 +324,6 @@ fn scheduler_work_report(snapshot: SchedulerWorkSnapshot) -> SchedulerWorkReport
         empty_run_queue_polls: snapshot.empty_run_queue_polls(),
         park_attempts: snapshot.park_attempts(),
         cross_home_process_signals: snapshot.cross_home_process_signals(),
-        idle_steal_probes: snapshot.idle_steal_probes(),
-        idle_steal_candidates: snapshot.idle_steal_candidates(),
-        push_rebalance_probes: snapshot.push_rebalance_probes(),
-        push_rebalance_candidates: snapshot.push_rebalance_candidates(),
-        migration_requests: snapshot.migration_requests(),
-        migration_grants: snapshot.migration_grants(),
-        migration_declines: snapshot.migration_declines(),
-        pull_migrations_routed: snapshot.pull_migrations_routed(),
-        push_migrations_routed: snapshot.push_migrations_routed(),
-        offline_migrations_routed: snapshot.offline_migrations_routed(),
-        spawn_placement_migrations_routed: snapshot.spawn_placement_migrations_routed(),
-        migrations_installed: snapshot.migrations_installed(),
-        migration_token_restores: snapshot.migration_token_restores(),
     }
 }
 

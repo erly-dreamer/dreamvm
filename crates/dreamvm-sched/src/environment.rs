@@ -319,9 +319,7 @@ impl NativeCodeServiceShutdown {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*state {
-            NativeCodeServiceShutdownState::Open(Some(owner)) => {
-                Some(Arc::clone(owner.plan()))
-            }
+            NativeCodeServiceShutdownState::Open(Some(owner)) => Some(Arc::clone(owner.plan())),
             NativeCodeServiceShutdownState::Open(None)
             | NativeCodeServiceShutdownState::Closing
             | NativeCodeServiceShutdownState::Closed => None,
@@ -337,10 +335,8 @@ impl NativeCodeServiceShutdown {
             loop {
                 match &*state {
                     NativeCodeServiceShutdownState::Open(_) => {
-                        let previous = std::mem::replace(
-                            &mut *state,
-                            NativeCodeServiceShutdownState::Closing,
-                        );
+                        let previous =
+                            std::mem::replace(&mut *state, NativeCodeServiceShutdownState::Closing);
                         break match previous {
                             NativeCodeServiceShutdownState::Open(owner) => owner,
                             NativeCodeServiceShutdownState::Closing
@@ -683,32 +679,14 @@ pub struct Environment {
     /// reader after that.
     pub scheduler_count: AtomicU32,
 
-    /// Post-migration `pid -> home-scheduler-index` override directory.
+    /// Static `pid -> admission-home` compatibility directory.
     ///
-    /// The default home resolver is the pure function `pid.id() % N`. Once a process
-    /// migrates off its spawn scheduler it no longer lives where that function
-    /// says, so the resolver consults this directory after the pure function:
-    /// `home_of(pid) = override.get(pid).unwrap_or(pid.id() % N)`.
-    ///
-    /// The map is the one piece of state the N schedulers coordinate on for
-    /// migration, so it is `Arc`-shared via the `Environment` (the same place the
-    /// halt cell and scheduler count live). It is **empty until the first
-    /// migration**: at N=1 nothing migrates, so no entry is ever written, the
-    /// `is_empty()` fast-path guard is always true, and the resolver is
-    /// identical to the pure function. See
-    /// [`dreamvm_resources::cross_sched::MigrationOverride`].
+    /// The current raw cross-scheduler resolver still begins with
+    /// `pid.id() % N`. Admission and topology wiring publish an override when a
+    /// resident's fixed home differs. Residents never change home after
+    /// publication, so this directory carries no migration-flight authority.
+    /// It remains empty at one scheduler.
     pub migration_override: Arc<MigrationOverride>,
-
-    /// Total cross-table migrations applied across the VM's lifetime.
-    /// Incremented once per `Migrate` handoff a thief installs
-    /// (`install_migration`). The fairness oracle asserts this stays
-    /// under a `K * M` ceiling -- a livelocking steal policy would blow it, the
-    /// anti-thrash guards keep it bounded. `AtomicU64` because N scheduler threads
-    /// increment it; `Relaxed` is sufficient (a monotonic counter with no
-    /// happens-before obligation on other state).
-    ///
-    /// Stays `0` at N=1 (nothing migrates) -- byte-identical.
-    pub migration_count: AtomicU64,
 
     /// Number of scheduler threads currently *active* (running work rather than
     /// parked idle) -- the VM-global mirror of OTP's `active_sched`
@@ -788,9 +766,7 @@ impl Environment {
     /// Snapshot cold term-domain lifecycle accounting for migration proofs.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn term_domain_lifecycle_snapshot(
-        &self,
-    ) -> dreamvm_term::TermDomainLifecycleSnapshot {
+    pub fn term_domain_lifecycle_snapshot(&self) -> dreamvm_term::TermDomainLifecycleSnapshot {
         self.term_domain_owner.lifecycle_snapshot()
     }
 
@@ -919,11 +895,7 @@ impl Environment {
             term_domain_owner,
             // Scheduler-set construction replaces this with the configured `+S`.
             scheduler_count: AtomicU32::new(1),
-            // Empty until the first cross-table migration registers an entry.
-            // At N=1 it stays empty forever -- the byte-identical fast path.
             migration_override: Arc::new(MigrationOverride::new(identity_domain)),
-            // Zero until the first steal-on-idle migration installs.
-            migration_count: AtomicU64::new(0),
             // No scheduler is active until one picks up work under an attached
             // profiler; stays 0 whenever no profiler is attached.
             active_scheduler_count: AtomicU32::new(0),

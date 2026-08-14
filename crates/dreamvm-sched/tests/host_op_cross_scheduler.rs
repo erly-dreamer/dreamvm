@@ -89,7 +89,7 @@ fn pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         2,
         Arc::new(move |pid| {
@@ -133,7 +133,7 @@ fn pinned_trio() -> (Vec<Scheduler>, DreamPid, DreamPid, DreamPid) {
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         3,
         Arc::new(move |pid| {

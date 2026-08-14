@@ -307,7 +307,7 @@ mod multi_scheduler_tests {
     use std::convert::Infallible;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
@@ -547,22 +547,6 @@ mod multi_scheduler_tests {
         connected: mpsc::Sender<bool>,
         worker: bool,
         queued: bool,
-    }
-
-    struct MigrationMonitorProducer {
-        trigger: Arc<AtomicBool>,
-        evacuate: Arc<AtomicBool>,
-        target: DreamPid,
-        ref_: DreamRef,
-        owner: Arc<Mutex<Option<DreamPid>>>,
-        setup: mpsc::Sender<(u32, DreamPid)>,
-        migrated: mpsc::Sender<(u32, DreamPid)>,
-        down: mpsc::Sender<u32>,
-        down_reported: Arc<AtomicBool>,
-        worker: bool,
-        initialized: bool,
-        evacuation_requested: bool,
-        migration_reported: bool,
     }
 
     struct ShutdownSendProducer {
@@ -1706,132 +1690,6 @@ mod multi_scheduler_tests {
             self.source
                 .send(scheduler.scheduler_id().get())
                 .expect("test still awaits worker send setup");
-        }
-
-        fn begin_shutdown(
-            &mut self,
-            _scheduler: &mut Scheduler,
-            _runtime: &tokio::runtime::Handle,
-        ) {
-        }
-
-        fn finish_shutdown(
-            self: Box<Self>,
-            _scheduler: &mut Scheduler,
-            _runtime: &tokio::runtime::Handle,
-        ) {
-        }
-    }
-
-    impl SchedulerRuntimeService for MigrationMonitorProducer {
-        fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
-            Some(Box::new(Self {
-                trigger: Arc::clone(&self.trigger),
-                evacuate: Arc::clone(&self.evacuate),
-                target: self.target.clone(),
-                ref_: self.ref_.clone(),
-                owner: Arc::clone(&self.owner),
-                setup: self.setup.clone(),
-                migrated: self.migrated.clone(),
-                down: self.down.clone(),
-                down_reported: Arc::clone(&self.down_reported),
-                worker: true,
-                initialized: false,
-                evacuation_requested: false,
-                migration_reported: false,
-            }))
-        }
-
-        fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
-            if self.worker && !self.initialized && self.trigger.load(Ordering::Acquire) {
-                self.initialized = true;
-                let module_name = scheduler
-                    .atom_table()
-                    .intern("migration_monitor_probe")
-                    .expect("probe module name is internable");
-                let function = scheduler
-                    .atom_table()
-                    .intern("run")
-                    .expect("probe function name is internable");
-                let mut labels = LabelOffsets::new();
-                labels.insert(Label(1), 0);
-                let module = DreamModule::with_defaults(
-                    module_name,
-                    vec![FunctionIr {
-                        name: function.clone(),
-                        arity: 0,
-                        entry: Label(1),
-                    }],
-                    vec![
-                        Instruction::Label { n: 1 },
-                        Instruction::Jump { label: Label(1) },
-                    ],
-                    labels,
-                );
-                let watcher = scheduler.spawn(
-                    module.clone(),
-                    EntryPoint {
-                        function: function.clone(),
-                        args: vec![],
-                    },
-                    SpawnOpts::default(),
-                );
-                let monitor_ref = self.ref_.clone();
-                scheduler
-                    .process_table_mut()
-                    .get_mut(&watcher)
-                    .expect("new watcher is resident until publication")
-                    .rare_mut()
-                    .monitors_out
-                    .insert(monitor_ref, OutgoingMonitorTarget::Pid(self.target.clone()));
-                scheduler
-                    .process_table_mut()
-                    .pending_dist_monitors
-                    .push(PendingDistMonitor {
-                        watcher: watcher.clone(),
-                        target: DistMonitorTarget::Pid(self.target.clone()),
-                        ref_: self.ref_.clone(),
-                    });
-                *self.owner.lock().expect("migration owner lock") = Some(watcher.clone());
-                self.setup
-                    .send((scheduler.scheduler_id().get(), watcher))
-                    .expect("test still awaits migration setup");
-            }
-
-            let Some(owner) = self.owner.lock().expect("migration owner lock").clone() else {
-                return;
-            };
-            if !self.worker && self.evacuate.load(Ordering::Acquire) && !self.evacuation_requested {
-                self.evacuation_requested = true;
-                // Taking scheduler 2 offline exercises the same bounded owner
-                // evacuation used by schedulers_online. The test raises this
-                // only after the remote monitor is visible on the wire, so the
-                // relationship is published before its owner moves.
-                scheduler.set_scheduler_counts(2, 1);
-            }
-            if scheduler.process_table().get(&owner).is_none() {
-                return;
-            }
-            if !self.worker && self.evacuation_requested && !self.migration_reported {
-                self.migration_reported = true;
-                scheduler.set_steal_enabled(false);
-                scheduler.set_scheduler_counts(2, 2);
-                self.migrated
-                    .send((scheduler.scheduler_id().get(), owner.clone()))
-                    .expect("test still awaits migrated owner");
-            }
-            let saw_down = scheduler
-                .process_table()
-                .get(&owner)
-                .is_some_and(|process| {
-                    process_has_monitor_down(process, &self.ref_, &self.target, None, "migrated")
-                });
-            if saw_down && !self.down_reported.swap(true, Ordering::AcqRel) {
-                self.down
-                    .send(scheduler.scheduler_id().get())
-                    .expect("test still awaits post-migration completion");
-                scheduler.terminate_process(&owner, dreamvm_process::ExitReason::Normal);
-            }
         }
 
         fn begin_shutdown(
@@ -3327,7 +3185,7 @@ mod multi_scheduler_tests {
     /// exact DOWN/alias semantics remain covered by
     /// `driver::tests::failed_remote_name_monitor_uses_the_canonical_down_signal_path`;
     /// this test isolates ownership, wire identity, FIFO teardown, and the
-    /// migration-aware return route at `+S 2`.
+    /// fixed-owner return route at `+S 2`.
     #[test]
     fn named_runtime_routes_worker_monitors_demonitors_and_down_completions() {
         let epmd_address = unused_address();
@@ -4368,149 +4226,6 @@ mod multi_scheduler_tests {
 
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
         peer.stop_listening();
-        runtime.block_on(epmd.shutdown());
-    }
-
-    #[test]
-    fn named_runtime_routes_monitor_completion_after_owner_migration() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("peer runtime");
-        let epmd = runtime
-            .block_on(EpmdLease::start(
-                EpmdStrategy::Embedded,
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            ))
-            .expect("private EPMD starts");
-        let epmd_address = epmd.address();
-        let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 223, 0, 1));
-        let ref_ = Ref::new("nonode@nohost".parse().unwrap(), 0, &[109]).expect("valid ref");
-        let trigger = Arc::new(AtomicBool::new(false));
-        let evacuate = Arc::new(AtomicBool::new(false));
-        let owner = Arc::new(Mutex::new(None));
-        let down_reported = Arc::new(AtomicBool::new(false));
-        let (setup_tx, setup_rx) = mpsc::channel();
-        let (migrated_tx, migrated_rx) = mpsc::channel();
-        let (down_tx, down_rx) = mpsc::channel();
-        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let config = runtime_assembly::attach_runtime_service(
-            VmConfig::new().scheduler_topology(topology),
-            {
-                let trigger = Arc::clone(&trigger);
-                let evacuate = Arc::clone(&evacuate);
-                let owner = Arc::clone(&owner);
-                let down_reported = Arc::clone(&down_reported);
-                let target = target.clone();
-                let ref_ = ref_.clone();
-                move |scheduler, _| {
-                    Ok::<_, Infallible>(MigrationMonitorProducer {
-                        trigger: Arc::clone(&trigger),
-                        evacuate: Arc::clone(&evacuate),
-                        target: target.clone(),
-                        ref_: exact_ref(scheduler, ref_.clone()),
-                        owner: Arc::clone(&owner),
-                        setup: setup_tx.clone(),
-                        migrated: migrated_tx.clone(),
-                        down: down_tx.clone(),
-                        down_reported: Arc::clone(&down_reported),
-                        worker: false,
-                        initialized: false,
-                        evacuation_requested: false,
-                        migration_reported: false,
-                    })
-                }
-            },
-        );
-        let (control_tx, control_rx) = mpsc::sync_channel(1);
-        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
-            .epmd(EpmdStrategy::External, epmd_address)
-            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .publish_control(control_tx);
-        let config =
-            runtime_assembly::prepend_runtime_service(config, move |scheduler, runtime| {
-                build_named_node(named.clone(), scheduler, runtime)
-            });
-        let vm = Vm::start_blocking(config).expect("two-worker named VM boots");
-        let control = control_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("named runtime publishes control");
-        let mut peer = runtime.block_on(async {
-            connect(
-                &dreamvm_test_epmd::initiator_identity(PEER),
-                &NodeName::parse(NODE).unwrap(),
-                COOKIE,
-                &ConnectOptions {
-                    epmd_address,
-                    ..ConnectOptions::default()
-                },
-            )
-            .await
-            .expect("real peer connects")
-        });
-        for _ in 0..50 {
-            if control
-                .connected_nodes(Duration::from_millis(100))
-                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
-            {
-                break;
-            }
-        }
-
-        trigger.store(true, Ordering::Release);
-        let (source, watcher) = setup_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("worker creates its migratable monitor owner");
-        assert_eq!(source, 2);
-        let (wire_watcher, wire_ref) = runtime.block_on(async {
-            for _ in 0..100 {
-                for event in peer
-                    .poll_with_timeout(Duration::from_millis(50))
-                    .await
-                    .expect("peer poll succeeds")
-                {
-                    if let DistEvent::Message(message) = event
-                        && let DistMessage::MonitorP {
-                            from,
-                            to: MonitorTarget::Pid(watched),
-                            ref_: wire_ref,
-                        } = *message
-                        && watched == target.to_erly()
-                        && wire_ref.ids() == ref_.ids()
-                    {
-                        return (from, wire_ref);
-                    }
-                }
-            }
-            panic!("peer never receives the pre-migration monitor")
-        });
-        assert_eq!(wire_watcher.id(), watcher.id());
-        evacuate.store(true, Ordering::Release);
-        assert_eq!(
-            migrated_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("idle primary steals the published monitor owner"),
-            (1, watcher.clone())
-        );
-
-        runtime
-            .block_on(peer.send(DistMessage::MonitorPExit {
-                from: MonitorTarget::Pid(target.to_erly()),
-                to: wire_watcher,
-                ref_: wire_ref,
-                reason: EtfTerm::Atom("migrated".parse().unwrap()),
-            }))
-            .expect("peer returns monitor completion after migration");
-        assert_eq!(
-            down_rx
-                .recv_timeout(Duration::from_secs(3))
-                .expect("completion follows the owner to scheduler 1"),
-            1
-        );
-
-        let _ = runtime.block_on(peer.close());
-        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
         runtime.block_on(epmd.shutdown());
     }
 

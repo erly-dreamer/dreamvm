@@ -5,11 +5,11 @@
 - **Branch**: landed as a safe shadow-only decision packet.
 - **Status**: the borrowing local run lease, recoverable source guard, and
   move-only pointer envelope close the bounded RA-3/RA-4 ownership prerequisite.
-  Production storage and migration remain unchanged.
-- **Current state**: during migration, production removes the separate
-  `Process` and `Task` records from their scheduler tables, packs their
-  1,392-byte declared Rust extent into a by-value migration payload, and
-  carries that payload through the cloneable cross-scheduler signal enum.
+  Production storage remains separate, while production movement has been
+  deleted.
+- **Current state**: each resident's separate `Process` and `Task` records stay
+  on their static admission scheduler for their complete lifetime. Production
+  has no resident flight, migration payload, or cross-scheduler movement signal.
 - **Selected state**: one scheduler-local owner holds one
   `Box<ResidentBody { Process, Task }>`. A non-cloneable source guard bridges
   extraction to `Accepted -> InFlight`; the channel and installer then move
@@ -51,9 +51,9 @@ kill or brick the process. The packet executes another local run turn after
 both terminal states. Only explicit process close and VM teardown dispose the
 resident. Scheduler endpoint loss reroutes it.
 
-This decision still is not permission to rewrite production migration. The
-move-only signal boundary, actual `Send` certification, stable-ingress mapping,
-and RA-2/RA-6 production authorities below remain integration prerequisites.
+This decision is not permission to add production movement. A move-only signal
+boundary, actual `Send` certification, stable-ingress mapping, and the RA-2 and
+RA-6 production authorities below remain integration prerequisites.
 
 ## Reproduce
 
@@ -381,14 +381,12 @@ Production integration must close these seams together:
 2. **Borrowing local lease**: map the Rust borrowing proof to scheduler slots,
    GC, native activation, yielding BIFs, close, and process inspection. Remote
    intent may set flags, but cannot obtain a mutable resident borrow.
-3. **Move-only transport**: this prerequisite is complete for the current
-   migration envelope. `CrossSchedSignal` no longer implements `Clone`,
-   migration payloads expose no `clone_box` method, and the old panicking
-   `MigratableProcess::clone_box` bridge is gone. A future combined resident
-   envelope must preserve that move-only authority.
-4. **Audited thread transfer**: current `MigratableProcess` has an unconditional
-   local `unsafe impl Send`, justified by moving `Process` and `Task` together
-   while raw `Term` is intentionally neither `Send` nor `Sync`. A persistent
+3. **Move-only transport**: this shadow prerequisite remains future-facing.
+   Production `MigratableProcess`, its payload, and its cross-scheduler signal
+   arms are deleted. A future whole-resident envelope must preserve move-only
+   authority and cannot restore split `Process` and `Task` transport.
+4. **Audited thread transfer**: the former `MigratableProcess` unsafe transfer
+   certification was deleted with split-record movement. A future persistent
    resident box is not automatically `Send`. Its certification must include
    run-lease exclusion, no non-`Send` yielding BIF, complete heap and RA-2 root
    ownership, native quiescence, and exact destination installation.

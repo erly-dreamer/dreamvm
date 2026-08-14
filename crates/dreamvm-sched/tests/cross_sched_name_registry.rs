@@ -30,7 +30,7 @@
 //! # Why these tests are deterministic
 //!
 //! `two_scheds()` builds two real `Scheduler`s over one shared `Environment` via
-//! `SchedulerSet::build_with_home_of_no_steal`. A name registered through
+//! `SchedulerSet::build_with_home_of`. A name registered through
 //! scheduler 0's table must be visible through scheduler 1's table immediately,
 //! with no slot draining required (it is a shared structure, not a routed
 //! signal). The burst stress test drives the real concurrent register/whereis
@@ -123,7 +123,7 @@ fn two_scheds() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         N,
         Arc::new(move |pid: &DreamPid| {
@@ -339,8 +339,7 @@ fn concurrent_register_whereis_burst_is_consistent() {
     // registry.
     const N: usize = 1 + LOOKUP_THREADS;
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
-    let set =
-        SchedulerSet::build_with_home_of_no_steal(primary, N, Arc::new(|_pid: &DreamPid| 0usize));
+    let set = SchedulerSet::build_with_home_of(primary, N, Arc::new(|_pid: &DreamPid| 0usize));
     let mut scheds = set.into_schedulers();
 
     // The registrar owns every live pid because register_name deliberately

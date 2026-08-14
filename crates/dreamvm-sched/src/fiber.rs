@@ -171,10 +171,6 @@ pub fn spawn_fiber_with_opts(
         .expect("fiber process must belong to this VM");
     if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
         proc.flags.is_fiber = true;
-        // Belt-and-braces R5 pin: a fiber is permanently TrapWaiting, so it is
-        // already non-migratable, but mark it explicitly for any future path
-        // that predicates on the flag rather than the status.
-        proc.flags.migration_pinned = true;
     }
     sched.track_pending_fiber_bootstrap(pid.clone(), token);
     pid
@@ -197,7 +193,6 @@ impl Scheduler {
             .expect("a staged fiber retains its PendingSpawn resident");
         assert_eq!(process.status, ProcessStatus::Created);
         process.flags.is_fiber = true;
-        process.flags.migration_pinned = true;
         self.track_pending_fiber_bootstrap(pid.clone(), token);
         self.kernel
             .install_fiber_drive_gate(pid, generation, drive_gate);
@@ -392,8 +387,7 @@ mod startup_wait_tests {
     fn exact_startup_release_is_one_shot_and_generation_qualified() {
         let mut scheduler = scheduler();
         let (pid, generation) = parked_fiber(&mut scheduler, FiberPark::StartupWaiting);
-        let (_other, stale_generation) =
-            parked_fiber(&mut scheduler, FiberPark::StartupWaiting);
+        let (_other, stale_generation) = parked_fiber(&mut scheduler, FiberPark::StartupWaiting);
 
         assert_ne!(generation, stale_generation);
         assert!(
@@ -431,8 +425,7 @@ mod startup_wait_tests {
     fn startup_release_does_not_consume_an_ordinary_fiber_park() {
         let mut scheduler = scheduler();
         let deadline_ms = 17;
-        let (pid, generation) =
-            parked_fiber(&mut scheduler, FiberPark::Sleep { deadline_ms });
+        let (pid, generation) = parked_fiber(&mut scheduler, FiberPark::Sleep { deadline_ms });
 
         assert!(!scheduler.release_pending_child_startup_wait(&pid, generation));
         assert!(matches!(

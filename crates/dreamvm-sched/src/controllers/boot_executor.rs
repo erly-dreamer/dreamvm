@@ -365,12 +365,7 @@ impl<'a> BootExecutor<'a> {
         scheduler: &mut Scheduler,
         script: &BootScript,
     ) -> Result<dreamvm_term::Pid, BootExecError> {
-        start_boot_driver(
-            scheduler,
-            script,
-            None,
-            &std::collections::HashMap::new(),
-        )
+        start_boot_driver(scheduler, script, None, &std::collections::HashMap::new())
     }
 
     /// Run `script` on the embedded `dreamvm_boot_driver` BEAM process.
@@ -403,8 +398,7 @@ impl<'a> BootExecutor<'a> {
             progress_hook,
         } = self;
 
-        let driver_pid =
-            start_boot_driver(scheduler, script, root_dir.as_deref(), &boot_vars)?;
+        let driver_pid = start_boot_driver(scheduler, script, root_dir.as_deref(), &boot_vars)?;
 
         match drive_until_exit(
             scheduler,
@@ -459,8 +453,7 @@ fn start_boot_driver(
                 if entry.name.as_str() == "application_controller"
         )
     });
-    let script_term =
-        build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
+    let script_term = build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
 
     let driver_idx = scheduler
         .atom_table()
@@ -1501,7 +1494,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_driver_is_observable_and_pinned_before_its_first_slot() {
+    fn boot_driver_is_observable_before_its_first_slot() {
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let script = apply_script("dreamvm_user_io", "ensure_kernel_io");
         let driver =
@@ -1519,8 +1512,6 @@ mod tests {
         assert_eq!(module.atom().as_str(), "erlang");
         assert_eq!(function.atom().as_str(), "apply");
         assert_eq!(*arity, 2);
-        assert!(process.flags.migration_pinned);
-        assert!(!process.is_migratable());
     }
 
     /// Locate `erlc` in the OTP installation selected by `dreamvm-test`.
@@ -1628,7 +1619,14 @@ mod tests {
             SpawnOpts::default(),
         );
         assert!(matches!(
-            drive_until_exit(&mut sched, &ordinary_target, 1, RETRY_SLEEP_BUDGET_MS, None, None),
+            drive_until_exit(
+                &mut sched,
+                &ordinary_target,
+                1,
+                RETRY_SLEEP_BUDGET_MS,
+                None,
+                None
+            ),
             DriveOutcome::BudgetExceeded
         ));
 
@@ -1649,7 +1647,7 @@ mod tests {
                 &hooked_target,
                 SLOT_BUDGET,
                 RETRY_SLEEP_BUDGET_MS,
-                    None,
+                None,
                 Some(&mut hook),
             ),
             DriveOutcome::BudgetExceeded

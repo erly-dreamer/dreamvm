@@ -7,7 +7,7 @@
 //! directly (`&mut self` single-owner). The mechanism is a per-scheduler MPSC
 //! inbox carrying [`CrossSchedSignal`] values to the owning scheduler, drained
 //! at slot boundaries. The scheduler set supplies the residency-aware routing
-//! policy, including migration overrides.
+//! policy, including static initial-placement overrides.
 //!
 //! # Placement
 //!
@@ -251,16 +251,15 @@ pub enum CrossSchedSignal {
     /// have been staged into `target`'s `Inbox`; ingest and schedule it."
     ///
     /// This is the wakeup half of the delivery/placement split. A cross-scheduler
-    /// sender delivers by staging DIRECTLY into the receiver's migration-stable
+    /// sender delivers by staging DIRECTLY into the receiver's stable
     /// `Arc<InboxProducer>` (ordered, FIFO-safe) and then emits this `Wake` onto
     /// the receiver's CURRENT owning-scheduler inbox so that scheduler ingests the
     /// producer and marks `target` runnable. Unlike delivery signals, a `Wake`
     /// carries no payload or ordering obligation. It is
-    /// idempotent ("ingest whatever is staged"), so a `Wake` that races migration,
-    /// arrives stale, or is dropped can never reorder messages; it only affects
-    /// wake latency (recovered by the next reduction-boundary ingest and by
-    /// `install_migrated` ingesting on arrival). It is therefore forwardable one
-    /// hop like any process-targeted signal, but as a coordination hint (the
+    /// idempotent ("ingest whatever is staged"), so a stale or coalesced `Wake`
+    /// can never reorder messages; it only affects wake latency, which the next
+    /// reduction-boundary ingest recovers. It is therefore forwardable one hop
+    /// like any process-targeted signal, but as a coordination hint (the
     /// per-scheduler inbox), never re-staged into a producer.
     Wake {
         /// The process to ingest + schedule.
@@ -436,7 +435,7 @@ pub enum CrossSchedSignal {
     ///
     /// A timer lives in the wheel of the scheduler it was armed on; that wheel is
     /// single-owner (`&mut ProcessTable`), so a caller on a different scheduler
-    /// (its process migrated after arming) cannot consult it. The timer ref
+    /// cannot consult it directly. The timer ref
     /// carries the arming scheduler's home (OTP's word-one thread-id field; see
     /// `dreamvm_timer::arming_home_of_ref`), so the BIF routes the request to
     /// that home. The owner consults its wheel under `&mut` using the same
@@ -454,8 +453,8 @@ pub enum CrossSchedSignal {
     /// read_timer, Ref, Result}` info message to `requester` (unless
     /// `info = false`), matching OTP `access_sched_local_btm`'s remote arm.
     ///
-    /// This is a coordination signal routed by home index (via
-    /// `ProcessTable::route_migration_to`), not by target pid: the arming
+    /// This is a coordination signal routed by home index (through the process
+    /// table's `route_control_to_home`), not by target pid: the arming
     /// scheduler owns the wheel regardless of where `requester` currently lives.
     /// It is never enqueued at N=1 / for a self-armed timer (the BIF consults its
     /// own wheel directly there).
@@ -481,35 +480,6 @@ pub enum CrossSchedSignal {
         /// The `{info, Bool}` opt: when `false`, the sync reply is `ok` and the
         /// async path delivers no info message.
         info: bool,
-    },
-
-    /// A migration *request* (multi-scheduler M1): the thief (idle scheduler)
-    /// asks the victim (owning scheduler) to hand off the named process. The
-    /// `requester_home` is the thief's `0`-based home index, so the victim knows
-    /// which sibling inbox to send the [`Self::Migrate`] handoff to.
-    ///
-    /// This is the first *request* arm that produces a *new outbound signal* on
-    /// the destination's thread (the victim, on its drain, packs the records and
-    /// routes a `Migrate` back to the thief). The `IntrospectRequest` arm parks
-    /// and self-serves at the target's next slot; this arm acts immediately at
-    /// the victim's drain, under the victim's `&mut`, because removing the
-    /// records IS the lawful single-owner mutation.
-    ///
-    /// The victim grants the request only for a pid that is still local,
-    /// runnable, and not pinned (`Process::is_migratable` plus a live `Task`);
-    /// an ineligible request is silently dropped (the thief re-probes).
-    ///
-    /// # N=1 dormant
-    ///
-    /// At N=1 no outbox is installed, no steal trigger exists, and the
-    /// handoff variant is never enqueued, so the single-scheduler path is
-    /// unchanged.
-    MigrateRequest {
-        /// The process the thief wants to acquire (victim-scheduler-local).
-        pid: Pid,
-        /// The thief's `0`-based home index -- where the victim routes the
-        /// resulting [`Self::Migrate`] handoff.
-        requester_home: usize,
     },
 
     /// A trace-flag write routed to the owning scheduler of a sibling-owned
@@ -538,30 +508,11 @@ pub enum CrossSchedSignal {
         /// `true` to set the flags, `false` to clear them.
         how: bool,
     },
-
-    /// A migration handoff: the victim hands the packed process and task
-    /// records to the thief. The thief installs them into
-    /// its own tables under its `&mut` at its next drain and enqueues the pid on
-    /// its run queue.
-    ///
-    /// The payload is an opaque `Box<dyn MigrationPayload>` because the records
-    /// it carries (`Process` at the process layer, `Task` at the scheduler
-    /// layer) cannot be named by this crate. The transport moves the trait object
-    /// without inspecting it, the same discipline by which the inbox carries
-    /// detached term payloads it does not interpret; the drain in `dreamvm-sched`
-    /// downcasts back to the concrete `MigratableProcess`. This reuses the one
-    /// inbox notify/drain seam; a dedicated typed migration channel is the
-    /// measured-cost alternative.
-    ///
-    /// Wrapped in [`MigratePayload`] so the transport can expose `Debug` while
-    /// retaining move-only ownership. Neither the wrapper nor this envelope is
-    /// `Clone`: a handoff moves the sole process records exactly once.
-    Migrate(MigratePayload),
 }
 
 impl CrossSchedSignal {
     /// Compile-time ownership contract for the cross-scheduler envelope.
-    /// All term payloads are detached; migration carries a whole opaque owner.
+    /// All term payloads are detached.
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
@@ -722,21 +673,10 @@ impl CrossSchedSignal {
                 let _: &bool = async_mode;
                 let _: &bool = info;
             }
-            Self::MigrateRequest {
-                pid,
-                requester_home,
-            } => {
-                let _: &Pid = pid;
-                let _: &usize = requester_home;
-            }
-            Self::Migrate(payload) => {
-                let _: &MigratePayload = payload;
-            }
         }
         let _: fn(&StagedToken) = StagedToken::assert_detached_root_contract;
         let _: fn(&CrossSchedSystemTask) = CrossSchedSystemTask::assert_detached_root_contract;
         let _: fn(&IntrospectItems) = IntrospectItems::assert_detached_root_contract;
-        let _: fn(&MigratePayload) = MigratePayload::assert_opaque_owner_contract;
     }
 }
 
@@ -1017,10 +957,7 @@ impl CrossSchedSignal {
     /// The owning-scheduler-local pid this signal is destined for.
     ///
     /// The router uses this to pick the destination scheduler's inbox via the
-    /// routing function. For [`Self::MigrateRequest`] the "target" is the victim
-    /// that owns the requested pid (the pid itself), so the request routes to the
-    /// pid's *current* home; for [`Self::Migrate`] it is the pid being handed off
-    /// (whose home is the thief once the override is published).
+    /// routing function.
     pub fn target(&self) -> &Pid {
         match self {
             CrossSchedSignal::Send { target, .. }
@@ -1041,13 +978,11 @@ impl CrossSchedSignal {
             | CrossSchedSignal::ResumeProcess { target, .. }
             | CrossSchedSignal::ReleaseSuspend { target, .. }
             | CrossSchedSignal::SetTraceFlags { target, .. } => target,
-            // `AccessTimer` routes by `arming_home` (via `route_migration_to`),
-            // not by a target pid; `requester` is the reply destination. This arm
-            // exists only so the router can name a pid uniformly -- it is never
-            // consulted for `AccessTimer`'s outbound (home-index) routing.
+            // `AccessTimer` routes by `arming_home` through the by-home control
+            // router, not by a target pid; `requester` is the reply destination.
+            // This arm exists only so the router can name a pid uniformly. It is
+            // never consulted for `AccessTimer`'s outbound (home-index) routing.
             CrossSchedSignal::AccessTimer { requester, .. } => requester,
-            CrossSchedSignal::MigrateRequest { pid, .. } => pid,
-            CrossSchedSignal::Migrate(payload) => payload.0.target_pid(),
         }
     }
 }
@@ -1083,67 +1018,7 @@ impl CrossSchedSystemTask {
 }
 
 // ---------------------------------------------------------------------------
-// MigrationPayload -- the opaque cross-layer cargo the Migrate variant carries.
-// ---------------------------------------------------------------------------
-
-/// The opaque record cargo a [`CrossSchedSignal::Migrate`] handoff carries.
-///
-/// A migration moves a process's two owned records: the `Process` (lifecycle:
-/// heap, mailbox, links, monitors, signal queue, flags, status) and the `Task`
-/// (execution: registers, call stack, IP, fcalls), from the victim scheduler's
-/// tables to the thief's. Those types live above this crate, which carries the
-/// transport, so the envelope cannot name them. This marker trait is the seam:
-/// the concrete `MigratableProcess` (in `dreamvm-sched`, which owns both
-/// records) implements it; the transport moves a `Box<dyn MigrationPayload>` it
-/// never inspects; the drain in `dreamvm-sched` downcasts back via
-/// [`std::any::Any`].
-///
-/// The trait exposes only what the transport legitimately needs: the target pid
-/// (for routing and the override directory), the `Any` downcast, and `Debug`.
-/// It deals in `Pid` only; the records stay opaque and move-only.
-pub trait MigrationPayload: std::any::Any + std::fmt::Debug + Send {
-    /// The pid of the process being migrated (its routing key + override entry).
-    fn target_pid(&self) -> &Pid;
-
-    /// Upcast to [`std::any::Any`] so the owning-layer drain can downcast back to
-    /// the concrete payload type it packed.
-    fn as_any(self: Box<Self>) -> Box<dyn std::any::Any>;
-}
-
-/// A move-only newtype around the boxed migration payload.
-///
-/// `Debug` forwards to the trait's `Debug` bound. Deliberately omitting `Clone`
-/// prevents safe code from duplicating the sole process records in a handoff.
-pub struct MigratePayload(pub Box<dyn MigrationPayload + Send>);
-
-impl MigratePayload {
-    /// Compile-time contract for the opaque whole-owner migration envelope.
-    #[doc(hidden)]
-    pub fn assert_opaque_owner_contract(&self) {
-        let Self(payload) = self;
-        let _: *const Box<dyn MigrationPayload + Send> = payload;
-    }
-
-    /// Wrap a concrete migration payload for transport on the inbox.
-    pub fn new(payload: Box<dyn MigrationPayload + Send>) -> Self {
-        MigratePayload(payload)
-    }
-
-    /// Consume the wrapper and return the inner boxed payload for downcasting at
-    /// the owning-layer drain.
-    pub fn into_inner(self) -> Box<dyn MigrationPayload + Send> {
-        self.0
-    }
-}
-
-impl std::fmt::Debug for MigratePayload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.0, f)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// MigrationOverride -- the post-migration pid -> home directory.
+// MigrationOverride: the static initial-placement pid -> home directory.
 // ---------------------------------------------------------------------------
 
 /// Number of shards in the [`MigrationOverride`] map. A small power of two keeps
@@ -1156,7 +1031,7 @@ struct LocalMigrationPid {
     serial: u32,
 }
 
-/// Failure to retain the exact migration-override publication shard.
+/// Failure to retain the exact placement-override publication shard.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MigrationOverrideReservationError {
@@ -1168,13 +1043,13 @@ pub enum MigrationOverrideReservationError {
     Capacity,
 }
 
-/// A move-only migration override whose fallible allocation is complete.
+/// A move-only placement override whose fallible allocation is complete.
 ///
 /// The token retains the exact pid shard from validation through publication.
 /// Dropping it writes nothing. [`Self::publish`] has no fallible branch and is
 /// suitable for the no-error tail of a larger admission transaction.
 #[doc(hidden)]
-#[must_use = "dropping a prepared migration override publishes nothing"]
+#[must_use = "dropping a prepared placement override publishes nothing"]
 pub struct PreparedMigrationOverride<'a> {
     owner: &'a MigrationOverride,
     guard: RwLockWriteGuard<'a, std::collections::HashMap<LocalMigrationPid, usize>>,
@@ -1193,7 +1068,7 @@ impl PreparedMigrationOverride<'_> {
         let replaced = self.guard.insert(self.key, self.home).is_some();
         assert!(
             !replaced,
-            "a retained fresh migration-override key cannot change before publication"
+            "a retained fresh placement-override key cannot change before publication"
         );
         self.owner.len.fetch_add(1, Ordering::AcqRel);
         #[cfg(feature = "test-observability")]
@@ -1213,11 +1088,11 @@ impl LocalMigrationPid {
     }
 }
 
-/// The post-migration `pid -> home-scheduler-index` override directory.
+/// The static initial-placement `pid -> home-scheduler-index` override directory.
 ///
-/// The normal home resolver is the pure function `pid.id() % N`. Migration
-/// breaks its premise: a migrated process no longer lives where the formula
-/// says, so the resolver must consult this directory after the pure function:
+/// The normal home resolver is the pure function `pid.id() % N`. A scheduler
+/// may choose another home before publishing a fresh process, so the resolver
+/// consults this directory after the pure function:
 ///
 /// ```text
 /// home_of(pid) = override.get(pid).unwrap_or_else(|| pid.id() % N)
@@ -1225,13 +1100,14 @@ impl LocalMigrationPid {
 ///
 /// # Single-scheduler fast path
 ///
-/// The directory is **empty until the first migration**. The fast path is an
+/// The directory is empty until initial placement selects a non-default home.
+/// The fast path is an
 /// `is_empty()`-guarded read: with no entries, [`Self::get`] returns `None`
 /// without touching a shard lock, so the resolver collapses back to the pure
-/// `pid.id() % N` function. At N=1 nothing ever migrates, so no entry is ever
+/// `pid.id() % N` function. At N=1 there is no non-default home, so no entry is ever
 /// written, the `is_empty()` guard is always `true`, and the resolver is
 /// equivalent to the pure resolver. The guard reads one `AtomicUsize`; the
-/// per-shard `RwLock`s are touched only after a migration registers an entry.
+/// per-shard `RwLock`s are touched only after placement registers an entry.
 ///
 /// # Structure
 ///
@@ -1244,22 +1120,19 @@ impl LocalMigrationPid {
 ///
 /// # Entry lifecycle
 ///
-/// Written when a process is packed for migration, overwritten on a subsequent
-/// migration, and removed at process
-/// exit* (the owning scheduler removes the entry in the same exit path that
-/// removes the `Process` from its table). The map's size is bounded by the count
-/// of currently-migrated-live processes, not total migrations.
+/// Written before a freshly admitted process publishes on a non-default home
+/// and removed at process exit. A prepared publication rejects an occupied key,
+/// so live placement never changes through this directory.
 pub struct MigrationOverride {
     /// The one VM whose local pids may enter this routing directory.
     identity_domain: dreamvm_term::VmIdentityDomain,
-    /// Per-shard `pid -> home-index` maps. Empty until the first migration.
+    /// Per-shard `pid -> home-index` maps. Empty until the first override.
     /// Keys are derived only after exact-domain validation and remain stable
     /// across node activation.
     shards: Vec<RwLock<std::collections::HashMap<LocalMigrationPid, usize>>>,
     /// Total live entries across all shards. The `is_empty()` fast-path guard:
     /// `home_of` reads this one atomic and skips the shard lock entirely when it
-    /// is zero -- so the no-migration case (every one-scheduler run and every
-    /// unmigrated pid)
+    /// is zero, so the default-placement case
     /// pays one acquire atomic load, never a lock.
     len: AtomicUsize,
     /// Shared-directory counters, absent from ordinary builds.
@@ -1267,7 +1140,7 @@ pub struct MigrationOverride {
     observation: MigrationOverrideCounters,
 }
 
-/// Stopped-VM snapshot of physical migration-override operations.
+/// Stopped-VM snapshot of physical placement-override operations.
 ///
 /// One directory is shared by every scheduler. Read or take this snapshot only
 /// after every scheduler that can resolve or publish residency has stopped.
@@ -1281,7 +1154,6 @@ pub struct MigrationOverrideSnapshot {
     misses: u64,
     empty_fast_path_misses: u64,
     publications: u64,
-    replacements: u64,
     removal_attempts: u64,
     removals: u64,
 }
@@ -1308,11 +1180,7 @@ impl MigrationOverrideSnapshot {
     pub const fn publications(self) -> u64 {
         self.publications
     }
-    /// Publications that replaced an existing home.
-    pub const fn replacements(self) -> u64 {
-        self.replacements
-    }
-    /// Valid removal attempts, including never-migrated pids.
+    /// Valid removal attempts, including pids without an override.
     pub const fn removal_attempts(self) -> u64 {
         self.removal_attempts
     }
@@ -1329,7 +1197,6 @@ struct MigrationOverrideCounters {
     misses: AtomicU64,
     empty_fast_path_misses: AtomicU64,
     publications: AtomicU64,
-    replacements: AtomicU64,
     removal_attempts: AtomicU64,
     removals: AtomicU64,
 }
@@ -1343,7 +1210,6 @@ impl Default for MigrationOverrideCounters {
             misses: AtomicU64::new(0),
             empty_fast_path_misses: AtomicU64::new(0),
             publications: AtomicU64::new(0),
-            replacements: AtomicU64::new(0),
             removal_attempts: AtomicU64::new(0),
             removals: AtomicU64::new(0),
         }
@@ -1367,7 +1233,6 @@ impl MigrationOverrideCounters {
             misses: Self::read(&self.misses),
             empty_fast_path_misses: Self::read(&self.empty_fast_path_misses),
             publications: Self::read(&self.publications),
-            replacements: Self::read(&self.replacements),
             removal_attempts: Self::read(&self.removal_attempts),
             removals: Self::read(&self.removals),
         }
@@ -1380,7 +1245,6 @@ impl MigrationOverrideCounters {
             misses: Self::take(&self.misses),
             empty_fast_path_misses: Self::take(&self.empty_fast_path_misses),
             publications: Self::take(&self.publications),
-            replacements: Self::take(&self.replacements),
             removal_attempts: Self::take(&self.removal_attempts),
             removals: Self::take(&self.removals),
         }
@@ -1417,7 +1281,7 @@ impl MigrationOverride {
     }
 
     /// The overridden home index for `pid`, or `None` when the pure resolver
-    /// applies. Short-circuits on the `is_empty` guard so the no-migration path
+    /// applies. Short-circuits on the `is_empty` guard so the default-placement path
     /// never takes a shard read lock.
     #[inline]
     pub fn get(&self, pid: &Pid) -> Option<usize> {
@@ -1483,39 +1347,8 @@ impl MigrationOverride {
         })
     }
 
-    /// Publish `pid -> home` (the victim writes this when it packs the process,
-    /// before releasing its `&mut`, so a racing send routes to the new home).
-    /// Overwrites a prior entry (a second migration re-homes the same pid).
-    pub fn set(&self, pid: Pid, home: usize) -> bool {
-        let Some(key) = LocalMigrationPid::from_pid(&pid, &self.identity_domain) else {
-            return false;
-        };
-        let shard = &self.shards[Self::shard_index(key)];
-        let mut guard = shard
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let replaced = guard.insert(key, home).is_some();
-        if !replaced {
-            // A new entry: bump the live count so the fast-path guard sees it.
-            self.len.fetch_add(1, Ordering::AcqRel);
-        }
-        #[cfg(feature = "test-observability")]
-        {
-            self.observation
-                .publications
-                .fetch_add(1, Ordering::Relaxed);
-            if replaced {
-                self.observation
-                    .replacements
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        true
-    }
-
-    /// Scrub `pid`'s entry at process exit (the owning scheduler calls this in
-    /// the same path that removes the `Process` from its table). A no-op for a
-    /// never-migrated pid.
+    /// Scrub `pid`'s entry at process exit. This is a no-op when initial
+    /// placement used the pure resolver.
     pub fn remove(&self, pid: &Pid) -> bool {
         let Some(key) = LocalMigrationPid::from_pid(pid, &self.identity_domain) else {
             return false;
@@ -1524,7 +1357,7 @@ impl MigrationOverride {
         self.observation
             .removal_attempts
             .fetch_add(1, Ordering::Relaxed);
-        // Fast path: nothing to scrub if no migration has ever registered an
+        // Fast path: nothing to scrub if placement has never registered an
         // entry. Avoids a write lock on every process exit at N=1.
         if self.is_empty() {
             return true;
@@ -1978,7 +1811,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_override_empty_until_first_set() {
+    fn placement_override_empty_until_first_set() {
         let ov = MigrationOverride::new(test_domain().clone());
         assert!(ov.is_empty(), "a fresh override directory is empty");
         // The N=1 byte-identical guarantee: every lookup short-circuits to None
@@ -1988,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_migration_override_publishes_only_when_consumed() {
+    fn prepared_placement_override_publishes_only_when_consumed() {
         let ov = MigrationOverride::new(test_domain().clone());
         let pid = test_pid(9);
 
@@ -2011,18 +1844,22 @@ mod tests {
     }
 
     #[test]
-    fn migration_override_set_get_remove_roundtrip() {
+    fn placement_override_set_get_remove_roundtrip() {
         let ov = MigrationOverride::new(test_domain().clone());
         let p = test_pid(7);
-        // After a migration registers p -> home 2, the resolver consults it.
-        ov.set(p.clone(), 2);
+        // A fresh non-default placement registers p -> home 2.
+        ov.prepare_fresh_set(&p, 2)
+            .expect("fresh placement capacity")
+            .publish();
         assert!(!ov.is_empty(), "an entry flips the fast-path guard");
         assert_eq!(ov.get(&p), Some(2));
-        // A never-migrated pid still falls through to the pure resolver.
+        // A default-placed pid still falls through to the pure resolver.
         assert_eq!(ov.get(&test_pid(8)), None);
-        // A second migration overwrites (V->T then T->U): the entry follows.
-        ov.set(p.clone(), 3);
-        assert_eq!(ov.get(&p), Some(3));
+        assert!(matches!(
+            ov.prepare_fresh_set(&p, 3),
+            Err(MigrationOverrideReservationError::AlreadyPresent)
+        ));
+        assert_eq!(ov.get(&p), Some(2));
         // Exit scrubs the entry; the directory returns to empty.
         ov.remove(&p);
         assert!(
@@ -2034,16 +1871,22 @@ mod tests {
 
     #[cfg(feature = "test-observability")]
     #[test]
-    fn migration_override_observes_physical_operations_and_resets() {
+    fn placement_override_observes_physical_operations_and_resets() {
         let ov = MigrationOverride::new(test_domain().clone());
         let pid = test_pid(77);
+        let other = test_pid(78);
 
         assert_eq!(ov.get(&pid), None);
-        assert!(ov.set(pid.clone(), 1));
+        ov.prepare_fresh_set(&pid, 1)
+            .expect("first static placement")
+            .publish();
         assert_eq!(ov.get(&pid), Some(1));
-        assert!(ov.set(pid.clone(), 2));
+        ov.prepare_fresh_set(&other, 2)
+            .expect("second static placement")
+            .publish();
         assert!(ov.remove(&pid));
         assert!(ov.remove(&pid));
+        assert!(ov.remove(&other));
 
         let snapshot = ov.take_observation();
         assert_eq!(snapshot.lookups(), 2);
@@ -2051,28 +1894,29 @@ mod tests {
         assert_eq!(snapshot.misses(), 1);
         assert_eq!(snapshot.empty_fast_path_misses(), 1);
         assert_eq!(snapshot.publications(), 2);
-        assert_eq!(snapshot.replacements(), 1);
-        assert_eq!(snapshot.removal_attempts(), 2);
-        assert_eq!(snapshot.removals(), 1);
+        assert_eq!(snapshot.removal_attempts(), 3);
+        assert_eq!(snapshot.removals(), 2);
         assert_eq!(ov.observation(), MigrationOverrideSnapshot::default());
     }
 
     #[test]
-    fn migration_override_remove_unmigrated_pid_is_noop() {
+    fn placement_override_remove_default_pid_is_noop() {
         let ov = MigrationOverride::new(test_domain().clone());
-        // Removing a pid that was never migrated must not underflow the count or
+        // Removing a pid without an override must not underflow the count or
         // flip is_empty (the exit path calls remove for every dying process).
         ov.remove(&test_pid(5));
         assert!(ov.is_empty());
         // One real entry, then a spurious remove of a different pid leaves it.
-        ov.set(test_pid(5), 1);
+        ov.prepare_fresh_set(&test_pid(5), 1)
+            .expect("fresh static placement")
+            .publish();
         ov.remove(&test_pid(6));
         assert_eq!(ov.get(&test_pid(5)), Some(1));
         assert!(!ov.is_empty());
     }
 
     #[test]
-    fn migration_override_rejects_foreign_and_external_same_visible_pids() {
+    fn placement_override_rejects_foreign_and_external_same_visible_pids() {
         let local_domain = dreamvm_term::VmIdentityDomain::new();
         let foreign_domain = dreamvm_term::VmIdentityDomain::new();
         let local = local_domain.mint_pid(7, 0).expect("local pid");
@@ -2080,9 +1924,17 @@ mod tests {
         let external = Pid::external(local.to_erly());
         let ov = MigrationOverride::new(local_domain);
 
-        assert!(ov.set(local.clone(), 2));
-        assert!(!ov.set(foreign.clone(), 3));
-        assert!(!ov.set(external.clone(), 4));
+        ov.prepare_fresh_set(&local, 2)
+            .expect("local static placement")
+            .publish();
+        assert!(matches!(
+            ov.prepare_fresh_set(&foreign, 3),
+            Err(MigrationOverrideReservationError::ForeignPid)
+        ));
+        assert!(matches!(
+            ov.prepare_fresh_set(&external, 4),
+            Err(MigrationOverrideReservationError::ForeignPid)
+        ));
         assert_eq!(ov.get(&local), Some(2));
         assert_eq!(ov.get(&foreign), None);
         assert_eq!(ov.get(&external), None);
@@ -2163,11 +2015,14 @@ mod poisoning_tests {
     }
 
     #[test]
-    fn poisoned_override_shard_does_not_misroute_a_migrated_process() {
+    fn poisoned_override_shard_does_not_misroute_a_placed_process() {
         let domain = dreamvm_term::VmIdentityDomain::new();
         let overrides = std::sync::Arc::new(MigrationOverride::new(domain.clone()));
         let pid = domain.mint_pid(1, 0).expect("local test pid");
-        assert!(overrides.set(pid.clone(), 3));
+        overrides
+            .prepare_fresh_set(&pid, 3)
+            .expect("fresh static placement")
+            .publish();
 
         let shard = MigrationOverride::shard_index(
             LocalMigrationPid::from_pid(&pid, &domain).expect("local key"),

@@ -107,11 +107,11 @@ impl Entry {
 /// The cloneable producer end of a [`DecoupledInbox`]. Every sender (every other
 /// scheduler) holds a clone; pushing never touches the inner consumer deque.
 ///
-/// This is the cloneable handle a sharded `pid -> producer` directory hands out
-/// so a producer survives process migration and can be reached without `&mut`
-/// on the owning scheduler (the directory design is ADR 0022). Here we model the
-/// handle directly; the directory itself (a `MigrationOverride` mirror) is out
-/// of scope for the risk-retirement.
+/// This is the cloneable handle the PID directory hands to cross-thread senders
+/// so they can reach the fixed owning scheduler without borrowing its resident
+/// state. A future consuming owner-granted transfer may carry the same stable
+/// producer across an ownership handoff. Here we model the handle directly;
+/// directory lookup and resident placement are out of scope.
 #[derive(Clone)]
 pub struct Producer {
     outer: Arc<Mutex<Vec<Entry>>>,
@@ -513,10 +513,11 @@ mod tests {
 
     #[test]
     fn ingest_before_direct_push_preserves_sender_fifo_across_flip() {
-        // The B.3 single-visibility-point mechanism (ADR 0022 point 4), single-
-        // threaded shape: a sender's msg1 was staged cross-scheduler; the sender
-        // then migrated co-resident and direct-pushes msg2. Folding the producer
-        // (ingest) BEFORE the direct push keeps the sender's stream ordered.
+        // Historical transfer regression and future owner-granted-transfer
+        // evidence: a sender's msg1 was staged cross-scheduler before the sender
+        // became co-resident and direct-pushed msg2. Folding the producer before
+        // the direct push keeps the sender's stream ordered. Current production
+        // keeps the sender on its fixed owner and does not perform this flip.
         let mut ib = DecoupledInbox::new();
         let p = ib.producer();
         p.push_message(1, 1); // msg1: staged cross-scheduler (un-ingested)
@@ -548,12 +549,11 @@ mod tests {
 
     #[test]
     fn ingest_before_direct_signal_keeps_message_ahead_of_signal() {
-        // The signal-vs-message fold order at ingest (the prior dead-end the lead
-        // wanted nailed). A sender staged a MESSAGE cross-scheduler (msg1), then
-        // migrated co-resident and delivers a SIGNAL (e.g. a link-EXIT). With the
-        // ingest-before-push fold, the staged message lands ahead of the signal in
-        // the ONE arrival-ordered deque -- msg BEFORE sig -- because push_signal
-        // appends a non-kill signal to the same tail messages use.
+        // Historical transfer regression and future owner-granted-transfer
+        // evidence. A sender staged a message cross-scheduler before becoming
+        // co-resident and delivering a signal. With the ingest-before-push fold,
+        // the staged message lands ahead of the signal in the one
+        // arrival-ordered deque. Current production performs no ownership flip.
         let mut ib = DecoupledInbox::new();
         let p = ib.producer();
         p.push_message(1, 1); // msg1 staged cross-scheduler

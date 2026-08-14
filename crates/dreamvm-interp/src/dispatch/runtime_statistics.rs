@@ -51,7 +51,7 @@ pub(crate) fn statistics_value(
     // `run_queue{,_lengths{,_all}} / active_tasks{,_all} / total_* / run_queues`.
     // Each entry is `(run_queue_len, executing)` in scheduler-id order. The
     // scheduler pool installs the observer at startup (over the per-scheduler
-    // crossbeam stealers + `AsyncBifVmState` cells); when no pool is installed
+    // read-only run-queue observers plus `AsyncBifVmState` cells); when no pool is installed
     // -- the synchronous no-runtime boot (escript / `dream_erl` / epp) and unit
     // tests -- we fall back to a quiescent single-scheduler snapshot: the
     // calling scheduler is executing THIS BIF, and nothing is queued.

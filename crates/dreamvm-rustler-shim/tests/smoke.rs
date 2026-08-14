@@ -1191,7 +1191,7 @@ async fn admitted_dirty_queries_route_across_scheduler_homes() {
         dreamvm_atom_table::AtomTable::default(),
         dreamvm_bif_erlang::BifTable::new(),
     );
-    let mut schedulers = SchedulerSet::build_with_home_of_no_steal(
+    let mut schedulers = SchedulerSet::build_with_home_of(
         primary,
         2,
         std::sync::Arc::new(|pid| (pid.id() as usize) % 2),
@@ -1207,8 +1207,14 @@ async fn admitted_dirty_queries_route_across_scheduler_homes() {
     let caller_identity = caller.clone();
     let target_identity = target.clone();
     let residency = schedulers[0].migration_override();
-    residency.set(caller.clone(), 0);
-    residency.set(target.clone(), 1);
+    residency
+        .prepare_fresh_set(&caller, 0)
+        .expect("fresh caller placement")
+        .publish();
+    residency
+        .prepare_fresh_set(&target, 1)
+        .expect("fresh target placement")
+        .publish();
     assert!(!schedulers[0].process_table().home_is_local(&target));
     assert!(schedulers[1].process_table().home_is_local(&target));
 
@@ -1261,7 +1267,7 @@ async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
         dreamvm_atom_table::AtomTable::default(),
         dreamvm_bif_erlang::BifTable::new(),
     );
-    let mut schedulers = SchedulerSet::build_with_home_of_no_steal(
+    let mut schedulers = SchedulerSet::build_with_home_of(
         primary,
         2,
         std::sync::Arc::new(|pid| (pid.id() as usize) % 2),
@@ -1277,8 +1283,14 @@ async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
     let caller_identity = caller.clone();
     let target_identity = target.clone();
     let residency = schedulers[0].migration_override();
-    residency.set(caller.clone(), 0);
-    residency.set(target.clone(), 1);
+    residency
+        .prepare_fresh_set(&caller, 0)
+        .expect("fresh caller placement")
+        .publish();
+    residency
+        .prepare_fresh_set(&target, 1)
+        .expect("fresh target placement")
+        .publish();
 
     let bifs = schedulers[0].arc_environment().bifs.bif_table.clone();
     let bif = bifs

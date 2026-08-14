@@ -5,11 +5,12 @@
 //!
 //! The timer wheel is per-scheduler: a timer armed by `erlang:start_timer` /
 //! `send_after` lives in the wheel of whatever scheduler ran the arming process.
-//! If that process later MIGRATES to a sibling and calls `cancel_timer(Ref)` /
-//! `read_timer(Ref)`, the pre-#126 code consulted the SIBLING's wheel, MISSED the
-//! ref, and returned `false` -- the timer still fired. C BEAM finds the timer
-//! wherever it lives (the ref encodes the arming scheduler) and cancels/reads it.
-//! A real BEAM-compat divergence at the N=CPU default (semantic, not a data race).
+//! Another process on a sibling scheduler may receive the timer ref and call
+//! `cancel_timer(Ref)` / `read_timer(Ref)`. The pre-#126 code consulted that
+//! sibling's wheel, missed the ref, and returned `false`, so the timer still
+//! fired. C BEAM finds the timer wherever it lives because the ref encodes the
+//! arming scheduler. This was a semantic BEAM-compat divergence, not a data
+//! race.
 //!
 //! Fire-time DELIVERY was already routed cross-scheduler (the sibling
 //! `cross_sched_timer_delivery` harness); this guards the cancel/read ROUTING.
@@ -19,16 +20,16 @@
 //! The wheel stamps the arming scheduler's home into every minted ref (its third
 //! id word), so the BIF recovers the arming scheduler from the ref alone
 //! (`dreamvm_timer::arming_home_of_ref`) and routes a
-//! `CrossSchedSignal::AccessTimer` to that home (by-home routing, like the
-//! migration handoff). The owner consults ITS wheel under its `&mut` -- the SAME
-//! `TimerWheel::cancel` / `read` the local path uses -- and replies via the shared
-//! `IntrospectReply` leg (the `suspend_process` reply primitive). This is OTP's
-//! `esdp->no`-in-the-ref discipline (`erl_hl_timer.c` `access_bif_timer`).
+//! `CrossSchedSignal::AccessTimer` to that home through the by-home control
+//! router. The owner consults its wheel under `&mut` using the same
+//! `TimerWheel::cancel` / `read` operations as the local path and replies via the
+//! shared `IntrospectReply` leg (the `suspend_process` reply primitive). This is
+//! OTP's `esdp->no`-in-the-ref discipline (`erl_hl_timer.c` `access_bif_timer`).
 //!
 //! # Determinism
 //!
-//! Two real `Scheduler`s over one shared `Environment`, steal OFF, with the caller
-//! A pinned to scheduler 0 and the timer armed directly into scheduler 1's wheel
+//! Two real `Scheduler`s over one shared `Environment`, with the caller A fixed
+//! on scheduler 0 and the timer armed directly into scheduler 1's wheel
 //! (encoding arming-home 1 into the ref). A calls `cancel_timer` / `read_timer`;
 //! driving both schedulers a bounded number of slots settles the
 //! request -> consult-wheel -> ack -> resume round-trip. No thread races.
@@ -51,7 +52,7 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
 }
 use dreamvm_term::{AtomIndex, OffHeapTerm, Ref as DreamRef, ReprView, Term};
 
-const SCHED_A: usize = 0; // the caller's home (its process ran here after migration)
+const SCHED_A: usize = 0; // the caller's fixed admission home
 const SCHED_B: usize = 1; // the arming scheduler (its wheel holds the timer)
 
 /// A module `do_op/1` that tail-calls `erlang:<op>(X0)` where X0 is a timer ref;
@@ -152,7 +153,7 @@ fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<LocalPidKey, usize>>>) {
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         N,
         Arc::new(move |pid: &dreamvm_term::Pid| {

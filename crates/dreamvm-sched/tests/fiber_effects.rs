@@ -405,7 +405,7 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
     let resolver_placement = Arc::clone(&placement);
     let (primary, _sibling_mod) = build_fiber_sched();
     let domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         2,
         Arc::new(move |pid: &DreamPid| {

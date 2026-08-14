@@ -1977,6 +1977,12 @@ fn bif_erts_internal_is_system_process(
 /// scheduler options follow OTP's strict option grammar. Unknown or malformed
 /// entries raise `badarg` before a child is created.
 ///
+/// Current limitation: `{scheduler, N}` is validated for syntax and range, but
+/// the validated `N` is discarded and the child uses the ordinary static
+/// admission home. Selecting the requested scheduler requires the deferred
+/// target-owner admission transaction; it is not implemented by the current
+/// process-table spawn path.
+///
 /// OTP source: `erts/emulator/beam/bif.c` `spawn_opt_4`. Returns
 /// `{Pid, MonitorRef}` when `SPO_MONITOR` is set, `Pid` otherwise.
 ///
@@ -2166,6 +2172,8 @@ fn bif_spawn_opt_4(
 ///
 /// `link` and `monitor` are honoured (mirroring `spawn_opt/4`). Other
 /// recognized options use the same strict parser as `spawn_opt/4`.
+/// Consequently, `{scheduler, N}` has the same current validate-then-discard
+/// limitation documented on `spawn_opt/4`.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `spawn_opt/2` body
 /// (lowering rule) + `erts/emulator/beam/bif.c` `spawn_opt_4` (the
@@ -2682,9 +2690,10 @@ fn bif_link(
 ///
 /// This implementation accepts the options list, validates it (matching OTP's
 /// `erts_link_opts` in `bif.c:670`), and delegates to `bif_link_inner` for
-/// the actual link establishment.  The `priority` flag itself is accepted but
-/// has no observable effect in DREAM's single-scheduler model (there is no
-/// priority-based exit-signal preemption yet).
+/// the actual link establishment. For a local peer, the `priority` flag marks
+/// the caller's link half. If that peer exits and the caller traps exits, DREAM
+/// inserts the resulting `{'EXIT', Peer, Reason}` ahead of ordinary mailbox
+/// traffic.
 ///
 /// OTP source: `erts/emulator/beam/bif.c:429` `link_2` -- calls `link_opt`.
 /// `erts_link_opts` at `bif.c:670`.
@@ -2892,9 +2901,9 @@ fn bif_unlink(
     // enqueue on a dead process. OTP: `erts_proc_sig_send_unlink` queues the
     // signal into the target's outer signal queue.
     // ADR 0022 point 4 (single visibility point): fold staged cross-scheduler
-    // entries for the target BEFORE the resident Unlink push, preserving per-sender
-    // arrival order across a co-residency-flip migration. N>1-gated (+S1 byte-
-    // identical).
+    // entries for the target before the resident Unlink push. Fixed residency
+    // removes live path flips, while the fold retains one visibility boundary
+    // for sibling ingress. N>1-gated (+S1 byte-identical).
     if table.inbox_directory_installed() {
         table.ingest(&target_erl);
     }
@@ -3067,9 +3076,9 @@ pub fn do_exit_2(
     // signal-into-the-void (the cleanup sequence ignores newer signals).
     // See `ProcessTable::is_alive`.
     // ADR 0022 point 4 (single visibility point): fold staged cross-scheduler
-    // entries for the target BEFORE the resident Exit push, so exit/2's signal
-    // keeps per-sender arrival order behind an earlier still-staged message/signal
-    // across a co-residency-flip migration. N>1-gated (+S1 byte-identical).
+    // entries for the target before the resident Exit push. Fixed residency
+    // removes live path flips, while the fold retains one visibility boundary
+    // for sibling ingress. N>1-gated (+S1 byte-identical).
     if table.inbox_directory_installed() {
         table.ingest(&target_erl);
     }
@@ -4112,7 +4121,7 @@ pub fn demonitor_impl(
                 } else {
                     // A sibling scheduler owns the target-side half. Routing is
                     // harmless for a same-table target and keeps cleanup exact
-                    // after migration.
+                    // across fixed scheduler owners.
                     table.route_sibling_demonitor(target_pid.clone(), reference.clone());
                 }
                 table.demonitor(&caller_erl, &target_pid, &mref, flush)
@@ -6273,13 +6282,14 @@ fn timer_access_result(
 /// pre-#126 path (validate the ref, cancel/read the local wheel, apply the OTP
 /// result table in [`timer_access_result`]).
 ///
-/// CROSS-SCHEDULER path -- the ref names a SIBLING arming scheduler (the caller's
-/// process migrated to us AFTER arming the timer on that sibling): the wheel that
-/// holds the timer is single-owner on the arming scheduler, so route the access
-/// there ([`ProcessTable::route_migration_to`] by the ref-encoded home) and let
-/// its drain consult its wheel + reply. SYNC (`!async`) traps on the owner's ack
-/// via [`trap_on_sibling_timer_ack`]; ASYNC returns `ok` immediately and the owner
-/// delivers the `{Tag, Ref, Result}` info message (unless `{info, false}`).
+/// CROSS-SCHEDULER path: the ref names a sibling arming scheduler. A process on
+/// another scheduler may receive and use that ref, but the wheel that holds the
+/// timer remains single-owner on the arming scheduler. Route the access there by
+/// the ref-encoded home through [`ResidentOps::route_sibling_timer_access`] and
+/// let its drain consult its wheel and reply. SYNC (`!async`) traps on the
+/// owner's ack via [`trap_on_sibling_timer_ack`]; ASYNC returns `ok` immediately
+/// and the owner delivers the `{Tag, Ref, Result}` info message (unless
+/// `{info, false}`).
 ///
 /// OTP `access_bif_timer` (`erl_hl_timer.c:2236`): `erts_get_ref_numbers_thr_id`
 /// picks the arming scheduler out of the ref; a match runs local, a mismatch
@@ -6351,8 +6361,7 @@ fn access_timer(
 /// `false` if it had already fired / been cancelled (synchronous, default
 /// options). The `{async, true}` / `{info, false}` options follow the OTP
 /// decision table in [`timer_access_result`]. A timer armed on a sibling
-/// scheduler (the caller's process migrated after arming) is routed there via
-/// [`access_timer`].
+/// scheduler is routed there via [`access_timer`].
 ///
 /// OTP source: `erts/emulator/beam/erl_hl_timer.c:2649` `cancel_timer_2`;
 /// result table in `access_sched_local_btm` / `no_timer_result`.
@@ -7831,8 +7840,8 @@ fn bif_erts_internal_dist_spawn_request_4(
 
     // Record every outstanding request on the initiating process. Even the
     // default reply policy needs an ownership marker so
-    // `spawn_request_abandon/1` remains exact if the requester migrates after
-    // the daemon drains its scheduler-local outbound queue. OTP represents
+    // `spawn_request_abandon/1` remains exact if the requester exits after the
+    // daemon drains its scheduler-local outbound queue. OTP represents
     // this as a pending monitor in the requester's own monitor tree.
     let recorded = table.record_dist_spawn_reply_state(
         caller,
@@ -7920,7 +7929,7 @@ fn bif_erts_internal_dist_spawn_request_4(
 /// reply would key on. Abandoning removes the reply state and any not-yet-sent
 /// pending request, and leaves a process-owned abandonment marker so the inbound
 /// `DOP_SPAWN_REPLY` handlers drop the reply with no side effect. Both pieces
-/// follow scheduler migration and disappear on requester exit.
+/// remain with the fixed resident and disappear on requester exit.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `spawn_request_abandon/1`
 /// (~11451 doc, 11497 stub); `erts/emulator/beam/dist.c`
@@ -8296,9 +8305,9 @@ fn trap_on_sibling_suspend_ack(
 /// same per-`req_ref` `introspect_reply_waiters` slot the owner fills via a
 /// `CrossSchedSignal::IntrospectReply`. Only the OUTBOUND routing differs: a
 /// timer's owner is the scheduler that armed it (the `home` the ref encodes), not
-/// the home of any target pid, so the request rides
-/// [`ProcessTable::route_migration_to`] (the by-home-index router the migration
-/// handoff uses) rather than the by-target-pid `try_route_cross_sched`.
+/// the home of any target pid, so the request uses
+/// [`ResidentOps::route_sibling_timer_access`] and its by-home control router
+/// rather than the by-target-pid routing path.
 fn trap_on_sibling_timer_ack(
     caller: &Pid,
     table: &mut dreamvm_process::ResidentOps<'_>,
@@ -10046,12 +10055,13 @@ fn bif_erts_internal_suspend_process_2(
 // async "is alive?" signal to the target; when the target processes the signal
 // it replies `{Ref, boolean()}` to the caller's mailbox.
 //
-// DREAM simplification: DREAM is single-threaded and single-node. The liveness
-// check is immediate: we look up the target in the process table right here
-// and inject `{Ref, true | false}` directly into the caller's mailbox.
-// This is semantically equivalent -- the caller is parked in a `receive`
-// waiting for `{Ref, Res}`, and the reply arrives before the scheduler can
-// dispatch anything else.
+// DREAM currently answers synchronously: it observes the target and injects
+// `{Ref, true | false}` directly into the caller's mailbox. For a target owned
+// by this scheduler, `is_alive_observed` includes queued fatal exits. For a
+// sibling-owned target it can consult only the VM-wide live set, so it can
+// transiently answer `true` before an earlier fatal signal on the owner's
+// queue is drained. Unlike OTP's ordered target-signal request, the current
+// sibling path is not a complete ordering barrier.
 //
 // `erlang:is_process_alive/1` is already wired as a PROCESS_BIF_REGISTRY entry
 // that bypasses the Erlang wrapper entirely. The /2 form is wired here for
@@ -10069,7 +10079,9 @@ pub const ERTS_INTERNAL_IS_PROCESS_ALIVE_2_COST: u32 = 2;
 /// `erts_internal:is_process_alive(Pid, Ref) -> ok`.
 ///
 /// Delivers `{Ref, true | false}` to the calling process's mailbox and returns
-/// `ok`. Synchronous in DREAM (single-scheduler guarantee).
+/// `ok`. DREAM currently answers synchronously. For a sibling-owned target,
+/// this can transiently report `true` while an earlier fatal signal remains
+/// queued at that target's owner; OTP orders the request through that queue.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c:4049`
 ///             (`erts_internal_is_process_alive_2`).

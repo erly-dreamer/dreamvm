@@ -130,21 +130,32 @@ Set `LimitNOFILE=131072` (or higher) in the systemd unit to match.
 
 ### `+S N` (or `+S N:M`): scheduler thread count
 
-**Support: HONORED**
+**Support: PARTIAL (PINNED RESIDUE)**
 
 `+S N` sets the total number of schedulers. `+S N:M` creates `N` scheduler
-workers and starts `M` online; the other workers remain parked until
-`erlang:system_flag(schedulers_online, M2)` brings them online. OTP also accepts
-`:M` (keep the default total), `N:` (keep the default online count), zero (reset
-that half to its host default), and negative values (subtract from that host
-default). The resolved counts must be between 1 and 1024, and online cannot
-exceed total.
+workers and reports `M` online. Under the current pinned-residency fallback, a
+worker above `M` still runs complete local slots so its timers, ingress, and
+residents cannot be stranded. `erlang:system_flag(schedulers_online, M2)`
+changes the reported online topology but cannot suspend an existing owner until
+owner-granted transfer exists. OTP also accepts `:M` (keep the default total),
+`N:` (keep the default online count), zero (reset that half to its host
+default), and negative values (subtract from that host default). The resolved
+counts must be between 1 and 1024, and online cannot exceed total.
 
 DREAM: parsed and applied to the BEAM scheduler set. Release builds default to
 the host's available parallelism when no value is supplied. The active value
 is readable through `erlang:system_info(schedulers)`; the initial or current
 online count is `erlang:system_info(schedulers_online)`. Run-queue reporting
-continues to reflect all `N` normal scheduler queues, including parked workers.
+continues to reflect all `N` normal scheduler queues, including a worker above
+the reported online count that still owns local residue.
+
+Unlike OTP, lowering the online count does not currently move an existing
+resident off a worker above the new count or suppress that owner's local event loop.
+It continues to admit descendants spawned by its residents and runs every
+scheduler-local source, so effective execution can exceed the reported online
+count. The selected owner-granted resident transfer and placement policy must
+close this compatibility gap before this setting can be classified as fully
+honored again.
 
 **vm.args**
 

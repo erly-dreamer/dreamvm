@@ -468,7 +468,7 @@ fn two_scheduler_crashdump_includes_every_scheduler() {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                    let _ = scheduler.run_one_gated();
+                    let _ = scheduler.run_one();
                     std::thread::yield_now();
                 }
             })
@@ -504,7 +504,7 @@ fn crashdump_run_queue_excludes_a_parked_task() {
     let mut scheduler = set.into_schedulers().remove(0);
     let worker = std::thread::spawn(move || {
         while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = scheduler.run_one_gated();
+            let _ = scheduler.run_one();
             std::thread::yield_now();
         }
     });
@@ -541,7 +541,7 @@ fn crashdump_deadline_omits_a_stalled_scheduler() {
     let worker_stop = Arc::clone(&stop);
     let worker = std::thread::spawn(move || {
         while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = responsive.run_one_gated();
+            let _ = responsive.run_one();
             std::thread::yield_now();
         }
     });
@@ -577,7 +577,7 @@ fn crashdump_skips_the_faulting_scheduler_without_waiting_for_it() {
     let worker_stop = Arc::clone(&stop);
     let worker = std::thread::spawn(move || {
         while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = healthy.run_one_gated();
+            let _ = healthy.run_one();
             std::thread::yield_now();
         }
     });

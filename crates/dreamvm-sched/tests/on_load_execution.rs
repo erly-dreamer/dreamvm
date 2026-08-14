@@ -382,7 +382,7 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
     let placement = Arc::new(Mutex::new(HashMap::<LocalPidKey, usize>::new()));
     let resolver_placement = Arc::clone(&placement);
     let identity_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         2,
         Arc::new(move |pid| {

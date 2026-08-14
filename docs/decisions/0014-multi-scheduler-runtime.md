@@ -1,8 +1,10 @@
 # 0014: Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)
 
-Status: Accepted and implemented. Amended by ADR 0043 for the C3 process
-authority replacement. The migration amendment and multi-worker named-
-distribution integration remain the current production implementation.
+Status: Accepted and implemented for dedicated scheduler threads, shared VM
+state, and queued cross-scheduler effects. Amended by ADR 0043 for the C3
+process authority replacement. The split migration amendment is historical:
+production now keeps each resident on its static admission home. ADR 0043's
+owner-granted transfer remains a future replacement contract.
 Date: 2026-06-12 (amended 2026-06-13 for migration ownership, 2026-07-16 for
 named distribution, and 2026-08-08 by ADR 0043)
 
@@ -25,11 +27,11 @@ replaces unrestricted child callbacks and raw substrate-query home routing with
 typed generation-bound admission, inspection, effect, fanout, reply, and close
 authority.
 
-The separate per-scheduler `ProcessTable`, `Process` and `Task` handoff,
-migration override, thief-selected queue token, and per-scheduler MPSC delivery
-point remain accurate descriptions of the current implementation until that
-joined migration lands. They are not retained architectural endpoints. ADR
-0043 makes no production implementation claim.
+The separate per-scheduler `ProcessTable` and per-scheduler MPSC delivery point
+remain current. The `Process` and `Task` handoff, thief-selected queue token,
+and dynamic migration override were deleted. The remaining compatibility
+override records only a resident's static non-base admission home and is
+scrubbed at exit. ADR 0043's joined owner-granted transfer is not implemented.
 
 ## Context
 
@@ -124,6 +126,13 @@ queue and `ProcessTable` and sharing one `Arc<Environment>`; tokio
 remains a separate multi-thread async runtime for trap futures and the
 I/O driver, which scheduler threads enter but never run a scheduler loop
 on (option (a)).** Specifically:
+
+Decision point 2, the movement clauses in points 3, 5, and 6, and the
+corresponding movement consequences below record the deleted first
+implementation. Current production has one owner-only queue per scheduler,
+fixed resident ownership, queued cross-owner effects, and no steal or handoff
+authority. `schedulers_online` reports compatibility topology but does not gate
+owner drive or placement under this fixed-residency fallback.
 
 1. **Thread model: option (a).** N = `+S` (default
    `available_parallelism()`). Each scheduler thread runs the existing
@@ -231,12 +240,12 @@ on (option (a)).** Specifically:
 - The Tokio worker pool sizes I/O multiplexing, not BEAM execution, so it need
   not scale 1:1 with `+S` and may be tuned independently.
 
-## Amendment (migration): the cross-table process-migration ownership model
+## Historical amendment: the deleted cross-table migration model
 
-*Added 2026-06-13. This amendment decides how a process moves between two
-scheduler-owned tables. The maintained protocol and balancing policy are in
-`docs/design/scheduler/scheduler-migration.md`; this ADR remains the authority for the
-ownership choice.*
+*Added 2026-06-13 and removed from production in August 2026. This section
+records the former move-via-inbox implementation. It grants no current movement
+authority. The selected future replacement is ADR 0043's consuming,
+owner-granted transfer.*
 
 Initial placement distributes process trees across the scheduler set. Dynamic
 balancing (an idle scheduler pulling work from a busy one) requires
@@ -297,9 +306,9 @@ maintained fairness workload demonstrates a gap. See
 
 ## References
 
-- `docs/design/scheduler/scheduler-migration.md`: migration and work stealing (the
-  move-via-inbox protocol, residency directory, balancing policy, and fairness
-  coverage).
+- `docs/design/scheduler/scheduler-migration.md`: current fixed residency, the
+  deleted move-via-inbox history, and the selected future owner-granted
+  transfer.
 - `docs/design/scheduler/multi-scheduler-runtime.md`: the full architecture +
   roadmap (this ADR is the core commitment).
 - `docs/design/scheduler/scheduler-environment-decomposition.md`: the prerequisite

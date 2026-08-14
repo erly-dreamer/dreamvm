@@ -523,9 +523,10 @@ let vm = Vm::start_blocking(
 The count includes BEAM processes, native async/thread/fiber homes, and
 runtime-owned helpers on every scheduler worker. A Rust start beyond the limit
 returns `SpawnError::ProcessLimitReached`; a BEAM spawn raises
-`error:system_limit`. Process migration between scheduler workers does not
-change the count. Each `Vm` owns an independent limit, so one embedded VM cannot
-consume another's allowance.
+`error:system_limit`. Scheduler placement does not change the count. Current
+residents stay on their admission worker, and any later owner-granted movement
+must retain the same admission. Each `Vm` owns an independent limit, so one
+embedded VM cannot consume another's allowance.
 
 The default matches OTP's `1_048_576` process ceiling. `ProcessLimit::new`
 checks the finite `1..=134_217_727` runtime domain before VM construction.

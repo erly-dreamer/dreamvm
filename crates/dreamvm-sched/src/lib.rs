@@ -65,7 +65,7 @@
 //!   queue with [`Scheduler::run_one`] / [`Scheduler::run`] /
 //!   [`Scheduler::run_entry`].
 //! - [`SchedulerSet`]: build the sibling schedulers of one VM and wire their
-//!   shared routing, migration, and quiescence.
+//!   shared routing, static placement, and quiescence.
 //! - [`Environment`]: VM-wide state (atoms, BIF tables, code and module
 //!   registries, ETS, persistent terms) shared by all schedulers through an
 //!   [`Arc`].
@@ -152,13 +152,6 @@ pub mod runtime_observation {
         CrossSchedulerActivitySnapshot, MigrationOverrideSnapshot,
     };
 }
-
-/// Private, counter-first RA-3 balancing protocol tournament.
-///
-/// The module is a shadow kernel. It does not install a scheduler policy or
-/// alter process and PID behavior.
-#[cfg(all(feature = "beam", feature = "balancing-tournament"))]
-pub mod balancing_tournament;
 
 /// Private, counter-first RA-4 PID-directory and resident-layout tournament.
 ///

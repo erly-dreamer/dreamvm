@@ -29,18 +29,13 @@
 //! `register` calls interleaved without corrupting the `next_id` counter or
 //! delivering a message to the wrong registry.
 //!
-//! A third scenario (the R6 serving-migration socket-follow proof) models a
-//! socket whose controlling process *migrates* between two schedulers while a
-//! delivery is pending. The registry is per-VM (shared across the `N` scheduler
-//! threads); each scheduler drains only the sockets it currently owns, filtered
-//! on physical residency (`drain_where(|owner| table.contains(owner))`). When the
-//! owner migrates `V -> T`, `V`'s residency view for the owner goes false and
-//! `T`'s goes true, ordered by the migration inbox handoff (V removes the process
-//! before T installs it). This harness proves the shared-registry drain stays
-//! exactly-once across that ordered ownership flip: the pending socket message is
-//! delivered by exactly one scheduler and never lost in the transit window (where
-//! neither scheduler owns the process) -- the socket-follow correctness the
-//! serving-path steal re-enable depends on.
+//! A third scenario preserves the historical R6 serving-migration socket-follow
+//! proof as evidence for a future consuming owner-granted transfer. Current
+//! production keeps the controlling process on one fixed owner and never enters
+//! this residency flip. The model proves the shared-registry drain remains
+//! exactly once across an ordered ownership change: the pending socket message
+//! is delivered by one scheduler and never lost while neither side owns the
+//! process.
 
 #![cfg(loom)]
 
@@ -172,16 +167,15 @@ fn concurrent_register_yields_distinct_ids() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 3: socket-follow across an owner migration (R6 serving migration)
+// Scenario 3: historical socket-follow across an owner migration
 //
 // A socket's controlling process P is armed for active-mode delivery with one
 // message pending in its channel. P migrates from scheduler V to scheduler T.
-// Production models each scheduler's residency as its OWN process table
-// (`table.contains(P)`), read inside `drain_where`; the migration handoff moves
-// P out of V's table and into T's, ORDERED by the inbox FIFO (V removes before
-// T installs -- `loom_migration.rs` proves that handoff FIFO). We model that
-// ordered flip with two residency flags and let the two schedulers' drains race
-// the migration:
+// The retired implementation modeled each scheduler's residency as its own
+// process table, read inside `drain_where`. Its handoff moved P out of V's table
+// before installing it in T's. We retain that ordered flip as future transfer
+// evidence, using two residency flags while the scheduler drains race it.
+// Current fixed-owner production does not execute this transition.
 //
 //   MIGRATE thread: v_owns := false; then t_owns := true  (V-remove -> T-install)
 //   V-DRAIN thread:  drain_where(|o| o == P && v_owns)
@@ -200,7 +194,7 @@ fn concurrent_register_yields_distinct_ids() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn socket_delivery_follows_owner_across_migration_residency_flip() {
+fn historical_socket_delivery_follows_owner_across_migration_residency_flip() {
     loom::model(|| {
         let domain = VmIdentityDomain::new();
         let owner = test_pid(&domain, 1);
@@ -214,14 +208,13 @@ fn socket_delivery_follows_owner_across_migration_residency_flip() {
             .expect("local owner");
         registry.arm(id, ActiveMode::True, owner.clone(), Some(rx));
 
-        // Residency flags: P starts resident on V; the migration flips it to T.
-        // The ordered store (V-remove happens-before T-install) mirrors the
-        // migration inbox handoff's FIFO edge (loom_migration.rs #1).
+        // Historical residency flags: P starts resident on V and the model
+        // flips it to T. V removal happens before T installation.
         let v_owns = Arc::new(AtomicBool::new(true));
         let t_owns = Arc::new(AtomicBool::new(false));
 
-        // The migration thread touches only residency (the per-scheduler process
-        // tables in production), not the shared socket registry.
+        // The modeled handoff touches only residency, not the shared socket
+        // registry.
         let v_mig = Arc::clone(&v_owns);
         let t_mig = Arc::clone(&t_owns);
         let h_mig = loom::thread::spawn(move || {

@@ -1,11 +1,11 @@
-//! Compute-parallel scheduler-scaling harness.
+//! Fixed-residency scheduler-count harness.
 //!
 //! Reproduces the shape of `scripts/perf-rigs/parscale.escript`: `M` independent
 //! CPU-bound worker processes, ALL seeded on scheduler 0 (the escript-main clump),
-//! then `N` real scheduler threads drive them to completion. Steal-on-idle is the
-//! only thing that can spread the clump across the idle siblings. We time the
-//! wall-clock to drain all `M` workers and print ms -- so `perf record` and
-//! `hyperfine` can A/B the scheduler count and the candidate fixes.
+//! then `N` real scheduler threads drive them to completion. Residents are
+//! structurally pinned, so the idle siblings cannot spread the clump. We time
+//! the wall-clock to drain all `M` workers and print ms so `perf record` and
+//! `hyperfine` can compare scheduler counts without implying movement.
 //!
 //! FINDING (2026-07-02, `perf` now available): the doc's code-read hypothesis
 //! (distribution quality / cache-cold landing) was WRONG. `perf record` of the
@@ -16,19 +16,18 @@
 //! scheduler thread shares the daemon's single `Arc`, so the refcount cache line
 //! ping-ponged across cores. Reading the counter through a borrow instead
 //! eliminated the regression (+S8 5522ms -> 687ms; +S16 6259 -> 478; monotonic
-//! scaling restored). The `--placement` flag remains for future distribution-
-//! quality experiments, but was not the fix.
+//! scaling restored). That historical movement experiment is no longer part of
+//! the fixed-residency scheduler model.
 //!
 //! Usage:
-//!   parscale <N> [M] [K] [--placement]   run once at N schedulers, print ms
-//!   parscale sweep [M] [K] [--placement] run N=1,2,4,8,16 and print a table
+//!   parscale <N> [M] [K]   run once at N schedulers, print ms
+//!   parscale sweep [M] [K] run N=1,2,4,8,16 and print a table
 //!
 //! Defaults: M=16 workers, K=2_000_000 iterations each.
 
-use std::collections::HashMap;
 use std::env;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -36,12 +35,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{Pid as DreamPid, Term, VmIdentityDomain};
-
-fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
-    pid.local_parts(domain)
-        .expect("placement only tracks pids owned by this VM")
-}
+use dreamvm_term::Term;
 
 /// A terminating CPU-bound countdown: `loop(N)` runs `N` iterations then returns.
 ///
@@ -110,29 +104,10 @@ fn countdown_module(
 
 /// Build `n` schedulers, clump `m` countdown workers (K iterations each) on
 /// scheduler 0, drive to completion on `n` OS threads, return wall-clock ms.
-fn run_scaling(n: usize, m: usize, k: i64, spawn_placement: bool) -> u128 {
-    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
-    let resolver_map = Arc::clone(&placement);
+fn run_scaling(n: usize, m: usize, k: i64) -> u128 {
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
-    let domain = primary.vm_identity_domain().clone();
-    let resolver_domain = domain.clone();
-    let set = SchedulerSet::build_with_home_of(
-        primary,
-        n,
-        Arc::new(move |pid: &DreamPid| {
-            *resolver_map
-                .lock()
-                .expect("placement poisoned")
-                .get(&local_pid_key(pid, &resolver_domain))
-                .unwrap_or(&0)
-        }),
-    );
+    let set = SchedulerSet::build(primary, n);
     let mut schedulers = set.into_schedulers();
-    if spawn_placement {
-        for s in &mut schedulers {
-            s.set_spawn_placement_enabled(true);
-        }
-    }
 
     // `-/2` ref -- BifTable::new() is deterministic, so the ref index matches the
     // scheduler's own table (the same assumption the jit fixtures rely on).
@@ -143,7 +118,7 @@ fn run_scaling(n: usize, m: usize, k: i64, spawn_placement: bool) -> u128 {
     // Clump all workers on scheduler 0.
     for i in 0..m {
         let (module, func) = countdown_module(schedulers[0].atom_table(), minus, &format!("w{i}"));
-        let pid = schedulers[0].spawn(
+        schedulers[0].spawn(
             module,
             EntryPoint {
                 function: func,
@@ -151,10 +126,6 @@ fn run_scaling(n: usize, m: usize, k: i64, spawn_placement: bool) -> u128 {
             },
             SpawnOpts::default(),
         );
-        placement
-            .lock()
-            .expect("placement poisoned")
-            .insert(local_pid_key(&pid, &domain), 0);
     }
 
     let completed = Arc::new(AtomicUsize::new(0));
@@ -204,12 +175,7 @@ fn run_scaling(n: usize, m: usize, k: i64, spawn_placement: bool) -> u128 {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let placement = args.iter().any(|a| a == "--placement");
-    let positional: Vec<&String> = args
-        .iter()
-        .skip(1)
-        .filter(|a| !a.starts_with("--"))
-        .collect();
+    let positional: Vec<&String> = args.iter().skip(1).collect();
 
     let mode = positional.first().map(|s| s.as_str()).unwrap_or("sweep");
     let m: usize = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(16);
@@ -218,13 +184,12 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2_000_000);
 
-    let tag = if placement { " (spawn-placement)" } else { "" };
     if mode == "sweep" {
-        println!("parscale sweep: M={m} workers, K={k} iters/worker{tag}");
+        println!("parscale fixed-residency sweep: M={m} workers, K={k} iters/worker");
         println!("{:>4}  {:>10}  {:>8}", "N", "ms", "vs +S1");
         let mut base = 0u128;
         for &n in &[1usize, 2, 4, 8, 16] {
-            let ms = run_scaling(n, m, k, placement);
+            let ms = run_scaling(n, m, k);
             if n == 1 {
                 base = ms.max(1);
             }
@@ -233,7 +198,7 @@ fn main() {
         }
     } else {
         let n: usize = mode.parse().expect("N must be an integer or 'sweep'");
-        let ms = run_scaling(n, m, k, placement);
-        println!("N={n} M={m} K={k}{tag}: {ms} ms");
+        let ms = run_scaling(n, m, k);
+        println!("N={n} M={m} K={k}: {ms} ms");
     }
 }

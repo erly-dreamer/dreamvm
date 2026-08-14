@@ -78,27 +78,31 @@ impl Priority {
 }
 
 // ---------------------------------------------------------------------------
-// Steal handles
+// Run-queue observation
 // ---------------------------------------------------------------------------
 
-/// The steal-end handles for one scheduler's run queue, one `Stealer` per
-/// priority level.
+/// Read-only observation of one scheduler's run-queue depth.
 ///
-/// A `Stealer` is the `Send + Sync + Clone` end of a Chase-Lev deque. Sibling
-/// schedulers use these handles for idle pulls and load observation; a
-/// one-scheduler VM creates the handles but has no sibling that can use them.
-///
-/// Candidate selection prefers `normal` before `high` before `max`, leaving a
-/// busy scheduler's urgent work local when lower-priority work is available.
+/// The Chase-Lev read ends remain private implementation details. Runtime
+/// owners may sample the combined depth for `statistics/1`, but cannot remove
+/// another scheduler's queue token.
 #[derive(Clone)]
-pub struct StealHandles {
-    /// Steal end of the `Max` lane.
-    pub max: Stealer<Pid>,
-    /// Steal end of the `High` lane.
-    pub high: Stealer<Pid>,
-    /// Steal end of the merged `Normal`/`Low` lane. The stolen item carries
-    /// its `schedule_count` while it is being selected for migration.
-    pub normal: Stealer<(Pid, u8)>,
+pub struct RunQueueObserver {
+    max: Stealer<Pid>,
+    high: Stealer<Pid>,
+    normal: Stealer<(Pid, u8)>,
+}
+
+impl RunQueueObserver {
+    /// Return the number of queued processes across every priority lane.
+    pub fn len(&self) -> usize {
+        self.max.len() + self.high.len() + self.normal.len()
+    }
+
+    /// Return whether every priority lane is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -118,26 +122,24 @@ pub struct StealHandles {
 /// back and pops from the front. A fairness rotation is therefore one pop
 /// followed by one push, moving the front entry to the back.
 ///
-/// Two owner-side operations a Chase-Lev `Worker` cannot express natively --
+/// Two owner-side operations a Chase-Lev `Worker` cannot express natively,
 /// front-insertion (`enqueue_front`) and mid-queue removal (`remove_by_pid`)
-/// -- are implemented by draining the lane into a scratch `Vec` on the owner's
+/// are implemented by draining the lane into a scratch `Vec` on the owner's
 /// end, rewriting it, and re-pushing in order. Both are off the hot scheduling
 /// path (spawn-intent drain and process exit respectively), so the O(n)
-/// rebuild is acceptable. A cloned stealer may operate concurrently with the
-/// rebuild; the deque gives each entry to either the owner or a thief exactly
-/// once. The rebuild preserves the relative order of entries the owner
-/// successfully drained, but it does not impose an atomic snapshot on thieves.
+/// rebuild is acceptable. The rebuild preserves the relative order of entries the owner
+/// successfully drained. Queue-depth observations are concurrent snapshots and
+/// do not impose an atomic view across lanes.
 ///
-/// The per-level `Stealer` handles are held alongside the `Worker`s and
-/// exposed via [`stealers`](PriorityQueue::stealers) to sibling schedulers.
+/// The per-level read ends are held in an opaque observer used only for live
+/// queue-depth statistics.
 pub struct PriorityQueue {
     max: Worker<Pid>,
     high: Worker<Pid>,
     /// Merged normal/low queue: `(pid, schedule_count)`. Normal processes
     /// enter with count 1, low processes with `RESCHEDULE_LOW`.
     normal: Worker<(Pid, u8)>,
-    /// The steal ends of the three lanes, cloned by sibling schedulers.
-    stealers: StealHandles,
+    observer: RunQueueObserver,
 }
 
 impl PriorityQueue {
@@ -146,7 +148,7 @@ impl PriorityQueue {
         let max = Worker::new_fifo();
         let high = Worker::new_fifo();
         let normal = Worker::new_fifo();
-        let stealers = StealHandles {
+        let observer = RunQueueObserver {
             max: max.stealer(),
             high: high.stealer(),
             normal: normal.stealer(),
@@ -155,17 +157,13 @@ impl PriorityQueue {
             max,
             high,
             normal,
-            stealers,
+            observer,
         }
     }
 
-    /// Clone the per-level steal handles for this scheduler's run queue.
-    ///
-    /// Each returned handle is `Send + Sync + Clone`. Callers select candidates
-    /// from these deques, then complete ownership transfer through the
-    /// scheduler migration protocol.
-    pub fn stealers(&self) -> StealHandles {
-        self.stealers.clone()
+    /// Clone the read-only observer for this scheduler's run queue.
+    pub fn observer(&self) -> RunQueueObserver {
+        self.observer.clone()
     }
 
     /// Enqueue `pid` at the given priority.
@@ -299,14 +297,13 @@ impl PriorityQueue {
 //
 // `crossbeam_deque::Worker` (Chase-Lev) only exposes owner `push` (to the
 // back) and `pop` (from the front, in `new_fifo` flavor). Two operations the
-// run queue needs -- front-insertion and predicate-removal -- are not
+// run queue needs, front-insertion and predicate-removal, are not
 // expressible directly, so they are implemented by draining the lane into a
 // scratch `Vec` (owner end, front-to-back order), rewriting it, and re-pushing
 // in the same order. Both callers (`enqueue_front` for spawn-intent drain,
 // `retain` for process-exit scrub) are off the hot scheduling path, so the
-// O(n) rebuild is acceptable. A sibling stealer may claim entries while the
-// owner drains or restores the lane; the deque arbitrates ownership of each
-// entry. The helper preserves the order of the entries the owner obtains.
+// O(n) rebuild is acceptable. The helper preserves the order of the entries
+// the owner obtains.
 
 /// Drain a `Worker` into a `Vec` in owner-dequeue order (front first).
 fn drain_to_vec<T>(w: &Worker<T>) -> Vec<T> {
@@ -657,7 +654,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // FIFO owner order and Worker/Stealer integration.
+    // FIFO owner order and read-only observation.
     // -----------------------------------------------------------------------
 
     /// The `Worker::new_fifo` backing must reproduce the exact owner-dequeue
@@ -706,81 +703,24 @@ mod tests {
         assert!(q.dequeue().is_none());
     }
 
-    /// The per-level `Stealer` handles are clonable and `Send`/`Sync`, and
-    /// merely holding them does not perturb the owner's dequeue order.
+    /// A cloned observer is `Send` and `Sync`, reports exact queue depth, and
+    /// cannot remove queue entries.
     #[test]
-    fn holding_stealers_does_not_disturb_owner_order() {
+    fn observer_reports_depth_without_disturbing_owner_order() {
         let mut q = PriorityQueue::new();
-        let handles = q.stealers();
-        // Compile-time witness for sibling scheduler threads.
+        let observer = q.observer();
         fn assert_send_sync<T: Send + Sync>(_: &T) {}
-        assert_send_sync(&handles);
-        let _cloned = handles.clone();
+        assert_send_sync(&observer);
+        assert!(observer.is_empty());
 
         let p1 = make_pid(1);
         let p2 = make_pid(2);
         q.enqueue(p1.clone(), Priority::Normal);
         q.enqueue(p2.clone(), Priority::Normal);
-        // Owner order is FIFO while no sibling consumes from the handles.
+        assert_eq!(observer.len(), 2);
         assert_eq!(q.dequeue(), Some(p1));
+        assert_eq!(observer.len(), 1);
         assert_eq!(q.dequeue(), Some(p2));
-    }
-
-    /// Work-stealing deque integration, exercised here with real
-    /// threads since `dreamvm-sched` cannot build under `--cfg loom` -- it
-    /// transitively depends on `tokio::net`, which is `#![cfg(not(loom))]`;
-    /// crossbeam-deque ships its own loom suite for the deque internals). The
-    /// owner pops from one end while a thief steals from the other; assert
-    /// every pushed pid is observed exactly once across both, with no loss and
-    /// no duplication, over many runs to shake out interleavings.
-    #[test]
-    fn worker_steal_vs_pop_loses_nothing_and_duplicates_nothing() {
-        use std::collections::HashSet;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        const N: u32 = 2000;
-        for _ in 0..16 {
-            let mut q = PriorityQueue::new();
-            for id in 0..N {
-                q.enqueue(make_pid(id), Priority::Normal);
-            }
-            // The thief uses the cloned steal end of the normal lane.
-            let thief_stealer = q.stealers().normal;
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_t = Arc::clone(&stop);
-
-            let thief = std::thread::spawn(move || {
-                let mut stolen: Vec<u32> = Vec::new();
-                while !stop_t.load(Ordering::Relaxed) {
-                    if let crossbeam_deque::Steal::Success((pid, _count)) = thief_stealer.steal() {
-                        stolen.push(pid.id());
-                    }
-                }
-                // Final drain after the owner signals done.
-                while let crossbeam_deque::Steal::Success((pid, _count)) = thief_stealer.steal() {
-                    stolen.push(pid.id());
-                }
-                stolen
-            });
-
-            // Owner drains via the fairness dequeue path.
-            let mut popped: Vec<u32> = Vec::new();
-            while let Some(pid) = q.dequeue() {
-                popped.push(pid.id());
-            }
-            stop.store(true, Ordering::Relaxed);
-            let stolen = thief.join().expect("thief thread panics");
-
-            let mut seen: HashSet<u32> = HashSet::new();
-            for id in popped.iter().chain(stolen.iter()) {
-                assert!(seen.insert(*id), "pid {id} observed twice (duplication)");
-            }
-            assert_eq!(
-                seen.len(),
-                N as usize,
-                "every pushed pid must be observed exactly once (no loss)"
-            );
-        }
+        assert!(observer.is_empty());
     }
 }

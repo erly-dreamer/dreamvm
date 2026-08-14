@@ -65,12 +65,12 @@ non-PID owner remains separate.
   `PidGenerator`, `PidNumber`, `PidAllocationError`, and
   `PidGenerator::{try_next, next}`;
   `crates/dreamvm-process/src/pid_directory.rs`: `PidDirectory`,
-  `FreshPidReservation`, `PendingSpawnActivation`, `MigrationPidReservation`,
-  `PidDirectory::{reserve_fresh, reserve_existing, retain_migration,
-  directory_generation, prepare_pending_spawn_activation,
-  seed_initial_route, resolve_route, begin_migration, remove}`, and the
-  sibling-root
-  constructor path;
+  `FreshPidReservation`, `PendingSpawnActivation`,
+  `PidDirectory::{reserve_fresh, reserve_existing, directory_generation,
+  prepare_pending_spawn_activation, seed_initial_route, resolve_route,
+  remove}`, and the sibling-root constructor path. The crate-private
+  `PidMigration` and `begin_migration` remain an inactive future-transfer
+  precursor with no scheduler production consumer;
   `crates/dreamvm-process/src/process_limit.rs`: `ProcessLimit`,
   `ProcessAdmission`, `ProcessAdmission::{try_reserve, release}`, and
   `ProcessAdmissionReservation`;
@@ -101,16 +101,18 @@ non-PID owner remains separate.
   retains exact resident-map and conditional pending-limit capacity in
   `ReservedProcess`, keeps the process private with no `SpawnIntent`, and moves
   the same directory capability into the infallible publication tail. The
-  current cell implements `Reserved`, `PendingSpawn`, `Active`, `Moving`,
-  `Closing`, persistent `Dead`, exact reclamation, and same-key reuse under a
-  newer generation. Pending-spawn activation validates and pins the
-  exact generation, retains pool capacity, seats task plus `Runnable` state
-  privately, flips the cell to `Active`, then publishes queue membership and
-  the stealable token last. Scheduler-wired file devices keep their reservation
+  current cell implements `Reserved`, `PendingSpawn`, `Active`, `Closing`,
+  persistent `Dead`, exact reclamation, and same-key reuse under a newer
+  generation. Its inactive future-transfer precursor also represents
+  `Moving`. Pending-spawn activation validates and pins the exact generation,
+  retains pool capacity, seats task plus `Runnable` state privately, flips the
+  cell to `Active`, then publishes owner-only queue membership last.
+  Scheduler-wired file devices keep their reservation
   in a move-only lifecycle event and acknowledge host-side PID return only
   after exact resident publication, including replies routed to a sibling
-  scheduler. Migration carries an exact-generation lease instead of a
-  free-standing admission permit.
+  scheduler. Production carries no migration lease or resident handoff.
+  `MigrationOverride` records only a static non-base admission home and is
+  scrubbed at exact exit.
   The process-private movement precursor adds a nonwrapping route epoch and an
   exact phase-preserving `PendingSpawn | Active -> Moving -> PendingSpawn |
   Active` transition. Its observational snapshot grants no authority, begin
@@ -124,8 +126,9 @@ non-PID owner remains separate.
   resident while the cell remains `Closing` and admitted, then publish `Dead`
   and release `+P` once. Route pins keep only the exact dead cell alive; a weak
   tombstone fences reuse until the last pin reclaims it. The scheduler has not
-  adopted movement and still retains
-  `MigrationOverride`, compatibility resident flight, and split wake ownership.
+  adopted movement. It retains `MigrationOverride` only for non-base static
+  admission homes, plus split wake ownership; compatibility resident flight is
+  deleted.
 - **C3 authority:** one VM-local transaction reserves the exact vacant
   directory generation and process-limit admission before publication. It
   privately constructs `Reserved`, then seats one boxed `PendingSpawn`
@@ -252,31 +255,29 @@ non-PID owner remains separate.
 - **Current entries:** `crates/dreamvm-process/src/live_set.rs`:
   the shared process-publication backing, `DirectoryGeneration`, `ArrivalCell`,
   `RouteEpoch`, `DirectoryEntry`, `PreparedProcessPublication`,
-  `StartedRouteMigration`, `PreparedRouteMigrationActivation`,
-  `PreparedPendingSpawnActivation`, and
-  `PreparedRouteHomeUpdate`;
+  `StartedRouteMigration`, `PreparedRouteMigrationActivation`, and
+  `PreparedPendingSpawnActivation`;
   `crates/dreamvm-process/src/pid_directory.rs`:
   `ExactRouteKey`, `ResolvedPidRoute`, `ResolvedPidRouteState`, `PidMigration`,
   `PreparedPidMigrationActivation`, `PidMigrationError`,
   `PidMigrationObservation`,
   `PidDirectory::{enable_inbox_routes, directory_generation,
-  prepare_pending_spawn_activation, seed_initial_route,
-  prepare_route_home_update, resolve_route,
+  prepare_pending_spawn_activation, seed_initial_route, resolve_route,
   re_resolve_route, begin_migration, remove}`;
   `crates/dreamvm-process/src/inbox_directory.rs`: the read-only
   `InboxDirectory::{get, len, is_empty}` facade;
   `crates/dreamvm-resources/src/cross_sched.rs`:
   `MigrationOverride`, `PreparedMigrationOverride`,
-  `MigrationOverride::{get, prepare_fresh_set, set, remove}`, and
+  `MigrationOverride::{get, prepare_fresh_set, remove}`, and
   `CrossSchedSignal::target`; `crates/dreamvm-process/src/table.rs`:
   `CrossSchedOutbox` fields `home`, `senders`, `routed_senders`,
-  `migration_home`, `home_of`, `wake_home`, and `activity`, plus
+  `placement_home`, `home_of`, `wake_home`, and `activity`, plus
   `ProcessTable::{install_cross_sched_outbox,
   install_routed_cross_sched_outbox, install_cross_sched_activity,
   install_inbox_directory,
   inbox_directory_installed, inbox_owner, scheduler_home,
   cross_sched_installed, set_cross_sched_waker, has_cross_sched_outbox,
-  cross_sched_home, resolve_home, route_migration_to}`;
+  cross_sched_home, resolve_home}`;
   `crates/dreamvm-sched/src/scheduler_set.rs`:
   `home_index`, `wire_schedulers`, and `wire_scheduler_refs`.
 - **Current authority:** `PidDirectory` owns one sixteen-shard backing keyed by
@@ -293,30 +294,27 @@ non-PID owner remains separate.
   source, destination, and producer. Exact destination activation, explicit
   restoration, and abandonment all publish the original visible phase at the
   selected home and retain the incremented epoch. Abandonment never releases
-  `+P`. Current scheduler migration retains the exact
-  directory generation, validates the stable producer, and retains the shard
-  until destination seating before changing home. That compatibility adapter
-  advances the route epoch with the home update but never publishes `Moving`.
-  Its armed resident envelope explicitly owns cleanup: abandonment or a
-  pre-seat failure seals admission, drops the process while `Closing` and `+P`
-  remain, then finishes `Dead`; successful installation performs all fallible
-  preparation first and transfers process plus reservation in one
-  allocation-free seat.
+  `+P`. No production scheduler adopts this inactive movement precursor or
+  changes a live resident's route home.
   At one scheduler the cell's route field remains empty. Scheduler-set
   assembly enables routes through `PidDirectory` and uses one exact
   PID-and-generation transition for pre-wiring residents. That transition
   requires a live route-less cell and rejects foreign, stale, or duplicate
-  writes; `InboxDirectory` exposes no mutation. The separate
-  sixteen-shard `MigrationOverride` still publishes migrated home. Production
+  writes; `InboxDirectory` exposes no mutation. The separate sixteen-shard
+  `MigrationOverride` publishes only a non-base admission home and removes it
+  on process exit. Production
   delivery checks physical residency first, then uses one coherent exact route
   to select the producer and stamp its typed wake. The receiver re-resolves
-  before acting and consults the movement override only after resident absence.
+  before acting. After a physical-residency miss, raw coordination uses the
+  exact generation-stamped `PendingSpawn` or `Active` PID-directory home. It
+  excludes `Moving` and falls back to static or base placement only when no
+  live route exists.
   Per-table installation methods separately inject raw control senders, exact
   wake senders, source activity, the read facade, and a type-erased notify
   callback. There is no scheduler adoption of the `Moving` precursor or final
   generation-aware wake frontier. Persistent dead state, lookup-pin reuse
-  fencing, and reclamation are current; resident, queue, movement, and final
-  arrival ownership remain split.
+  fencing, and reclamation are current; resident, queue, and final arrival
+  ownership remain split.
 - **C3 authority:** one generation-stamped directory slot and stable
   `ArrivalCell` own admission, lifecycle, exact owner, route epoch, wake
   frontier, and reclamation pinning. The selected safe physical ingress uses
@@ -347,7 +345,7 @@ non-PID owner remains separate.
   not touch its cache lines.
 - **Evidence:** `live_set.rs`, `inbox_directory.rs`, `table.rs`,
   `scheduler_set.rs`, and their reservation-failure, stale-generation,
-  duplicate-seed, stale-producer, migration, close, one-scheduler,
+  duplicate-seed, stale-producer, inactive movement-precursor, close, one-scheduler,
   multi-scheduler, and real-thread no-half-state tests; `cross_sched.rs`;
   `crates/dreamvm-process/tests/loom_pid_route_epoch.rs`;
   exact delivery-wake stage, repost, route-classification, and action
@@ -493,7 +491,7 @@ non-PID owner remains separate.
   multi-scheduler ingress allocation, not every N=1 process row.
 - **Evidence:** the named methods; `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
   `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs`;
-  `migration_mailbox_strand.rs`;
+  `crates/dreamvm-sched/tests/pinned_residency_delivery.rs`;
   [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
 
 ### P06. Cross-scheduler records and reply cells (`MAPPED`)
@@ -504,10 +502,10 @@ non-PID owner remains separate.
   `MonitorDown`, `Exit`, `GroupLeader`, `SystemTask`, `Wake`,
   `IntrospectRequest`, `IntrospectReply`, `CheckProcessCode`,
   `SuspendProcess`, `ResumeProcess`, `ReleaseSuspend`, `AccessTimer`,
-  `MigrateRequest`, `SetTraceFlags`, and `Migrate`; `StagedToken`,
+  `SetTraceFlags`; `StagedToken`,
   `CrossSchedSystemTask`, `IntrospectItems`, `KeyListItem`,
-  `IntrospectReply::{new, deliver, take, is_delivered, routed_waiter_slot}`,
-  `MigrationPayload`, and `MigratePayload`;
+  and `IntrospectReply::{new, deliver, take, is_delivered,
+  routed_waiter_slot}`;
   `crates/dreamvm-sched/src/io.rs`: `SchedulerIo::{sched_inbox_tx,
   sched_inbox_rx, routed_pid_inbox_tx, routed_pid_inbox_rx,
   sched_inbox_notify}`;
@@ -518,12 +516,12 @@ non-PID owner remains separate.
   `apply_local_cross_sched_signal`, and `is_forwardable_cross_sched`.
 - **Current authority:** a typed exact-route MPSC lane carries only staged
   delivery wakes. One raw lane still mixes PID controls, inspection, timer,
-  tracing, suspension, migration, and external-completion wakes. Delivery
+  tracing, suspension, and external-completion wakes. Delivery
   payload variants remain in `CrossSchedSignal` as construction values but
   production routing stages them into the exact producer rather than sending
   them over the raw lane. `IntrospectReply` is a cloneable mutex cell locally
-  and a routed result at N>1. Migration erases a move-only payload behind a
-  trait object.
+  and a routed result at N>1. No current cross-scheduler record transfers
+  resident ownership.
 - **C3 authority:** every PID-targeted record reserves and stages against the
   exact `ArrivalCell`; the owner drains it under `RunLease`. Reply completion
   retains requester PID and generation and wakes through the same authority.
@@ -536,15 +534,19 @@ non-PID owner remains separate.
   runnable or direct-arrival publication.
 - **Bridge or deletion:** split scheduler-only control from PID ingress; delete
   the remaining raw PID-control forwarding, cloneable shared reply ownership,
-  delivery payload variants retained only as internal construction values, and
-  the type-erased migration arm after exact arrival and transfer records exist.
+  and delivery payload variants retained only as internal construction values.
+  A future owner-granted transfer record must be a typed consuming capability,
+  not a restored raw migration payload arm.
 - **VM and density risk:** N=1 retains no sibling channels or reply-route maps.
   Per-request cells remain cold and bounded; no reply cell or channel handle is
   embedded in every resident.
 - **Evidence:** `cross_sched.rs`, `io.rs`, and `run_loop/drain.rs`;
   `crates/dreamvm-resources/tests/loom_cross_sched_inbox.rs` and
   `loom_introspect_reply.rs`; scheduler cross-scheduler signal and process-info
-  tests; `migration_mailbox_strand.rs` exact stale-route wake regressions.
+  tests; `crates/dreamvm-sched/tests/pinned_residency_delivery.rs` exact-route
+  terminal and no-op regressions;
+  `crates/dreamvm-sched/tests/pending_spawn_control_routing.rs` exact live-home
+  raw-control and substrate-query routing before static placement publication.
 
 ## External and asynchronous ingress
 
@@ -607,8 +609,7 @@ non-PID owner remains separate.
   `crates/dreamvm-sched/src/process_kernel.rs`:
   `ProcessKernel::SubstrateQueryRouter` and the native query drain and apply
   path; `crates/dreamvm-sched/src/run_loop/drain.rs`:
-  `Scheduler::drain_substrate_queries`, `apply_substrate_query`, and
-  `pending_migration_queries`.
+  `Scheduler::drain_substrate_queries` and `apply_substrate_query`.
 - **Current authority:** one query channel mixes PID effects, lifecycle reads,
   resident inspection, VM-service reads, and node-wide fanout. Raw
   `process_target` routes `RustlerNifSend` by caller, routes
@@ -619,8 +620,8 @@ non-PID owner remains separate.
   `IsProcessAlive` terminals now enter the same table-backed semantic operation
   only after local identity classification and owner routing; the local path
   retains one resident-map probe, and each runtime retains its prior nonlocal
-  answer without entering resident storage. Migration buffers queries against
-  a destination home and one-shot reply senders carry no common close terminal.
+  answer without entering resident storage. One-shot reply senders carry no
+  common close terminal.
   Live proc-info, process-killer, and multipart process-list contributions now
   bind `ResidentOps` once under exclusive scheduler ownership, capture the
   existing owned PID and process-snapshot collections, and end resident
@@ -645,10 +646,10 @@ non-PID owner remains separate.
   owner at its declared boundary and cannot return a plausible partial node
   view. A resident read cannot race activation, GC, close, or movement.
 - **Bridge or deletion:** delete `SubstrateQuery::process_target`, raw
-  `SubstrateQueryRouter` home selection, `pending_migration_queries`, and the
-  duplicate BEAM and native table-apply authorities. The enum may remain as
-  transport only after typed effect, lifecycle, service, inspection, and fanout
-  operations own routing and terminal reply semantics. Replace the current
+  `SubstrateQueryRouter` home selection, and the duplicate BEAM and native
+  table-apply authorities. The enum may remain as transport only after typed
+  effect, lifecycle, service, inspection, and fanout operations own routing and
+  terminal reply semantics. Replace the current
   owner-local `ResidentOps::is_alive` implementation with the exact directory
   lifecycle observation; it does not justify an inspection `RunLease`. Preserve
   the live process-list semantic capture when its call-scoped implementation
@@ -892,8 +893,8 @@ non-PID owner remains separate.
   messages, subscriptions, or ports, not all processes. A process with none of
   these features retains no new field. Separate VMs keep separate registries.
 - **Evidence:** the named sources; `crates/dreamvm-resources/tests/loom_socket_delivery.rs`;
-  `crates/dreamvm-sched/tests/async_io_delivery.rs`,
-  `port_bif_wiring.rs`, and `socket_holder_migration_pin.rs`.
+  `crates/dreamvm-sched/tests/async_io_delivery.rs` and
+  `port_bif_wiring.rs`.
 
 ### P11. Trap and native completion ingress (`MAPPED`)
 
@@ -1002,8 +1003,7 @@ non-PID owner remains separate.
   fibers or transient calls. Ordinary BEAM processes keep no fiber pointer or
   fixed completion allocation.
 - **Evidence:** the named sources; `crates/dreamvm-sched/tests/fiber_effects.rs`,
-  `fiber_integration.rs`, `fiber_thread_pin.rs`, and
-  `eval_runner_migration.rs`.
+  `fiber_integration.rs`, and `fiber_thread_pin.rs`.
 
 ## Runnable publication, ownership, and control
 
@@ -1019,7 +1019,7 @@ non-PID owner remains separate.
   `crates/dreamvm-sched/src/pool.rs`:
   `PreparedDirectTaskAdmission`, `SeatedDirectTask`,
   `Pool::{prepare_direct_task_admission, enqueue, enqueue_front, insert_parked,
-  dequeue, reenqueue, park, wake, wake_preflipped, reenqueue_stolen}` and its
+  dequeue, reenqueue, park, wake, wake_preflipped}` and its
   `in_queue` membership set;
   `crates/dreamvm-sched/src/beam.rs`: `Scheduler` fields `wakeups_scratch` and
   `signal_wakeups_scratch`, plus
@@ -1081,9 +1081,9 @@ non-PID owner remains separate.
   `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
   `crates/dreamvm-process/tests/loom_pid_route_epoch.rs` and
   `loom_decoupled_inbox.rs`;
-  `crates/dreamvm-sched/tests/migration_mailbox_strand.rs` exact stale-route
-  wake regressions; scheduler authority conservation counters; scheduler
-  bare-receive wake and real-thread stress tests; the process-priority
+  `crates/dreamvm-sched/tests/pinned_residency_delivery.rs` exact-route wake
+  regressions; scheduler authority conservation counters; scheduler
+  bare-receive wake tests; the process-priority
   scheduling tests in `beam.rs` and
   `crates/dreamvm-sched/tests/fairness_oracle.rs`;
   [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
@@ -1164,12 +1164,12 @@ non-PID owner remains separate.
   `PreparedPendingSpawnTaskAdmission`, `SeatedPendingSpawnTask`, and
   `Pool::{prepare_direct_task_admission,
   prepare_pending_spawn_task_admission, get_task_mut, split_task_gc_roots,
-  remove_task, pack_task, install_migrated}`;
+  remove_task}`;
   `crates/dreamvm-sched/src/task.rs`: `Task`;
   `crates/dreamvm-sched/src/run_loop/mod.rs`:
   `ReservedBeamProcess` and
   `Scheduler::{try_spawn, try_spawn_module_arc, spawn, spawn_module_arc,
-  run_one_gated, run_one}`;
+  run_one}`;
   shadow types in `pid_layout_tournament.rs`:
   `ArrivalCellLayout`, `BoxedResidentEntryLayout`, and
   `ResidentBodyLayout`; shadow types in `run_transfer_tournament.rs`:
@@ -1188,13 +1188,14 @@ non-PID owner remains separate.
   attachment owner for the later boxed resident, not the resident itself.
   Ordinary direct admission
   now composes move-only exact table, pool, joined publication-shard, and
-  optional migration-override reservations until a private task is ready. Its
+  optional static-placement reservations until a private task is ready. Its
   no-error tail still installs those separate stores sequentially and therefore
   is a foundation for, not completion of, the boxed-resident transaction.
   Pending-spawn activation uses the same private-seat shape: exact directory
   activation is generation-bound and precedes the `in_queue` claim plus
-  Chase-Lev token. Deterministic tests steal at both former publication windows
-  and find no token; abandonment restores `Created` with no pool residue.
+  owner-queue token. Deterministic failpoint tests inspect both former
+  publication windows and find no externally removable token; abandonment
+  restores `Created` with no pool residue.
 - **C3 authority:** one scheduler-local `ResidentStore` owns the complete
   process as one exact stable slot and boxed-body cohort with one exhaustive
   execution kind: post-seat `PendingSpawn`, `Taskless`, lazy out-of-line
@@ -1236,16 +1237,15 @@ non-PID owner remains separate.
 
 - **Current entries:** process-control variants in `CrossSchedSignal`:
   `SystemTask`, `IntrospectRequest`, `CheckProcessCode`, `SuspendProcess`,
-  `ResumeProcess`, `ReleaseSuspend`, `AccessTimer`, `SetTraceFlags`, and
-  `MigrateRequest`; `crates/dreamvm-process/src/table.rs`:
+  `ResumeProcess`, `ReleaseSuspend`, `AccessTimer`, and `SetTraceFlags`;
+  `crates/dreamvm-process/src/table.rs`:
   `ProcessTable::{suspend_target, resume_target, release_suspends_by,
   release_suspend_of, release_remote_suspends_by, suspend_on_dist_port,
   resume_dist_port}` and the `dist_port_suspends` reverse index;
   `crates/dreamvm-sched/src/run_loop/drain.rs`:
   the `SuspendProcess`, `ResumeProcess`, and `ReleaseSuspend` arms of
   `apply_local_cross_sched_signal`; `crates/dreamvm-sched/src/beam.rs`:
-  `Scheduler::{set_steal_enabled, set_spawn_placement_enabled,
-  set_process_priority, online_scheduler_count, is_online,
+  `Scheduler::{set_process_priority, online_scheduler_count, is_online,
   request_global_halt}`;
   `crates/dreamvm-sched/src/environment.rs`: `SharedHaltCell` and
   `SharedHaltCell::{request, get, is_pending}`;
@@ -1255,18 +1255,18 @@ non-PID owner remains separate.
   Table methods directly maintain per-process suspend counts, reverse
   suspender relationships, distribution-port park sets, status, and pending
   wakeups. Cross-scheduler apply arms route replies and repeat those mutations.
-  Scheduler online state, balancing flags, notify handles, and halt state are
-  VM or scheduler-set authority. `set_process_priority` is another direct
+  Scheduler reported-online state, notify handles, and halt state are VM or
+  scheduler-set authority. `set_process_priority` is another direct
   process-control front: it mutates resident flags and the separate scheduler
-  task without a typed resident lease. Offline schedulers still drive control
-  and teardown work.
+  task without a typed resident lease. Every physical scheduler drives its
+  complete event loop regardless of its reported online state.
 - **C3 authority:** each PID control enters the exact `ArrivalCell` and is
   applied under `RunLease` or terminal close authority. Scheduler topology and
-  halt remain VM authority; they initiate evacuation or close transactions but
+  halt remain VM authority; they initiate placement or close transactions but
   do not mutate resident state directly.
-- **Required law:** suspend, system task, inspection, trace, timer, migration,
-  and close order against earlier ingress. Offline transition cannot park while
-  owned runnable or control work remains. Ordinary suspends and busy-dist-port
+- **Required law:** suspend, system task, inspection, trace, timer, and close
+  order against earlier ingress. A future online-enforcement transition cannot
+  park while owned runnable or control work remains. Ordinary suspends and busy-dist-port
   holds remain independent, each release is exact and idempotent, and the final
   release publishes one wake through the common frontier. Priority changes
   serialize with activation and queue placement, preserving the OTP priority
@@ -1283,67 +1283,58 @@ non-PID owner remains separate.
   process unless it is part of the selected resident membership field.
 - **Evidence:** the named sources;
   `crates/dreamvm-sched/tests/schedulers_online_park.rs` and
-  `shutdown_liveness_migration.rs`.
+  `shutdown_live_set.rs`.
 
-### P17. Pull, push, fresh placement, migration, and evacuation (`MAPPED`)
+### P17. Pinned admission-home placement and later transfer (`MAPPED`)
 
-- **Current entries:** `crates/dreamvm-sched/src/migration.rs`:
-  `MigratableProcess`, `StealState::{probe_for_victim,
-  probe_for_push_target}`; `crates/dreamvm-process/src/table.rs`:
+- **Current entries:** `crates/dreamvm-process/src/table.rs`:
   `ProcessTable::{try_spawn_beam, try_spawn_beam_from, try_spawn_beam_link,
   publish_spawn_intent, take_spawn_intent, pids_with_spawn_intents}`;
-  `crates/dreamvm-sched/src/beam.rs`: `Scheduler` fields
-  `spawn_placement_enabled` and `spawn_placement_cursor`, plus
-  `Scheduler::set_spawn_placement_enabled`;
   `crates/dreamvm-sched/src/run_loop/drain.rs`:
-  `drain_spawn_intents`,
-  `try_steal_on_idle`, `try_push_rebalance`,
-  `evacuate_offline_to_online`, `holds_scheduler_local_state`,
-  `grant_migration`, `pack_and_route_migration`,
-  `requeue_declined_steal`, and `install_migration`;
-  `crates/dreamvm-process/src/table.rs`:
-  `MigratingProcess`, `ProcessTable::{pack_for_migration,
-  install_migrated}`; `crates/dreamvm-sched/src/pool.rs`:
-  `Pool::{pack_task, install_migrated, reenqueue_stolen}`;
-  `CrossSchedSignal::{MigrateRequest, Migrate}` and `MigrationOverride`.
-- **Current authority:** a thief pops a victim queue token before the owner
-  grants transfer. The source then removes separate process and task records,
-  boxes the `MigratingProcess` and `Task` separately inside
-  `MigratableProcess`, publishes a home override, and sends that split-record
-  envelope behind a type-erased move-only payload. Refusal repairs the stolen
-  token. Exact wakes reaching an announced destination before those records are
-  seated are retained by `ExactRouteKey` and reclassified after install; raw
-  PID controls use a separate numeric-key buffer. Typed BEAM admission
-  publishes the child and its indexed intent together. Spawn-intent drain then
-  constructs tasks and uses a mutable round-robin cursor to choose fresh
-  placement. Push and offline evacuation skip the request leg.
+  `drain_spawn_intents`; `crates/dreamvm-sched/src/pool.rs`:
+  owner-only `PriorityQueue` operations and `RunQueueObserver`;
+  `crates/dreamvm-sched/src/scheduler_set.rs`: fixed-home construction and
+  run-queue observation wiring; `MigrationOverride` and its prepared fresh-set
+  token in `crates/dreamvm-resources/src/cross_sched.rs`.
+- **Current authority:** typed BEAM admission publishes a child and its indexed
+  intent together. Spawn-intent drain constructs the task on that admitting
+  scheduler, prepares a static override when the physical home differs from the
+  base PID resolver, activates exact lifecycle state, and publishes the
+  owner-only run-queue token last. No sibling can remove that token. Pull, push,
+  fresh-child rehoming, split-record handoff, transit buffering, and offline
+  evacuation are absent. A scheduler above the reported online count continues
+  its complete event loop and admits local descendants.
 - **C3 authority:** the destination publishes demand; the source owner selects
   and seals one resident only after accepting the exact grant. The source
   consumes resident quiescence and the applicable causal transfer fence with
   that grant. A move-only flight owner transfers the box. Destination
   installation advances route, reconciles prior same-lane control and arrival
   work, then publishes one runnable state.
-- **Required law:** all four directions use the same generation and recovery
-  protocol. Close racing movement chooses one terminal owner. Source or
+- **Required law:** current admission exposes neither half-installed resident
+  state nor a route that disagrees with physical placement. Static overrides
+  are published only for non-base homes and removed on exact exit. The later
+  movement cut uses one generation and recovery protocol. Close racing movement
+  chooses one terminal owner. Source or
   destination loss has bounded recovery. Spawn-intent task creation is the
   `PendingSpawn` resident transition; route publication, placement choice, and
   runnable publication cannot expose a process with only one half of its
   resident state installed. Generation exhaustion disables movement, not local
   execution.
-- **Bridge or deletion:** delete raw `Stealer` candidate removal,
-  `reenqueue_stolen`, split pack/install calls, `MigrationOverride`,
-  `MigratingProcess`, type-erased `MigratePayload`, and the separate boxed
-  `Process` plus boxed `Task` transfer after owner-grant integration passes.
-  Keep spawn-placement policy behind a replaceable selector, but make
-  `drain_spawn_intents` consume the same sealed resident and transfer protocol.
+- **Bridge or deletion:** replace the static `MigrationOverride` only when the
+  joined directory and resident authority can publish exact initial placement.
+  Make `drain_spawn_intents` consume the same sealed resident admission. Add
+  later movement only through the consuming owner-grant transfer; do not restore
+  raw queue removal, a placement selector, split pack/install calls, or a
+  type-erased resident payload.
 - **VM and density risk:** preserve a zero-allocation and zero-shared-line local
   run path. Charge demand tables, recovery slots, boxed resident movement,
   destination cache warming, and pinned residue. Placement policy may evolve
   later without changing ownership protocol.
 - **Evidence:** the named sources;
   [scheduler migration](../scheduler/scheduler-migration.md);
-  `crates/dreamvm-sched/tests/migration_handoff.rs`,
-  `migration_mailbox_strand.rs`, and `shutdown_liveness_migration.rs`.
+  `crates/dreamvm-sched/tests/pinned_spawn_placement.rs`,
+  `pinned_residency_delivery.rs`, `pinned_residency_source_guard.rs`, and
+  `shutdown_live_set.rs`.
 
 ## Inspection, collection, close, and teardown
 
@@ -1383,8 +1374,8 @@ non-PID owner remains separate.
   accessors coexist with stopped diagnostic and counter snapshots.
   The BEAM and native-only `process_summary` query consumers now enter resident
   storage once through `ResidentOps` and return its owned typed summary; the
-  underlying table projection is crate-private. Routing and migration holding
-  still precede that owner-local read. This is the future inspection-operation
+  underlying table projection is crate-private. Fixed-owner routing precedes
+  that owner-local read. This is the future inspection-operation
   surface, but its current table-backed implementation is not yet an exact
   query-generation lease. `memory_stats` still scans the entire local resident
   map and its callers aggregate scheduler results into a node-wide view. That
@@ -1421,8 +1412,8 @@ non-PID owner remains separate.
   a diagnostic or observation accessor cannot mint resident mutation or reset
   shared counters while siblings still publish. A process summary names the
   exact observed generation. A memory snapshot runs at an owner-safe point and
-  combines one contribution per scheduler without racing activation,
-  movement, or close or double-counting a transferred resident.
+  combines one contribution per scheduler without racing activation or close
+  or double-counting a resident across owner tables.
 - **Bridge or deletion:** make `RunLease` the root-scope mint and delete the C1
   compatibility mint, separate taskless mutable path, and cloneable reply-cell
   ownership once every caller uses the selected authority. Replace the pending
@@ -1451,8 +1442,8 @@ non-PID owner remains separate.
   `gc_root_observation.rs`; the process-summary unit test in `table.rs` and
   host-op memory aggregation coverage in `host_op_cross_scheduler.rs`;
   cooperative crashdump reply and quiescent-projection coverage in
-  `crashdump.rs` and `crashdump_populate.rs`; local, migration-holding,
-  offline-owner, absent, and stale summary-query coverage; the resident-ops
+  `crashdump.rs` and `crashdump_populate.rs`; local, fixed-owner, offline-owner,
+  absent, and stale summary-query coverage; the resident-ops
   source guard.
 
 ### P19. Process close and resource cleanup (`CONTRACT-CLOSED`)
@@ -1586,7 +1577,7 @@ non-PID owner remains separate.
   existing shared halt and source-frontier observations.
 - **Evidence:** the named sources;
   `crates/dreamvm-sched/tests/shutdown_drain.rs` and
-  `shutdown_liveness_migration.rs`;
+  `shutdown_live_set.rs`;
   `crates/dreamvm-host-runtime/src/scheduler_runtime/shutdown_order_tests.rs`;
   host-runtime lifecycle tests and scheduler-set ownership documentation;
   [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
@@ -1601,7 +1592,6 @@ emission unsafe are owned by their separate inventories.
 | --- | --- | --- | --- |
 | `unsafe impl Send for Scheduler` in `crates/dreamvm-sched/src/beam.rs` | Always compiled, locally allowed under crate-level `deny` | The complete scheduler moves its process regions, raw terms, pool, and port table as one exclusive graph; it is not `Sync`. | Re-audit against the boxed resident and `RunLease`. Prefer a safe `Send` resident owner; retain only if the scheduler still contains a self-referential or raw-term ownership graph. |
 | `unsafe impl Send for ProcessKernel` in `crates/dreamvm-sched/src/process_kernel.rs` | Always compiled, locally allowed | The native kernel moves its table, regions, raw terms, hosts, and fibers as one exclusive graph; it is not `Sync`. | Re-audit or delete after native hosts and fibers attach to one resident lifecycle. It cannot certify a parallel process owner. |
-| `unsafe impl Send for MigratableProcess` in `crates/dreamvm-sched/src/migration.rs` | Always compiled, locally allowed | Separate boxed `Process` and `Task` records move together after migratability checks. | Delete with split-record migration. The sealed boxed resident and move-only owner grant should carry transfer without a bespoke unsafe certification if its fields are genuinely `Send`. |
 | `unsafe impl Send for FiberFuture` in `crates/dreamvm-fiber/src/future.rs` | Always compiled, locally allowed | Poll and drop stay on the final scheduler thread even though the unstarted owner can move. | Retain only for the external fiber stack owner, with the same thread-pin proof. It never grants resident mutation or migration. |
 | Arena resident construction and result installation in `dreamvm-process` and `dreamvm-sched` | `unsafe-arena` | Local annotations call process-arena allocation or install already-resident results while the scheduler owns the process graph. | C1 and C3 must expose these operations only under the exact heap authority and `RunLease`; replacement arena evidence is fresh, not inherited. |
 | `Pool::has_runnable_raw`, `SchedulerIo::cross_sched_quiet_raw`, `ProcessKernel::native_drivers_empty_raw`, and `fast_resume_scheduler_quiet_erased` | `unsafe-jit` | A worker-local raw pointer reads fields disjoint from the slot's mutable task, table, port, and halt borrows during native resume. The driver projection covers both resident Rust hosts and the nonresident file-device service. | Rebuild the quiet predicate from `RunLease` and explicit frontier capabilities. Delete raw projections if the resident join makes the disjoint borrows expressible safely. |

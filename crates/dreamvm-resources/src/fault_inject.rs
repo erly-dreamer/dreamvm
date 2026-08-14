@@ -2,8 +2,8 @@
 //!
 //! # Why this exists
 //!
-//! This module names the cross-scheduler stage/wake, migration-transit, and
-//! status/wake seams so a real-thread stress test can widen them without
+//! This module names the cross-scheduler stage/wake and status/wake seams so a
+//! real-thread stress test can widen them without
 //! changing control flow. The hooks let a test prove a real timing race is, or
 //! is not, the cause of an observed anomaly that strand tests and `loom` models
 //! already rule out.
@@ -34,57 +34,33 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[repr(usize)]
 pub enum Point {
     /// In `deliver_cross_sched_via_producer`, AFTER the reply is staged into the
-    /// receiver's migration-stable producer but BEFORE the payload-free `Wake` is
-    /// posted to the receiver's resolved home. Widening this lets the receiver
-    /// migrate (its directory home change) in the gap, so the `Wake` targets a
-    /// stale home.
+    /// receiver's producer but BEFORE the payload-free `Wake` is posted to the
+    /// receiver's resolved home. Widening this exercises the stage/wake ordering
+    /// boundary independently of payload delivery.
     AfterStageBeforeWake = 0,
-    /// In the migration handoff, AFTER the victim packed the process out of its
-    /// tables (removed from V) but BEFORE the thief installs it (install on T).
-    /// Widening this stretches the transit window during which the process is
-    /// resident in NEITHER table, so a racing reply + wake must be buffered /
-    /// forwarded correctly.
-    MigrationTransit = 1,
     /// In `drain_table_signal_wakeups`, AFTER a parked target's status is flipped
     /// `Waiting -> Runnable` but BEFORE `pool.wake` enqueues it. Widening this
     /// exposes any window where a concurrent thread observes the `Runnable` status
-    /// yet the pid is not on the run queue (the wedge class), or re-packs / re-homes
-    /// the target between the flip and the enqueue.
-    AfterStatusFlipBeforeWake = 2,
+    /// yet the pid is not on the owner run queue (the wedge class).
+    AfterStatusFlipBeforeWake = 1,
     /// In the `Wake`-drain arm, BEFORE `ingest` folds the producer into the mailbox.
-    /// Widening this lets a stage land (or a migration complete) between the wake
-    /// hint being drained and the actual ingest.
-    BeforeWakeIngest = 3,
+    /// Widening this lets a stage land between the wake hint being drained and
+    /// the actual ingest.
+    BeforeWakeIngest = 2,
 }
 
 /// Number of distinct injection points; sizes the intensity table.
-const POINT_COUNT: usize = 4;
+const POINT_COUNT: usize = 3;
 
 /// Master gate. `false` until a test calls [`arm`]; a single relaxed load guards
 /// every production call site so the off-path is free.
 static ARMED: AtomicBool = AtomicBool::new(false);
 
-/// Negative-control gate (test-only): when set, the migration wakeup pushes
-/// (`install_migration`'s unconditional re-wake and the `Wake`-drain arm's re-wake)
-/// are SWALLOWED -- the reply is still ingested into the mailbox, but the
-/// `pending_wakeups` enqueue that would flip the parked receiver `Waiting ->
-/// Runnable` is dropped. This deliberately RE-CREATES the exact orphan the whole
-/// investigation hunts (message delivered, wakeup lost, receiver stranded), so a
-/// negative-control test can prove the real-thread rig has TEETH: if arming this
-/// makes orphans appear, the rig genuinely detects the class; a green rig with a
-/// swallowing control that still finds nothing would be vacuous. It is the
-/// real-thread analogue of the loom `#[should_panic]` swallowed-wake control.
-static SWALLOW_MIGRATION_WAKES: AtomicBool = AtomicBool::new(false);
-
 /// Per-point spin intensity. `INTENSITY[p]` spin-iterations (each a `spin_loop` +
 /// periodic `yield_now`) are burned when point `p` fires. `0` = that point is
 /// inert even while `ARMED`.
-static INTENSITY: [AtomicU32; POINT_COUNT] = [
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-];
+static INTENSITY: [AtomicU32; POINT_COUNT] =
+    [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
 /// Arm one injection point at the given spin intensity (and enable the master
 /// gate). Test-only: nothing in a shipped path calls this. Passing `intensity == 0`
@@ -102,21 +78,6 @@ pub fn disarm_all() {
         slot.store(0, Ordering::Relaxed);
     }
     ARMED.store(false, Ordering::Relaxed);
-    SWALLOW_MIGRATION_WAKES.store(false, Ordering::Relaxed);
-}
-
-/// Arm / disarm the negative-control migration-wake swallow (see
-/// `SWALLOW_MIGRATION_WAKES`). Test-only.
-pub fn set_swallow_migration_wakes(on: bool) {
-    SWALLOW_MIGRATION_WAKES.store(on, Ordering::Relaxed);
-}
-
-/// Whether the negative-control migration-wake swallow is armed. The migration
-/// wakeup-push sites consult this; a single relaxed load, `false` in every shipped
-/// binary.
-#[inline(always)]
-pub fn swallow_migration_wakes() -> bool {
-    SWALLOW_MIGRATION_WAKES.load(Ordering::Relaxed)
 }
 
 /// The production hook. On the hot (unarmed) path this is one relaxed load and a
@@ -158,23 +119,23 @@ mod tests {
         disarm_all();
         assert!(!ARMED.load(Ordering::Relaxed));
         // Unarmed: returns immediately, no panic.
-        point(Point::MigrationTransit);
+        point(Point::AfterStatusFlipBeforeWake);
 
-        arm(Point::MigrationTransit, 4);
+        arm(Point::AfterStatusFlipBeforeWake, 4);
         assert!(ARMED.load(Ordering::Relaxed));
         assert_eq!(
-            INTENSITY[Point::MigrationTransit as usize].load(Ordering::Relaxed),
+            INTENSITY[Point::AfterStatusFlipBeforeWake as usize].load(Ordering::Relaxed),
             4
         );
         // Armed: still just stalls and returns.
-        point(Point::MigrationTransit);
+        point(Point::AfterStatusFlipBeforeWake);
         // A different, un-armed point stays inert even while the gate is up.
         point(Point::AfterStageBeforeWake);
 
         disarm_all();
         assert!(!ARMED.load(Ordering::Relaxed));
         assert_eq!(
-            INTENSITY[Point::MigrationTransit as usize].load(Ordering::Relaxed),
+            INTENSITY[Point::AfterStatusFlipBeforeWake as usize].load(Ordering::Relaxed),
             0
         );
     }

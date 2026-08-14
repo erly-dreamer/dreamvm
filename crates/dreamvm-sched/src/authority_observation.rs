@@ -10,7 +10,6 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SchedulerAuthoritySnapshot {
     stale_home_forwards: u64,
-    inbound_migration_retries: u64,
     wake_drains: u64,
     wake_forwards: u64,
     wake_membership_attempts: u64,
@@ -30,14 +29,10 @@ pub struct SchedulerAuthoritySnapshot {
     routed_wake_unexpected_moving: u64,
     routed_wake_applied: u64,
     routed_wake_reposts: u64,
-    routed_wake_buffers: u64,
     routed_wake_unroutable: u64,
     schedule_boundaries: u64,
     boundary_x_register_slots: u64,
     boundary_live_y_register_words: u64,
-    task_register_bank_handoffs: u64,
-    handoff_x_register_slots: u64,
-    handoff_live_y_register_words: u64,
 }
 
 macro_rules! getters {
@@ -52,7 +47,6 @@ macro_rules! getters {
 impl SchedulerAuthoritySnapshot {
     getters! {
         stale_home_forwards => "Signals forwarded after physical residency rejected their stale home.",
-        inbound_migration_retries => "Signals buffered until an inbound Task and process record arrive.",
         wake_drains => "Payload-free Wake signals drained by this scheduler.",
         wake_forwards => "Drained Wake signals forwarded from a stale home.",
         wake_membership_attempts => "Wake operations that consulted run-queue membership.",
@@ -70,14 +64,10 @@ impl SchedulerAuthoritySnapshot {
         routed_wake_unexpected_moving => "Exact routed wakes rejected on an unadopted Moving state.",
         routed_wake_applied => "Current exact wakes applied to a physical resident.",
         routed_wake_reposts => "Classified exact wakes reposted with retained or refreshed observations.",
-        routed_wake_buffers => "Classified exact wakes retained during inbound migration transit.",
         routed_wake_unroutable => "Current or superseded exact wakes that failed closed without an action.",
         schedule_boundaries => "Dispatcher returns whose resident register extents were observed.",
         boundary_x_register_slots => "Resident X-register slots exposed at schedule boundaries.",
         boundary_live_y_register_words => "Logically live Y-register words exposed at schedule boundaries.",
-        task_register_bank_handoffs => "Migration handoffs that moved one Task and its register bank.",
-        handoff_x_register_slots => "X-register slots moved inside Task migration handoffs.",
-        handoff_live_y_register_words => "Logically live Y-register words moved inside Task migration handoffs.",
     }
 
     /// Whether any routed-wake counter exceeded its representable range.
@@ -116,7 +106,8 @@ impl SchedulerAuthoritySnapshot {
         else {
             return None;
         };
-        let Some(classifications) = classifications.checked_add(self.routed_wake_corrupt_transition)
+        let Some(classifications) =
+            classifications.checked_add(self.routed_wake_corrupt_transition)
         else {
             return None;
         };
@@ -143,9 +134,6 @@ impl SchedulerAuthoritySnapshot {
         else {
             return None;
         };
-        let Some(actions) = actions.checked_add(self.routed_wake_buffers) else {
-            return None;
-        };
         match actions.checked_add(self.routed_wake_unroutable) {
             Some(actions) => Some(nonterminal == actions),
             None => None,
@@ -161,7 +149,6 @@ impl SchedulerAuthoritySnapshot {
         }
         merge_fields! {
             stale_home_forwards,
-            inbound_migration_retries,
             wake_drains,
             wake_forwards,
             wake_membership_attempts,
@@ -171,9 +158,6 @@ impl SchedulerAuthoritySnapshot {
             schedule_boundaries,
             boundary_x_register_slots,
             boundary_live_y_register_words,
-            task_register_bank_handoffs,
-            handoff_x_register_slots,
-            handoff_live_y_register_words,
         }
         self.routed_wake_saturated |= other.routed_wake_saturated;
         self.routed_wake_inconclusive |= other.routed_wake_inconclusive;
@@ -201,7 +185,6 @@ impl SchedulerAuthoritySnapshot {
             routed_wake_unexpected_moving,
             routed_wake_applied,
             routed_wake_reposts,
-            routed_wake_buffers,
             routed_wake_unroutable,
         }
     }
@@ -251,11 +234,6 @@ impl SchedulerAuthorityCounters {
         }
     }
 
-    pub(crate) fn record_inbound_migration_retry(&mut self) {
-        self.snapshot.inbound_migration_retries =
-            self.snapshot.inbound_migration_retries.saturating_add(1);
-    }
-
     pub(crate) fn record_wake_drain(&mut self) {
         self.snapshot.wake_drains = self.snapshot.wake_drains.saturating_add(1);
     }
@@ -275,7 +253,10 @@ impl SchedulerAuthorityCounters {
         record_routed_wake_stale_generation,
         routed_wake_stale_generation
     );
-    record_routed_terminal!(record_routed_wake_stale_producer, routed_wake_stale_producer);
+    record_routed_terminal!(
+        record_routed_wake_stale_producer,
+        routed_wake_stale_producer
+    );
     record_routed_terminal!(record_routed_wake_future_epoch, routed_wake_future_epoch);
     record_routed_terminal!(
         record_routed_wake_corrupt_transition,
@@ -294,10 +275,6 @@ impl SchedulerAuthorityCounters {
         increment_routed_wake!(self, routed_wake_reposts);
     }
 
-    pub(crate) fn record_routed_wake_buffer(&mut self) {
-        increment_routed_wake!(self, routed_wake_buffers);
-    }
-
     pub(crate) fn record_routed_wake_unroutable(&mut self) {
         increment_routed_wake!(self, routed_wake_unroutable);
     }
@@ -311,23 +288,6 @@ impl SchedulerAuthorityCounters {
         self.snapshot.boundary_live_y_register_words = self
             .snapshot
             .boundary_live_y_register_words
-            .saturating_add(u64::try_from(live_y_words).unwrap_or(u64::MAX));
-    }
-
-    pub(crate) fn record_task_register_bank_handoff(
-        &mut self,
-        x_slots: usize,
-        live_y_words: usize,
-    ) {
-        self.snapshot.task_register_bank_handoffs =
-            self.snapshot.task_register_bank_handoffs.saturating_add(1);
-        self.snapshot.handoff_x_register_slots = self
-            .snapshot
-            .handoff_x_register_slots
-            .saturating_add(u64::try_from(x_slots).unwrap_or(u64::MAX));
-        self.snapshot.handoff_live_y_register_words = self
-            .snapshot
-            .handoff_live_y_register_words
             .saturating_add(u64::try_from(live_y_words).unwrap_or(u64::MAX));
     }
 
@@ -386,7 +346,6 @@ mod tests {
     fn stopped_scheduler_snapshot_merges_literal_authority_work() {
         let mut counters = SchedulerAuthorityCounters::default();
         counters.record_stale_home_forward(true);
-        counters.record_inbound_migration_retry();
         counters.record_wake_drain();
         counters.record_routed_wake_current();
         counters.record_routed_wake_superseded();
@@ -399,7 +358,6 @@ mod tests {
         counters.record_routed_wake_applied();
         counters.record_routed_wake_repost();
         counters.record_schedule_boundary(1024, 3);
-        counters.record_task_register_bank_handoff(1024, 2);
         let mut wake = WakeMembershipCounters::default();
         wake.record_enqueue();
         wake.record_coalesce();
@@ -409,7 +367,6 @@ mod tests {
         snapshot.merge_wake_membership(wake.take());
         assert_eq!(snapshot.stale_home_forwards(), 1);
         assert_eq!(snapshot.wake_forwards(), 1);
-        assert_eq!(snapshot.inbound_migration_retries(), 1);
         assert_eq!(snapshot.wake_drains(), 1);
         assert_eq!(snapshot.routed_wake_observations(), 8);
         assert_eq!(snapshot.routed_wake_current(), 1);
@@ -431,9 +388,6 @@ mod tests {
         assert_eq!(snapshot.schedule_boundaries(), 1);
         assert_eq!(snapshot.boundary_x_register_slots(), 1024);
         assert_eq!(snapshot.boundary_live_y_register_words(), 3);
-        assert_eq!(snapshot.task_register_bank_handoffs(), 1);
-        assert_eq!(snapshot.handoff_x_register_slots(), 1024);
-        assert_eq!(snapshot.handoff_live_y_register_words(), 2);
         assert_eq!(counters.snapshot(), SchedulerAuthoritySnapshot::default());
         assert_eq!(wake.snapshot(), WakeMembershipSnapshot::default());
     }

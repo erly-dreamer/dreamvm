@@ -35,7 +35,8 @@
 %%   disksup.erl   get_disk_data/0 ({Id, KiBTotal, Capacity})
 -module(os_mon_callback_probe).
 
--export([run/0, largest_process_across_schedulers/0]).
+-export([run/0, largest_process_across_schedulers/0,
+         sibling_memory_candidate/0]).
 
 run() ->
     %% Configuration is application-owned even though collection is native.
@@ -278,109 +279,71 @@ run() ->
 
 %% A real two-scheduler regression for memsup's node-wide worst-process scan.
 %%
-%% The native memsup worker is installed on scheduler 1. These workers first
-%% spread through ordinary scheduler balancing. We prefer workers observed on
-%% scheduler 2, then grow candidates one at a time until one finishes there and
-%% immediately parks with a receive timer. Failed candidates exit before the
-%% next attempt, keeping the fixture's memory use bounded. The remaining
-%% scheduler-2 candidate is deliberately large enough to dominate the sample.
+%% The native memsup worker is installed on scheduler 1. The Rust harness uses
+%% host-runtime's existing worker-service composition seam to admit
+%% sibling_memory_candidate/0 directly on scheduler 2. Ordinary Erlang children
+%% remain pinned to their parent's owner. The candidate is deliberately large
+%% enough to dominate the sample.
 largest_process_across_schedulers() ->
     2 = erlang:system_info(schedulers),
     2 = erlang:system_info(schedulers_online),
-    %% Finish the startup collection before creating the dominant process.
+    %% Finish the startup collection before requesting a fresh sample.
     {_, _, _} = memsup:get_memory_data(),
-    Parent = self(),
-    Workers = [spawn(fun() -> placement_worker(Parent) end)
-               || _ <- lists:seq(1, 24)],
-    Ready = collect_ready(length(Workers), []),
-    Scheduler2 = [Entry || Entry = {_, 2} <- Ready],
-    Other = [Entry || Entry = {_, SchedulerId} <- Ready, SchedulerId =/= 2],
-    {WorstPid, WorstBytes} = grow_remote_candidate(Scheduler2 ++ Other, 200000),
+    WorstPid = wait_for_sibling_memory_candidate(1000),
+    WorstPid ! {report, self()},
+    WorstBytes = receive
+        {sibling_memory_candidate, WorstPid, 2, Bytes} ->
+            Bytes;
+        {sibling_memory_candidate, WorstPid, SchedulerId, _Bytes} ->
+            exit({wrong_sibling_scheduler, SchedulerId})
+    after 10000 ->
+        exit(sibling_memory_candidate_timeout)
+    end,
     memsup ! time_to_collect,
     Deadline = erlang:monotonic_time(millisecond) + 20000,
     ok = wait_for_worst_process(WorstPid, WorstBytes, Deadline),
-    ok = stop_placement_workers(Workers),
+    Ref = monitor(process, WorstPid),
+    WorstPid ! stop,
+    receive
+        {'DOWN', Ref, process, WorstPid, normal} -> ok
+    after 10000 ->
+        exit(sibling_memory_candidate_stop_timeout)
+    end,
     ok = application:stop(os_mon),
     undefined = whereis(cpu_sup),
     undefined = whereis(memsup),
     undefined = whereis(disksup),
     ok.
 
-placement_worker(Parent) ->
-    spin(50000),
-    Parent ! {placement_ready, self(), erlang:system_info(scheduler_id)},
+sibling_memory_candidate() ->
+    true = register(dreamvm_memsup_sibling_candidate, self()),
+    Payload = make_payload(200000, []),
     receive
-        {grow, Words} ->
-            Payload = make_payload(Words, []),
+        {report, Parent} ->
             {memory, Bytes} = process_info(self(), memory),
-            Parent ! {placement_grown, self(), erlang:system_info(scheduler_id), Bytes},
-            %% A finite receive owns a scheduler-local timer, so the completed
-            %% candidate cannot migrate between reporting and memsup's scan.
+            Parent ! {sibling_memory_candidate, self(),
+                      erlang:system_info(scheduler_id), Bytes},
             receive
                 stop -> length(Payload)
             after 60000 ->
                 length(Payload)
-            end;
-        stop ->
-            ok
-    end.
-
-collect_ready(0, Acc) ->
-    Acc;
-collect_ready(Remaining, Acc) ->
-    receive
-        {placement_ready, Pid, SchedulerId} ->
-            collect_ready(Remaining - 1, [{Pid, SchedulerId} | Acc])
-    after 10000 ->
-        exit({placement_ready_timeout, Remaining})
-    end.
-
-grow_remote_candidate([], _Words) ->
-    exit(no_scheduler_2_candidate);
-grow_remote_candidate([{Pid, _ReadyScheduler} | Rest], Words) ->
-    Pid ! {grow, Words},
-    receive
-        {placement_grown, Pid, 2, Bytes} ->
-            {Pid, Bytes};
-        {placement_grown, Pid, _OtherScheduler, _Bytes} ->
-            Ref = monitor(process, Pid),
-            Pid ! stop,
-            receive
-                {'DOWN', Ref, process, Pid, normal} ->
-                    grow_remote_candidate(Rest, Words)
-            after 10000 ->
-                exit({placement_cleanup_timeout, Pid})
             end
-    after 30000 ->
-        exit({placement_growth_timeout, Pid})
     end.
 
-stop_placement_workers(Workers) ->
-    Monitors = [{Pid, monitor(process, Pid)} || Pid <- Workers],
-    lists:foreach(fun(Pid) -> Pid ! stop end, Workers),
-    wait_for_placement_workers(Monitors).
-
-wait_for_placement_workers([]) ->
-    ok;
-wait_for_placement_workers([{Pid, Ref} | Rest]) ->
-    receive
-        {'DOWN', Ref, process, Pid, normal} ->
-            wait_for_placement_workers(Rest);
-        {'DOWN', Ref, process, Pid, noproc} ->
-            wait_for_placement_workers(Rest)
-    after 10000 ->
-        exit({placement_stop_timeout, Pid})
+wait_for_sibling_memory_candidate(0) ->
+    exit(sibling_memory_candidate_not_admitted);
+wait_for_sibling_memory_candidate(Attempts) ->
+    case whereis(dreamvm_memsup_sibling_candidate) of
+        Pid when is_pid(Pid) -> Pid;
+        undefined ->
+            receive after 10 -> ok end,
+            wait_for_sibling_memory_candidate(Attempts - 1)
     end.
 
 make_payload(0, Acc) ->
     Acc;
 make_payload(Count, Acc) ->
     make_payload(Count - 1, [Count | Acc]).
-
-spin(0) ->
-    ok;
-spin(Count) ->
-    spin(Count - 1).
 
 %% memsup's largest-process scan is asynchronous: `time_to_collect` starts a
 %% node-wide fan-out across every scheduler, and `get_memory_data/0` keeps

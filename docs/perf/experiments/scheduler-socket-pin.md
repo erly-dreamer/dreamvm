@@ -7,14 +7,14 @@
   real migration", because an in-tree corrected analysis shows the sockets
   *already* migrate.
 - **Branch**: `perf/socket-resource-migration`
-- **Status**: **STEPS 1-2 LANDED + VALIDATED (2026-07-01).** The seed's core
+- **Historical result**: **STEPS 1-2 LANDED + VALIDATED (2026-07-01).** The seed's core
   claim held: the pin was over-conservative and the sockets already migrate by
   construction. `holds_scheduler_bound_io` now pins ONLY port owners (OTP
   `ERTS_RUNQ_BOUND_FLAG`); the inet/UDP/TLS arms are removed, so connection
   handlers redistribute across schedulers. The genuinely scheduler-bound case (an
   in-flight trap) stays pinned by `Process::is_migratable` (`!= TrapWaiting`).
-  VALIDATED: `socket_holder_migration_pin` inverted (holder now migrates, compute
-  still migrates) + the memory-mandated SERVING acceptance all green with the
+  The then-current holder and compute movement oracle plus the required SERVING
+  acceptance were green with the
   relax active: `cluster` 11/11, `liveview_deep_wire` 9/9, `channels`,
   `liveview_wire`, `phoenix_features`; plus conformance 5/5 and the
   migration/steal/signal sched battery. NO lost delivery under real
@@ -26,13 +26,10 @@
 
 ## Current state: the pin, and why it is likely over-conservative
 
-A serving handler holds a socket, so even with steal FIFO-safe
-([[scheduler-decoupled-delivery]]) it is pinned non-stealable by
-`holds_scheduler_bound_io` (`drain.rs:1467-1474`): a process owning a port, a
-TCP/UDP socket/listener (`dreamvm_bif_inet::any_socket_owned_by`,
-`tcp.rs:2256`), or a TLS socket is declined at `grant_migration`
-(`drain.rs:1495`). Stated rationale: "the reader task and async_accept
-completion routing are bound to the origin scheduler's per-VM registries."
+At the time of this experiment, a serving handler holding a socket was declined
+by the old movement gate. The associated owner-scan APIs and split-record
+movement path have since been deleted. This section records the historical
+rationale that the experiment tested rather than current production authority.
 
 **That rationale is contradicted by an in-tree corrected analysis**
 (`dreamvm-sched.md`, "Multiple schedulers and migration", and
@@ -69,10 +66,10 @@ serving load.
 
 ## Sub-chunks (ordered)
 
-1. **(S) DONE 2026-07-01.** Residency-follow under REAL migration. The unit gate
-   is `socket_holder_migration_pin::socket_holder_now_migrates` (a listener-owning
-   parked receiver now migrates V->T; the sibling proves compute still migrates);
-   the END-TO-END residency-follow (no delivery lost under real cross-scheduler
+1. **(S) DONE 2026-07-01.** Residency-follow under real migration. The deleted
+   movement oracle established that a listener-owning parked receiver and its
+   compute sibling both moved; the end-to-end residency-follow result (no
+   delivery lost under real cross-scheduler
    serving) is proven by the `cluster` + `liveview_deep_wire` acceptance passing
    with the relax active: those drive real active-mode sockets across schedulers.
 2. **(S) DONE 2026-07-01.** Relaxed `holds_scheduler_bound_io`

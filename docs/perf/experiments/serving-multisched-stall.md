@@ -9,12 +9,14 @@ server's `handle_info/2` callback instead of completing the call. Single-
 scheduler runs did not reproduce the problem.
 
 The failure was fixed by making process monitoring use the VM's authoritative
-inbox directory when a target has migrated. Serving work stealing is enabled by
-default, and the `+S4` saturation test is a permanent acceptance gate.
+inbox directory when a target had moved. Production later deleted resident
+movement. The current `+S4` saturation gate instead exercises fixed residency,
+multi-owner runtime saturation, and the same application-shaped monitor path.
+It does not observe a particular handler's admission home.
 
-This note keeps the parts of the investigation that remain useful when changing
-process routing, selective receive, aliases, work stealing, or term ownership.
-The step-by-step incident log is available in git history.
+This note keeps the parts of the historical investigation that remain useful
+when changing process routing, selective receive, aliases, fixed-home delivery,
+or term ownership. The step-by-step incident log is available in git history.
 
 ## Root cause
 
@@ -46,28 +48,26 @@ observation selects the stable producer and accompanies the wake. Receiver
 schedulers re-resolve it before acting, so a stale pure-home answer cannot
 produce a false local liveness decision.
 
-The monitor BIF now consumes that route before producing `noproc` when the
-target is absent from the current scheduler's table. A live migrated process
-receives the monitor through its exact producer; a genuinely absent directory
-entry still produces the BEAM-compatible immediate `DOWN`.
+The historical monitor fix consumed that route before producing `noproc` when
+the target was absent from the current scheduler's table. A live resident on a
+sibling scheduler received the monitor through its exact producer; a genuinely
+absent directory entry still produced the BEAM-compatible immediate `DOWN`.
 
 This rule is narrower than “always trust a hash of the pid” and broader than a
 special case for `gen_server:call`:
 
-- `home_of(pid)` chooses an initial or preferred scheduler;
-- the inbox directory records current residence;
+- `home_of(pid)` chooses the fixed admission scheduler;
+- the inbox directory records that exact residence;
 - local tables answer only for processes physically resident there; and
-- migration-sensitive routing must consult the directory before declaring a
-  process dead.
+- sibling routing must consult the directory before declaring a process dead.
 
 ## Verification
 
-The acceptance test is
-`crates/dreamvm-acceptance/tests/serving_saturation_steal_on.rs`. It starts a
-serving daemon with four schedulers, drives concurrent pipelined WebSocket
-clients, requires real cross-scheduler migrations, and fails on an orphaned
-reply or client error. The pre-fix build reproduced the misroute; the fixed
-build completed five consecutive quiet-host runs without one.
+The current acceptance test is
+`crates/dreamvm-acceptance/tests/serving_saturation_pinned.rs`. It starts a
+fixed-residency serving daemon with four schedulers, drives concurrent
+pipelined WebSocket clients, and fails on an orphaned reply, client error, or
+stall. The former migration-count witness is historical only.
 
 Run it with:
 
@@ -77,36 +77,36 @@ cargo build --release -p dreamvm-cli
 DREAM_CLI_BIN="$HOME/dream-<worktree>-disk/release/dreamvm" \
   RUSTFLAGS="--cfg acceptance" \
   cargo test -p dreamvm-acceptance \
-    --test serving_saturation_steal_on -- \
+    --test serving_saturation_pinned -- \
     --nocapture --test-threads=1
 ```
 
 The focused guards cover the mechanisms around the bug:
 
-- `serving_resume_frame_snapshot` proves that migration preserves a parked
-  interpreter frame, registers, and resume instruction;
 - `nested_receive_saveptr` proves that returning from an inner receive resets
   the scan position needed by the outer receive;
 - `loom_decoupled_inbox` explores stage, wake, park, and owner-drain ordering;
-- `serving_realthread_stress` drives the production migration and wake seams on
-  real scheduler threads with fault injection; and
+- `pinned_publication_faults` drives the production stage, status, wake, and
+  ingest seams on real scheduler threads with fault injection; and
 - the alias and monitor tests cover receiver-side alias conversion,
   deactivation, immediate `noproc`, and routed monitor state.
 
-These tests are complementary. The loom and strand models establish ordering
-properties, while the acceptance test retains the application-shaped monitor,
-send, receive, and migration composition that exposed the defect.
+These tests are complementary. The loom model and real-thread fault rows
+establish ordering properties, while the acceptance test retains the
+application-shaped monitor, send, and receive composition that exposed the
+defect. Resident movement was later deleted from the production scheduler.
 
 ## Investigation conclusions worth keeping
 
 Several plausible causes were tested and rejected before the monitor route was
-identified. Keep these conclusions in mind when a future failure has a similar
-surface symptom:
+identified. The first two rows describe the retired migration implementation;
+the remaining observations still apply to current routing and receive work.
 
-- Cross-scheduler producers publish a message before posting its wake. The
-  owner re-ingests and re-arms a parked receiver after migration.
-- A process migration moves the owned interpreter task with its instruction
-  pointer, X/Y registers, and call frames intact.
+- The retired cross-scheduler producer published a message before posting its
+  wake. Its destination owner re-ingested and re-armed a parked receiver after
+  migration.
+- The retired migration path moved the owned interpreter task with its
+  instruction pointer, X/Y registers, and call frames intact.
 - Removing a matched message resets the selective-receive scan position, so an
   outer receive can see messages skipped by an inner receive.
 - Alias-tagged sends are converted or dropped at the receiver's signal-queue
@@ -117,9 +117,10 @@ surface symptom:
 - A model with a bare atomic wake bit is not faithful to DREAM's queued wake
   channel. Use the production queue shape when checking ordering with loom.
 
-The fault-injection hooks in `dreamvm-resources` remain test-only. They widen
-the migration, stage, and wake windows for real-thread tests and compile to
-no-ops in ordinary builds.
+The retained fault-injection hooks in `dreamvm-resources` are test-only. They
+widen current stage and wake windows for real-thread tests and compile to
+no-ops in ordinary builds. The historical migration window no longer has a
+production writer.
 
 ## Off-heap ownership findings
 
@@ -173,8 +174,10 @@ multi-scheduler workload. The current backlog retains two distinct checks:
 
 - re-run the Phoenix serving curve on a quiet, memory-bounded host at higher
   scheduler counts; and
-- re-test the trailing `io:format` loss under migration to determine whether it
-  shared this monitor-routing cause or has a separate I/O strand problem.
+- retain the historical trailing `io:format` loss as a future transfer
+  regression if consuming owner-granted movement is implemented again. The
+  fixed-residency runtime has no production path that can reproduce its old
+  migration window.
 
 Current performance numbers belong in `docs/perf/status.md`; measurement
 procedure belongs in `docs/perf/quiet-host-measurement.md`. This file should

@@ -110,7 +110,8 @@ performing a filesystem effect. `read_handle_info/{1,2}` retains its broader
 OTP catch and turns that extraction error into `{error, badarg}`. Controller
 matching uses DREAM's exact VM-local PID identity rather than wire-level PID
 equality, so colliding numeric fields from another co-resident VM cannot gain
-access while scheduler migration of the original process remains transparent.
+access. The current runtime keeps the controlling process on its fixed
+admission scheduler.
 There is no raw-file ownership-transfer extension because OTP exposes none.
 Closing a tombstone returns `{error, einval}`.
 

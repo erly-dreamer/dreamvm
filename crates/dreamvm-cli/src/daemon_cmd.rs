@@ -157,25 +157,6 @@ fn notes_quiet() -> bool {
         || QUIET_LAUNCHER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether serving schedulers steal runnable work while idle.
-///
-/// Stealing is disabled by default because fixed-work Phoenix measurements
-/// show a severe multi-scheduler throughput reversal in the current migration
-/// path. `DREAM_SERVING_STEAL=on` (also `1`, `true`, or `yes`) enables it for
-/// correctness gates and focused diagnostics.
-fn serving_steal_enabled_from_env(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "on" | "1" | "true" | "yes"
-        )
-    })
-}
-
-fn serving_steal_enabled() -> bool {
-    serving_steal_enabled_from_env(std::env::var("DREAM_SERVING_STEAL").ok().as_deref())
-}
-
 /// Operator-facing daemon progress line on stdout.
 ///
 /// Daemon mode: `println!` -- operators and the integration tests scrape
@@ -4442,14 +4423,10 @@ async fn run_node(
     // the side-effecting MFA entries that OTP's init.erl would execute via its
     // boot-instruction evaluator.
     //
-    // K-A: at `+S N` (N>1) on the NON-distributed path the shim is driven through
-    // the N-thread runtime -- `run_erl_shim_flags_scaled` spawns the N-1 sibling
-    // scheduler threads (steal ON) around the synchronous shim run, so a
-    // `-eval`/`-run`/`-s` workload that spawns independent compute children sees
-    // them stolen onto idle siblings and SCALES. The siblings are returned ALIVE
-    // and handed into the post-boot drive loop (a stolen long-lived process keeps
-    // running -- no process loss). At N=1 it is byte-identical to a bare
-    // `run_erl_shim_flags` call.
+    // At `+S N` on the non-distributed path, assemble the final N-thread
+    // scheduler topology around the synchronous shim run. The same sibling
+    // threads continue into the post-boot drive loop. At `N == 1` this remains
+    // byte-identical to a bare `run_erl_shim_flags` call.
     //
     // DIST-STARTUP ORDERING: the synchronous shim runs here ONLY on the
     // NON-distributed path (`config.node.is_none()`). On the DISTRIBUTED path
@@ -4733,10 +4710,9 @@ async fn run_node(
         // Arc<Environment>; the distributed path stays N=1 (the DistInboxRouter
         // N-shard fan-out is the documented follow-on). See ADR 0014 /
         // multi-scheduler-runtime.md (R6 / K-A).
-        // K-A: `shim_siblings` carries the (already-running, steal-wired) sibling
-        // threads the `-eval`/`-run`/`-s` shim spawned (active only at N>1 here);
-        // the drive loop REUSES them so a stolen compute child keeps running into
-        // the serve/idle loop, and winds them down at shutdown.
+        // `shim_siblings` carries the already-running sibling threads assembled
+        // around `-eval`, `-run`, or `-s`. The drive loop reuses the exact
+        // topology and winds it down at shutdown.
         let exit_code = drive_scheduler_until_signal(
             scheduler,
             scheduler_counts,
@@ -7126,13 +7102,12 @@ impl DynamicDistWorkers {
     }
 }
 
-/// The N-1 sibling scheduler threads spawned to make the synchronous `-eval`/
-/// `-run`/`-s` shim scale at `+S N` (K-A). The threads are spawned BEFORE the
-/// shim runs (so the shim's spawned compute children are stolen onto them) and
-/// kept ALIVE into the post-boot drive loop -- they are NOT torn down between the
-/// shim and the serve/idle loop, so a process stolen onto a sibling is never
-/// dropped (no silent process loss; correctness preserved). They are wound down
-/// only at final shutdown, by [`ShimSiblings::shutdown`].
+/// The N-1 sibling scheduler threads assembled before synchronous `-eval`,
+/// `-run`, or `-s` execution at `+S N`.
+///
+/// The threads keep the final scheduler topology and cross-scheduler control
+/// lanes live across the boot-to-serving transition. They are wound down only
+/// at final shutdown by [`ShimSiblings::shutdown`].
 ///
 /// Inert (all fields empty) at `N == 1`, on the distributed path, or when the
 /// shim requested halt (the siblings were already torn down).
@@ -7144,10 +7119,6 @@ struct ShimSiblings {
     inbox_notifies: Vec<std::sync::Arc<tokio::sync::Notify>>,
     /// The running sibling thread join handles.
     handles: Vec<std::thread::JoinHandle<StoppedRuntimeObservation>>,
-    /// The shared steal-enable gate for the whole scheduler set. Retained so
-    /// the serving loop can apply the `DREAM_SERVING_STEAL` override when it
-    /// reuses the shim's sibling threads.
-    steal_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Dynamic-distribution bridge for the exact scheduler set these threads
     /// own. Absent at `N == 1`.
     dynamic_dist: Option<DynamicDistWorkers>,
@@ -7160,17 +7131,8 @@ impl ShimSiblings {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inbox_notifies: Vec::new(),
             handles: Vec::new(),
-            // Inert: no shared set, so this standalone gate is never read.
-            steal_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dynamic_dist: None,
         }
-    }
-
-    /// Disable stealing for the whole reused scheduler set. `Relaxed` matches
-    /// the idle probe's load; a running sibling observes it on its next probe.
-    fn disable_steal(&self) {
-        self.steal_enabled
-            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether any sibling threads are running.
@@ -7219,33 +7181,15 @@ impl ShimSiblings {
     }
 }
 
-/// Run the OTP erl-shim flags through the N-thread runtime (K-A scaling path).
+/// Run the OTP erl-shim flags with the final N-thread topology already live.
 ///
-/// The shim itself (`run_erl_shim_flags` -> `BootExecutor::run`) drives the
-/// primary scheduler SYNCHRONOUSLY on this (boot-pump) thread until the eval/run
-/// driver process reaches a terminal state. Without siblings, every process that
-/// driver spawns runs single-threaded -- so `+S N` is a near-no-op for scripted
-/// (`-eval`/`-run`/`-s`) workloads (the K-A root cause #2).
+/// The shim drives the primary scheduler synchronously until the eval/run driver
+/// process reaches a terminal state. At `N > 1` the sibling schedulers and their
+/// control lanes already run on their final OS threads, so the boot-to-serving
+/// handoff never rebuilds the topology.
 ///
-/// At `N > 1` AND non-distributed this wraps the synchronous run: it builds the
-/// `N-1` sibling schedulers off the (borrowed) primary with steal-on-idle ON,
-/// spawns one OS thread per sibling (each a `run_one` + park loop), then runs the
-/// shim on the primary. A parallel-independent-compute burst spawned by the eval
-/// lands on the primary's run queue; the idle siblings probe it and STEAL
-/// runnable children onto their own threads -- so the work spreads across cores.
-///
-/// The siblings are returned (as a [`ShimSiblings`]) ALIVE so the caller hands
-/// them straight into the post-boot drive loop -- they are NOT torn down between
-/// the shim and the serve/idle loop. A process stolen onto a sibling therefore
-/// keeps running there into the serve loop (no silent process loss for an eval
-/// that starts a long-lived tree and returns). When the shim requested halt the
-/// siblings ARE torn down here (the node is exiting) and an inert handle returns.
-///
-/// At `N <= 1` (or any caller that did not opt in) it is byte-identical to a bare
-/// `run_erl_shim_flags` call: no siblings, no steal state, inert handle returned.
-///
-/// Steal-on-idle moves only processes that pass the scheduler's migration pin
-/// checks. Fresh-child placement remains separate and disabled by default.
+/// At `N <= 1` it is byte-identical to a bare `run_erl_shim_flags` call: no
+/// siblings are created and an inert handle is returned.
 fn run_erl_shim_flags_scaled(
     mut scheduler: Scheduler,
     args: &DaemonArgs,
@@ -7280,11 +7224,9 @@ fn run_erl_shim_flags_scaled(
     let mut scheduler = schedulers.remove(0);
     let siblings = schedulers;
 
-    // Drive each sibling on its own OS thread (entered into the live tokio runtime
-    // so `park_for_io_public`'s `block_on(sleep)` has a reactor). The thread loops
-    // `run_one` + park-on-idle until `stop` is set; the idle arm's steal probe
-    // fires inside `run_one`, so a sibling with an empty run queue probes the
-    // primary, steals a runnable child, and runs it.
+    // Drive each sibling on its own OS thread, entered into the live tokio runtime
+    // so `park_for_io_public`'s `block_on(sleep)` has a reactor. The thread loops
+    // over scheduler work and parks while its fixed resident set is idle.
     let stop = Arc::new(AtomicBool::new(false));
     let handle = tokio::runtime::Handle::current();
     let inbox_notifies: Vec<Arc<tokio::sync::Notify>> = siblings
@@ -7320,10 +7262,13 @@ fn run_erl_shim_flags_scaled(
                         if forced_scheduler_stop_requested(&stop_sib, &sib) {
                             break;
                         }
-                        // The dormant distribution-owner gate is deliberately
-                        // one phase atomic read. It does not touch the endpoint
-                        // channel, HostOpSender, or external ingress; ordinary
-                        // scheduler work continues independently below.
+                        // The distribution phase is a bounded VM transition
+                        // fence, not a `schedulers_online` drive gate. During
+                        // activation or quiescence the primary actively drains
+                        // retained worker batches, and the bridge either reaches
+                        // its next phase within the transition timeout or fails
+                        // the VM closed. `Terminal` is entered only after final
+                        // quiescence or immediately before fail-closed exit.
                         let phase = dynamic_dist.phase();
                         let mut run_ordinary_slot = match phase {
                             DynamicDistWorkerPhase::Dormant => true,
@@ -7349,15 +7294,17 @@ fn run_erl_shim_flags_scaled(
                             }
                         };
                         if !run_ordinary_slot {
+                            // No alternate loop owns this scheduler. Pausing here
+                            // is safe only because the primary makes bounded
+                            // transition or FIFO progress while this endpoint
+                            // retains no newly generated ordinary work.
                             sib.park_for_io_public(10);
                             continue;
                         }
-                        // `run_one_gated` honours `schedulers_online`: when this
-                        // scheduler is offline (id > online count) it evacuates
-                        // its runnable work to the online schedulers and reports
-                        // Drained, so the bounded park below idles it -- it pulls
-                        // no work until the online count is raised again.
-                        let result = sib.run_one_gated();
+                        // Pinned residency requires one complete local slot on
+                        // every physical worker. `schedulers_online` remains
+                        // reporting state until complete owner transfer exists.
+                        let result = sib.run_one();
                         if phase != DynamicDistWorkerPhase::Dormant {
                             match endpoint.drive(&mut sib) {
                                 Ok(DistributionWorkerEndpointDrive::Ready) => {}
@@ -7403,15 +7350,11 @@ fn run_erl_shim_flags_scaled(
         stop,
         inbox_notifies,
         handles,
-        // The primary and every sibling share ONE steal gate (new_sibling clones
-        // it), so the primary's handle IS the whole set's gate. Held so the serve
-        // loop can flip steal OFF at the shim->serve handoff.
-        steal_enabled: scheduler.steal_enabled_handle(),
         dynamic_dist: Some(dynamic_dist),
     };
 
-    // Run the shim synchronously on the primary. The siblings steal its spawned
-    // compute children concurrently.
+    // Run the shim synchronously on the primary while the final sibling topology
+    // remains available for routed control work.
     let exit = run_erl_shim_flags(
         &mut scheduler,
         args,
@@ -10562,14 +10505,9 @@ async fn drive_scheduler_until_signal(
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     // K-A: the `-eval`/`-run`/`-s` shim may have ALREADY built + spawned the N-1
-    // sibling threads (steal ON), wired this primary, and run the shim with the
-    // siblings stealing its compute children. In that case we keep those SAME
-    // running siblings alive into the serve/idle loop (no teardown/re-build gap, so
-    // a process stolen onto a sibling keeps running -- no process loss). So when the
-    // shim handed back active siblings we REUSE them: take the already-wired primary
-    // as-is (a second `SchedulerSet::build` would re-install the outbox/steal state
-    // with FRESH handles the already-running siblings do not share) and skip the
-    // sibling-spawn block below.
+    // sibling threads and wired this primary before the synchronous shim. Keep
+    // those exact threads alive into the serve loop. Rebuilding the set here
+    // would replace the routing topology already owned by running siblings.
     let n = scheduler_counts.total;
     let reused_siblings = shim_siblings.is_active();
     let dynamic_dist_workers = shim_siblings.dynamic_dist().cloned();
@@ -10584,43 +10522,13 @@ async fn drive_scheduler_until_signal(
     // shutdown/halt handshake below; the siblings run a minimal run_one loop and
     // wind down via the shared halt cell (R5) + the stop flag.
     let (mut scheduler, siblings): (Scheduler, Vec<Scheduler>) = if reused_siblings {
-        // REUSE: the shim already built + wired + spawned the siblings. Take the
-        // already-wired primary; the sibling threads keep running (their handles
-        // live in `shim_siblings`). No fresh siblings to drive from here.
-        //
-        // The reused set starts with stealing enabled. Apply the serving
-        // policy before serving starts without rebuilding the scheduler set.
-        if !serving_steal_enabled() {
-            shim_siblings.disable_steal();
-        }
+        // The shim already built, wired, and spawned the siblings. Their handles
+        // remain in `shim_siblings`, so no fresh siblings are returned here.
         (scheduler, Vec::new())
     } else {
         let mut set_schedulers =
             SchedulerSet::build_with_online(scheduler, n, scheduler_counts.online)
                 .into_schedulers();
-        // A fresh scheduler set uses the same serving policy as a set reused
-        // from the command shim. Migration pin checks keep scheduler-bound
-        // work resident when the explicit steal-on diagnostic is selected.
-        let steal_on = serving_steal_enabled();
-        for s in set_schedulers.iter_mut() {
-            s.set_steal_enabled(steal_on);
-        }
-        // Fresh-child placement remains disabled. A new child may already own a
-        // resource inherited from its parent, and the high-scheduler-count
-        // regression still demonstrates a deadlock in this path. The environment
-        // switch exists only to reproduce and measure those failures.
-        let spawn_placement_on = std::env::var_os("DREAM_SPAWN_PLACEMENT")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        for s in set_schedulers.iter_mut() {
-            s.set_spawn_placement_enabled(spawn_placement_on);
-        }
-        if spawn_placement_on {
-            tracing::warn!(
-                target: "dreamvm_cli::daemon",
-                "DREAM_SPAWN_PLACEMENT=1: fresh-child placement enabled for diagnostics"
-            );
-        }
         let primary = set_schedulers.remove(0); // primary = index 0
         (primary, set_schedulers) // siblings = the remaining N-1 (empty at N=1)
     };
@@ -10734,19 +10642,6 @@ async fn drive_scheduler_until_signal(
                 let published = effective_ms.unwrap_or(u64::MAX - 1);
                 effective_timeout_ms_drive.store(published, Ordering::Release);
                 scheduler.begin_shutdown_drain();
-                // Report the migration count once at teardown when a
-                // multi-scheduler serving set had stealing enabled. This lets the
-                // saturation test prove that it exercised the migration path.
-                if n > 1 && serving_steal_enabled() {
-                    // Use tracing rather than stdout: embedded OTP may reopen fd 1,
-                    // while the test's log-file subscriber remains available.
-                    tracing::info!(
-                        "dreamvm daemon: scheduler wind-down: {} schedulers, \
-                             {} cross-scheduler migrations since boot",
-                        n,
-                        scheduler.migration_count()
-                    );
-                }
                 teardown_started = true;
             }
             // Drain pending `net_kernel:start` requests (usually empty --
@@ -10813,10 +10708,10 @@ async fn drive_scheduler_until_signal(
                 dynamic_dist_cadence.complete_primary_slot();
                 match result {
                     RunResult::Drained => {
-                        // Pool empty: if we are in the teardown phase,
-                        // all application processes have exited or parked.
-                        // Teardown is complete.
-                        if teardown_started {
+                        // Primary-local runnable work is empty. Teardown is
+                        // complete only after the shared live-set watch proves
+                        // that sibling-owned application masters also exited.
+                        if teardown_started && cli_graceful_shutdown_complete(&mut scheduler) {
                             finish(None, &mut on_demand, &mut scheduler);
                             break 'drive;
                         }
@@ -10921,11 +10816,10 @@ async fn drive_scheduler_until_signal(
                         if forced_scheduler_stop_requested(&stop_sib, &sib) {
                             break;
                         }
-                        // `run_one_gated` honours `schedulers_online`: an offline
-                        // sibling (id > online count) evacuates its runnable work
-                        // to the online schedulers and reports Drained, so the
-                        // bounded park below idles it until the count is raised.
-                        match sib.run_one_gated() {
+                        // Pinned residency requires one complete local slot on
+                        // every physical worker. `schedulers_online` remains
+                        // reporting state until complete owner transfer exists.
+                        match sib.run_one() {
                             // Drained: no runnable work. Park briefly waiting for
                             // a cross-scheduler signal or a stop. The bounded park
                             // is the wakeup backstop (a missed poke costs one
@@ -11172,6 +11066,15 @@ fn halt_code_for_exit(code: i32) -> u8 {
     }
 }
 
+/// Whether every application process covered by graceful shutdown has exited.
+///
+/// A primary-local `Drained` result is insufficient at N>1 because a fixed
+/// sibling owner can still hold an application master. The scheduler's watch
+/// reads the VM-wide live set against the controller's exact master snapshot.
+fn cli_graceful_shutdown_complete(scheduler: &mut Scheduler) -> bool {
+    !scheduler.graceful_shutdown_pending()
+}
+
 /// Deliver shutdown signals to every running application master, then drive
 /// the scheduler until the drain completes or the `-shutdown_time` deadline
 /// expires.
@@ -11211,11 +11114,11 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
 
     // Enqueue shutdown signals to all running application masters.  This is a
     // no-op when no applications are running (e.g. non-distributed mode with
-    // no `--start` flag); the drain loop below then returns immediately on the
-    // first `Drained`.
+    // no `--start` flag); the drain loop below returns when primary-local work
+    // is drained and the shared application-master watch is empty.
     scheduler.begin_shutdown_drain();
 
-    if scheduler.is_process_table_empty() {
+    if scheduler.is_process_table_empty() && cli_graceful_shutdown_complete(scheduler) {
         return; // nothing to drain
     }
 
@@ -11241,10 +11144,10 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
         for _ in 0..1024 {
             match scheduler.run_one() {
                 RunResult::Drained => {
-                    // The run pool is empty: all application processes have
-                    // either exited or are parked in receive waiting for
-                    // signals that will not arrive.  Teardown is complete.
-                    batch_drained = true;
+                    // Primary-local work is empty. A sibling application
+                    // master may still be waiting on its own timer or ingress,
+                    // so only the shared live-set watch can finish teardown.
+                    batch_drained = cli_graceful_shutdown_complete(scheduler);
                     break;
                 }
                 RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => return,
@@ -11254,6 +11157,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
         if batch_drained {
             return;
         }
+        scheduler.park_for_io_public(1);
     }
 }
 
@@ -11813,7 +11717,7 @@ fn finish_on_demand_dist(
                         format!("distribution worker quiescence drain failed: {error}"),
                     );
                 }
-                if matches!(scheduler.run_one_gated(), RunResult::Drained) {
+                if matches!(scheduler.run_one(), RunResult::Drained) {
                     std::thread::yield_now();
                 }
             }
@@ -11871,7 +11775,7 @@ fn stop_on_demand_dist(
                             format!("distribution worker quiescence drain failed: {error}"),
                         );
                     }
-                    let _ = scheduler.run_one_gated();
+                    let _ = scheduler.run_one();
                 }
             }
         }
@@ -13756,29 +13660,6 @@ mod tests {
     }
 
     #[test]
-    fn serving_steal_requires_an_explicit_true_value() {
-        for value in [
-            None,
-            Some(""),
-            Some("off"),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-        ] {
-            assert!(!serving_steal_enabled_from_env(value));
-        }
-        for value in [
-            Some("on"),
-            Some("1"),
-            Some("true"),
-            Some("yes"),
-            Some(" TRUE "),
-        ] {
-            assert!(serving_steal_enabled_from_env(value));
-        }
-    }
-
-    #[test]
     fn saturated_dynamic_owner_guarantees_primary_progress_between_drains() {
         let mut cadence = DynamicDistPrimaryCadence::new();
         let mut backlog = 129usize;
@@ -15199,7 +15080,7 @@ mod tests {
                 let stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
                     while !forced_scheduler_stop_requested(&stop, &scheduler) {
-                        let _ = scheduler.run_one_gated();
+                        let _ = scheduler.run_one();
                         std::thread::yield_now();
                     }
                 })
@@ -19263,6 +19144,61 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
             dreamvm_atom_table::AtomTable::default(),
             crate::build_bif_table(),
         )
+    }
+
+    #[test]
+    fn cli_shutdown_waits_for_a_sibling_owned_application_master() {
+        use dreamvm_process::SpawnOpts;
+        use dreamvm_term::Term;
+
+        let mut schedulers =
+            dreamvm_sched::SchedulerSet::build(bare_scheduler(), 2).into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut sibling = schedulers.remove(0);
+        let sibling_master = sibling.process_table_mut().spawn(SpawnOpts::default());
+
+        primary.init_otp_ac_tab_ets();
+        let atoms = primary.arc_atom_table();
+        let caller = primary
+            .process_table()
+            .iter_pids()
+            .next()
+            .expect("primary runtime helper");
+        let table = Term::atom_indexed(atoms.intern("ac_tab").expect("intern ac_tab"));
+        let row_key = Term::tuple2(
+            Term::atom_indexed(
+                atoms
+                    .intern("application_master")
+                    .expect("intern application_master"),
+            ),
+            Term::atom_indexed(
+                atoms
+                    .intern("cli_shutdown_sibling")
+                    .expect("intern application name"),
+            ),
+        );
+        primary
+            .ets_registry()
+            .read()
+            .expect("ETS registry lock")
+            .insert(
+                &table,
+                &caller,
+                Term::tuple2(row_key, Term::pid(sibling_master.clone())),
+            )
+            .expect("insert sibling application master row");
+
+        assert!(
+            !cli_graceful_shutdown_complete(&mut primary),
+            "primary-local drain must not finish while a sibling master is live"
+        );
+        sibling
+            .process_table_mut()
+            .remove_process_halted(&sibling_master);
+        assert!(
+            cli_graceful_shutdown_complete(&mut primary),
+            "exact sibling removal must release the CLI shutdown wait"
+        );
     }
 
     fn assert_registered_live(sched: &dreamvm_sched::Scheduler, name: &str) {

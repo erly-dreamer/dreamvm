@@ -399,8 +399,10 @@ impl std::fmt::Debug for InflateStream {
 /// Opaque zlib stream resource.
 ///
 /// Wraps the current stream direction + mode + live codec object behind a
-/// `Mutex` for thread-safety (required by `ErasedResource`). In practice DREAM
-/// runs single-scheduler so there is no contention; the Mutex adds < 10 ns.
+/// `Mutex` for thread safety (required by `ErasedResource`). A `ResourceRef`
+/// can cross physical scheduler and host threads, so the mutex serializes any
+/// shared access. The controlling-process check keeps the ordinary BIF path
+/// single-owner.
 pub(crate) struct ZlibStreamResource {
     state: Mutex<StreamState>,
     /// The controlling process, recorded at `open/0` and updated by

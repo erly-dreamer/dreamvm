@@ -48,27 +48,23 @@ impl Scheduler {
     /// Release owned resources while preserving the process's exit reason for
     /// classic-inet socket monitors.
     pub(super) fn close_owned_ports_with_reason(&mut self, pid: &DreamPid, reason: &Term) {
-        // Scrub any post-migration override entry for the dying pid
-        // (multi-scheduler M1). The override directory maps a migrated pid to its
-        // current home; on exit that mapping must go so the entry does not leak
-        // (the map's size is bounded by the count of currently-migrated-LIVE
-        // processes). This exit path runs on every termination branch, so it is
-        // the single scrub point, alongside the port/socket/ETS cleanup. A no-op
-        // for a never-migrated pid (the `is_empty` guard returns immediately), so
-        // it is byte-identical at N=1.
         let Some(term_pid) = self.kernel.table.resident_pid(pid) else {
             return;
         };
+        // Static placement metadata lives as long as its resident. Retire it at
+        // the common exit cleanup boundary so a later PID incarnation cannot
+        // inherit a dead process's non-default home. This is a no-op for a
+        // default-home resident.
         self.env.migration_override.remove(&term_pid);
         // The exiting watcher cannot observe future DOWN messages. Purge its
         // records before closing resources so self-monitors are not stranded in
         // the VM delivery inbox.
         self.env.inet_monitor_registry.remove_watcher(&term_pid);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if let Ok(closed_ports) =
-                self.io
-                    .port_table
-                    .close_ports_for_owner(&term_pid, &handle, reason)
+            if let Ok(closed_ports) = self
+                .io
+                .port_table
+                .close_ports_for_owner(&term_pid, &handle, reason)
             {
                 for (port, _) in closed_ports {
                     let _ = self.kernel.services.unregister_port(&port);
@@ -128,8 +124,11 @@ impl Scheduler {
         let local_node = self.kernel.table.local_node().clone();
         for down in downs {
             let observer = down.observer.clone();
-            let msg =
-                super::helpers::build_port_monitor_down_msg(down, &local_node, &self.env.atom_table);
+            let msg = super::helpers::build_port_monitor_down_msg(
+                down,
+                &local_node,
+                &self.env.atom_table,
+            );
             self.kernel.table.send(&observer, msg);
             if self
                 .kernel
@@ -194,8 +193,16 @@ impl Scheduler {
     /// per pid. A no-op (empty entry) for a process that created no owner-down
     /// resource, so it is cheap on every exit branch.
     pub(super) fn cleanup_owned_resources(&mut self, pid: &DreamPid) {
-        self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).discard_waiter(pid);
-        self.env.code_operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel_caller(pid);
+        self.env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .discard_waiter(pid);
+        self.env
+            .code_operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_caller(pid);
         if let Some(owner) = self.kernel.table.resident_pid(pid) {
             self.env.resource_owner_registry.fire_owner_down(&owner);
         }
@@ -372,9 +379,9 @@ impl Scheduler {
                 link_exit: false,
                 priority: false,
             };
-            // The directory is authoritative after migration. Keep the static
-            // home route as a fallback for multi-scheduler test configurations
-            // that deliberately omit the directory.
+            // The exact route directory is authoritative. Keep the static home
+            // route as a fallback for multi-scheduler test configurations that
+            // deliberately omit the directory.
             if self.kernel.table.try_route_cross_sched(routed_exit) {
                 continue;
             }

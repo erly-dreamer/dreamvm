@@ -1078,7 +1078,7 @@ impl SchedulerRuntime {
 
 #[cfg(feature = "beam")]
 fn run_scheduler_once(scheduler: &mut Scheduler) -> RunResult {
-    scheduler.run_one_gated()
+    scheduler.run_one()
 }
 
 #[cfg(not(feature = "beam"))]
@@ -1206,9 +1206,9 @@ fn drain_sibling_for_shutdown(
     runtime: &tokio::runtime::Handle,
     deadline: Option<Instant>,
 ) -> ShutdownOutcome {
-    // Shutdown deliberately bypasses the online-scheduler gate. An offline
-    // worker can still own parked processes; it must apply teardown signals
-    // and empty that local table or the VM could never join it cleanly.
+    // Every physical owner participates in shutdown. A worker reported above
+    // `schedulers_online` can still own parked processes, so it must apply
+    // teardown signals and empty that local table before the VM joins it.
     if let Some(service) = service.as_deref_mut() {
         service.begin_shutdown(scheduler, runtime);
     }

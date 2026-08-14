@@ -12,7 +12,7 @@ use dreamvm_interp::SchedulingPolicy;
 use dreamvm_process::{Process, ProcessStatus};
 use dreamvm_term::Pid;
 
-use crate::queue::{Priority, PriorityQueue, StealHandles};
+use crate::queue::{Priority, PriorityQueue, RunQueueObserver};
 use crate::task::{Task, TaskGcRootParts};
 
 /// Identity hasher over the packed `(id, serial)` of a local pid.
@@ -240,10 +240,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// The exhaustive pool pattern proves that the resident wrapper contains
     /// no term-bearing storage beside its task map. The task then performs its
     /// own exhaustive split before exposing interpreter roots.
-    pub(crate) fn split_task_gc_roots(
-        &mut self,
-        pid: &Pid,
-    ) -> Option<TaskGcRootParts<'_, P>> {
+    pub(crate) fn split_task_gc_roots(&mut self, pid: &Pid) -> Option<TaskGcRootParts<'_, P>> {
         let Self {
             run_queue,
             in_queue,
@@ -271,9 +268,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     pub fn remove_task(&mut self, pid: &Pid) {
         self.tasks.remove(&pool_key(pid));
         // Avoid the O(n) lane rebuild when the process exited from its slot and
-        // therefore has no queue token. A raw steal may leave `in_queue`
-        // over-claiming until the migration decision is applied, but it never
-        // under-claims, so absence here proves absence from the deque.
+        // therefore has no queue token. Queue publication and membership change
+        // together on the owner, so absence here proves absence from the deque.
         if self.in_queue.remove(&pool_key(pid)) {
             self.run_queue.remove_by_pid(pid);
         }
@@ -375,80 +371,9 @@ impl<P: SchedulingPolicy> Pool<P> {
         self.wake_observation.take()
     }
 
-    /// Restore a run-queue token after declining a sibling's steal candidate.
-    ///
-    /// The steal-on-idle probe selects candidates by popping the victim's
-    /// run-queue deque via the raw `crossbeam_deque::Stealer`. That pop removes the
-    /// token from the deque but does not update this `Pool`'s `in_queue` membership
-    /// mirror (the `Stealer` is a bare crossbeam handle with no back-reference to
-    /// the mirror). So after a steal-then-decline, `in_queue` still claims the pid
-    /// is queued while the deque no longer holds it -- a desync that makes the
-    /// process invisible to both `dequeue` and the wedge sentinel (which trusts
-    /// `is_in_queue`), stranding a Runnable process.
-    ///
-    /// This reconciles the desync: it clears the stale `in_queue` entry and then
-    /// re-enqueues the pid (re-pushing onto the deque and re-marking `in_queue`),
-    /// so a declined candidate is scheduled again here. The source scheduler
-    /// calls this only after confirming that the records remain local. A granted
-    /// migration instead removes the records through [`Self::pack_task`].
-    pub fn reenqueue_stolen(&mut self, pid: &Pid) {
-        if let Some(task) = self.tasks.get(&pool_key(pid)) {
-            let prio = task.priority;
-            // Clear the stale membership claim left by the raw Stealer pop, then
-            // re-enqueue unconditionally so the deque regains the token.
-            self.in_queue.remove(&pool_key(pid));
-            self.in_queue.insert(pool_key(pid));
-            self.run_queue.enqueue(pid.clone(), prio);
-        }
-    }
-
-    /// Remove and return a task by value for cross-table migration.
-    ///
-    /// The source scheduler calls this under its `&mut` to lift the interpreter
-    /// state out of its pool so the records can be packed into
-    /// a migration handoff. Scrubs the pid from the run queue and the membership
-    /// set, exactly as [`remove_task`] does, but returns the owned `Task` instead
-    /// of dropping it.
-    ///
-    /// Returns `None` if the pid has no task here (already migrated, exited, or
-    /// never local) -- the source then declines the migration request.
-    ///
-    /// [`remove_task`]: Self::remove_task
-    pub fn pack_task(&mut self, pid: &Pid) -> Option<Task<P>> {
-        let task = self.tasks.remove(&pool_key(pid))?;
-        // As in `remove_task`, skip the O(n) lane rebuild when the membership
-        // mirror proves that no queue token exists.
-        if self.in_queue.remove(&pool_key(pid)) {
-            self.run_queue.remove_by_pid(pid);
-        }
-        Some(task)
-    }
-
-    /// Install a migrated task into this pool.
-    ///
-    /// The destination scheduler calls this under its `&mut` to seat a `Task<P>` it
-    /// received in a migration handoff. The task is inserted into the task map;
-    /// the pid is enqueued on the run queue (at the task's stored priority) iff
-    /// `runnable` -- a migrated runnable
-    /// process resumes at the destination's next slot, while a parked one waits.
-    ///
-    /// `now_slot` is the destination's current slot-clock value; it is stamped onto the
-    /// task's `migrated_at_slot` so the steal-cooldown guard
-    /// (`STEAL_COOLDOWN_SLOTS`) keeps this freshly-arrived process pinned-by-
-    /// recency for a short window, breaking the steal-back ping-pong.
-    pub fn install_migrated(&mut self, pid: Pid, mut task: Task<P>, runnable: bool, now_slot: u64) {
-        let prio = task.priority;
-        task.migrated_at_slot = Some(now_slot);
-        self.tasks.insert(pool_key(&pid), task);
-        if runnable && self.in_queue.insert(pool_key(&pid)) {
-            self.run_queue.enqueue(pid, prio);
-        }
-    }
-
-    /// Clone the run queue's per-level handles for sibling load observation
-    /// and steal candidate selection.
-    pub fn stealers(&self) -> StealHandles {
-        self.run_queue.stealers()
+    /// Clone the read-only run-queue observer used by VM statistics.
+    pub(crate) fn run_queue_observer(&self) -> RunQueueObserver {
+        self.run_queue.observer()
     }
 
     /// Number of tasks in this pool (runnable + waiting).
@@ -459,11 +384,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Whether any task is currently runnable (on the run queue), release-safe.
     ///
     /// `in_queue` mirrors run-queue membership (the runnable subset of
-    /// `tasks`), so this is the cheap "does this scheduler still have work to
-    /// pull" check the `schedulers_online` park-gate reads: an offline
-    /// scheduler that has evacuated every migratable process reports `false`
-    /// and parks, while pinned residue that could not migrate keeps it `true`
-    /// so that work is serviced rather than stranded.
+    /// `tasks`), so this is the cheap "does this scheduler still have work"
+    /// check used by scheduler lifecycle gates.
     pub fn has_runnable(&self) -> bool {
         !self.in_queue.is_empty()
     }
@@ -472,9 +394,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// probe. Reads only `in_queue`, which is disjoint from `tasks`,
     /// where the slot's `&mut Task` (from [`Self::get_task_mut`]) lives -- via a
     /// narrow `addr_of!` projection that never forms a `&Pool` overlapping that
-    /// borrow. `in_queue` is mutated only by the owning scheduler thread
-    /// (a sibling steals from the crossbeam deque, never this non-concurrent
-    /// set), so a read on the owning thread races nothing.
+    /// borrow. `in_queue` is mutated only by the owning scheduler thread, so a
+    /// read on that thread races nothing.
     ///
     /// # Safety
     ///
@@ -497,20 +418,6 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// only when no other runnable process is waiting.
     pub fn runnable_count(&self) -> usize {
         self.in_queue.len()
-    }
-
-    /// Snapshot the pids currently on the run queue (runnable), release-safe.
-    ///
-    /// Filters the task map by `in_queue` membership, so it returns exactly the
-    /// runnable subset without popping the deque. Used by the offline-scheduler
-    /// evacuation to enumerate the processes to push toward online schedulers.
-    pub fn runnable_pids(&self) -> Vec<Pid> {
-        self.tasks
-            .values()
-            .map(|t| &t.pid)
-            .filter(|pid| self.in_queue.contains(&pool_key(pid)))
-            .cloned()
-            .collect()
     }
 
     /// Whether a PID has a Task in this pool.
@@ -572,12 +479,8 @@ impl<P: SchedulingPolicy> Pool<P> {
 }
 
 impl<'pool, P: SchedulingPolicy> PreparedDirectTaskAdmission<'pool, P> {
-    /// Seat the execution task without making it stealable or runnable.
-    pub(crate) fn seat(
-        self,
-        pid: Pid,
-        task: Task<P>,
-    ) -> SeatedDirectTask<'pool, P> {
+    /// Seat the execution task without making it runnable.
+    pub(crate) fn seat(self, pid: Pid, task: Task<P>) -> SeatedDirectTask<'pool, P> {
         let key = pool_key(&pid);
         assert_eq!(
             key,
@@ -606,7 +509,7 @@ impl<'pool, P: SchedulingPolicy> PreparedDirectTaskAdmission<'pool, P> {
 
 impl<'pool, P: SchedulingPolicy> PreparedPendingSpawnTaskAdmission<'pool, P> {
     /// Seat execution state and mark its process runnable without publishing a
-    /// queue-membership claim or stealable token.
+    /// queue-membership claim or runnable token.
     pub(crate) fn seat<'process>(
         self,
         process: &'process mut Process,
@@ -686,7 +589,7 @@ impl<'pool, P: SchedulingPolicy> PreparedPendingSpawnTaskAdmission<'pool, P> {
 }
 
 impl<P: SchedulingPolicy> SeatedDirectTask<'_, P> {
-    /// Publish membership and then the stealable run-queue token.
+    /// Publish membership and then the owner-visible run-queue token.
     ///
     /// The membership insert uses retained capacity. Crossbeam's
     /// [`crossbeam_deque::Worker::push`] has no reserve API, so the final queue
@@ -697,9 +600,7 @@ impl<P: SchedulingPolicy> SeatedDirectTask<'_, P> {
         let key = pool_key(&self.pid);
         let inserted = self.pool.in_queue.insert(key);
         assert!(inserted, "a fresh direct pid has no queue membership");
-        self.pool
-            .run_queue
-            .enqueue(self.pid.clone(), self.priority);
+        self.pool.run_queue.enqueue(self.pid.clone(), self.priority);
         self.armed = false;
     }
 }
@@ -725,7 +626,7 @@ impl<P: SchedulingPolicy> SeatedPendingSpawnTask<'_, '_, P> {
     ///
     /// The caller first consumes the exact directory activation capability.
     /// Both map capacities were retained before private seating, so this method
-    /// is the final no-error tail and makes the process stealable only after its
+    /// is the final no-error tail and makes the process runnable only after its
     /// directory cell is `Active`.
     pub(crate) fn publish_front(mut self) {
         assert_eq!(
@@ -777,7 +678,6 @@ impl<P: SchedulingPolicy> Default for Pool<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossbeam_deque::Steal;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_interp::{LatencyPolicy, Process};
     use dreamvm_ir::{DreamModule, Instruction, Label};
@@ -873,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_spawn_activates_before_a_thief_can_observe_its_token() {
+    fn pending_spawn_activates_before_queue_observation_sees_its_token() {
         let atom_table = Arc::new(AtomTable::default());
         let mut table = ProcessTable::new(Arc::clone(&atom_table));
         let module_name = atom_table.intern("pending_activation").unwrap();
@@ -908,7 +808,7 @@ mod tests {
         let interp = Process::new(child.clone());
         let task = Task::new(child.clone(), interp, module, Priority::Max);
         let mut pool: Pool<LatencyPolicy> = Pool::new();
-        let thief = pool.stealers().max;
+        let observer = pool.run_queue_observer();
         let admission = pool
             .prepare_pending_spawn_task_admission()
             .expect("empty pool retains activation capacity");
@@ -916,8 +816,9 @@ mod tests {
         let seated = admission.seat(process, task);
 
         assert_eq!(seated.process_status(), ProcessStatus::Runnable);
-        assert!(
-            matches!(thief.steal(), Steal::Empty),
+        assert_eq!(
+            observer.len(),
+            0,
             "private task seating must not publish a Chase-Lev token"
         );
 
@@ -927,18 +828,19 @@ mod tests {
             directory.prepare_pending_spawn_activation(&child, generation),
             Err(PidActivationError::NotPendingSpawn)
         ));
-        assert!(
-            matches!(thief.steal(), Steal::Empty),
+        assert_eq!(
+            observer.len(),
+            0,
             "Active publication must still precede queue publication"
         );
 
         seated.publish_front();
-        match thief.steal() {
-            Steal::Success(stolen) => assert_eq!(stolen, child),
-            Steal::Empty | Steal::Retry => {
-                panic!("the child becomes stealable only at the final queue tail")
-            }
-        }
+        assert_eq!(
+            observer.len(),
+            1,
+            "the child becomes runnable only at the final queue tail"
+        );
+        assert_eq!(pool.dequeue(), Some(child));
     }
 
     #[test]

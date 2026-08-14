@@ -33,9 +33,9 @@
 //! DREAM `Repr::Resource` rather than a magic ref, an additive extension that
 //! pure-BEAM code never inspects (the ref is opaque in OTP too).
 //!
-//! Atomics give correct behaviour under the future multi-scheduler (today DREAM
-//! is single-scheduler, but `AtomicI64` costs nothing extra and keeps the
-//! invariant consistent). No `unsafe` here; the crate is
+//! Atomic cells prevent lost updates when the opaque counter reference is
+//! shared by processes running on different physical schedulers or by host
+//! threads. No `unsafe` here; the crate is
 //! `unsafe_code = "deny"` and opens that only for the two audited FFI modules
 //! (`zlib_deflate_ffi` and `wcwidth_ffi`), neither of which is this one.
 

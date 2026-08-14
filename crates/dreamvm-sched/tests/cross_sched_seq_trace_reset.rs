@@ -20,8 +20,8 @@
 //!
 //! # Why this is deterministic
 //!
-//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of_no_steal`
-//! (steal OFF -> fixed placement): P is pinned to scheduler zero and Q to
+//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of`
+//! with explicit fixed placement: P is pinned to scheduler zero and Q to
 //! scheduler one. The send runs on scheduler zero's `&mut ProcessTable` (P's
 //! home); Q is sibling-owned, so the message is staged into Q's producer via
 //! the ADR-0022 decoupled-delivery path; `ingest` folds it into Q's inbox, and we
@@ -102,8 +102,8 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     pid
 }
 
-/// Two schedulers with P pinned to 0 and Q to 1 (steal OFF). Returns schedulers +
-/// P and Q. The `InboxDirectory` is installed at N>1, so a sibling-owned send
+/// Two schedulers with P fixed on 0 and Q fixed on 1. Returns schedulers plus P
+/// and Q. The `InboxDirectory` is installed at N>1, so a sibling-owned send
 /// takes the production ADR-0022 decoupled-delivery (producer) path.
 fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     const N: usize = 2;
@@ -112,7 +112,7 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let resolver_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         N,
         Arc::new(move |pid: &dreamvm_term::Pid| {

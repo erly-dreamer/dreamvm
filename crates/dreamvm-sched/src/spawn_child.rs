@@ -1562,7 +1562,16 @@ impl<'a> ChildAdmission<'a> {
         reserved.prepare_native_child(tracker, config.trap_exit, config.native_type);
         let pid = reserved.pid().clone();
         let generation = reserved.directory_generation();
-        let published = reserved.publish(&mut self.kernel_mut().table);
+        #[cfg(feature = "beam")]
+        let placement_directory = Some(self.scheduler.migration_override());
+        #[cfg(not(feature = "beam"))]
+        let placement_directory: Option<
+            Arc<dreamvm_resources::cross_sched::MigrationOverride>,
+        > = None;
+        let (published, _) = self
+            .kernel_mut()
+            .publish_reserved_native_process(reserved, placement_directory.as_deref(), || {})
+            .map_err(|_| ChildAdmissionError::ProcessLimit)?;
         debug_assert_eq!(published, pid);
         self.seated = Some(StagedChild {
             pid: pid.clone(),
@@ -3344,6 +3353,61 @@ mod tests {
         pending_receipt_with_config(ChildConfig::new("test-child"))
     }
 
+    #[cfg(feature = "beam")]
+    #[test]
+    fn scheduler_set_native_child_publishes_and_rolls_back_its_static_home() {
+        const N: usize = 2;
+
+        let primary = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let domain = primary.vm_identity_domain().clone();
+        let mut schedulers = crate::SchedulerSet::build(primary, N).into_schedulers();
+        let mut owner = schedulers.remove(1);
+        let sibling = schedulers.remove(0);
+        let placement = owner.migration_override();
+
+        let mut attempts = 0usize;
+        let mut admitted = Vec::new();
+        let pid = loop {
+            let mut admission = ChildAdmission::new(&mut owner, SpawnOpts::default(), None)
+                .expect("the owner reserves one native child");
+            let seat = admission
+                .seat_rust_process(IdleProcess, ChildConfig::new("placed-native-child"))
+                .expect("the native child is seated");
+            let pid = seat.pid.clone();
+            attempts += 1;
+            if crate::home_index(&pid, &domain, N) != Some(1) {
+                assert_eq!(placement.get(&pid), Some(1));
+                assert_eq!(
+                    admission.scheduler.process_table().resolve_home(&pid),
+                    Some(1)
+                );
+                assert_eq!(sibling.process_table().resolve_home(&pid), Some(1));
+                assert!(admission.scheduler.process_table().contains(&pid));
+                assert!(!sibling.process_table().contains(&pid));
+                drop(admission);
+                break pid;
+            }
+            let cleanup = admission.scheduler.spawn_child_sender();
+            admitted.push(
+                admission
+                    .accept(seat, cleanup)
+                    .expect("the default-home child is retained for the next reservation"),
+            );
+            assert!(
+                attempts < 64,
+                "the test PID stream must exercise a non-default scheduler home"
+            );
+        };
+
+        assert_eq!(placement.get(&pid), None);
+        assert!(!owner.process_table().contains(&pid));
+        drop(admitted);
+        let _ = owner.run_one();
+    }
+
     #[test]
     fn exact_child_cleanup_rejects_a_different_host_attachment_key() {
         let (mut scheduler, receipt, runtime_receiver) = pending_receipt();
@@ -4349,96 +4413,5 @@ mod tests {
         ));
         assert!(!built.load(Ordering::SeqCst));
         assert_eq!(destination.process_table().len(), resident_count);
-    }
-
-    #[test]
-    fn sibling_ready_link_restamps_and_wakes_the_exact_parent_owner() {
-        let mut primary = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
-        let parent = primary.process_table_mut().spawn(SpawnOpts::default());
-        let mut schedulers = crate::SchedulerSet::build(primary, 3).into_schedulers();
-        let generation = schedulers[0]
-            .process_table()
-            .pid_directory_handle()
-            .directory_generation(&parent)
-            .expect("the parent has one current directory generation");
-        let key = schedulers[0]
-            .process_table()
-            .local_pid_key(&parent)
-            .expect("the parent has one VM-local resident key");
-        let directory = schedulers[0].process_table().pid_directory_handle();
-        let spawner = ResidentChildSpawner::new(
-            schedulers[1].spawn_child_sender(),
-            parent.clone(),
-            key,
-            generation,
-            Arc::clone(&directory),
-        );
-        let old_route = match &spawner.parent {
-            ExactRequesterObservation::Routed(route) => route.clone(),
-            ExactRequesterObservation::Local { .. } => {
-                panic!("N>1 must retain an exact routed observation")
-            }
-        };
-
-        let migrating = schedulers[0]
-            .process_table_mut()
-            .pack_for_migration(&parent)
-            .expect("the taskless parent can move between scheduler owners");
-        assert!(schedulers[0].migration_override().set(parent.clone(), 2));
-        schedulers[2]
-            .process_table_mut()
-            .install_migrated(migrating);
-        assert!(
-            matches!(
-                directory.re_resolve_route(&old_route),
-                dreamvm_process::PidRouteRelation::Superseded {
-                    current
-                } if matches!(
-                    current.state(),
-                    dreamvm_process::ResolvedPidRouteState::Active { home: 2 }
-                )
-            ),
-            "the issuance observation must become a superseded exact route"
-        );
-
-        let (child, _) = finish_linked_child(&mut schedulers[1], &spawner);
-        assert!(
-            schedulers[1]
-                .process_table()
-                .get(&child)
-                .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.links.contains(&parent)),
-            "the child half commits only after exact target admission"
-        );
-        assert!(
-            schedulers[2]
-                .process_table()
-                .get(&parent)
-                .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| !rare.links.contains(&child)),
-            "the sibling parent folds its staged half only after the routed wake"
-        );
-        assert!(
-            schedulers[2].raw_cross_sched_inbox_is_empty_for_test(),
-            "ready links must not use the source-erased raw wake lane"
-        );
-        assert!(
-            !schedulers[2].routed_pid_inbox_is_empty_for_test(),
-            "the exact staged relationship must post one typed routed wake"
-        );
-
-        let _ = schedulers[2].run_one();
-        assert!(schedulers[2].routed_pid_inbox_is_empty_for_test());
-        assert!(
-            schedulers[2]
-                .process_table()
-                .get(&parent)
-                .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.links.contains(&child)),
-            "the destination owner folds the admitted parent half"
-        );
     }
 }

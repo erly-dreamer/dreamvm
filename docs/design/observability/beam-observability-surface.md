@@ -42,7 +42,7 @@ used” fast-path bit; it holds no tracer identity or per-VM state.
 | Sequential tracing | `seq_trace`, `erlang:seq_trace_info/1`, system sequential tracer | Tokens follow local and distributed messages; send, receive, and print events go to the registered tracer |
 | System monitoring | `erlang:system_monitor/0,1,2` | Long GC, long schedule, large heap, long message queue, busy port, and busy distribution-port events |
 | System profiling | `erlang:system_profile/0,2` | Runnable-process and scheduler activity events |
-| Process introspection | `erlang:process_info/1,2`, process enumeration | Owner-routed snapshots of live execution state, including blocked and migrating processes |
+| Process introspection | `erlang:process_info/1,2`, process enumeration | Owner-routed snapshots of live execution state, including blocked processes on fixed scheduler owners |
 | Runtime statistics | `erlang:statistics/1`, related system flags | Per-VM scheduler, reduction, GC, I/O, run-queue, wall-time, and microstate accounting |
 | VM metadata | `erlang:system_info/1` | Runtime capabilities and scheduler topology consumed by OTP tools |
 | OTP system messages | `sys` module | The ordinary OTP module runs on DREAM and observes real process state |
@@ -128,9 +128,10 @@ transition that its runtime does not have.
 Process metadata that is stable outside execution lives in the process table.
 Live interpreter state remains with the owning scheduler. A cross-process
 `process_info` request therefore suspends the caller, routes a typed request
-to the target's owner, and resumes after a typed reply. Blocked receives,
-async BIF traps, migration handoffs, target exit, caller cancellation, and
-code-purge epochs are part of that protocol.
+to the target's fixed owner, and resumes after a typed reply. Blocked receives,
+async BIF traps, target exit, caller cancellation, and code-purge epochs are
+part of that protocol. A future consuming owner-granted transfer must preserve
+the same one-reply and cancellation law across its handoff.
 
 The complete ownership and failure model lives in [process introspection and
 scheduler ownership](observability-o4-introspection.md).
@@ -194,8 +195,8 @@ The current attachment story is:
 
 Emit sites first use cheap flags to avoid constructing terms when no observer
 can receive them. Any cross-scheduler delivery uses the same directory-aware
-routing as ordinary process messages, so migration does not pin an observer
-to stale scheduler state. Tracing never waits for a tracer process to run.
+routing as ordinary process messages and reaches the target's fixed owner.
+Tracing never waits for a tracer process to run.
 
 ## Failure and lifecycle behavior
 
@@ -208,8 +209,9 @@ to stale scheduler state. Tracing never waits for a tracer process to run.
   shape.
 - Module-tracer callback failures are contained to the trace event.
 - Cross-process introspection completes on success, target exit, caller
-  cancellation, migration, or purge invalidation. It does not leave the
-  caller parked indefinitely.
+  cancellation, or purge invalidation. It does not leave the caller parked
+  indefinitely. A future owner-granted transfer must preserve that terminal
+  completion law.
 - Trace and profile terms are detached before they cross process or scheduler
   ownership boundaries.
 

@@ -1579,33 +1579,11 @@ pub struct ProcessFlags {
     /// `monitor_long_msgq_off`.
     pub msgq_mon_low: bool,
 
-    /// Pin this process to its current scheduler: steal-on-idle and
-    /// spawn-placement must never migrate it. Distinct from `system_process`:
-    /// it carries the same migration pin WITHOUT the `is_system_process/1`
-    /// observability (so a pinned process stays a plain user process to BEAM
-    /// code).
-    ///
-    /// Set on the boot-executor's `-eval`/`-run`/`-s` driver process: that
-    /// process is the boot driver's `target`, whose terminal state the
-    /// synchronous `drive_until_exit` loop tracks on the driving (primary)
-    /// scheduler. If steal re-homed it onto a sibling, the primary's drive loop
-    /// could no longer observe its exit and would spuriously declare a wedge.
-    /// Pinning keeps the coordinator on the primary while its spawned compute
-    /// children are freely stolen across siblings. No OTP analogue (OTP's
-    /// init/boot process is likewise scheduler-stable); inert at `+S 1` (no
-    /// migration path).
-    pub migration_pinned: bool,
-
     /// This process is a fiber: its entire execution is one `FiberFuture` in
     /// `pending_trap`, and the scheduler resumes it through the fiber-aware
     /// branch of `resume_completed_traps` (reading [`Process::fiber_park`]),
-    /// never through the bytecode dispatch loop.
-    ///
-    /// Gates that branch with zero overhead on the non-fiber trap path (a
-    /// bool read). A fiber is permanently `TrapWaiting`, so `is_migratable()`
-    /// returns false and a steal candidate drawn from a run queue is never a
-    /// fiber; this flag plus `migration_pinned` make that rule explicit at the
-    /// record level.
+    /// never through the bytecode dispatch loop. Gates that branch with zero
+    /// overhead on the non-fiber trap path.
     pub is_fiber: bool,
 }
 
@@ -2059,7 +2037,6 @@ impl Default for ProcessFlags {
             seq_trace_token: None,
             msgq_mon_high: false,
             msgq_mon_low: false,
-            migration_pinned: false,
             is_fiber: false,
         }
     }
@@ -2095,7 +2072,6 @@ impl ProcessFlags {
             seq_trace_token,
             msgq_mon_high,
             msgq_mon_low,
-            migration_pinned,
             is_fiber,
         } = self;
         let _: &bool = trap_exit;
@@ -2120,7 +2096,6 @@ impl ProcessFlags {
         let _: &Option<SeqTraceToken> = seq_trace_token;
         let _: &bool = msgq_mon_high;
         let _: &bool = msgq_mon_low;
-        let _: &bool = migration_pinned;
         let _: &bool = is_fiber;
         let _: fn(&ProcessPriority) = ProcessPriority::assert_gc_field_contract;
         let _: fn(&MonitorNodesOpts) = MonitorNodesOpts::assert_gc_field_contract;
@@ -3559,7 +3534,7 @@ pub struct ProcessRareState {
     /// Process-local sequential-trace Lamport clock.
     ///
     /// Materialized with the first token because tokenless processes never
-    /// consult or advance it. Migration carries this cold state with its owner.
+    /// consult or advance it.
     pub(crate) seq_trace_clock: i64,
     /// Serial observed at the most recent token-carrying receive.
     pub(crate) seq_trace_lastcnt: i64,
@@ -3657,8 +3632,8 @@ pub struct ProcessRareState {
     ///
     /// OTP stores the same state as pending `ERTS_MON_TYPE_DIST_PROC` entries
     /// in the requester's monitor tree. Keeping it in the process's cold state
-    /// makes ownership explicit: migration carries it with the requester and
-    /// process teardown transfers any sent link/monitor cleanup into a VM-wide
+    /// makes ownership explicit. Process teardown transfers any sent
+    /// link/monitor cleanup into a VM-wide
     /// cold registry. The map is materialised only for a process that uses
     /// distributed spawn.
     pub dist_spawn_reply_state: RefRegistryMap<crate::table::DistSpawnReplyState>,
@@ -3742,7 +3717,7 @@ pub struct ProcessRareState {
     ///
     /// Empty for ordinary processes; populated only while a target must serve
     /// `process_info` / `check_process_code` from its own slot or saved state.
-    /// Kept cold so migration and spawn do not carry an empty `Vec` per process.
+    /// Kept cold so ordinary processes do not carry an empty `Vec`.
     pub pending_introspect: Vec<PendingIntrospect>,
 
     /// System-GC replies waiting for the scheduler to finish the collection.
@@ -4046,20 +4021,6 @@ pub struct Process {
     /// `c_p->i` (`wait.src`/`wait.int`).
     pub receive_timeout_ip: Option<usize>,
 
-    /// Absolute monotonic-ms deadline of the armed `receive ... after` timer,
-    /// recorded alongside `receive_timer` / `receive_timeout_ip` at arm time.
-    ///
-    /// The timer's live entry lives in the OWNING scheduler's per-table
-    /// [`dreamvm_timer::TimerWheel`], not on the process -- but the wheel
-    /// is per-scheduler, so a process that MIGRATES between schedulers would strand
-    /// its timer on the origin wheel (where it fires with the process gone -> a
-    /// no-op) and never re-arm on the destination, hanging a `receive ... after T`
-    /// forever. Carrying the deadline on the `Process` record lets
-    /// `install_migrated` re-arm the timer on the destination wheel after
-    /// `pack_for_migration` cancelled the origin entry. `None` when no receive-after
-    /// timer is armed. Cleared with `receive_timer` on cancel / fire.
-    pub receive_timeout_deadline: Option<u64>,
-
     /// Set by `expire_timers` ONLY when a `receive ... after` timer actually
     /// fires: `Some(ip)` is the `timeout`-opcode offset the scheduler must
     /// resume at to run the `after` clause.
@@ -4246,8 +4207,7 @@ impl DetachedProcessRootAuthority {
     pub fn retain(&self) {}
 }
 
-/// Named proof obligation for migrating opaque parked captures to non-owning
-/// execution words.
+/// Compile-time tripwire for opaque captures before a non-owning `Term` cut.
 ///
 /// Current trap futures and mailbox-await records retain owning,
 /// heap-independent values. Rust cannot inspect an arbitrary future's capture
@@ -4331,7 +4291,6 @@ impl Process {
             spawn_intent,
             receive_timer,
             receive_timeout_ip,
-            receive_timeout_deadline,
             receive_timed_out,
             pinned_code_gen,
             group_leader,
@@ -4350,7 +4309,6 @@ impl Process {
         let _: &Option<SpawnIntent> = spawn_intent;
         let _: &Option<DreamRef> = receive_timer;
         let _: &Option<usize> = receive_timeout_ip;
-        let _: &Option<u64> = receive_timeout_deadline;
         let _: &Option<usize> = receive_timed_out;
         let _: &Option<CodePin> = pinned_code_gen;
         let _: &Option<Pid> = group_leader;
@@ -4482,45 +4440,6 @@ impl Process {
         let heap_bytes = (self.heap.young_limit() + self.heap.old_limit()) * WORD_BYTES;
         let mailbox_bytes = self.inbox.message_len() * WORD_BYTES;
         heap_bytes + mailbox_bytes
-    }
-
-    /// Whether this process is eligible for cross-table migration
-    /// (multi-scheduler M1, the victim's grant predicate).
-    ///
-    /// The direct analogue of OTP's `ERTS_RUNQ_BOUND_FLAG` migration pin
-    /// (`erl_process.h`, `erts_try_change_runq_proc`): a process that is bound /
-    /// pinned to its scheduler refuses migration. DREAM's `Process`-level
-    /// eligibility covers what the lifecycle record can see:
-    ///
-    /// - **Not a system process.** `application_controller`, the code server, and
-    ///   other `erts_internal:spawn_system_process/3`-spawned processes stay on
-    ///   their home scheduler (the primary). OTP's `SPO_SYSTEM_PROC` pin.
-    /// - **Not trap-parked.** A `TrapWaiting` process's trap future was
-    ///   `handle.spawn`ed and is polled only by its current scheduler (trap
-    ///   futures never cross schedulers). It is never in a run queue, so a
-    ///   steal candidate (drawn from the run queue) is never `TrapWaiting`;
-    ///   this check is belt-and-braces.
-    /// - **Not resolving a native mailbox await.** The initial scan runs while
-    ///   the process is runnable, but its optional timeout is still owned by
-    ///   this scheduler's timer wheel. Once the await resolves, the state is
-    ///   cleared and ordinary migration eligibility returns.
-    /// - **Not mid-introspect.** A process with a parked `pending_introspect`
-    ///   request is mid-request; it stays put until it serves the reply, so the
-    ///   requester's trapped poll-cell resolves on the expected scheduler.
-    ///
-    /// **Port-pinning is layered above this**, at the scheduler's grant point:
-    /// port ownership lives in the per-scheduler `PortTable`, not on `Process`,
-    /// so the scheduler ANDs this predicate with a "owns no port" check from its
-    /// `PortTable` before granting a `MigrateRequest`. A `Process` that owns a
-    /// port is therefore non-migratable even though this method cannot see the
-    /// port -- the scheduler enforces the port pin.
-    pub fn is_migratable(&self) -> bool {
-        !self.flags.system_process
-            && !self.flags.migration_pinned
-            && self.status != ProcessStatus::TrapWaiting
-            && self.mailbox_await.is_none()
-            && self.pending_introspect_is_empty()
-            && !self.has_deferred_message_builders()
     }
 
     /// Whether a message / signal / DOWN / timer arrival should wake this
@@ -4772,7 +4691,6 @@ impl Process {
             spawn_intent: None,
             receive_timer: None,
             receive_timeout_ip: None,
-            receive_timeout_deadline: None,
             receive_timed_out: None,
             pinned_code_gen: None,
             group_leader: None,
@@ -5534,14 +5452,13 @@ impl Process {
     ///
     /// This is the process-local half of
     /// [`ProcessTable::cancel_receive_timer`](crate::ProcessTable::cancel_receive_timer):
-    /// the three `receive_timeout_*` candidate/fired fields are always cleared,
+    /// the two receive-timeout candidate/fired fields are always cleared,
     /// and `receive_timer` is taken so the caller cancels exactly the armed
     /// entry. Splitting the wheel side out lets `remove_message` fold the token
     /// consume and the timer take into a single current-process borrow.
     pub fn take_armed_receive_timer(&mut self) -> Option<DreamRef> {
         self.receive_timeout_ip = None;
         self.receive_timed_out = None;
-        self.receive_timeout_deadline = None;
         self.receive_timer.take()
     }
 
@@ -5584,26 +5501,6 @@ impl Process {
 mod tests {
     use super::*;
     use crate::pid_gen::PidGenerator;
-
-    struct TestDeferredBuilder;
-
-    impl dreamvm_error::DeferredMessageBuilder for TestDeferredBuilder {
-        fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
-            dreamvm_error::DeferredMessageBuildStep::Complete {
-                messages: vec![Term::int(1)],
-                reductions: 0,
-                off_heap: false,
-            }
-        }
-
-        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-            Box::new(std::iter::empty())
-        }
-
-        fn term_root_count(&self) -> usize {
-            0
-        }
-    }
 
     #[test]
     fn ref_registry_separates_exact_visible_external_from_local_authority() {
@@ -5779,7 +5676,7 @@ mod tests {
 
     #[test]
     fn take_armed_receive_timer_clears_bookkeeping_and_yields_ref() {
-        // Mirror an armed `receive ... after T`: all four fields set in lockstep
+        // Mirror an armed `receive ... after T`: all three fields set in lockstep
         // (`ProcessTable::arm_receive_timer`).
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
         let timer = test_identity_domain()
@@ -5791,7 +5688,6 @@ mod tests {
         let mut p = make_process(SpawnOpts::default());
         p.receive_timer = Some(timer.clone());
         p.receive_timeout_ip = Some(42);
-        p.receive_timeout_deadline = Some(1234);
         p.receive_timed_out = Some(42);
 
         // The interp's consolidated `remove_message` relies on this returning the
@@ -5800,7 +5696,6 @@ mod tests {
         assert_eq!(p.take_armed_receive_timer(), Some(timer));
         assert!(p.receive_timer.is_none());
         assert!(p.receive_timeout_ip.is_none());
-        assert!(p.receive_timeout_deadline.is_none());
         assert!(p.receive_timed_out.is_none());
 
         // Idempotent: a second call on a disarmed process is a no-op yielding None.
@@ -6095,113 +5990,6 @@ mod tests {
         );
     }
 
-    /// M1 migration eligibility: an ordinary runnable process is migratable;
-    /// scheduler-owned transient state keeps its process on the current worker.
-    #[test]
-    fn is_migratable_pins_scheduler_owned_process_state() {
-        let mut p = make_process(SpawnOpts::default());
-        p.status = ProcessStatus::Runnable;
-        assert!(
-            p.is_migratable(),
-            "an ordinary runnable process is migratable"
-        );
-
-        // System process: pinned (OTP SPO_SYSTEM_PROC).
-        let mut sys = make_process(SpawnOpts::default());
-        sys.flags.system_process = true;
-        assert!(!sys.is_migratable(), "a system process is pinned");
-
-        // Trap-parked: pinned (trap futures never cross schedulers).
-        let mut trap = make_process(SpawnOpts::default());
-        trap.status = ProcessStatus::TrapWaiting;
-        assert!(!trap.is_migratable(), "a trap-parked process is pinned");
-
-        // Native mailbox await: its first resolution scan is runnable, but an
-        // armed await timeout still belongs to this scheduler's timer wheel.
-        let mut awaiting = make_process(SpawnOpts::default());
-        awaiting.status = ProcessStatus::Runnable;
-        awaiting.trap_wants_mailbox = true;
-        awaiting.mailbox_await = Some(Box::new(crate::MailboxAwaitState {
-            spec: dreamvm_error::MailboxAwait::new([], Some(10)),
-            watermark: 0,
-            removals_snapshot: 0,
-            timed_out: false,
-            timeout_ref: None,
-        }));
-        assert!(
-            !awaiting.is_migratable(),
-            "a runnable native mailbox await stays with its timer wheel"
-        );
-        awaiting.mailbox_await = None;
-        awaiting.trap_wants_mailbox = false;
-        assert!(
-            awaiting.is_migratable(),
-            "resolving the mailbox await restores migration eligibility"
-        );
-
-        // Mid-introspect: pinned until it serves the parked request.
-        let mut introspecting = make_process(SpawnOpts::default());
-        introspecting
-            .pending_introspect_mut()
-            .push(crate::PendingIntrospect {
-                requester: make_pid(),
-                req_ref: {
-                    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-                    test_identity_domain()
-                        .classify_ref(
-                            erly_symbols::Ref::new(node, 0, &[1, 0, 0]).expect("valid ref"),
-                            None,
-                        )
-                        .expect("valid local ref")
-                },
-                items: dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace,
-                reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-            });
-        assert!(
-            !introspecting.is_migratable(),
-            "a mid-introspect process is pinned until it serves the request"
-        );
-
-        // Deferred mailbox builders contain process-heap pointers and are
-        // deliberately non-Send. A runnable owner must remain pinned until the
-        // exact-position placeholder is completed or dropped with the process.
-        let mut deferred = make_process(SpawnOpts::default());
-        deferred.status = ProcessStatus::Runnable;
-        deferred.push_deferred_message_builder(Box::new(TestDeferredBuilder));
-        assert!(deferred.has_deferred_message_builders());
-        assert!(
-            !deferred.is_migratable(),
-            "a process with a non-Send deferred builder cannot enter a handoff"
-        );
-    }
-
-    /// A fiber-carrying process is NEVER migration-eligible. The invariant is
-    /// structural (a fiber is permanently `TrapWaiting`, which `is_migratable`
-    /// already pins, the arm the test above covers), and the spawn-set
-    /// `migration_pinned` flag is the belt-and-braces second lock:
-    /// even a hypothetically-runnable fiber (a future refactor that changes the
-    /// trap-status shape) stays pinned by the flag ALONE. Both migration exits
-    /// (`grant_migration` pull + `try_push_rebalance` push) route through
-    /// `is_migratable`, so this predicate is the single gate the unsafe-Send
-    /// soundness invariant (1) rests on.
-    #[test]
-    fn a_fiber_process_is_never_migration_eligible_even_if_runnable() {
-        // The real fiber shape: TrapWaiting + both flags (as spawn_fiber sets).
-        let mut fiber = make_process(SpawnOpts::default());
-        fiber.status = ProcessStatus::TrapWaiting;
-        fiber.flags.is_fiber = true;
-        fiber.flags.migration_pinned = true;
-        assert!(!fiber.is_migratable(), "a parked fiber is pinned");
-
-        // Belt-and-braces: the flag alone pins, independent of trap status.
-        fiber.status = ProcessStatus::Runnable;
-        assert!(
-            !fiber.is_migratable(),
-            "migration_pinned must pin a fiber even if a future refactor \
-             makes it observable as Runnable (the R5 second lock)"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // Layout guard: pin the hot-record footprint so a future field addition
     // lands in the right cluster.
@@ -6233,19 +6021,21 @@ mod tests {
         // limits, and the `min_bin_vheap_size` floor), taking this to 824 / 832.
         // Those are deliberately hot: the slot-boundary collect decision reads
         // them on every yield, exactly as OTP reads `off_heap.overhead` and
-        // `bin_vheap_sz` in `ERTS_IS_GC_DESIRED`. Pin the measured footprints
-        // exactly: additive hot fields need an intentional update to this guard,
-        // while cold fields should land behind `rare`.
+        // `bin_vheap_sz` in `ERTS_IS_GC_DESIRED`. Structural residency then
+        // removed the movement-only pin and receive-deadline bookkeeping,
+        // leaving 808 / 816 bytes. Pin the measured footprints exactly:
+        // additive hot fields need an intentional update to this guard, while
+        // cold fields should land behind `rare`.
         #[cfg(not(feature = "unsafe-arena"))]
         assert_eq!(
-            size, 824,
+            size, 808,
             "a field changed the default Process hot-record footprint; land \
              cold state on ProcessRareState (via Process::rare_mut) rather than \
              taxing every spawn, every Process::drop, and the hot cache lines"
         );
         #[cfg(feature = "unsafe-arena")]
         assert_eq!(
-            size, 832,
+            size, 816,
             "a field changed the unsafe-arena Process hot-record footprint; \
              land cold state on ProcessRareState (via Process::rare_mut) rather \
              than taxing every spawn, every Process::drop, and the hot cache lines"

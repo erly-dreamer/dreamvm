@@ -30,9 +30,11 @@ Process + Task                  one lifecycle record and one execution record
 ```
 
 `Environment` is shared. The process table, run queue, receiving channel
-halves, port table, slot caches, and migration state are not. Code outside the
-owner thread communicates with a scheduler through typed inboxes rather than
-borrowing its process table.
+halves, port table, and slot caches are scheduler-local. Static non-base
+placement is VM-shared coordination state, while each resident and its queue
+token remain owned by one fixed scheduler. Code outside the owner thread
+communicates with a scheduler through typed inboxes rather than borrowing its
+process table.
 
 ## Where code lives
 
@@ -46,7 +48,7 @@ borrowing its process table.
 | Runnable work | `pool.rs`, `queue.rs`, `task.rs` | Priority queues, queue membership, and interpreter task state. |
 | Scheduler-local I/O | `io.rs` | Port ownership and the receiving sides of distribution and runtime channels. |
 | OTP services | `controllers/` | Boot executor, application controller, and embedded runtime fixtures. |
-| Sibling coordination | `scheduler_set.rs`, `routing.rs`, `migration.rs`, `affinity.rs` | Scheduler construction, residency routing, work movement, and placement policy. |
+| Sibling coordination | `scheduler_set.rs`, `routing.rs`, `affinity.rs` | Scheduler construction, fixed-residency routing, static placement, and affinity policy. |
 | Diagnostics | `break_info.rs`, `drive_ledger.rs` | Break-menu snapshots and scheduler-drive diagnostics. |
 
 The files are intentionally not one type per file. A helper stays near the

@@ -108,8 +108,6 @@ pub use verify_fun::drive_verify_fun_over_chain;
 pub use verify_fun::drive_bare_verify_fun_over_chain;
 // Close TLS sockets and listeners when their owner exits.
 pub use tls::close_owned_sockets_for_owner;
-// Keep a process with live TLS resources on the scheduler that owns its I/O.
-pub use tls::any_socket_owned_by;
 // Apply a connect-time `{active, _}` option after the async trap resumes.
 pub use tls::arm_pending_connect_active;
 // Process-aware functions register through the shared inventory in `tls.rs`.

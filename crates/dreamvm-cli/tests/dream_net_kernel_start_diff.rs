@@ -762,231 +762,7 @@ fn net_kernel_stop_fanouts_peer_down_before_restart() {
 }
 
 // ---------------------------------------------------------------------------
-// Case 6: a scheduler-2 caller fills and crosses the bounded worker FIFO while
-// preserving exact peer-reply order.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn scheduler_two_caller_starts_and_uses_distribution() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
-        return;
-    };
-
-    let epmd_port = free_port();
-    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skip: could not start a private epmd ({e})");
-            return;
-        }
-    };
-    let host_out = stdout_of(
-        Command::new(otp_root.join("bin/erl"))
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .args([
-                "-noshell",
-                "-eval",
-                "{ok,_}=net_kernel:start([workerhostref,shortnames]), \
-                 io:format(\"HOST=~s~n\",[lists:nth(2, string:split(atom_to_list(node()),\"@\"))]), halt().",
-            ])
-            .stderr(Stdio::null()),
-    );
-    let host = tagged_line(&host_out, "HOST=")
-        .unwrap_or_else(|| panic!("OTP reference produced no HOST= line; got {host_out:?}"))
-        .to_string();
-
-    let cookie = "workerondemandcookie";
-    let peer_node = format!("workerondemandpeer@{host}");
-    let _peer = match PeerGuard::start(&otp_root, epmd_port, &peer_node, cookie) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skip: could not start an OTP peer node ({e})");
-            return;
-        }
-    };
-
-    let dream_output = Command::new(dream_bin())
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("RUST_LOG", "off")
-        .args([
-            "erl",
-            "-noshell",
-            "+S",
-            "2:2",
-            "-setcookie",
-            cookie,
-            "-eval",
-            &format!(
-                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
-                 Worker = fun W(0) -> receive after 60000 -> ok end; \
-                              W(N) -> \
-                                case erlang:system_info(scheduler_id) of \
-                                  2 -> \
-                                    case catch register(dynamic_dist_starter,self()) of \
-                                      true -> \
-                                        io:format(\"ON2=true~n\",[]), \
-                                        {{ok,_}}=net_kernel:start([workerstart,shortnames]), \
-                                        true=net_kernel:connect_node('{peer_node}'), \
-                                        Send = fun S(129) -> ok; \
-                                                   S(I) -> \
-                                                     case erlang:system_info(scheduler_id) of \
-                                                       2 -> \
-                                                         {{dream_dynamic_echo,'{peer_node}'}} ! \
-                                                           {{self(),{{seq,I}}}}, \
-                                                         erlang:yield(), S(I+1); \
-                                                       _ -> erlang:yield(), S(I) \
-                                                     end \
-                                               end, \
-                                        ok=Send(0), \
-                                        Collect = fun C(129) -> fifo_ok; \
-                                                      C(I) -> \
-                                                        receive \
-                                                          {{dream_dynamic_echo,{{seq,I}}}} -> C(I+1); \
-                                                          Other -> {{bad,I,Other}} \
-                                                        after 10000 -> {{timeout,I}} \
-                                                        end \
-                                                  end, \
-                                        R=Collect(0), \
-                                        io:format(\"WORKER=~p~n\", \
-                                                  [{{R,nodes()}}]), \
-                                        halt(0); \
-                                      _ -> receive after 60000 -> ok end \
-                                    end; \
-                                  _ -> receive after 1 -> W(N-1) end \
-                                end \
-                          end, \
-                 lists:foreach(fun(_) -> spawn(fun() -> Worker(1000000) end) end, \
-                               lists:seq(1,8)), ok."
-            ),
-        ])
-        .output()
-        .expect("spawn scheduler-2 DREAM node");
-    let dream_out = String::from_utf8_lossy(&dream_output.stdout);
-    let dream_err = String::from_utf8_lossy(&dream_output.stderr);
-    assert_eq!(
-        tagged_line(&dream_out, "ON2="),
-        Some("true"),
-        "the chosen caller must reach scheduler 2 before net_kernel:start"
-    );
-    let worker = tagged_line(&dream_out, "WORKER=").unwrap_or_else(|| {
-        panic!(
-            "scheduler-2 caller did not complete dynamic distribution; \
-             status={:?}, stdout={dream_out:?}, stderr={dream_err:?}",
-            dream_output.status.code()
-        )
-    });
-    assert!(
-        worker.starts_with("{fifo_ok,[") && worker.contains(&peer_node) && worker.ends_with("]}"),
-        "the worker FIFO must preserve 129 ordered replies without loss or duplication; \
-         got {worker:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Case 7: net_adm's process-alias reply routes back to a scheduler-2 caller.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn scheduler_two_net_adm_ping_routes_alias_reply() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
-        return;
-    };
-
-    let epmd_port = free_port();
-    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skip: could not start a private epmd ({e})");
-            return;
-        }
-    };
-    let host_out = stdout_of(
-        Command::new(otp_root.join("bin/erl"))
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .args([
-                "-noshell",
-                "-eval",
-                "{ok,_}=net_kernel:start([workerpinghostref,shortnames]), \
-                 io:format(\"HOST=~s~n\",[lists:nth(2, string:split(atom_to_list(node()),\"@\"))]), halt().",
-            ])
-            .stderr(Stdio::null()),
-    );
-    let host = tagged_line(&host_out, "HOST=")
-        .unwrap_or_else(|| panic!("OTP reference produced no HOST= line; got {host_out:?}"))
-        .to_string();
-
-    let cookie = "workerondemandpingcookie";
-    let peer_node = format!("workerondemandpingpeer@{host}");
-    let _peer = match PeerGuard::start(&otp_root, epmd_port, &peer_node, cookie) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skip: could not start an OTP peer node ({e})");
-            return;
-        }
-    };
-
-    let ping_output = Command::new(dream_bin())
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("RUST_LOG", "off")
-        .args([
-            "erl",
-            "-noshell",
-            "+S",
-            "2:2",
-            "-setcookie",
-            cookie,
-            "-eval",
-            &format!(
-                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
-                 Worker = fun W(0) -> receive after 60000 -> ok end; \
-                              W(N) -> \
-                                case erlang:system_info(scheduler_id) of \
-                                  2 -> \
-                                    case catch register(dynamic_dist_starter,self()) of \
-                                      true -> \
-                                        io:format(\"ON2PING=true~n\",[]), \
-                                        {{ok,_}}=net_kernel:start([workerping,shortnames]), \
-                                        R=net_adm:ping('{peer_node}'), \
-                                        io:format(\"PINGWORKER=~p~n\", \
-                                                  [{{erlang:system_info(scheduler_id),R,nodes()}}]), \
-                                        halt(0); \
-                                      _ -> receive after 60000 -> ok end \
-                                    end; \
-                                  _ -> receive after 1 -> W(N-1) end \
-                                end \
-                          end, \
-                 lists:foreach(fun(_) -> spawn(fun() -> Worker(1000000) end) end, \
-                               lists:seq(1,8)), ok."
-            ),
-        ])
-        .output()
-        .expect("spawn scheduler-2 net_adm DREAM node");
-    let ping_out = String::from_utf8_lossy(&ping_output.stdout);
-    let ping_err = String::from_utf8_lossy(&ping_output.stderr);
-    assert_eq!(
-        tagged_line(&ping_out, "ON2PING="),
-        Some("true"),
-        "the net_adm caller must reach scheduler 2 before net_kernel:start"
-    );
-    let ping = tagged_line(&ping_out, "PINGWORKER=").unwrap_or_else(|| {
-        panic!(
-            "scheduler-2 net_adm caller did not complete; status={:?}, \
-             stdout={ping_out:?}, stderr={ping_err:?}",
-            ping_output.status.code()
-        )
-    });
-    assert!(
-        ping.starts_with("{2,pong,[") && ping.contains(&peer_node) && ping.ends_with("]}"),
-        "the scheduler-2 net_adm caller must receive its remote process-alias reply; got {ping:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Case 8: a direct boot start which does not halt is handed to the serving
+// Case 6: a direct boot start which does not halt is handed to the serving
 // loop; the delayed process observes the same live node after boot returns.
 // ---------------------------------------------------------------------------
 
@@ -1037,7 +813,7 @@ fn direct_boot_start_hands_live_distribution_to_serving_loop() {
 }
 
 // ---------------------------------------------------------------------------
-// Case 9: the bridge remains dormant when BEAM never requests distribution.
+// Case 7: the bridge remains dormant when BEAM never requests distribution.
 // While the two-scheduler VM is live, its configured EPMD port remains free.
 // ---------------------------------------------------------------------------
 
@@ -1084,7 +860,7 @@ fn two_scheduler_vm_without_start_acquires_no_distribution_resource() {
 }
 
 // ---------------------------------------------------------------------------
-// Case 10: net_kernel registration and the distributed identity become
+// Case 8: net_kernel registration and the distributed identity become
 // observable together. Runnable observers must never see a registered host
 // while is_alive() still reports the dormant incarnation.
 // ---------------------------------------------------------------------------
@@ -1121,12 +897,17 @@ fn net_kernel_registration_never_precedes_identity_publication() {
                  Observer=fun O() -> \
                    case {whereis(net_kernel),is_alive()} of \
                      {Pid,false} when is_pid(Pid) -> Parent ! registration_before_identity; \
-                     _ -> erlang:yield(), O() \
+                     {_,true} -> Parent ! observation_complete; \
+                     _ -> receive after 1 -> O() end \
                    end \
                  end, \
-                 lists:foreach(fun(_) -> spawn(Observer) end, lists:seq(1,8)), \
+                 spawn(Observer), \
                  {ok,_}=net_kernel:start([atomicstart,shortnames]), \
-                 Result=receive registration_before_identity -> bad after 100 -> ok end, \
+                 Result=receive \
+                          registration_before_identity -> bad; \
+                          observation_complete -> ok \
+                        after 1000 -> observer_timeout \
+                        end, \
                  io:format(\"ATOMIC=~p~n\",[{Result,is_alive(),node(),is_pid(whereis(net_kernel))}]), \
                  halt(0).",
             ])
@@ -1142,7 +923,7 @@ fn net_kernel_registration_never_precedes_identity_publication() {
 }
 
 // ---------------------------------------------------------------------------
-// Case 11: the same start, boot handoff, serving, and halt lifecycle remains
+// Case 9: the same start, boot handoff, serving, and halt lifecycle remains
 // valid at +S 1:1, where there is no worker bridge to activate or quiesce.
 // ---------------------------------------------------------------------------
 

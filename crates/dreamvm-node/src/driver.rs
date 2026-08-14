@@ -841,7 +841,7 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
 /// The publishing worker has already discarded entries whose watcher died
 /// before publication. If setup fails, the coordinator applies a detached
 /// `MonitorPExit`; the scheduler's ordinary forward-on-miss path routes it to
-/// the watcher's current owner, including a migration which raced publication.
+/// the watcher's current owner.
 pub(crate) async fn flush_dist_monitors(
     node: &mut DreamNode,
     pending: Vec<PendingDistMonitor>,
@@ -957,7 +957,7 @@ async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Schedule
 ///
 /// A failed setup is applied as a targeted distribution event. The scheduler's
 /// owner check forwards that completion through the destination inbox if the
-/// linker belongs to another worker or migrated after publishing the intent.
+/// linker belongs to another worker after publishing the intent.
 pub(crate) async fn flush_dist_links(
     node: &mut DreamNode,
     pending: Vec<PendingDistLink>,
@@ -1311,9 +1311,10 @@ fn deliver_noconnection_spawn_reply(
 ) {
     use dreamvm_resources::DistEvent;
     // Enter through the same scheduler-owned event path as a wire reply. The
-    // requester may have migrated while this async send attempt was in flight,
-    // so only apply-time routing may inspect its reply policy or abandonment
-    // marker. The event will follow the current owner before those effects run.
+    // requester may belong to another worker while this async send attempt is in
+    // flight, so only apply-time routing may inspect its reply policy or
+    // abandonment marker. The event reaches the fixed owner before those
+    // effects run.
     scheduler.dist_inbox_sender().push(DistEvent::SpawnReply {
         to: to.clone(),
         request_id: request_ref,

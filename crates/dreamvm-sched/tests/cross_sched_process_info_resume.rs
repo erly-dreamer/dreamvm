@@ -35,10 +35,10 @@
 //!
 //! # Why these tests are deterministic
 //!
-//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of_no_steal`
+//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of`
 //! over one shared `Environment`, with an explicit resolver pinning the caller P
-//! to scheduler 0 and the target Q to scheduler 1 (steal OFF -> neither
-//! migrates). Driving both schedulers a bounded number of slots settles the
+//! to scheduler 0 and the target Q to scheduler 1. Fixed residency keeps both
+//! on those owners. Driving both schedulers a bounded number of slots settles the
 //! request -> serve -> reply -> resume round-trip with no thread races. The
 //! `cross_sched_signal_routing.rs` harness shape.
 
@@ -138,9 +138,8 @@ fn probe_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
     (module, func_name)
 }
 
-/// Build an N-scheduler set with explicit placement (steal OFF -> fixed
-/// placement). The caller P will be pinned to scheduler 0; the target to a
-/// sibling. Defaults to N=2.
+/// Build an N-scheduler set with explicit fixed placement. The caller P is
+/// pinned to scheduler 0 and the target to a sibling. Defaults to N=2.
 fn two_scheds() -> (Vec<Scheduler>, Placement) {
     n_scheds(2)
 }
@@ -151,7 +150,7 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Placement) {
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let resolver_domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of_no_steal(
+    let set = SchedulerSet::build_with_home_of(
         primary,
         n,
         Arc::new(move |pid: &dreamvm_term::Pid| {
@@ -246,6 +245,52 @@ fn atom_term(s: &str) -> Term {
 
 fn is_atom_named(t: &Term, name: &str) -> bool {
     matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
+}
+
+/// A reply drained from the scheduler inbox must be polled in that same
+/// `run_one` call. Otherwise the completed trap is left parked until an
+/// unrelated event or idle timeout drives another slot.
+#[test]
+fn sibling_reply_resumes_the_requester_in_the_same_slot() {
+    let (mut scheds, placement) = two_scheds();
+    let q = spawn_target_q(&mut scheds, &placement);
+    let (module, function) = probe_module(scheds[SCHED_P].atom_table(), "same_slot");
+    let p = scheds[SCHED_P].spawn(
+        module,
+        EntryPoint {
+            function,
+            args: vec![Term::pid(q), atom_term("registered_name")],
+        },
+        SpawnOpts::default(),
+    );
+    placement.lock().unwrap().insert(
+        local_pid_key(&p, scheds[SCHED_P].vm_identity_domain()),
+        SCHED_P,
+    );
+
+    let first = scheds[SCHED_P].run_one();
+    assert!(
+        !matches!(first, RunResult::Exited(ref pid, _, _) if pid == &p),
+        "the requester must trap until the sibling owner answers"
+    );
+    assert_eq!(
+        scheds[SCHED_P]
+            .process_table()
+            .get(&p)
+            .map(|process| process.status.clone()),
+        Some(dreamvm_process::ProcessStatus::TrapWaiting)
+    );
+
+    let _ = scheds[SCHED_Q].run_one();
+
+    match scheds[SCHED_P].run_one() {
+        RunResult::Exited(pid, _, value) if pid == p => {
+            assert!(matches!(value.view(), ReprView::Nil));
+        }
+        other => panic!(
+            "the first requester slot after the reply must drain and resume the trap, got {other:?}"
+        ),
+    }
 }
 
 /// `process_info(SiblingPid, status)` from sched 0 for a live receiver on sched 1

@@ -1799,29 +1799,6 @@ pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
 // Owner-EOL sweep
 // ---------------------------------------------------------------------------
 
-/// Whether `owner` currently owns any live UDP socket resource.
-///
-/// A UDP socket's active-mode reader and async inbox are bound to the origin
-/// scheduler exactly as a TCP socket's are, so a process holding one must not be
-/// stolen onto a sibling. Same owner-match scan as
-/// [`close_owned_udp_for_owner`]; short-circuits on the first match.
-///
-/// # Panics
-///
-/// Panics if `registry`'s socket mutex is poisoned, which only happens if
-/// a prior holder of that lock panicked while it was held.
-pub fn any_udp_owned_by(registry: &UdpRegistry, owner: &dreamvm_term::Pid) -> bool {
-    registry
-        .sockets
-        .lock()
-        .expect("UDP registry poisoned")
-        .values()
-        .any(|res| {
-            res.with_value(|us| us.owner().as_ref() == Some(owner))
-                .unwrap_or(false)
-        })
-}
-
 /// Close and deregister all UDP sockets owned by `owner`. Returns count closed.
 ///
 /// Called from the scheduler's process-exit path alongside

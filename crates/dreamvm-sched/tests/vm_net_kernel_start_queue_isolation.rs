@@ -6,7 +6,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId, SchedulerSet};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 use erly_symbols::Atom;
 
@@ -18,12 +18,17 @@ fn start_arg(name: &str) -> Term {
     Term::cons(atom(name), Term::cons(atom("shortnames"), Term::nil()))
 }
 
-fn scheduler_with_start(name: &str) -> (Scheduler, DreamPid) {
-    let atoms = AtomTable::default();
-    let module_name = atoms.intern(&format!("start_{name}")).expect("module");
-    let function = atoms.intern("run").expect("function");
-    let net_kernel = atoms.intern("net_kernel").expect("net_kernel");
-    let start = atoms.intern("start").expect("start");
+fn spawn_start_caller(scheduler: &mut Scheduler, name: &str) -> DreamPid {
+    let module_name = scheduler
+        .atom_table()
+        .intern(&format!("start_{name}"))
+        .expect("module");
+    let function = scheduler.atom_table().intern("run").expect("function");
+    let net_kernel = scheduler
+        .atom_table()
+        .intern("net_kernel")
+        .expect("net_kernel");
+    let start = scheduler.atom_table().intern("start").expect("start");
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
@@ -48,15 +53,19 @@ fn scheduler_with_start(name: &str) -> (Scheduler, DreamPid) {
         ],
         labels,
     );
-    let mut scheduler = Scheduler::new(atoms, BifTable::new());
-    let pid = scheduler.spawn(
+    scheduler.spawn(
         module,
         EntryPoint {
             function,
             args: vec![start_arg(name)],
         },
         SpawnOpts::default(),
-    );
+    )
+}
+
+fn scheduler_with_start(name: &str) -> (Scheduler, DreamPid) {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let pid = spawn_start_caller(&mut scheduler, name);
     (scheduler, pid)
 }
 
@@ -173,4 +182,46 @@ fn siblings_share_the_queue_and_recreated_vms_do_not() {
 
     let (recreated, _pid) = scheduler_with_start("new_a");
     assert!(!Arc::ptr_eq(&queue_a, &recreated.net_kernel_start_queue()));
+}
+
+/// A caller physically resident on a sibling scheduler uses the same VM queue
+/// and resumes from the primary-side reply.
+///
+/// The command-line boot path cannot yet admit an Erlang child directly on a
+/// selected sibling. This direct owner-aware test therefore pins the part of
+/// on-demand distribution start that is genuinely cross-scheduler: the BIF
+/// request enters the shared queue from scheduler 1, a composition owner drains
+/// that queue through scheduler 0's handle, and the reply wakes the exact
+/// trapped caller on scheduler 1.
+#[test]
+fn sibling_resident_start_traps_and_resumes_through_the_shared_queue() {
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 1));
+    let mut schedulers = set.into_schedulers();
+    let caller = spawn_start_caller(&mut schedulers[1], "sibling_owner");
+
+    assert!(schedulers[1].process_table().contains(&caller));
+    assert!(!schedulers[0].process_table().contains(&caller));
+    drive_until_trapped(&mut schedulers[1], &caller);
+
+    let primary_queue = schedulers[0].net_kernel_start_queue();
+    let sibling_queue = schedulers[1].net_kernel_start_queue();
+    assert!(Arc::ptr_eq(&primary_queue, &sibling_queue));
+    let request = dreamvm_bif_erlang::drain_net_kernel_start_requests(&primary_queue)
+        .pop()
+        .expect("the sibling caller publishes one shared start request");
+    assert_eq!(request.name, "sibling_owner");
+
+    let net_kernel_pid = schedulers[1]
+        .vm_identity_domain()
+        .mint_pid(303, 0)
+        .expect("reply pid belongs to the shared VM");
+    request
+        .reply
+        .send(Ok(net_kernel_pid.clone()))
+        .expect("composition owner returns the start result");
+    assert_ok_pid(
+        &drive_until_exit(&mut schedulers[1], &caller),
+        &net_kernel_pid,
+    );
 }

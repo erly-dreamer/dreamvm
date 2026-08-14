@@ -45,7 +45,8 @@ message remains available for the process after the trap completes. Mailbox-
 aware native operations use an explicit await state rather than relying on an
 ordinary trap wake.
 
-Trap futures stay with their process and are migration-pinned while active.
+Trap futures stay with their process and remain on their admission owner while
+active.
 Fibers use the same pending-future storage but are also pinned to the scheduler
 thread that first polls their stack.
 
@@ -73,25 +74,27 @@ online. The primary scheduler coordinates boot, shutdown, and the command-line
 distribution service. Siblings run the same slot state machine and receive
 cross-scheduler wakes through their inboxes.
 
-An online worker repeatedly:
+Every physical worker repeatedly:
 
 - applies pending cross-scheduler, host, socket, port, timer, and async
   completions;
 - dispatches one bounded process slice;
 - accounts for the reductions and state transitions from that slice; and
-- looks for local or stealable work before parking on its notification sources
-  and nearest deadline.
+- looks for local work before parking on its notification sources and nearest
+  deadline.
 
-`run_one_gated` prevents an offline scheduler from executing ordinary BEAM
-reductions. Offline workers still service the control work needed to evacuate
-movable processes, settle VM-wide barriers, come online again, and shut down.
+`schedulers_online` remains observable configuration state under the pinned
+fallback. A worker above that count still runs its complete local event loop;
+suppressing it would strand resident timers and external ingress. Full online
+enforcement requires owner-granted transfer of complete residents and their
+scheduler-local sources.
 
 The embedded BEAM runtime uses the same `SchedulerSet` ownership through
 `VmConfig::scheduler_topology`. It joins every worker on startup rollback,
 graceful shutdown, and `Drop`, whether DREAM owns the Tokio runtime or borrows a
 host handle. Named embedded distribution uses the same topology: its primary
 worker owns the peer pool while sibling runtime services publish
-outbound work and receive migration-routed completions. Node lifecycle events
+outbound work and receive fixed-owner completions. Node lifecycle events
 fan out to scheduler-local observers, and the distribution foundation service
 outlives application services during shutdown.
 
@@ -127,13 +130,13 @@ main coverage includes:
   I/O callers without scheduler starvation;
 - `dreamvm-sched/tests/pending_trap_resume.rs` and
   `kill_trap_parked_no_continuation.rs` for completion and exit behavior;
-- `dreamvm-sched/tests/schedulers_online_park.rs` for online and offline worker
-  gates;
-- the migration, cross-scheduler host-operation, and multi-scheduler stress
-  tests for ownership and wake routing; and
-- `dreamvm-host-runtime/tests/embed_gateway.rs` for embedded topology,
-  initially-offline workers, owned and borrowed Tokio runtimes, rollback,
-  shutdown, and `Drop`.
+- `dreamvm-sched/tests/schedulers_online_park.rs` for reporting-only online
+  topology and complete fixed-owner progress;
+- the pinned-residency, cross-scheduler host-operation, and multi-scheduler
+  stress tests for ownership and wake routing; and
+- `dreamvm-host-runtime/tests/embed_gateway.rs` for embedded topology, reported
+  online counts, owned and borrowed Tokio runtimes, rollback, shutdown, and
+  `Drop`.
 
 When changing a BIF or scheduler path, test both the one-scheduler fast path and
 an N>1 path that places the producer and receiver on different schedulers.

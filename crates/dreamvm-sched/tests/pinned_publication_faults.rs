@@ -1,0 +1,178 @@
+//! Real-thread fault coverage for pinned delivery publication seams.
+//!
+//! Each row keeps the receiver on its admission scheduler and sends from one
+//! sibling scheduler. The injected delay widens one ordinary stage, wake, or
+//! ingest window without transferring resident ownership.
+
+#![cfg(feature = "fault-inject")]
+
+use std::sync::mpsc::{TryRecvError, channel};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_resources::fault_inject::{self, Point};
+use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
+
+static FAULT_SERIAL: Mutex<()> = Mutex::new(());
+
+struct FaultReset;
+
+impl Drop for FaultReset {
+    fn drop(&mut self) {
+        fault_inject::disarm_all();
+    }
+}
+
+fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let module = atoms
+        .intern(&format!("pinned_fault_recv_{suffix}"))
+        .expect("intern module name");
+    let function = atoms.intern("loop").expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::RemoveMessage,
+        Instruction::Return,
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut labels = LabelOffsets::new();
+    for (index, instruction) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instruction {
+            labels.insert(Label(*n), index);
+        }
+    }
+    (
+        DreamModule::with_defaults(
+            module,
+            vec![FunctionIr {
+                name: function.clone(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            labels,
+        ),
+        function,
+    )
+}
+
+fn spawn_parked_receiver(scheduler: &mut Scheduler, suffix: &str) -> DreamPid {
+    let (module, function) = receive_once_module(scheduler.atom_table(), suffix);
+    let pid = scheduler.spawn(
+        module,
+        EntryPoint {
+            function,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..32 {
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            break;
+        }
+    }
+    pid
+}
+
+fn delayed_publication_still_wakes(point: Point, suffix: &str) {
+    let _serial = FAULT_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fault_inject::disarm_all();
+    let _reset = FaultReset;
+
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+    let mut receiver = schedulers.remove(0);
+    let sender = schedulers.remove(0);
+    let pid = spawn_parked_receiver(&mut receiver, suffix);
+
+    fault_inject::arm(point, 8_192);
+    let start = Arc::new(Barrier::new(2));
+    let (publication_tx, publication_rx) = channel();
+    let receiver_start = Arc::clone(&start);
+    let expected_pid = pid.clone();
+    let receiver_thread = std::thread::Builder::new()
+        .name(format!("pinned-fault-receiver-{suffix}"))
+        .spawn(move || {
+            receiver_start.wait();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut publication_complete = false;
+            loop {
+                match receiver.run_one() {
+                    RunResult::Exited(exited, _, value) if exited == expected_pid => {
+                        assert!(matches!(value.view(), ReprView::Int(37)));
+                        return;
+                    }
+                    _ => std::thread::yield_now(),
+                }
+                if !publication_complete {
+                    publication_complete = match publication_rx.try_recv() {
+                        Ok(()) => true,
+                        Err(TryRecvError::Empty) => false,
+                        Err(TryRecvError::Disconnected) => {
+                            panic!("the sender exited before publishing the staged message")
+                        }
+                    };
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the pinned receiver did not consume its staged message within the hard timeout (publication complete: {publication_complete})"
+                );
+            }
+        })
+        .expect("spawn receiver scheduler thread");
+
+    let sender_start = Arc::clone(&start);
+    let target = pid.clone();
+    let sender_thread = std::thread::Builder::new()
+        .name(format!("pinned-fault-sender-{suffix}"))
+        .spawn(move || {
+            sender_start.wait();
+            assert!(
+                sender
+                    .process_table()
+                    .try_route_cross_sched(CrossSchedSignal::Send {
+                        target,
+                        msg: OffHeapTerm::detach(&Term::from(37i64)),
+                        token: dreamvm_sched::StagedToken::Preserve,
+                        priority: false,
+                    })
+            );
+            publication_tx
+                .send(())
+                .expect("the receiver retains its publication completion lane");
+        })
+        .expect("spawn sender scheduler thread");
+
+    sender_thread
+        .join()
+        .expect("sender scheduler thread panicked");
+    receiver_thread
+        .join()
+        .expect("receiver scheduler thread panicked");
+}
+
+#[test]
+fn delayed_stage_before_wake_preserves_pinned_delivery() {
+    delayed_publication_still_wakes(Point::AfterStageBeforeWake, "stage");
+}
+
+#[test]
+fn delayed_status_flip_before_queue_publish_preserves_wake() {
+    delayed_publication_still_wakes(Point::AfterStatusFlipBeforeWake, "status");
+}
+
+#[test]
+fn delayed_wake_ingest_preserves_staged_message() {
+    delayed_publication_still_wakes(Point::BeforeWakeIngest, "ingest");
+}

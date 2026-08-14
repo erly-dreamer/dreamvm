@@ -16,10 +16,11 @@ The crate has two build shapes:
   native process runtime without the interpreter, loader, code server, ETS,
   ports, distribution, or BIF crates.
 
-The nondefault `balancing-tournament`, `pid-layout-tournament`, and
-`run-transfer-tournament` features add maintainer-only shadow kernels over
-synthetic current-record ownership. They are not additional runtime shapes and
-change no production scheduling, directory, PID, inbox, or migration behavior.
+The nondefault `pid-layout-tournament` and `run-transfer-tournament` features
+add maintainer-only shadow kernels over synthetic resident ownership. They are
+not additional runtime shapes and change no production scheduling, directory,
+PID, inbox, or movement behavior. The completed owner-granted balancing packet
+is retained as a historical performance report rather than compiled dead code.
 
 Scheduler dev-dependencies consume `dreamvm-test` and
 `dreamvm-test-harness` with their defaults disabled. Their standalone defaults
@@ -83,8 +84,8 @@ thread:
   consume one native message. It receives no PID, resident attachment, raw
   process-table handle, or exit callback. `ProcessTable` remains the sole
   mailbox and lifecycle owner.
-- Per-scheduler caches, scratch buffers, slot counters, profiling state,
-  migration state, and async-BIF caller attribution.
+- Per-scheduler caches, scratch buffers, slot counters, profiling state, and
+  async-BIF caller attribution.
 
 The boundary adds one nullable service pointer per BEAM scheduler and one
 pointer check to the existing native-driver quiet guard. The box exists only on
@@ -104,8 +105,8 @@ install a task before making the child runnable. Ordinary parentless direct
 admission also has a bounded production precursor. Checked arity and exact
 module-entry resolution happen before admission; a private
 `ReservedBeamProcess` then joins move-only pool capacity, `ReservedProcess`,
-the built task, and any exact migration-override shard until one no-error tail.
-The existing panicking `spawn` wrappers are owned migration bridges over the
+the built task, and any exact placement-override shard until one no-error tail.
+The existing panicking `spawn` wrappers are temporary owned adapters over the
 typed `try_spawn` methods, not the final C3 API. One scheduler-local
 `ResidentStore` eventually owns one exact stable slot and boxed-body cohort
 containing one `Process`, one queue-membership state, and one exhaustive
@@ -304,15 +305,15 @@ This cold diagnostic capture adds no state or scheduler-loop work and is not a
 stopped snapshot or a completed inspection `RunLease`.
 
 The off-VM `ProcessSummary` query follows the same cold boundary in both the
-BEAM scheduler and the native-only process kernel. Routing and migration
-holding select the owner first. That owner binds `ResidentOps` once and returns
+BEAM scheduler and the native-only process kernel. Static home routing selects
+the owner first. That owner binds `ResidentOps` once and returns
 only the owned typed summary, so neither query consumer can call the raw table
 summary operation. The later exact-generation inspection request can replace
 this call-scoped implementation without changing the public query or adding
 resident state.
 
 The paired off-VM `IsProcessAlive` terminals now use the existing semantic
-liveness operation after the same owner routing and migration holding. A local
+liveness operation after the same static home routing. A local
 query constructs one call-scoped `ResidentOps` and performs the same single
 resident-map probe as the former raw call. The BEAM path still treats a
 nonlocal PID as conservatively alive, while the native-only path still rejects
@@ -397,16 +398,16 @@ and `Nodes` are VM-service reads; `ProcessSummary` and
 `LargestProcessMemoryPart` require exact-generation resident inspection; and
 `BreakInfo`, `ProcessKillerList`, `ProcessListPart`, `SystemInfoPart`,
 `BreakInfoPart`, `Memory`, and `MemoryPart` are declared fanout snapshots. Each
-accepted query has one generation-bound reply terminal across movement, target
-death, cancellation, scheduler close, and teardown. Raw
-`SubstrateQuery::process_target`, home routing, migration buffers, and duplicate
-BEAM and native table-apply authority do not survive C3.
+accepted query has one generation-bound reply terminal across target death,
+cancellation, scheduler close, teardown, and any later resident movement. Raw
+`SubstrateQuery::process_target`, home routing, and duplicate BEAM and native
+table-apply authority do not survive C3.
 
 A task may be installed already parked when its initial MFA is a native BIF
 that returns an async trap. Trap futures, yielding native continuations, and
 native mailbox awaits remain process-owned and resume through the same slot
 boundaries as those outcomes reached from bytecode.
-Mailbox-await state stays migration-pinned through its runnable initial scan
+Mailbox-await state stays scheduler-local through its runnable initial scan
 because its optional deadline is owned by the current scheduler's timer wheel.
 
 Sibling schedulers share one `Arc<Environment>`. The environment contains
@@ -474,7 +475,9 @@ spawns publish liveness and route together. A one-scheduler set does not
 construct the directory facade, so route maps remain disabled only in this
 joined backing. The set also wires a typed exact-route wake lane beside the raw
 scheduler-control lane. The separate sixteen-shard migration override
-directory remains a temporary movement bridge.
+directory remains a temporary static-placement compatibility bridge. Scheduler
+assembly and fresh admission write only non-base physical homes, and exit
+removes the matching entry.
 
 Primary and sibling construction injects one term-owned `VmIdentityDomain`
 into every process table, port table, reply scope, live-node view, eval handle,
@@ -565,7 +568,7 @@ request and traps the caller. A blocking worker performs reads, directory
 scans, parsing, and lowering; the owning scheduler applies staging, batch
 publication, sequential `on_load`, and cancellation. Only one explicit
 operation finalizes at a time across siblings. The queued request stays with
-its submitting scheduler, and an internal `on_load` runner is migration-pinned
+its submitting scheduler, and an internal `on_load` runner stays on that owner
 while its transaction state is scheduler-local. Worker replies use detached
 terms, and their measured record/file work is charged to the caller when its
 trap resumes. Candidate-generation exhaustion returns BEAM `system_limit`;
@@ -622,13 +625,13 @@ The BEAM runtime is composed from three ownership layers:
 
 `SchedulerSet` builds `N` sibling schedulers over the same environment, with
 an optional initial online count `M` for `+S N:M`, and
-wires their inbox senders, wake notifies, run-queue observers, home resolver,
-and steal handles. `SchedulerId` is one-based, matching OTP's scheduler
-numbering. `erlang:system_info(schedulers)` and `schedulers_online` read the
-real per-VM counts. An offline sibling evacuates every movable resident,
-including parked receivers, then forwards delivery and pid-query ingress that
-raced to its former table without dispatching ordinary process work there.
-Pinned residue remains its responsibility until none remains.
+wires their inbox senders, wake notifies, opaque run-queue observers, and home
+resolver. `SchedulerId` is one-based, matching OTP's scheduler numbering.
+`erlang:system_info(schedulers)` and `schedulers_online` read the real per-VM
+counts. Production residency is local-only until the joined owner-granted
+transfer exists. An offline sibling therefore retains and services its local
+residents, ingress, timers, finalizers, and control work rather than evacuating
+split records.
 
 The same shared environment owns dirty-CPU scheduler compatibility counts.
 DREAM initializes their total/online pair from the configured normal
@@ -637,9 +640,10 @@ schedulers. These cells provide OTP `system_info` / `system_flag` behavior;
 they do not represent or control a separate dirty worker pool.
 
 Sibling process tables also share one process-admission counter and limit.
-Spawning on any worker consumes the VM's `+P` budget, and migration does not
-release or duplicate a slot. `erlang:system_info(process_limit)` therefore
-reports the same configured ceiling from every worker.
+Spawning on any worker consumes the VM's `+P` budget. Later resident movement
+must retain that exact admission rather than release or duplicate a slot.
+`erlang:system_info(process_limit)` therefore reports the same configured
+ceiling from every worker.
 
 Sibling schedulers also share one atom table and its checked `AtomLimit`.
 Loading or interning on any worker consumes the same VM allowance, and
@@ -654,15 +658,13 @@ finalizers block inline fast resume and drained/park decisions, and enqueue
 wakes one attached scheduler.
 
 Sibling process tables share the configured distributed-spawn cleanup
-registry too. A requester may migrate or exit before its peer replies. The
-primary
+registry too. A requester may exit before its peer replies. The primary
 distribution driver drains its quarantine notifications and tears down the
 responsible connection before continuing the peer cycle. The shared fence
 tracks node-down acknowledgement by scheduler home; the first shard cannot
 admit a new peer incarnation while siblings still own old request state. A
-requester carrying pending reply ownership also reserves the fence during its
-migration handoff; the destination observes quarantined peers before releasing
-that reservation.
+requester's pending reply ownership remains on its admission scheduler until
+the reply or exact exit cleanup terminalizes it.
 
 The native-only `ProcessKernel` owns a single `ProcessTable`, native hosts,
 fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
@@ -709,7 +711,7 @@ shape:
 - Drain wakeups again. This second drain is load-bearing: an inbound event may
   make a process runnable after the first drain, and returning `Drained` before
   enqueueing it would strand the process.
-- Run periodic balancing and check the runnable-to-queue invariant in debug
+- Observe local queue state and check the runnable-to-queue invariant in debug
   builds.
 - Dequeue one process, mark it `Running`, reset its interpreter budget, and
   dispatch synchronously.
@@ -721,7 +723,7 @@ After dequeue, the scheduler derives the resident process's packed local key
 once. Scheduler entry, arena setup, reduction accounting, common result paths,
 and the interpreter's `CurrentProcessSlot` reuse that identity for short table
 borrows. No `Process` borrow crosses dispatch, so table growth and slot-boundary
-migration remain safe.
+bookkeeping remain safe.
 
 The production loop may continue directly into another slot when the local
 worker has no competing runnable work, due timer, inbound event, or
@@ -734,17 +736,17 @@ reschedule count so normal work gets roughly eight turns per low turn while a
 lone low process still runs. This follows `RESCHEDULE_LOW` and
 `check_requeue_process` in `erts/emulator/beam/erl_process.{h,c}`.
 
-The lanes use `crossbeam_deque::Worker::new_fifo`. The owning scheduler sees
-FIFO behavior; siblings use the corresponding stealers only through the
-migration protocol. `Pool` maintains a separate queue-membership set so two
-wakes cannot enqueue the same pid twice. A queue token without a corresponding
-task is skipped defensively, but creating one is an invariant failure.
+The lanes use `crossbeam_deque::Worker::new_fifo`. The owning scheduler alone
+can remove entries. Siblings receive only an opaque combined-depth observer for
+VM statistics. `Pool` maintains a separate queue-membership set so two wakes
+cannot enqueue the same pid twice. A queue token without a corresponding task
+is skipped defensively, but creating one is an invariant failure.
 
 Direct admission retains exact task-map and membership-set capacity before
 `+P` or PID allocation. Its private candidate seats task storage, publishes any
 non-base-home override, publishes the process plus joined live/route state, and
-pushes the stealable queue token last. No `Result` branch exists after this tail
-starts. Crossbeam's `Worker::push` exposes no reserve operation, so the last
+pushes the owner-only queue token last. No `Result` branch exists after this
+tail starts. Crossbeam's `Worker::push` exposes no reserve operation, so the last
 push is not claimed allocation-free; it is operationally infallible under the
 current allocator-abort policy. A queue layout and resident transaction with a
 formally allocation-free final flip remain later C3 work.
@@ -805,10 +807,10 @@ BEAM-visible asynchronous `undef` remains on the SpawnIntent path.
 The embedded boot driver follows that same direct-admission transaction. The
 scheduler snapshots its fixed `erlang:apply/2` initial-call observation and
 optional registered `user` group leader immediately before admission, then
-installs both plus the mandatory migration pin on the private process token.
-Only afterward does the existing no-error tail publish joined liveness and the
-stealable run-queue token. `BootExecutor` cannot borrow the process table or
-construct `ResidentOps` for this setup, and ordinary direct spawn carries no
+installs both on the private process token. Only afterward does the existing
+no-error tail publish joined liveness and the owner-only run-queue token.
+`BootExecutor` cannot borrow the process table or construct `ResidentOps` for
+this setup, and ordinary direct spawn carries no
 boot selector.
 
 Ordinary arrival wakeups must use `Process::wake_eligible()`. It returns true
@@ -861,111 +863,56 @@ cannot fall into an incompatible synchronous fallback. Normal Rustler callbacks
 are process-aware and enter through their loaded BEAM wrapper's bytecode
 apply-fun path.
 
-## Multiple schedulers and migration
+## Multiple schedulers and fixed residency
 
-A pid's initial placement is resolved from `pid.id() % scheduler_count`, with
-a per-VM migration override for processes whose actual home differs. Delivery
-does not treat either answer as resident authority. It first checks the local
-physical resident map. On a miss it resolves one exact PID route, stages the
-payload or signal through that route's stable producer, and posts a typed wake
-carrying the same directory generation, route epoch, producer, and state
-observation. The raw `CrossSchedSignal` lane remains for scheduler and PID
-controls which have not yet joined exact ingress.
+A pid's initial placement is resolved from `pid.id() % scheduler_count`. A
+per-VM static override records a resident whose actual admission home differs
+from that base resolver. Delivery does not treat either projection as resident
+authority. It first checks the local physical resident map. On a miss it
+resolves one exact PID route, stages the payload or signal through that route's
+stable producer, and posts a typed wake carrying the same directory generation,
+route epoch, producer, and state observation. The raw `CrossSchedSignal` lane
+remains for scheduler and PID controls which have not yet joined exact ingress.
 
 The receiving scheduler re-resolves an exact wake before acting. A current
 observation applies only to a physical resident. A superseded observation is
-restamped and reposted before any resident mutation. Terminal or corrupt
-relations fail closed. During the current split-record migration, the receiver
-consults `MigrationOverride` only after physical residency is absent. A wake
-which reaches the announced destination before its resident is buffered by
-`ExactRouteKey`, then reclassified after the handoff seats. Pid-scoped off-VM
-queries continue to use the compatibility residency resolver and their query
-lane; queries racing ahead of a migration handoff are held until the process
-records arrive.
+restamped and reposted before resident mutation. Terminal or corrupt relations
+fail closed. There is no migration request, split-record payload, transit
+buffer, or interval where a route names a destination whose resident has not
+arrived.
 
-Node-wide reads follow the state they inspect. Process, memory, and port views
-collect one contribution from each scheduler-owned table and restore OTP's
-global ordering after collection. System-info and ETS views snapshot their
-shared environment once; ETS still waits for an acknowledgement from every
-scheduler so a stopped sibling cannot yield a plausible partial VM report.
-`memsup` snapshots the shared live-pid set, then routes one memory lookup per
-pid through the same owner-aware query lane used for process introspection.
-Those lookups follow or wait for migration, and the result is published only
-after every still-live process in the snapshot has contributed.
-Sibling port tables share one atomic port-ID sequence, keeping port identities
-node-unique without sharing the mutable tables themselves.
+Every resident remains on its admission scheduler until process close or VM
+teardown. A fresh child stays with its spawning scheduler. Siblings can observe
+run-queue depth for VM statistics but cannot remove another owner's token.
+Reducing `schedulers_online` does not suspend an existing owner: that worker
+continues to service local runnable work, ingress, timers, finalizers, and
+control traffic, and a resident which runs there can still spawn a local child.
+The reported online topology is therefore only partially enforced until
+owner-granted transfer and its placement policy can move complete residents.
 
-Migration happens only at scheduler boundaries. The victim removes the
-process's lifecycle `Process` and execution `Task`, moves both records through
-the cross-scheduler inbox, and the destination installs them under its own
-`&mut`. Pids, links, monitors, and references are location-independent and are
-not rewritten.
+Node-wide reads still collect one contribution from each scheduler-owned table
+and restore OTP's global ordering after collection. System-info and ETS views
+snapshot their shared environment once; ETS waits for an acknowledgement from
+every scheduler so an offline sibling cannot yield a plausible partial VM
+report. Sibling port tables share one atomic port-ID sequence, keeping port
+identities node-unique without sharing mutable tables.
 
-The ordering rules are:
+This local-only policy is the correct core fallback selected by the C3 plan. It
+deletes the old handoff that moved `Process` and `Task` through parallel
+authorities rather than adapting it to `ProcessState`. Later movement must
+consume one complete boxed resident through `RunLease`, exact quiescence, an
+owner grant, a transfer fence, and bounded recovery. It cannot restore thief
+selection or split record transport. Do not describe `+S N` as universal
+linear scaling; fixed placement, workload shape, and scheduler-local resources
+still matter.
 
-- Publish the destination override before sending the handoff.
-- Forward a signal that arrives at a stale home instead of dropping it.
-- Buffer destination arrivals that race ahead of the handoff, then flush them
-  in arrival order after installation.
-- Remove the override when the process exits.
-- Reconcile every stolen queue token if migration is refused, so the victim
-  does not lose runnable work.
+### Owner-grant decision packet
 
-Those bullets describe current production. ADR 0043 freezes the replacement
-BEAM law as FIFO for each sender-target pair, not global wall-clock order.
-Owner-local direct arrival need not drain remote staging from unrelated
-senders. A consuming transfer fence orders causally prior same-lane work before
-a migrated sender runs or a migrated target exposes a path-changing direct
-arrival. The sender-lane algorithm remains open. The future arrival frontier
-uses the selected one-mutex cohort, but its production integration remains
-open.
-
-`Process::is_migratable()` is the lifecycle gate for both pull and push
-migration. System processes, explicitly pinned processes, trap-waiting
-processes, and introspection participants are pinned by that predicate. The
-scheduler adds task and resource checks: port owners stay with their
-`PortTable`; transient apply runners stay with their scheduler-local completion
-routes; and a module-tracer tracee stays local while an `enabled/3` callback may
-return `remove` through that scheduler's process table. A task with a non-`Send`
-CPU BIF continuation likewise stays put until that continuation completes.
-Process-owned deferred mailbox construction has the same pin: the scheduler
-advances one bounded owner-resident slice, charges its reductions, exposes its
-roots to GC, and only then makes the completed message observable at the
-placeholder's original inbox position.
-Fibers are pinned both by state and by an explicit flag because migration would
-violate their thread-safety contract. Socket delivery uses the per-VM registry
-and follows actual process residency; do not reintroduce a blanket socket-owner
-pin without evidence.
-
-Balancing has bounded pull and push paths:
-
-- An idle scheduler may request lower-priority work from a sibling that has
-  enough backlog.
-- A persistently over-full scheduler periodically pushes a bounded batch
-  toward the shortest sibling.
-- Watermarks, a migration cooldown, round-robin probing, and batch caps prevent
-  shallow queues from ping-ponging.
-- Fresh-child placement can distribute children before their first run, but it
-  is a separate policy from mid-flight migration.
-
-Mid-flight stealing remains enabled for compute scheduler sets. The stock
-serving daemon disables it because fixed-work Phoenix measurements exposed a
-severe multi-scheduler throughput reversal in the current migration path.
-`DREAM_SERVING_STEAL=on` opts into that path for correctness gates and focused
-diagnostics. Fresh-child placement also stays off in the stock daemon: a newly
-spawned handler may already carry an inherited socket, and the current
-placement path has a separate high-N deadlock regression. Tests may select
-either policy explicitly. Do not describe `+S N` as universal linear scaling;
-pinned work, workload shape, and remaining placement limits still matter.
-
-### Owner-grant shadow packet
-
-The `balancing-tournament` feature compares no migration, the current
-victim-token protocol, direct owner grants, and reserved owner grants across a
-fixed scenario matrix. It reports exact declared demand, owner-poll, lock,
-atomic, queue, handoff, record-movement, notification, stale-grant,
-eligibility, and useful-versus-harmful counters. It also reports
-balancing-specific Rust payload bytes per scheduler and per process.
+The completed historical packet compares no movement, the deleted victim-token
+protocol, direct owner grants, and reserved owner grants across a fixed scenario
+matrix. It reports exact declared demand, owner-poll, lock, atomic, queue,
+handoff, record-movement, notification, stale-grant, eligibility, and
+useful-versus-harmful counters.
 
 The selected shadow protocol uses one 128-byte aligned VM-local demand cell per
 scheduler plus a local `Arc` slice handle and poll cursor. It adds no demand
@@ -976,17 +923,9 @@ terminal `Exhausted` instead of wrapping.
 
 The packet is deterministic and load-tolerant, but it is not a production
 hardware-counter measurement. It counts the explicit shadow primitives and
-does not guess at opaque deque internals. The complete method, result, policy
-selection, and production prerequisites are in the
+does not guess at opaque deque internals. The complete method, recorded result,
+policy selection, and production prerequisites are retained in the
 [owner-granted balancing tournament](../perf/experiments/owner-granted-balancing-tournament.md).
-Run it with:
-
-```console
-cargo test -p dreamvm-sched --features balancing-tournament \
-  balancing_tournament
-cargo run -q -p dreamvm-sched --features balancing-tournament \
-  --example balancing_tournament_packet
-```
 
 ### PID-directory and resident-layout shadow packet
 
@@ -1066,7 +1005,7 @@ accepted cancellation, post-flight unwind, channel-vector teardown, install
 failure, VM-domain rejection, and generation exhaustion without resurrection
 or double drop.
 
-The packet is a shadow ownership proof, not a production migration change. ADR
+The packet is a shadow ownership proof, not a production movement change. ADR
 0043 selects its logical consuming lease and transfer contract, but the real
 resident is not automatically `Send`, the current general `CrossSchedSignal`
 surface cannot remain the exact authority for a combined resident, and the
@@ -1234,15 +1173,13 @@ An external-ingress quiescence marker is applied rather than merely consumed.
 At one scheduler it completes after admitted process effects have run. At more
 than one, the marker fans out across the scheduler set; every worker settles,
 and a vector of source-owned cross-scheduler activity generations starts
-another round when that settling work routed a delivery or migration after an
-earlier worker had already arrived. The final worker captures that vector while
+another round when that settling work routed a delivery after an earlier worker
+had already arrived. The final worker captures that vector while
 holding the fence acknowledgement mutex. It cannot take a stale snapshot,
 pause, and then complete after another worker routes work and arrives. A
 stopped worker drops its marker and fails the waiter instead of leaving it
-blocked. An offline worker services this fence control work without resuming
-ordinary process pulling; this matters when a process migrates away between
-effect routing and application but its prior owner still belongs to the
-barrier. Node-wide reads independently wait for every scheduler's contribution,
+blocked. An offline worker services this fence control work and any pinned
+local residue. Node-wide reads independently wait for every scheduler's contribution,
 so a delayed sibling cannot turn a complete post-fence read into a plausible
 partial result.
 
@@ -1377,8 +1314,9 @@ matrix. They do not claim graph-trace, quiescence, or retirement completion.
 
 Under `unsafe-arena`, context-in is one audited unsafe call that returns a
 restoration guard. The scheduler holds the guard through dispatch and
-slot-boundary collection, then drops it before any exit or migration arm can
-reclaim the heap. Guard drop also restores the prior context during unwinding;
+slot-boundary collection, then drops it before exit or a later owner-transfer
+arm can reclaim the heap. Guard drop also restores the prior context during
+unwinding;
 arena and allocation-pressure state are restored together, and collection
 never installs thread-local arena state independently. The heap's liveness
 token clears a leaked current pointer before region teardown and prevents a
@@ -1483,12 +1421,12 @@ scheduler reports `NodeTerminated` when application-controller policy takes the
 node down. A direct hook and master-signal path remains only for deliberately
 minimal runtimes without an application controller. The primary shutdown
 driver checks application-master liveness through the VM-wide live-pid set, so
-a master migrating to a sibling cannot make an idle primary look finished. The
-fallback sends its exit through the ordinary migration-stable signal route; it
-does not assume that a managed master still belongs to the driving scheduler.
+a master resident on a sibling cannot make an idle primary look finished. The
+fallback sends its exit through the ordinary owner-routed signal path; it does
+not assume that a managed master belongs to the driving scheduler.
 
 Process exit cleanup is not optional, including during shutdown. It propagates
-links and monitors, unregisters names, clears migration state, cancels traps and
+links and monitors, unregisters names, clears static placement state, cancels traps and
 timers, and closes owned ports, sockets, ETS tables, and native resources.
 Fiber destruction must occur on its pinned thread; a runtime owner must not
 drop a live scheduler with polled fibers from an arbitrary shutdown thread.
@@ -1557,36 +1495,23 @@ continues to count all collector entries and therefore remains the aggregate
 domain when a diagnostic needs those collections too.
 
 Scheduler-work counters give a productive-slot denominator for queue and
-migration diagnostics:
+cross-home diagnostics:
 
 - Normal and inline process slots count only work that reaches the dispatcher.
 - Successful run-queue dequeues and empty polls expose nonproductive queue
   traffic relative to those useful slots. Park attempts count entry to either
   idle wait, not which notification or timeout ended the wait.
 - Cross-home process signals count process-targeted envelopes drained by their
-  scheduler owner. Migration controls and timer-access controls stay separate.
-- Idle-pull and push probes count candidate tokens raw-popped from a run queue.
-  Received pull requests then split into grants and declines. Forced run-queue
-  token restores expose decline-driven queue repair across migration origins.
-- Successful source routes are bucketed by pull grant, push rebalance, offline
-  evacuation, and fresh-child placement. Migration installs are counted on the
-  destination scheduler.
-
-The existing VM-global `Scheduler::migration_count` increments beside a
-successful destination install. Across a fully settled, whole-lifetime
-observation, the aggregate `migrations_installed` and source route buckets
-therefore reconcile with that count. A partial interval can contain handoffs in
-flight, so source and destination totals need not yet match. Migration volume
-alone is not a diagnosis: candidate declines and token restoration, process
-residency effects, and pull versus push timing remain distinct explanations
-even when a run reports many successful migrations.
+  scheduler owner. Timer-access controls remain separate.
+- Queue observation counts only owner dequeues and empty polls. There is no
+  sibling candidate pop, decline repair, source route, or destination install
+  counter under the local-only policy.
 
 `SchedulerAuthoritySnapshot` records physical operations needed for the
 runtime-authority evidence lane:
 
-- stale-home signal forwards and inbound-migration retries are counted where
-  the raw control drain rejects old residency or buffers work pending a
-  handoff;
+- stale-home signal forwards are counted where the raw control drain rejects an
+  incorrect static residence projection;
 - every exact wake is counted at coherent re-resolution as current,
   superseded, not live, stale generation, stale producer, future epoch,
   corrupt transition, or unexpected moving state;
@@ -1594,9 +1519,7 @@ runtime-authority evidence lane:
   buffered, or fail-closed actions, while `Pool` separately reports membership
   probes that enqueue, coalesce, or find no resident `Task`;
 - every dispatcher return records the resident X-register storage extent and
-  logically live Y-register extent exposed at that schedule boundary; and
-- migration packing records one `Task` and register-bank handoff plus the X and
-  live-Y extents moved with it.
+  logically live Y-register extent exposed at that schedule boundary.
 
 Routed-wake saturation is sticky within the observation interval and across
 stopped-scheduler merges. Classification and action conservation use checked
@@ -1608,9 +1531,8 @@ staged-delivery wakes, but no production monotonic arrival-to-drain wake
 sequence. The selected future sequence is not yet installed.
 It also has no scheduler-local dirty register bank copied into a process-owned
 bank at a statepoint. `Task::interp` owns the register file continuously; a
-schedule boundary exposes that resident state, and migration moves the whole
-`Task`. The counters make those current facts measurable without inventing the
-remaining protocol state.
+schedule boundary exposes that resident state. The counters make those current
+facts measurable without inventing the remaining protocol state.
 
 A runtime owner stops or joins every scheduler, takes each
 `Scheduler::take_fast_resume_observation` and
@@ -1655,8 +1577,7 @@ cargo test -p dreamvm-sched --features test-observability \
   wake_observation_reports_membership
 cargo test -p dreamvm-sched --features test-observability \
   --test gc_root_observation
-cargo test -p dreamvm-sched --features test-observability \
-  --test steal_on_idle imbalanced_workload_redistributes_across_idle_siblings
+cargo test -p dreamvm-sched --test pinned_residency_source_guard
 ```
 
 Per-scheduler microstate accounting records `aux`, `emulator`, `gc`, `sleep`,
@@ -1704,8 +1625,8 @@ before each bounded scheduler slot; ordinary boots install no hook. The CLI's
 static `erl -master` path uses it for one nonblocking distribution drive cycle.
 
 Internal ownership failures are different. Missing task records, duplicate run
-queue membership, impossible migration payloads, cross-thread fiber polling,
-and lock-order inversions are runtime invariant violations. Fail loudly in
+queue membership, cross-thread fiber polling, and lock-order inversions are
+runtime invariant violations. Fail loudly in
 debug checks or at the narrow assertion that proves the invariant; do not
 continue with corrupted lifecycle state.
 
@@ -1715,8 +1636,8 @@ Known design constraints that should guide changes:
   engine-aware. Native-only mode must reject BEAM and remote capabilities with
   typed errors; the BEAM adapter may use sibling schedulers, distribution, or
   interpreter runners.
-- Fresh-child placement is not a general substitute for migration while an
-  inherited resource can already be attached before first execution.
+- Later resident movement cannot be approximated by fresh-child placement
+  because an inherited resource can already be attached before first execution.
 - A scheduler may only move OS threads before any fiber is polled, using the
   explicit deferral protocol.
 - Per-scheduler tables stay unshared. New off-thread features must enter through
@@ -1726,14 +1647,15 @@ Known design constraints that should guide changes:
 
 Use real `.beam` fixtures generated by the `mise.toml`-pinned OTP whenever the
 behavior is visible to BEAM code. Constructed tests are appropriate for queue,
-ownership, and migration invariants that a fixture cannot isolate.
+ownership, fixed-residency, and later transfer invariants that a fixture cannot
+isolate.
 
 The crate's integration suites cover, among other things:
 
 - Priority fairness, reduction charging, run-queue membership, and wakeup
   wedges.
-- Multi-scheduler routing, migration handoff and arrival races, redistribution,
-  online-scheduler changes, and serving-thread stress.
+- Multi-scheduler routing, fixed residency, online-scheduler changes, and
+  serving-thread stress.
 - Async traps, socket and port delivery, native callbacks, fibers, mailbox
   awaits, timers, and exit interruption.
 - Distribution signals, links, monitors, registered names, aliases, and
