@@ -222,6 +222,8 @@ pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
         SpawnError::FiberStackAllocation { .. } => "fiber_stack_allocation",
         SpawnError::FactoryPanicked { .. } => "factory_panicked",
         SpawnError::ForeignProcessHandle { .. } => "foreign_process_handle",
+        SpawnError::UnverifiedProcessHandle { .. } => "unverified_process_handle",
+        SpawnError::LinkParentGone => "link_parent_gone",
         SpawnError::Other { .. } => "other",
     }
 }
