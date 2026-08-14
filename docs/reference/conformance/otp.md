@@ -402,36 +402,25 @@ needs a re-run under observation rather than a reading of this snapshot.
 
 - `dream` stopped: **exit**, after 5 case(s).
 
-**ADDRESS.** DREAM now reaches `ref_eq`, five cases in, where it used to stop at the first
-case. What stops it there is a different defect, and it is not in this suite.
-
-`ref_eq` ends in `node_container_SUITE:nc_refc_check/1`, which calls
-`erts_test_utils:check_node_dist/1` (`erts/emulator/test/erts_test_utils.erl`).
-That function opens with
+**ADDRESS.** DREAM reached `ref_eq`, five cases in, where it used to stop at the first case.
+The recorded abort then stopped in `erts_test_utils:check_node_dist/1`, which
+opens with
 
     [erlang:garbage_collect(P) || P <- erlang:processes()],
 
-and DREAM never comes back from it. The abort dump shows every process parked
-and the calling process waiting in `erlang:garbage_collect/2`.
+The first reported pid was DREAM's lifecycle-only runtime helper, not a process
+resident on a sibling scheduler. `request_system_task/3` queued the GC signal,
+but the in-slot signal wake drain only scheduled an interpreter task. The
+helper had no such task, so the wake was dropped while the signal stayed
+queued.
 
-Reduced to sixty seconds outside the suite, on a plain
-`dreamvm erl -noshell -eval`:
-
-  * `erlang:garbage_collect(self())` -> `true`;
-  * `erlang:garbage_collect(Pid)` for a pid this process just spawned -> `true`;
-  * `erlang:garbage_collect(P)` for the first pid `erlang:processes()` reports
-    (`<0.1.0>`) never returns.
-
-The same expression on the pinned OTP finishes for all 93 of its processes. So
-this is a cross-scheduler `garbage_collect/1` that never completes, not a slow
-one: every thread of the wedged VM sits in `/proc` state `S` with essentially
-no accumulated CPU, so nothing is spinning and no wake ever arrives.
-
-`erlang:processes/0` was recently changed to report the whole node rather than
-the caller's scheduler, which is what first hands this suite a sibling
-scheduler's pid to collect. The remedy belongs with the cross-scheduler request
-path rather than with this suite, so this record stays ADDRESS and stays
-partial until that lands.
+The owner-local taskless drain now consumes that signal, with
+`Created/PendingSpawn` classified first so its work stays parked for
+activation. A pinned, bounded one-scheduler differential sweeps every visible
+process with both `garbage_collect/1` and `check_process_code/2` and completes
+like C BEAM. This stored abort is therefore diagnostic history rather than a
+current parity gap. The record stays ADDRESS and partial until the suite is
+rerecorded to discover any later incomplete case.
 ### `port_SUITE.erl`
 
 `erts/emulator/test/port_SUITE.erl`

@@ -1346,6 +1346,12 @@ the same unified signal stream means an older fatal exit wins and the
 unfinished task replies `false`; a taskless code check returns `false` because
 there are no BEAM frames to inspect.
 
+Taskless service is symmetric across the table-level signal wake drain and the
+in-slot `ProcessBifCtx` signal wake drain. Both consume queued system work on
+the fixed owner without moving the resident or synthesizing an interpreter
+task. Both classify `Created/PendingSpawn` first and leave its work parked for
+the spawn-intent drain.
+
 That drain is the whole signal path for a Rust host or a fiber, so it applies
 the same conversion rules the interpreter's own drain does. A link-propagated
 exit is acted on only while the link is still active: a link that is gone, or

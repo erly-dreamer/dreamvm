@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-14T07:51:33Z"
-git_commit       = "6d2c26c503770bbe3c2fa3aaac307a99689fc431"
+generated_at     = "2026-08-14T08:29:49Z"
+git_commit       = "f4d2b114e19b0235c41e4da96091548d9d14d5f2"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -331,6 +331,7 @@ system_monitor_large_heap = "8bc4b4fc2aa76f0f89a2380d3b2f6b76e0fb31f5f30c6712ff4
 system_monitor_long_gc = "7ee2e131017151baf4818f57991eec4dcce7bf58498723b9f60f723b93523d4a"
 system_monitor_long_message_queue = "def9289d03a0abf9af19c3c1baf252c658d5fa2eeca68f69625b744fa1e9587b"
 system_monitor_long_schedule = "98174061076fa56d30c5a8540ccbde079532ff78db6deb0a4332797f9bf8a985"
+system_task_liveness = "2bfcdc9f3eb906053d019c14825fddf51476e881ccb4cc950f0f9207838f1568"
 systools_make_relup_driver = "600663390ff84f84080ea2756536f39d19e3b94ba9164e8bd605fa139a94707e"
 systools_make_script_driver = "2c77928929929dd346e63ac371cb10fe6cc700b5cc7270b4f709de9445540e00"
 systools_relup_extra = "dca14db6db18c4821529a04baf82da37e843df713b4e157e4722d166e182d861"

@@ -29,8 +29,12 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
-use dreamvm_process::{ExitReason, GcRequest, ProcessStatus, Signal, SpawnOpts, SystemTaskKind};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
+};
+use dreamvm_process::{
+    ExitReason, GcRequest, ProcessStatus, Signal, SpawnIntent, SpawnOpts, SystemTaskKind,
+};
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use erly_symbols::Atom;
@@ -170,6 +174,69 @@ fn make_scheduler() -> Scheduler {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     Scheduler::new(atom_table, bif_table)
+}
+
+/// Build `system_task_wake:run/3`:
+///
+/// ```erlang
+/// run(Target, Priority, Request) ->
+///     ok = erts_internal:request_system_task(Target, Priority, Request),
+///     receive Reply -> Reply end.
+/// ```
+///
+/// The BIF appends the target to the current slot's `signal_wakeups` vector.
+/// The receive keeps the requester live so the tagged reply remains observable
+/// and isolates the in-slot target wake from the table-level target wake path.
+fn request_system_task_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
+    let module = atom_table
+        .intern("system_task_wake")
+        .expect("intern module");
+    let function = atom_table.intern("run").expect("intern function");
+    let erts_internal = atom_table
+        .intern("erts_internal")
+        .expect("intern erts_internal");
+    let request_system_task = atom_table
+        .intern("request_system_task")
+        .expect("intern request_system_task");
+
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::CallExt {
+            arity: 3,
+            dest: ExtFunc {
+                module: erts_internal,
+                function: request_system_task,
+                arity: 3,
+                bif_slot: None,
+            },
+        },
+        Instruction::Label { n: 2 },
+        Instruction::LoopRec {
+            fail: Label(3),
+            dst: Register::X(0),
+        },
+        Instruction::RemoveMessage,
+        Instruction::Return,
+        Instruction::Label { n: 3 },
+        Instruction::Wait { start: Label(2) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    for (offset, instruction) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instruction {
+            label_offsets.insert(Label(*n), offset);
+        }
+    }
+    let module = DreamModule::with_defaults(
+        module,
+        vec![FunctionIr {
+            name: function.clone(),
+            arity: 3,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, function)
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +873,163 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
     assert_eq!(messages.len(), 2);
     assert_system_task_reply(&messages[0], "garbage_collect", 101, "true");
     assert_system_task_reply(&messages[1], "check_process_code", 102, "false");
+}
+
+#[test]
+fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
+    for (request_id, tag, payload, expected) in [
+        (201, "garbage_collect", "major", "true"),
+        (
+            202,
+            "check_process_code",
+            "taskless_checked_module",
+            "false",
+        ),
+    ] {
+        let mut sched = make_scheduler();
+        let target = sched.process_table_mut().spawn(SpawnOpts::default());
+        let (module, function) = request_system_task_module(sched.atom_table());
+        let priority = sched.atom_table().intern("normal").expect("priority atom");
+        let tag_atom = sched.atom_table().intern(tag).expect("request tag");
+        let payload_atom = sched.atom_table().intern(payload).expect("request payload");
+        let request = Term::tuple(vec![
+            Term::atom_indexed(tag_atom),
+            Term::int(request_id),
+            Term::atom_indexed(payload_atom),
+        ]);
+        let requester = sched.spawn(
+            module,
+            EntryPoint {
+                function,
+                args: vec![
+                    Term::pid(target.clone()),
+                    Term::atom_indexed(priority),
+                    request,
+                ],
+            },
+            SpawnOpts::default(),
+        );
+
+        let result = sched.run_one();
+        assert!(
+            matches!(
+                result,
+                RunResult::Waiting(ref pid) | RunResult::Yielded(ref pid)
+                    if pid == &requester
+            ),
+            "the requester must remain live after issuing {tag}: {result:?}"
+        );
+        let messages = sched
+            .process_table()
+            .get(&requester)
+            .expect("requester remains parked")
+            .inbox
+            .peek_all();
+        assert_eq!(
+            messages.len(),
+            1,
+            "the slot-local signal wake must serve {tag} before run_one returns"
+        );
+        assert_system_task_reply(&messages[0], tag, request_id, expected);
+        assert_eq!(
+            sched
+                .process_table()
+                .get(&target)
+                .expect("taskless target remains alive")
+                .pending_signal_len(),
+            0,
+            "the taskless target must drain the signal queued by {tag}"
+        );
+    }
+}
+
+#[test]
+fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
+    let mut sched = make_scheduler();
+    let erlang = sched.atom_table().intern("erlang").expect("erlang atom");
+    let node = sched.atom_table().intern("node").expect("node atom");
+    let child = sched
+        .process_table_mut()
+        .try_spawn_beam(
+            SpawnOpts::default(),
+            SpawnIntent::Mfa {
+                module: erlang,
+                function: node,
+                args: Vec::new(),
+            },
+        )
+        .expect("pending BEAM child admission");
+    let (module, function) = request_system_task_module(sched.atom_table());
+    let priority = sched.atom_table().intern("normal").expect("priority atom");
+    let request_tag = sched
+        .atom_table()
+        .intern("garbage_collect")
+        .expect("request tag");
+    let mode = sched.atom_table().intern("major").expect("GC mode");
+    let requester = sched.spawn(
+        module,
+        EntryPoint {
+            function,
+            args: vec![
+                Term::pid(child.clone()),
+                Term::atom_indexed(priority),
+                Term::tuple(vec![
+                    Term::atom_indexed(request_tag),
+                    Term::int(203),
+                    Term::atom_indexed(mode),
+                ]),
+            ],
+        },
+        SpawnOpts::default(),
+    );
+
+    let first = sched.run_one();
+    assert!(
+        matches!(
+            first,
+            RunResult::Waiting(ref pid) | RunResult::Yielded(ref pid) if pid == &requester
+        ),
+        "the requester must remain live after issuing the system task: {first:?}"
+    );
+    let child_process = sched
+        .process_table()
+        .get(&child)
+        .expect("spawn-intent activation keeps the child alive");
+    assert_eq!(child_process.status, ProcessStatus::Runnable);
+    assert_eq!(
+        child_process.pending_signal_len(),
+        1,
+        "PendingSpawn must retain the system task for its installed interpreter task"
+    );
+    assert_eq!(
+        sched
+            .process_table()
+            .get(&requester)
+            .expect("requester remains alive")
+            .inbox
+            .message_len(),
+        0,
+        "PendingSpawn must not answer through the taskless fallback"
+    );
+
+    let second = sched.run_one();
+    assert!(
+        matches!(
+            second,
+            RunResult::Yielded(ref pid)
+                | RunResult::Exited(ref pid, ExitReason::Normal, _)
+                if pid == &child
+        ),
+        "the installed child task must run with its queued system task: {second:?}"
+    );
+    let replies = sched
+        .process_table()
+        .get(&requester)
+        .expect("requester remains alive")
+        .inbox
+        .peek_all();
+    assert_eq!(replies.len(), 1);
+    assert_system_task_reply(&replies[0], "garbage_collect", 203, "true");
 }
 
 #[test]

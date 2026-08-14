@@ -1536,6 +1536,10 @@ static SYSTEM_MONITOR_LONG_GC_BEAM: &[u8] =
 static SYSTEM_MONITOR_LONG_SCHEDULE_BEAM: &[u8] =
     include_bytes!("../fixtures/system_monitor_long_schedule.beam");
 
+/// Public system-task wrapper liveness over every visible local process.
+/// Source: sources/system_task_liveness.erl.
+static SYSTEM_TASK_LIVENESS_BEAM: &[u8] = include_bytes!("../fixtures/system_task_liveness.beam");
+
 /// system_monitor long_message_queue hook (OTP 29): set {Off,On} watermarks,
 /// flood + drain a victim's mailbox, assert the edge-triggered {true, false}
 /// pair. OTP `erl_proc_sig_queue.h:1979-1993` + `erl_trace.c:1865-1925`.
@@ -2161,6 +2165,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "system_monitor_long_gc" => SYSTEM_MONITOR_LONG_GC_BEAM,
         "system_monitor_long_schedule" => SYSTEM_MONITOR_LONG_SCHEDULE_BEAM,
         "system_monitor_long_message_queue" => SYSTEM_MONITOR_LONG_MESSAGE_QUEUE_BEAM,
+        "system_task_liveness" => SYSTEM_TASK_LIVENESS_BEAM,
         // code_change/3 failure paths.
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
@@ -2797,6 +2802,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "system_monitor_long_gc",
         "system_monitor_long_message_queue",
         "system_monitor_long_schedule",
+        "system_task_liveness",
         "systools_make_relup_driver",
         "systools_make_script_driver",
         "systools_relup_extra",

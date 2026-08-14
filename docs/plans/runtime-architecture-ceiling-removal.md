@@ -794,7 +794,12 @@ join to the selected resident store without a parallel ingress owner.
   passes the integrated 10K and 100K density gate. Comparative growth tuning
   belongs to continuation. Retain the current stable `InboxProducer` and exact
   routed wake as the sole ingress and prompt until their later direct cut; do
-  not add a second arrival queue or selector.
+  not add a second arrival queue or selector. At every slot-local message and
+  signal wake, classify the lease's exhaustive `ResidentExecution` before
+  acting: `ResidentExecution::PendingSpawn` retains work for activation, while
+  `ResidentExecution::Active(ActiveExecution::Taskless)` consumes it through
+  the owner-local taskless drain. Do not infer either state from the presence
+  or absence of a separate pool task.
 - [x] Extract the first narrow `ProcessServices` boundary for VM identity and
   registered-name operations before flipping resident storage. It cannot mint
   resident, ingress, close, or transfer authority. Named-node boot and the

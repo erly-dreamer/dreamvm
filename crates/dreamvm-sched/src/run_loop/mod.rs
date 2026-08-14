@@ -2984,12 +2984,19 @@ impl Scheduler {
                 if self.route_fiber_trap_wake(&wake_pid) {
                     continue;
                 }
-                let (status, wake_eligible) = self
+                let (status, wake_eligible, pending_spawn) = self
                     .kernel
                     .table
                     .get(&wake_pid)
-                    .map(|p| (Some(p.status.clone()), p.wake_eligible()))
-                    .unwrap_or((None, false));
+                    .map(|process| {
+                        (
+                            Some(process.status.clone()),
+                            process.wake_eligible(),
+                            matches!(&process.status, ProcessStatus::Created)
+                                && process.spawn_intent.is_some(),
+                        )
+                    })
+                    .unwrap_or((None, false, false));
                 match status {
                     // Plain `Waiting`, or a mailbox-aware trap;
                     // the guard runs ahead of the `TrapWaiting` arm so a
@@ -3020,6 +3027,21 @@ impl Scheduler {
                         if interrupt {
                             self.interrupt_trap_with_exit_signal(&wake_pid);
                         }
+                    }
+                    Some(_)
+                        if !pending_spawn
+                            && self
+                                .kernel
+                                .table
+                                .resident_pid(&wake_pid)
+                                .is_none_or(|pid| self.pool.get_task(&pid).is_none()) =>
+                    {
+                        // A lifecycle-only resident has no interpreter slot to
+                        // enqueue. Serve its queued signal on this owner just as
+                        // the message and table-level signal drains do. A
+                        // Created/PendingSpawn child stays parked for the
+                        // spawn-intent drain above this fallback.
+                        self.drain_taskless_process_work(&wake_pid);
                     }
                     _ => {}
                 }
