@@ -34,6 +34,20 @@ observes. Erlang code running next to a Rust service sees ordinary processes
 and ordinary messages. You can decline every DREAM-specific feature and get an
 ordinary BEAM.
 
+## Receive timeout values
+
+DREAM accepts the same `receive ... after T` values as OTP 29.0.5. `T` may be
+`infinity` or an integer from 0 through 4,294,967,295 milliseconds. When no
+message matches, a negative integer, a non-integer, or a larger integer raises
+`error:timeout_value` before the process parks. A matching queued message is
+selected before this timeout validation, as it is in OTP.
+
+That ceiling is specific to `receive`. The `erlang:send_after/3,4` and
+`erlang:start_timer/3,4` BIFs accept delays beyond it while the resulting
+deadline remains inside the VM's monotonic-clock range. Code that calculates
+timeouts should therefore preserve which operation will consume the value
+rather than applying one global timer limit.
+
 ## Differential testing is the mechanism
 
 A test asserting DREAM returns the right answer encodes what its author

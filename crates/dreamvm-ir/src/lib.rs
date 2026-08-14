@@ -518,6 +518,21 @@ pub struct MakeFun3Args {
 // Instruction
 // ---------------------------------------------------------------------------
 
+/// Largest `receive ... after T` timeout that BEAM accepts, in milliseconds.
+///
+/// `T` may be any integer from zero through 4_294_967_295. A larger integer
+/// raises `error:timeout_value`, as does a negative or non-integer value.
+///
+/// This bound belongs only to the receive instruction. The
+/// `erlang:send_after/{3,4}` and `erlang:start_timer/{3,4}` BIFs accept wider
+/// delays and instead enforce the end of the monotonic-clock range.
+///
+/// OTP 29.0.5 source:
+/// `erts/emulator/beam/erl_hl_timer.c::erts_set_proc_timer_term` rejects
+/// `(tmo >> 32) != 0`, and `erts/emulator/beam/emu/msg_instrs.tab::wait.src`
+/// maps that rejection to `EXC_TIMEOUT_VALUE`.
+pub const MAX_RECEIVE_TIMEOUT_MS: u64 = (1_u64 << 32) - 1;
+
 /// DREAM's IR instruction. Fixed-size per variant.
 ///
 /// Each variant carries exactly the operands its semantics require as typed
@@ -1397,9 +1412,11 @@ pub enum Instruction {
     /// the receive block.
     ///
     /// Zero falls through immediately, `infinity` parks without a timer, and a
-    /// positive value asks the scheduler to arm a receive-after deadline. The
-    /// scheduler resumes at `start` for a message or at the following
-    /// [`Instruction::Timeout`] when the deadline expires.
+    /// positive value through [`MAX_RECEIVE_TIMEOUT_MS`] asks the scheduler to
+    /// arm a receive-after deadline. The scheduler resumes at `start` for a
+    /// message or at the following [`Instruction::Timeout`] when the deadline
+    /// expires. Negative, non-integer, and larger values raise
+    /// `error:timeout_value`.
     ///
     /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
     /// `wait_timeout_unlocked_int/2`, `wait_timeout_locked_src/2`.

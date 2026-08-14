@@ -71,6 +71,12 @@ Binary matching and construction use typed secondary structures:
 Unknown opcodes fail with `IrError::UnsupportedOpcode`. A partially understood
 opcode must not be lowered as a no-op merely to let a module load.
 
+`MAX_RECEIVE_TIMEOUT_MS` is the single receive-instruction timeout bound.
+Static outcome analysis and the interpreter both use it, so a literal beyond
+the limit carries an exception edge and runtime execution raises
+`error:timeout_value`. It does not govern BIF timers or native mailbox-await
+deadlines, which have distinct contracts.
+
 Heap reservations remain explicit in the IR. `allocate_heap` becomes
 `AllocateHeap`, preserving its stack, heap-word, and live-register operands;
 `test_heap` becomes `TestHeap` with the requested words and live extent. Runtime

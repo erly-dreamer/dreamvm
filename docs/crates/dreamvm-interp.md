@@ -571,6 +571,14 @@ Selective receive advances a mailbox cursor without copying or removing skipped
 messages. `remove_message` commits the selected message and its sequence-trace
 token together. A wait parks only after the current scan has found no match.
 
+For `receive ... after T`, the interpreter is the execution authority for
+validating `T`: `infinity` and integer milliseconds through
+`dreamvm_ir::MAX_RECEIVE_TIMEOUT_MS` are accepted, while negative,
+non-integer, and larger values raise `error:timeout_value`. The scheduler only
+receives an already validated relative delay. Timed receive remains outside
+the JIT's admitted instruction set, so native execution returns here rather
+than maintaining another validator.
+
 Signals are drained at safe points and may change the next control action:
 links and monitors can raise exits, introspection can snapshot the running
 process, and code-purge scans can inspect its live frames. A process parked on

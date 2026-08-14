@@ -29032,11 +29032,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let timeout_val = eval_operand(timeout, self.process)?;
             let timeout_ms: Option<u64> = match timeout_val.view() {
                 ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
-                ReprView::Int(n) if n >= 0 => Some(n as u64),
-                // Negative, non-integer, or bigint (always out of the
-                // 0..=ERTS_MAX_PROCESS_TIMER ms range) timeout values are
-                // EXC_TIMEOUT_VALUE in OTP. The save pointer is reset to
-                // the first message before raising (`wait.src`).
+                ReprView::Int(n)
+                    if (0..=dreamvm_ir::MAX_RECEIVE_TIMEOUT_MS as i64).contains(&n) =>
+                {
+                    Some(n as u64)
+                }
+                // Negative, non-integer, above the receive-specific bound, or
+                // bigint timeout values are EXC_TIMEOUT_VALUE in OTP. DREAM's
+                // bigint representation begins above this bound. The save
+                // pointer is reset to the first message before raising
+                // (`wait.src`).
                 _ => {
                     if let Some(ctx) = self.proc_ctx.as_mut() {
                         let caller = self.process.pid.clone();
@@ -49912,6 +49917,36 @@ mod tests {
                 );
             }
             other => panic!("`after -1` must raise error:timeout_value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wait_timeout_at_receive_maximum_arms_exact_delay() {
+        let maximum = dreamvm_ir::MAX_RECEIVE_TIMEOUT_MS as i64;
+        match run_wait_timeout(lit!(Term::from(maximum))) {
+            Err(InterpError::WaitingForTimeout { timeout_ms, .. }) => {
+                assert_eq!(timeout_ms, dreamvm_ir::MAX_RECEIVE_TIMEOUT_MS);
+            }
+            other => panic!("`after (1 bsl 32) - 1` must arm a receive timer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wait_timeout_above_receive_maximum_raises_timeout_value() {
+        use dreamvm_error::Class;
+
+        let above = dreamvm_ir::MAX_RECEIVE_TIMEOUT_MS as i64 + 1;
+        match run_wait_timeout(lit!(Term::from(above))) {
+            Err(InterpError::Exception(exc)) => {
+                assert_eq!(exc.class, Class::Error);
+                assert!(
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "timeout_value"),
+                    "a receive timeout above the 32-bit bound must raise \
+                     error:timeout_value, got {:?}",
+                    exc.value
+                );
+            }
+            other => panic!("`after 1 bsl 32` must raise error:timeout_value, got {other:?}"),
         }
     }
 

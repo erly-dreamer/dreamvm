@@ -4,15 +4,20 @@
 %% Semantics: if mailbox has a message, take it; otherwise block for
 %% Timeout ms and return 'timeout' if no message arrives.
 %%
-%% Two paths are covered:
+%% Runtime and boundary paths are covered:
 %%   - poll/0: a message is sent to self() before entering receive, so
 %%     wait_timeout fires the message branch immediately (no sleeping).
 %%   - block/0: no message is ever sent, so the process suspends and the
-%%     timeout branch fires after the timer expires -- exercising the
+%%     timeout branch fires after the timer expires, exercising the
 %%     blocking-suspend + timer-wakeup interaction in the scheduler that
 %%     poll/0 never reaches.
+%%   - timeout_bound_report/0: invalid timeout classes raise once no message
+%%     matches, a queued match wins before timeout validation, the accepted
+%%     maximum is released by a short wake timer, and BIF timers prove that
+%%     their separate timeout domain remains wider.
 -module(wait_timeout_test).
--export([poll/0, block/0]).
+-export([poll/0, block/0, timeout_bound_report/0]).
+-compile({no_inline, [id/1, classify_timeout/1]}).
 
 poll() ->
     self() ! hello,
@@ -30,3 +35,54 @@ block() ->
     after 10 ->
         timed_out
     end.
+
+timeout_bound_report() ->
+    [
+        {negative, classify_timeout(id(-1))},
+        {noninteger, classify_timeout(id(not_a_timeout))},
+        {over_32, classify_timeout(id(1 bsl 32))},
+        {bigint, classify_timeout(id(1 bsl 80))},
+        {queued_match_precedes_invalid, queued_match_precedes_invalid()},
+        {max_32, classify_timeout(id((1 bsl 32) - 1))},
+        {bif_timers_wider, bif_timers_wider()}
+    ].
+
+queued_match_precedes_invalid() ->
+    MatchRef = make_ref(),
+    self() ! {timeout_bound_match, MatchRef},
+    receive
+        {timeout_bound_match, MatchRef} -> matched
+    after id(not_a_timeout) ->
+        expired
+    end.
+
+classify_timeout(Timeout) ->
+    WakeRef = make_ref(),
+    WakeTimer = erlang:send_after(100, self(), {timeout_bound_wake, WakeRef}),
+    try
+        Result =
+            receive
+                {timeout_bound_wake, WakeRef} -> accepted
+            after Timeout ->
+                expired
+            end,
+        _ = erlang:cancel_timer(WakeTimer),
+        Result
+    catch
+        error:timeout_value ->
+            _ = erlang:cancel_timer(WakeTimer),
+            timeout_value
+    end.
+
+bif_timers_wider() ->
+    Delay = id(1 bsl 32),
+    SendRef = erlang:send_after(Delay, self(), never_deliver),
+    StartRef = erlang:start_timer(Delay, self(), never_deliver),
+    SendRemaining = erlang:cancel_timer(SendRef),
+    StartRemaining = erlang:cancel_timer(StartRef),
+    is_reference(SendRef) andalso
+        is_reference(StartRef) andalso
+        is_integer(SendRemaining) andalso
+        is_integer(StartRemaining).
+
+id(Value) -> Value.

@@ -15468,6 +15468,33 @@ mod tests {
     }
 
     #[test]
+    fn bif_timers_accept_a_delay_above_the_receive_limit() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let delay = Term::from(1_i64 << 32);
+
+        let start_ref = bif_start_timer_3_inner(
+            &caller,
+            delay.clone(),
+            dest_pid_term(),
+            Term::from(7_i64),
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
+        .expect("start_timer must use its wider monotonic-clock bound");
+        let send_ref = bif_send_after_3_inner(
+            &caller,
+            delay,
+            dest_pid_term(),
+            Term::from(7_i64),
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
+        .expect("send_after must use its wider monotonic-clock bound");
+
+        assert!(matches!(start_ref.view(), ReprView::Ref(_)));
+        assert!(matches!(send_ref.view(), ReprView::Ref(_)));
+    }
+
+    #[test]
     fn start_timer_negative_time_raises_badarg() {
         let mut pt = make_table();
         let caller = make_pid();

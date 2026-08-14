@@ -1716,7 +1716,9 @@ fn timeout_outcomes(timeout: &Operand) -> TimeoutOutcomes {
     };
     match timeout.view() {
         ReprView::Atom(atom) if atom.atom().as_str() == "infinity" => TimeoutOutcomes::Message,
-        ReprView::Int(value) if value >= 0 => TimeoutOutcomes::MessageAndTimeout,
+        ReprView::Int(value) if (0..=crate::MAX_RECEIVE_TIMEOUT_MS as i64).contains(&value) => {
+            TimeoutOutcomes::MessageAndTimeout
+        }
         _ => TimeoutOutcomes::MessageAndException,
     }
 }
@@ -4429,10 +4431,31 @@ fn call_target(instruction: &Instruction, containing_function: &Mfa) -> CallTarg
 mod tests {
     use std::cell::Cell;
 
-    use dreamvm_term::AtomIndex;
+    use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
     use erly_symbols::Atom;
 
     use super::*;
+
+    fn literal_int(value: i64) -> Operand {
+        Operand::Literal(OffHeapTerm::detach(&Term::from(value)))
+    }
+
+    #[test]
+    fn receive_timeout_literal_outcomes_share_the_runtime_bound() {
+        let maximum = crate::MAX_RECEIVE_TIMEOUT_MS as i64;
+        assert_eq!(
+            timeout_outcomes(&literal_int(maximum)),
+            TimeoutOutcomes::MessageAndTimeout
+        );
+        assert!(!timeout_can_raise(&literal_int(maximum)));
+
+        let above = literal_int(maximum + 1);
+        assert_eq!(
+            timeout_outcomes(&above),
+            TimeoutOutcomes::MessageAndException
+        );
+        assert!(timeout_can_raise(&above));
+    }
 
     fn catch_end_module(initialize_frame: bool, may_raise: bool) -> (DreamModule, usize) {
         let module_name = AtomIndex::pack(Atom::from_utf8(b"catch_end_facts").unwrap(), 0, 0);
