@@ -78,6 +78,14 @@ use crate::iolist::flatten_iolist;
 /// `#file_descriptor{module=prim_file}` tuple.
 pub(crate) struct PrimFileHandle {
     state: Arc<PrimFileState>,
+    /// Whether OTP's `build_fd_data/5` installs the sequential-read buffer.
+    ///
+    /// `prim_file:read/2` and `read_line/1` reject a descriptor without that
+    /// buffer before inspecting any later argument or entering the NIF.
+    /// Positioned reads deliberately do not consult this capability because
+    /// OTP sends them directly through `get_fd_data/1` and lets the syscall
+    /// report an incompatible host access mode.
+    sequential_readable: bool,
     /// VM-provenance-bearing pid of the process which opened the descriptor.
     /// `None` exists only for detached native tests without a BEAM slot.
     controller: Option<Pid>,
@@ -87,7 +95,11 @@ pub(crate) struct PrimFileHandle {
 
 impl PrimFileHandle {
     /// Create a handle and bind it to the opening BEAM process, when present.
-    fn new(file: File, owner: Option<ResourceOwner>) -> Option<Arc<Self>> {
+    fn new(
+        file: File,
+        sequential_readable: bool,
+        owner: Option<ResourceOwner>,
+    ) -> Option<Arc<Self>> {
         let state = Arc::new(PrimFileState::new(file));
         let controller = owner.as_ref().map(ResourceOwner::pid);
         let owner_hook = if let Some(owner) = owner {
@@ -101,6 +113,7 @@ impl PrimFileHandle {
         };
         Some(Arc::new(Self {
             state,
+            sequential_readable,
             controller,
             _owner_hook: owner_hook,
         }))
@@ -118,6 +131,11 @@ impl PrimFileHandle {
     /// sendfile task without duplicating the extraction/downcast logic.
     pub(crate) fn file_ref(&self) -> &PendingCloseMutex {
         &self.state.file
+    }
+
+    /// Report whether sequential reads are admitted by OTP's descriptor map.
+    pub(crate) fn sequential_readable(&self) -> bool {
+        self.sequential_readable
     }
 
     fn require_controller(&self) -> Result<(), Exception> {
@@ -299,6 +317,12 @@ fn blocking_open(
     owner: Option<ResourceOwner>,
     cancel: Option<&CancelToken>,
 ) -> Term {
+    // This is the mode selected by `prim_file:build_fd_data/5`, before the
+    // native translator makes `append` and `exclusive` imply host write
+    // access. A lone `write` selects the map without `r_buffer`; `read` or
+    // the default mode installs it. Preserve that wrapper capability rather
+    // than trying to reconstruct it later from host descriptor flags.
+    let sequential_readable = modes.sequential_readable();
     let Modes {
         mut write,
         append,
@@ -375,7 +399,7 @@ fn blocking_open(
             {
                 return error_posix_term(PosixError::Eisdir);
             }
-            let Some(handle) = PrimFileHandle::new(file, owner) else {
+            let Some(handle) = PrimFileHandle::new(file, sequential_readable, owner) else {
                 return error_posix_term(PosixError::Einval);
             };
             let resource = Term::resource(handle.into_resource_ref());
@@ -585,6 +609,13 @@ struct Modes {
     directory: bool,
 }
 
+impl Modes {
+    /// Match `prim_file:build_fd_data/5`'s read-buffer mode selection.
+    fn sequential_readable(self) -> bool {
+        self.read || !self.write
+    }
+}
+
 /// Parse the mode list into the [`Modes`] DREAM acts on.
 ///
 /// OTP reference: `efile_translate_modelist`
@@ -738,16 +769,42 @@ mod mode_tests {
     use dreamvm_term::VmIdentityDomain;
     use tempfile::NamedTempFile;
 
+    fn mode_list(names: &[&str]) -> Term {
+        names.iter().rev().fold(Term::nil(), |tail, name| {
+            Term::cons(
+                Term::atom(Atom::from_utf8(name.as_bytes()).expect("mode atom")),
+                tail,
+            )
+        })
+    }
+
     fn open_fd(path: &Path) -> Term {
-        let modes = Term::cons(
-            Term::atom(Atom::from_utf8(b"read").unwrap()),
-            Term::cons(Term::atom(Atom::from_utf8(b"write").unwrap()), Term::nil()),
-        );
+        let modes = mode_list(&["read", "write"]);
         let reply = open(path, &modes).expect("open must return a value");
         let ReprView::Tuple(reply) = reply.view() else {
             panic!("expected open tuple")
         };
         reply[1].clone()
+    }
+
+    #[test]
+    fn sequential_read_capability_matches_build_fd_data_modes() {
+        for (names, expected) in [
+            (&[][..], true),
+            (&["read"][..], true),
+            (&["write"][..], false),
+            (&["write", "read"][..], true),
+            (&["append"][..], true),
+            (&["exclusive"][..], true),
+            (&["append", "write"][..], false),
+        ] {
+            let modes = parse_modes(&mode_list(names)).expect("proper mode list");
+            assert_eq!(
+                modes.sequential_readable(),
+                expected,
+                "unexpected sequential-read capability for {names:?}"
+            );
+        }
     }
 
     fn assert_not_controller(error: Exception) {

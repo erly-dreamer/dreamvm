@@ -73,6 +73,9 @@ use crate::reply::{error_named_reason, ok_binary, ok_file_info};
 /// OTP reference: `prim_file:read_line/1`.
 pub(crate) fn read_line(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let handle = extract_handle(fd_term)?;
+    if !handle.sequential_readable() {
+        return Ok(NativeOutcome::Return(error_named_reason("ebadf")));
+    }
 
     // Clone the File so we can call read(2) without holding the mutex across
     // the blocking I/O.  A closed handle returns {error, einval} (same as the
@@ -277,8 +280,8 @@ mod read_line_tests {
         dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
     }
 
-    fn open_for_read(path: &std::path::Path) -> Term {
-        let modes = list([atom(b"read"), atom(b"binary")]);
+    fn open_with_modes(path: &std::path::Path, modes: impl IntoIterator<Item = Term>) -> Term {
+        let modes = list(modes);
         let reply = crate::handles::open(path, &modes).expect("open fixture");
         let ReprView::Tuple(fields) = reply.view() else {
             panic!("expected open reply, got {reply:?}");
@@ -288,6 +291,36 @@ mod read_line_tests {
             "expected successful open, got {reply:?}"
         );
         fields[1].clone()
+    }
+
+    fn open_for_read(path: &std::path::Path) -> Term {
+        open_with_modes(path, [atom(b"read"), atom(b"binary")])
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn write_only_read_line_rejects_before_trap_admission() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("write-only");
+        let fd = open_with_modes(&path, [atom(b"write"), atom(b"binary")]);
+
+        let accounting = std::sync::Arc::new(
+            blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
+        );
+        blocking_pool::set_current(std::sync::Arc::clone(&accounting));
+        async_bif::set_current_pid(test_pid());
+        let outcome = read_line(&fd).expect("write-only read-line admission");
+        async_bif::clear_current_pid();
+        blocking_pool::clear_current();
+
+        let NativeOutcome::Return(result) = outcome else {
+            panic!("write-only read_line must not trap, got {outcome:?}");
+        };
+        assert_eq!(result, error_named_reason("ebadf"));
+        assert_eq!(
+            accounting.in_flight(),
+            0,
+            "mode rejection must not enter the blocking pool"
+        );
     }
 
     /// A scheduler-attributed scan traps for a line well beyond OTP's minimum

@@ -101,6 +101,22 @@ record, and a `function_clause` is not caught by the surrounding
 `catch error:badarg`. The `{error, badarg}` value is the `file` module's own
 wrapper answer, not `prim_file`'s.
 
+`prim_file:read/2` checks the descriptor, its controlling process, and the
+sequential-read mode before classifying the requested size. An explicit
+`write` mode without `read` omits the sequential buffer and therefore returns
+`{error, ebadf}` for every size without an allocation or syscall. Although
+`append` and `exclusive` imply write access in the native open flags, OTP's
+wrapper ignores those atoms when choosing its read buffer. Without an explicit
+`write`, they retain default sequential-read admission: zero and malformed
+sizes resolve in the wrapper, while an ordinary positive integer read reaches
+the write-only host descriptor and returns `{error, ebadf}`. Once admitted, a
+non-number raises `error:badarith`; a negative integer or non-positive float
+returns `{error, badarg}`; and a positive float or positive integer outside the
+signed 64-bit range returns `{error, einval}`. A non-negative integer in range
+is a byte count. If its binary buffer cannot be allocated, the result is
+`{error, enomem}` rather than a process abort, and no read has advanced the file
+position.
+
 A raw descriptor is controlled by the BEAM process which opened it. Sending the
 opaque `#file_descriptor{}` term to a sibling does not transfer that authority:
 `read`, `write`, positioned I/O, seek, sync, truncate, allocation advice,

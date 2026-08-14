@@ -43,19 +43,26 @@ use erly_symbols::Atom;
 /// OTP reference: `prim_file:read/2`.
 ///
 /// DREAM note: OTP's implementation uses a `prim_buffer` read-ahead buffer
-/// on top of `read_nif/2`. DREAM intercepts `prim_file:read` at the BIF level
-/// and calls `read(2)` directly. The read-ahead is an optimisation inside
-/// the OTP NIF shim; the NIF-boundary contract is the plain read semantics
-/// DREAM implements here.
+/// on top of `read_nif/2`. DREAM intercepts the complete `prim_file:read/2`
+/// wrapper and calls `read(2)` directly without retaining read-ahead bytes.
+/// The wrapper's descriptor admission and size dispatch are observable, so
+/// DREAM models them below before entering the host read.
 pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<NativeOutcome, Exception> {
-    // A malformed Size (non-integer, negative) is the VALUE {error, badarg},
-    // not a raise -- OTP's prim_file:read/2 catches badarg. See badarg_value.
-    let size: usize = match size_term.view() {
-        ReprView::Int(n) if n >= 0 => n as usize,
-        _ => return Ok(NativeOutcome::Return(badarg_value())),
+    // `prim_file:read/2` extracts the descriptor, checks its controller, and
+    // requires the `r_buffer` installed for sequential reads before entering
+    // `read_1/5`. Keep that precedence for mixed-invalid calls: descriptor
+    // and mode failures win regardless of `Size`.
+    let handle = crate::handles::extract_handle(fd_term)?;
+    if !handle.sequential_readable() {
+        return Ok(NativeOutcome::Return(error_term(atom_ebadf())));
+    }
+
+    let size = match classify_read_size(size_term)? {
+        ReadSize::Bytes(0) => return Ok(NativeOutcome::Return(ok_binary(Vec::new()))),
+        ReadSize::Bytes(size) => size,
+        ReadSize::Error(reason) => return Ok(NativeOutcome::Return(error_term(reason))),
     };
 
-    let handle = crate::handles::extract_handle(fd_term)?;
     let file = {
         let guard = handle
             .file_ref()
@@ -70,6 +77,43 @@ pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<NativeOutcome, Ex
     Ok(NativeOutcome::Return(blocking_read(&file, size)))
 }
 
+/// The result of OTP's Erlang-side `read_1/5` size dispatch.
+enum ReadSize {
+    Bytes(usize),
+    Error(Atom),
+}
+
+/// Classify `Size` before `read_nif/2` performs an allocation or syscall.
+///
+/// With an empty read-ahead buffer, negative integers and non-positive floats
+/// take `prim_buffer:read/2`; its NIF rejects them with `badarg`, which
+/// `prim_file:read/2` converts to `{error, badarg}`. Positive floats and
+/// positive integers outside `Sint64` reach `read_nif/2` and become
+/// `{error, einval}`. A non-number raises `badarith` while evaluating
+/// `RASz + RSz`, and that exception is not caught by `prim_file`.
+fn classify_read_size(size_term: &Term) -> Result<ReadSize, Exception> {
+    match size_term.view() {
+        ReprView::Int(n) if n < 0 => Ok(ReadSize::Error(atom_badarg())),
+        ReprView::Int(n) => match usize::try_from(n) {
+            Ok(size) => Ok(ReadSize::Bytes(size)),
+            Err(_) => Ok(ReadSize::Error(atom_enomem())),
+        },
+        ReprView::BigInt(n) if num_traits::Signed::is_negative(n) => {
+            Ok(ReadSize::Error(atom_badarg()))
+        }
+        ReprView::BigInt(n) => match num_traits::ToPrimitive::to_i64(n) {
+            Some(n) => match usize::try_from(n) {
+                Ok(size) => Ok(ReadSize::Bytes(size)),
+                Err(_) => Ok(ReadSize::Error(atom_enomem())),
+            },
+            None => Ok(ReadSize::Error(atom_einval())),
+        },
+        ReprView::Float(n) if n <= 0.0 => Ok(ReadSize::Error(atom_badarg())),
+        ReprView::Float(_) => Ok(ReadSize::Error(atom_einval())),
+        _ => Err(Exception::badarith_no_interner()),
+    }
+}
+
 /// Blocking `read(2)`: reads up to `size` bytes from the current position.
 ///
 /// Returns `eof` on first-byte EOF, `{ok, Binary}` for a partial or full read,
@@ -78,21 +122,21 @@ pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<NativeOutcome, Ex
 /// OTP's `read_nif` returns however many bytes a single `read(2)` call
 /// provided; short reads are not errors, and the caller reassembles.
 fn blocking_read(file: &File, size: usize) -> Term {
-    use rustix::io::{Errno, read};
+    use rustix::{
+        buffer::spare_capacity,
+        io::{Errno, read},
+    };
     use std::os::unix::io::AsFd;
 
-    if size == 0 {
-        return ok_binary(vec![]);
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(size).is_err() {
+        return error_term(atom_enomem());
     }
 
-    let mut buf = vec![0u8; size];
     loop {
-        match read(file.as_fd(), &mut buf[..]) {
+        match read(file.as_fd(), spare_capacity(&mut buf)) {
             Ok(0) => return atom_eof(),
-            Ok(n) => {
-                buf.truncate(n);
-                return ok_binary(buf);
-            }
+            Ok(_) => return ok_binary(buf),
             Err(Errno::INTR) => continue, // retry on EINTR
             Err(e) => return error_term(errno_to_atom(e)),
         }
@@ -275,6 +319,10 @@ fn atom_eof() -> Term {
     Term::atom(Atom::from_utf8(b"eof").expect("static atom"))
 }
 
+fn atom_badarg() -> Atom {
+    Atom::from_utf8(b"badarg").expect("static atom")
+}
+
 /// The `{error, badarg}` VALUE returned by `prim_file` ops on malformed args.
 ///
 /// OTP's `prim_file:read/2`, `position/2`, `pread/2,3`, `pwrite/2,3` all wrap
@@ -283,7 +331,7 @@ fn atom_eof() -> Term {
 /// would crash the calling `file_io_server` gen_server, leaving the handle
 /// `terminated`, a silent BEAM divergence.
 pub(crate) fn badarg_value() -> Term {
-    error_term(Atom::from_utf8(b"badarg").expect("static atom"))
+    error_term(atom_badarg())
 }
 
 /// The closed-descriptor error reason.
@@ -293,6 +341,14 @@ pub(crate) fn badarg_value() -> Term {
 /// wrappers pass the tuple through unchanged).
 fn atom_einval() -> Atom {
     Atom::from_utf8(b"einval").expect("static atom")
+}
+
+fn atom_ebadf() -> Atom {
+    Atom::from_utf8(b"ebadf").expect("static atom")
+}
+
+fn atom_enomem() -> Atom {
+    Atom::from_utf8(b"enomem").expect("static atom")
 }
 
 fn error_term(reason: Atom) -> Term {
@@ -333,23 +389,16 @@ mod tests {
         RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"))
     }
 
-    /// Open a temp file with [read, write] modes via `handles::open`, returning the
-    /// `{file_descriptor, prim_file, <Resource>}` term and the NamedTempFile
-    /// (kept alive to avoid dropping the temp path).
-    fn open_temp_fd() -> (Term, NamedTempFile) {
+    /// Open a temp file via `handles::open`, returning its descriptor and the
+    /// `NamedTempFile` which keeps the path live.
+    fn open_temp_fd_with_modes(mode_names: &[&str]) -> (Term, NamedTempFile) {
         let tmp = NamedTempFile::new().expect("tempfile");
-        // [read, write, binary] -- OTP: `read_write` is not a valid mode list atom
-        // (file.erl:1455); use separate `read` + `write` atoms instead.
-        let modes = Term::cons(
-            Term::atom(Atom::from_utf8(b"read").expect("atom")),
+        let modes = mode_names.iter().rev().fold(Term::nil(), |tail, name| {
             Term::cons(
-                Term::atom(Atom::from_utf8(b"write").expect("atom")),
-                Term::cons(
-                    Term::atom(Atom::from_utf8(b"binary").expect("atom")),
-                    Term::nil(),
-                ),
-            ),
-        );
+                Term::atom(Atom::from_utf8(name.as_bytes()).expect("mode atom")),
+                tail,
+            )
+        });
         let fd_result =
             crate::handles::open(tmp.path(), &modes).expect("handles::open should not raise");
         // fd_result = {ok, {file_descriptor, prim_file, <Resource>}}
@@ -359,6 +408,13 @@ mod tests {
             panic!("expected outer ok-tuple from open");
         };
         (fd_term, tmp)
+    }
+
+    /// Open a temp file with `[read, write, binary]` modes.
+    fn open_temp_fd() -> (Term, NamedTempFile) {
+        // OTP: `read_write` is not a valid mode-list atom (`file.erl:1455`),
+        // so the read-write form uses separate `read` and `write` atoms.
+        open_temp_fd_with_modes(&["read", "write", "binary"])
     }
 
     /// Extract the result kind ("ok", "eof", "error") from a reply term.
@@ -374,6 +430,15 @@ mod tests {
             }
             _ => "<unknown>",
         }
+    }
+
+    fn assert_error_reason(term: &Term, reason: &str) {
+        let ReprView::Tuple(elems) = term.view() else {
+            panic!("expected {{error, {reason}}}, got {term:?}");
+        };
+        assert_eq!(elems.len(), 2, "{term:?}");
+        assert_eq!(term_tag(&elems[0]), "error", "{term:?}");
+        assert_eq!(term_tag(&elems[1]), reason, "{term:?}");
     }
 
     /// Extract the inner `Term` from a `NativeOutcome::Return`, panicking on `Trap`.
@@ -425,6 +490,108 @@ mod tests {
         let size = Term::from(10i64);
         let result = unwrap_bif(read(&fd, &size).expect("read ok"));
         assert_eq!(term_tag(&result), "eof");
+    }
+
+    #[test]
+    fn read_size_matrix_matches_prim_file_wrapper() {
+        let _guard = rt().enter();
+        let (fd, tmp) = open_temp_fd();
+        std::fs::write(tmp.path(), b"abcdef").expect("write content");
+
+        for size in [
+            Term::from(-1_i64),
+            Term::from(i64::MIN),
+            Term::float(-1.0),
+            Term::float(-0.0),
+            Term::float(0.0),
+        ] {
+            let result = unwrap_bif(read(&fd, &size).expect("bad size returns a value"));
+            assert_error_reason(&result, "badarg");
+        }
+
+        for size in [
+            Term::from(num_bigint::BigInt::from(1_u8) << 63_u32),
+            Term::float(1.0),
+        ] {
+            let result = unwrap_bif(read(&fd, &size).expect("bad size returns a value"));
+            assert_error_reason(&result, "einval");
+        }
+
+        let result = unwrap_bif(
+            read(&fd, &Term::from(i64::MAX)).expect("allocation failure returns a value"),
+        );
+        assert_error_reason(&result, "enomem");
+
+        for size in [
+            Term::atom(Atom::from_utf8(b"not_a_number").expect("atom")),
+            Term::tuple(vec![Term::from(1_i64)]),
+        ] {
+            assert_eq!(
+                read(&fd, &size).expect_err("a non-number raises"),
+                Exception::badarith_no_interner()
+            );
+        }
+
+        let result = unwrap_bif(read(&fd, &Term::from(1_i64)).expect("ordinary read"));
+        let ReprView::Tuple(elems) = result.view() else {
+            panic!("expected {{ok, Binary}}, got {result:?}");
+        };
+        assert_eq!(term_tag(&elems[0]), "ok", "{result:?}");
+        assert!(matches!(elems[1].view(), ReprView::Binary(bytes) if bytes == b"a"));
+    }
+
+    #[test]
+    fn read_checks_descriptor_before_size() {
+        let bad_fd = Term::atom(Atom::from_utf8(b"not_a_descriptor").expect("atom"));
+        let bad_size = Term::atom(Atom::from_utf8(b"not_a_number").expect("atom"));
+        assert_eq!(
+            read(&bad_fd, &bad_size).expect_err("descriptor error wins"),
+            Exception::function_clause_no_interner()
+        );
+    }
+
+    #[test]
+    fn write_only_read_rejects_before_size_classification() {
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd_with_modes(&["write", "binary"]);
+
+        for size in [
+            Term::from(0_i64),
+            Term::from(-1_i64),
+            Term::atom(Atom::from_utf8(b"not_a_number").expect("atom")),
+            Term::float(4.0),
+            Term::from(i64::MAX),
+            Term::from(1_i64),
+        ] {
+            let result = unwrap_bif(read(&fd, &size).expect("write-only read returns a value"));
+            assert_error_reason(&result, "ebadf");
+        }
+    }
+
+    #[test]
+    fn closed_read_keeps_erlang_side_size_precedence() {
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+        assert_eq!(crate::handles::close(&fd).expect("close"), atom_ok());
+
+        let zero = unwrap_bif(read(&fd, &Term::from(0_i64)).expect("zero read"));
+        let ReprView::Tuple(elems) = zero.view() else {
+            panic!("expected {{ok, <<>>}}, got {zero:?}");
+        };
+        assert_eq!(term_tag(&elems[0]), "ok", "{zero:?}");
+        assert!(matches!(elems[1].view(), ReprView::Binary(bytes) if bytes.is_empty()));
+
+        let negative = unwrap_bif(read(&fd, &Term::from(-1_i64)).expect("negative read"));
+        assert_error_reason(&negative, "badarg");
+
+        let bad_size = Term::atom(Atom::from_utf8(b"not_a_number").expect("atom"));
+        assert_eq!(
+            read(&fd, &bad_size).expect_err("non-number raises before the NIF"),
+            Exception::badarith_no_interner()
+        );
+
+        let positive = unwrap_bif(read(&fd, &Term::from(1_i64)).expect("closed read"));
+        assert_error_reason(&positive, "einval");
     }
 
     #[test]
