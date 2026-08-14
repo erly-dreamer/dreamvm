@@ -2566,15 +2566,39 @@ fn convert_time(time: i64, from_hz: i64, to_hz: i64) -> i64 {
 /// `/`), and the `-(FU-1)` adjustment on negatives turns that truncation into
 /// floor. The result is narrowed back to a small-int when it fits via
 /// [`Term::bigint_or_int`].
-fn convert_time_big(time: &num_bigint::BigInt, from_hz: i64, to_hz: i64) -> num_bigint::BigInt {
+fn convert_time_big(
+    time: &num_bigint::BigInt,
+    from_hz: &num_bigint::BigInt,
+    to_hz: &num_bigint::BigInt,
+) -> num_bigint::BigInt {
     use num_bigint::BigInt;
-    let product = BigInt::from(to_hz) * time;
+    let product = to_hz * time;
     let numerator = if time.sign() == num_bigint::Sign::Minus {
-        product - (BigInt::from(from_hz) - 1)
+        product - (from_hz - BigInt::from(1))
     } else {
         product
     };
-    numerator / BigInt::from(from_hz)
+    numerator / from_hz
+}
+
+/// Resolve a time-unit term for `erlang:convert_time_unit/3` without narrowing
+/// a custom positive frequency to `i64`.
+///
+/// [`time_unit_hz`] has the right machine-sized result for the internal time
+/// BIFs (`system_time/1`, `monotonic_time/1`, and related calls), which scale
+/// the native clock. `convert_time_unit/3` is instead a general arithmetic BIF
+/// whose unit domain includes arbitrary positive integers.
+///
+/// OTP 29.0.5 accepts the custom unit through
+/// `_ when FromUnit > 0 -> FromUnit` in
+/// `erts/preloaded/src/erlang.erl::convert_time_unit/3`; `time_unit()` names
+/// `pos_integer()`, which includes bignums. Resolving that input through the
+/// `i64`-only table incorrectly changed a valid conversion into `badarg`.
+fn time_unit_hz_big(unit: &Term) -> Option<num_bigint::BigInt> {
+    match unit.view() {
+        ReprView::BigInt(n) if n.sign() == num_bigint::Sign::Plus => Some(n.clone()),
+        _ => time_unit_hz(unit).map(num_bigint::BigInt::from),
+    }
 }
 
 /// Extract an integer `Time` argument as a `num_bigint::BigInt`, accepting both
@@ -2885,10 +2909,10 @@ pub fn bif_time_offset_1(unit: Term) -> Result<Term, Exception> {
 /// `erlang:convert_time_unit/3` -- convert `Time` from `FromUnit` to `ToUnit`.
 ///
 /// Uses OTP's exact flooring-division algorithm in `num_bigint` (see
-/// [`convert_time_big`]). `Time` may be any integer, including a bignum, and the
-/// result bignum-promotes when it overflows a machine word -- exactly as OTP
-/// does -- rather than silently clamping to i64 (a silent BEAM-compat
-/// divergence).
+/// [`convert_time_big`]). `Time` may be any integer and a custom unit may be any
+/// positive integer, including a bignum. The result promotes to a bignum when
+/// it overflows a machine word, exactly as OTP does, rather than silently
+/// clamping to i64.
 ///
 /// `error:badarg` if either unit is unrecognised, a non-positive integer, or
 /// `Time` is not an integer.
@@ -2901,9 +2925,9 @@ pub fn bif_convert_time_unit_3(
     to_unit: Term,
 ) -> Result<Term, Exception> {
     let t = time_bigint_arg(&time)?;
-    let from_hz = time_unit_hz(&from_unit).ok_or_else(Exception::badarg_no_interner)?;
-    let to_hz = time_unit_hz(&to_unit).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term::bigint_or_int(convert_time_big(&t, from_hz, to_hz)))
+    let from_hz = time_unit_hz_big(&from_unit).ok_or_else(Exception::badarg_no_interner)?;
+    let to_hz = time_unit_hz_big(&to_unit).ok_or_else(Exception::badarg_no_interner)?;
+    Ok(Term::bigint_or_int(convert_time_big(&t, &from_hz, &to_hz)))
 }
 
 /// Process-global, strictly-increasing source for `unique_integer`.
