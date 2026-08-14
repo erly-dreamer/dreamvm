@@ -115,8 +115,9 @@ pub use error::DisasmError;
 // type without taking a direct `erly-etf` dependency. The same applies
 // to the rest of the foreign vocabulary this crate hands back:
 // `disassemble` takes a `ParsedBeam`, `DisasmError::ChunkDecode` sources
-// a `BeamError`, `Operand::{BigInteger, Literal}` carry `BigInt` /
-// `Term`, and `Disassembly::module` is an `Atom`.
+// a `BeamError`, `Operand::{BigInteger, UOverflow}` carry `BigInt`,
+// `Operand::Literal` carries `Term`, and `Disassembly::module` is an
+// `Atom`.
 pub use erly_beam_format::{BeamError, ParsedBeam};
 pub use erly_etf::{BigInt, Term, TermDescription};
 pub use erly_symbols::Atom;

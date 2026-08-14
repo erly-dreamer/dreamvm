@@ -148,13 +148,10 @@ fn resolve_instruction(
         // make_fun3/3: [Fun, Dst, EnvList]. line 838 (Fun is the index).
         "make_fun2" | "make_fun3" => upgrade_lambda(&mut args, 0, table)?,
         // call_fun2/3: [Tag, Arity, Func]. resolve_inst line 846. The
-        // Tag is the lambda index only when it is a plain integer (a
-        // `u` operand); otherwise it is a register and is left alone.
-        "call_fun2" => {
-            if matches!(args.first(), Some(Operand::U(_))) {
-                upgrade_lambda(&mut args, 0, table)?;
-            }
-        }
+        // Tag is a lambda index when it is a `u` operand; otherwise it
+        // is a register and is left alone. An over-wide `u` is still an
+        // integer-form tag, but cannot name a FunT entry.
+        "call_fun2" => upgrade_lambda(&mut args, 0, table)?,
         // line/1: [Index]. resolve_inst line 826. Index 0 means no
         // location; otherwise array index Index-1.
         "line" => {
@@ -276,6 +273,11 @@ fn upgrade_lambda(
 ) -> Result<(), DisasmError> {
     let index = match args.get(pos) {
         Some(Operand::U(i)) => *i,
+        Some(Operand::UOverflow(index)) => {
+            return Err(DisasmError::LambdaIndexTooWide {
+                magnitude_bytes: index.digits.len(),
+            });
+        }
         _ => return Ok(()),
     };
     let lambda = usize::try_from(index)

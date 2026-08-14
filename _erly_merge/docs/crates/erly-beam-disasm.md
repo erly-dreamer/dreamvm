@@ -211,8 +211,9 @@ pub enum BeamTypeBound {
 /// consumer needs no direct dependency on the defining crates:
 /// `disassemble` takes a `ParsedBeam`, `DisasmError::ChunkDecode`
 /// sources a `BeamError`, `DisasmError::MalformedCompileInfo` carries a
-/// `TermDescription`, `Operand::{BigInteger, Literal}` carry `BigInt` /
-/// `Term`, and `Disassembly::module` is an `Atom`.
+/// `TermDescription`, `Operand::{BigInteger, UOverflow}` carry `BigInt`,
+/// `Operand::Literal` carries `Term`, and `Disassembly::module` is an
+/// `Atom`.
 pub use erly_beam_format::{BeamError, ParsedBeam};
 pub use erly_etf::{BigInt, Term, TermDescription};
 pub use erly_symbols::Atom;
@@ -266,6 +267,11 @@ the compiler-assigned `Index` word and its zero-based table position,
 which `beam_disasm` exposes separately as `OldIndex`. `FunT` is decoded by
 this crate: `<<Count:32, [<<NameIdx:32, Arity:32, Label:32, Index:32,
 NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
+
+An over-wide `u` remains a valid value operand, but cannot name a
+lambda table entry: `make_fun2`, `make_fun3`, and integer-form
+`call_fun2` reject it as `LambdaIndexTooWide` because every `FunT`
+ordinal originates as `u32`.
 
 The same decoded `FunT` vector is borrowed while instruction operands
 resolve and then moved into `Disassembly::lambdas`. It is not decoded a
@@ -407,7 +413,7 @@ required at v0.1.
   asserts both values survive independently.
 - **Criterion benchmark.** `benches/disassemble.rs` repeatedly
   disassembles the line-bearing `disasm_corpus_core.beam` fixture.
-- **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 26 tests):
+- **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 29 tests):
   one test per typed error: truncated operand, opcode past table,
   arity overrun, out-of-range string/literal/lambda index,
   non-label/line instruction before the first `func_info` -> each

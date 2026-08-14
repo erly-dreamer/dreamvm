@@ -134,6 +134,14 @@ pub enum DisasmError {
         /// The lambda index referenced.
         index: u64,
     },
+    /// A `make_fun*` / integer-form `call_fun2` operand carried a
+    /// `u`-tagged lambda index wider than [`u64`]. `FunT` ordinals
+    /// originate as [`u32`], so the value cannot name an entry.
+    LambdaIndexTooWide {
+        /// Bytes in the canonical unsigned magnitude. Values above
+        /// eight bytes are represented by `Operand::UOverflow`.
+        magnitude_bytes: usize,
+    },
     /// A `z=5` typed-register operand named a Type-table index past
     /// the end of the `Type` chunk.
     TypeIndexOutOfRange {
@@ -254,6 +262,12 @@ impl fmt::Display for DisasmError {
             ),
             DisasmError::LambdaIndexOutOfRange { index } => {
                 write!(f, "lambda index {index} out of range")
+            }
+            DisasmError::LambdaIndexTooWide { magnitude_bytes } => {
+                write!(
+                    f,
+                    "lambda index needs {magnitude_bytes} magnitude bytes and cannot name a FunT entry"
+                )
             }
             DisasmError::TypeIndexOutOfRange { index } => {
                 write!(f, "type index {index} out of range")

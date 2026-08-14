@@ -305,6 +305,61 @@ fn lambda_index_past_funt_is_typed_error() {
     ));
 }
 
+/// A top-level `u` whose nine-byte magnitude exceeds `u64`.
+///
+/// Wide `u` values are valid in value positions such as `bs_match` bit
+/// sizes. In a lambda-index position the resolve pass must reject one:
+/// every `FunT` ordinal originates as `u32`.
+fn u_over_u64() -> Vec<u8> {
+    let mut encoded = vec![0b111_11_000, tagged(0, 0)];
+    encoded.extend_from_slice(&[0xFF; 9]);
+    encoded
+}
+
+#[test]
+fn make_fun2_lambda_index_over_u64_is_typed_error() {
+    let mut stream = func_info();
+    stream.extend(label1());
+    stream.push(103); // make_fun2/1
+    stream.extend(u_over_u64());
+    let payload = code_with_stream(&stream);
+    assert!(matches!(
+        disasm_patched(&payload),
+        Err(DisasmError::LambdaIndexTooWide { magnitude_bytes: 9 })
+    ));
+}
+
+#[test]
+fn make_fun3_lambda_index_over_u64_is_typed_error() {
+    let mut stream = func_info();
+    stream.extend(label1());
+    stream.push(171); // make_fun3/3
+    stream.extend(u_over_u64());
+    stream.push(tagged(3, 0)); // x0 destination
+    stream.push(0b0001_0_111); // z=1 list
+    stream.push(tagged(0, 0)); // empty environment
+    let payload = code_with_stream(&stream);
+    assert!(matches!(
+        disasm_patched(&payload),
+        Err(DisasmError::LambdaIndexTooWide { magnitude_bytes: 9 })
+    ));
+}
+
+#[test]
+fn call_fun2_integer_lambda_index_over_u64_is_typed_error() {
+    let mut stream = func_info();
+    stream.extend(label1());
+    stream.push(178); // call_fun2/3
+    stream.extend(u_over_u64());
+    stream.push(tagged(0, 0)); // arity 0
+    stream.push(tagged(3, 0)); // function in x0
+    let payload = code_with_stream(&stream);
+    assert!(matches!(
+        disasm_patched(&payload),
+        Err(DisasmError::LambdaIndexTooWide { magnitude_bytes: 9 })
+    ));
+}
+
 /// Encode a nested-u value that exceeds u32::MAX (0x1_0000_0000 = 2^32).
 ///
 /// The compact-int multi-byte form for 5 value bytes (n=3, byte_len=5):
