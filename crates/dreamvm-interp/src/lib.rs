@@ -56,6 +56,16 @@
 //!   without installing a scheduler.
 //! - [`InterpError`]: the typed error at the public boundary.
 //!
+//! # Bit-syntax match failures
+//!
+//! A dynamic field size in `bs_get_binary2`, `bs_get_integer2`,
+//! `bs_get_float2`, or `bs_skip_bits2` follows BEAM pattern-matching rules.
+//! A non-small value, a negative value, or a `size * unit` product that does
+//! not fit one machine word makes the pattern fail and selects its next
+//! clause. It does not raise an interpreter error. Binary construction is a
+//! different operation: an invalid construction size raises `badarg` or
+//! `system_limit`, matching OTP.
+//!
 //! # Related crates
 //!
 //! - `dreamvm-native`: the public embedding API (`Vm`, `Node`).
@@ -183,6 +193,8 @@ use dispatch_trace::{
 
 pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autoload_exit};
 
+#[doc(hidden)]
+pub use dispatch::binary::match_field_size_bits;
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub use dispatch::binary::{

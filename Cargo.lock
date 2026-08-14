@@ -2015,6 +2015,7 @@ dependencies = [
  "imbl",
  "inventory",
  "num-bigint",
+ "proptest",
  "rustler",
  "serde",
  "smallvec",

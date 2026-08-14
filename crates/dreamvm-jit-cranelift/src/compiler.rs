@@ -13505,8 +13505,9 @@ fn emit_instrs(
             // sub-binary extract (`Chunk:Len/binary`, the length-prefixed shape).
             // `shim_bs_get_binary2` advances the context in `ms` and commits the
             // sub-binary to `dst`, mirroring the interpreter's `get_binary2`.
-            // Returns 0 (matched -> continue), 1 (shortfall / negative size ->
-            // fail label), 2 (not a context / non-integer size -> deopt).
+            // Returns 0 (matched -> continue), 1 (shortfall or invalid
+            // match-side field size -> fail label), 2 (not a context ->
+            // deopt).
             Instruction::BsGetBinary2 {
                 fail,
                 ms,

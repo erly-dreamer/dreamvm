@@ -977,12 +977,39 @@ fn charge_copy_reductions<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, cop
     }
 }
 
+/// Resolve a match instruction's dynamic `size * unit` operand.
+///
+/// OTP 29's 64-bit `BS_GET_FIELD_SIZE` branches to the instruction's fail
+/// label when `size` is not an OTP small integer, is negative, or when
+/// `BS_SAFE_MUL` cannot represent the product in one unsigned machine word.
+/// DREAM's tagged word deliberately has an i61 immediate range, one value bit
+/// wider than OTP's i60 range, so [`Term::as_int`] alone is not enough to
+/// reproduce OTP's `is_small` guard.
+///
+/// This classifier belongs only to matching. Binary construction accepts
+/// bignum sizes and distinguishes `badarg` from `system_limit` through
+/// [`segment_bits`].
+#[doc(hidden)]
+#[inline]
+pub fn match_field_size_bits(size: &Term, unit: u32) -> Option<usize> {
+    // OTP `erl_term.h`: SMALL_BITS = 64 - 4, leaving 59 value bits plus sign.
+    const OTP_64_MAX_SMALL: i64 = (1_i64 << 59) - 1;
+
+    let size = size.as_int()?;
+    if !(0..=OTP_64_MAX_SMALL).contains(&size) {
+        return None;
+    }
+    usize::try_from(size)
+        .ok()?
+        .checked_mul(usize::try_from(unit).ok()?)
+}
+
 /// `bs_get_binary2 {fail, ms, live, size, unit, flags, dst}` -- extract a
 /// fixed-size (or all-remaining) sub-binary from the match context in `ms`.
 ///
 /// On `size_all` the entire remaining tail is bound, subject to the unit
-/// alignment check; otherwise `size` resolves to a non-negative integer and
-/// `size * unit` bits are extracted. On a length shortfall the handler
+/// alignment check; otherwise `size` must be a non-negative OTP small integer
+/// whose `size * unit` product fits one word. On a length shortfall the handler
 /// branches to `fail` with the context register left at its prior position
 /// -- the BEAM convention is "commit on success only," and we mirror it by
 /// working against a mutable borrow and writing the advanced context back
@@ -1012,15 +1039,10 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
         None
     } else {
         let value = eval_operand(size, process)?;
-        let n = i64::try_from(value).map_err(|_| InterpError::UnsupportedInstruction {
-            opcode: 119, // bs_get_binary2
-            name: "bs_get_binary2: size operand was not an integer",
-        })?;
-        if n < 0 {
-            // Negative size in BEAM fails the match (badarg path -> Fail).
-            return branch_fail(process, module, fail);
+        match match_field_size_bits(&value, unit) {
+            Some(bits) => Some(bits),
+            None => return branch_fail(process, module, fail),
         }
-        Some((n as usize) * (unit as usize))
     };
 
     // Work against the context held in the register. `eval_operand` returns
@@ -1086,14 +1108,9 @@ pub(crate) fn get_integer2<P: SchedulingPolicy>(
     let ms_reg = ctx_register(ms)?;
 
     let size_value = eval_operand(size, process)?;
-    let n = i64::try_from(size_value).map_err(|_| InterpError::UnsupportedInstruction {
-        opcode: 117, // bs_get_integer2
-        name: "bs_get_integer2: size operand was not an integer",
-    })?;
-    if n < 0 {
+    let Some(num_bits) = match_field_size_bits(&size_value, unit) else {
         return branch_fail(process, module, fail);
-    }
-    let num_bits = (n as usize) * (unit as usize);
+    };
 
     let mut ctx_term = eval_operand(ms, process)?;
     let ctx =
@@ -1137,14 +1154,9 @@ pub(crate) fn get_float2<P: SchedulingPolicy>(
     let ms_reg = ctx_register(ms)?;
 
     let size_value = eval_operand(size, process)?;
-    let n = i64::try_from(size_value).map_err(|_| InterpError::UnsupportedInstruction {
-        opcode: 118, // bs_get_float2
-        name: "bs_get_float2: size operand was not an integer",
-    })?;
-    if n < 0 {
+    let Some(num_bits) = match_field_size_bits(&size_value, unit) else {
         return branch_fail(process, module, fail);
-    }
-    let num_bits = (n as usize) * (unit as usize);
+    };
 
     let mut ctx_term = eval_operand(ms, process)?;
     let ctx =
@@ -1175,9 +1187,9 @@ pub(crate) fn get_float2<P: SchedulingPolicy>(
 /// `bs_skip_bits2 {fail, ms, size, unit}` -- advance the match context in
 /// `ms` by `size * unit` bits.
 ///
-/// `size` resolves to a non-negative integer at runtime. A negative value
-/// or a length shortfall branches to `fail` (mirrors OTP's
-/// `BS_GET_FIELD_SIZE` + the `new_offset <= sb->end` guard in
+/// `size` resolves to a non-negative OTP small integer at runtime. An invalid
+/// value, a product overflow, or a length shortfall branches to `fail`
+/// (mirrors OTP's `BS_GET_FIELD_SIZE` + the `new_offset <= sb->end` guard in
 /// `i_bs_skip_bits2.execute`). The advanced context is written back to its
 /// register only on success -- same commit-on-success discipline as
 /// `bs_get_binary2`.
@@ -1194,14 +1206,9 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
     // Resolve the requested bit-count before touching the context so a
     // bad size operand fails atomically.
     let size_value = eval_operand(size, process)?;
-    let n = i64::try_from(size_value).map_err(|_| InterpError::UnsupportedInstruction {
-        opcode: 120, // bs_skip_bits2
-        name: "bs_skip_bits2: size operand was not an integer",
-    })?;
-    if n < 0 {
+    let Some(num_bits) = match_field_size_bits(&size_value, unit) else {
         return branch_fail(process, module, fail);
-    }
-    let num_bits = (n as usize) * (unit as usize);
+    };
 
     let mut ctx_term = eval_operand(ms, process)?;
     let ctx =
@@ -2170,6 +2177,64 @@ fn raise_or_branch<P: SchedulingPolicy>(
     } else {
         process.ip = resolve_label(module, fail)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod field_size_tests {
+    use proptest::prelude::*;
+
+    use super::match_field_size_bits;
+    use dreamvm_term::Term;
+
+    const OTP_64_MAX_SMALL: i64 = (1_i64 << 59) - 1;
+
+    #[test]
+    fn match_field_size_rejects_every_otp_failure_class() {
+        let noninteger = Term::atom("not_integer".parse().expect("atom"));
+
+        assert_eq!(match_field_size_bits(&noninteger, 64), None);
+        assert_eq!(match_field_size_bits(&Term::int(-1), 64), None);
+        // This value is still an immediate in DREAM's wider i61 layout, but
+        // OTP 29 boxes it and BS_GET_FIELD_SIZE rejects it.
+        assert_eq!(
+            match_field_size_bits(&Term::int(OTP_64_MAX_SMALL + 1), 1),
+            None
+        );
+        assert_eq!(match_field_size_bits(&Term::int(1_i64 << 58), 64), None);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn match_field_size_accepts_the_full_unsigned_word_boundary() {
+        let max_size = (usize::MAX / 64) as i64;
+
+        assert_eq!(
+            match_field_size_bits(&Term::int(max_size), 64),
+            Some(usize::MAX - 63)
+        );
+        assert_eq!(match_field_size_bits(&Term::int(max_size + 1), 64), None);
+        // Match sizing uses an unsigned word. Construction deliberately has
+        // a stricter signed-word system_limit boundary in segment_bits.
+        assert!(match_field_size_bits(&Term::int(max_size), 64).unwrap() > i64::MAX as usize);
+    }
+
+    proptest! {
+        #[test]
+        fn match_field_size_matches_the_otp_64_rule(size in any::<i64>(), unit in any::<u32>()) {
+            let expected = if (0..=OTP_64_MAX_SMALL).contains(&size) {
+                (size as u64)
+                    .checked_mul(u64::from(unit))
+                    .and_then(|bits| usize::try_from(bits).ok())
+            } else {
+                None
+            };
+
+            prop_assert_eq!(
+                match_field_size_bits(&Term::int(size), unit),
+                expected
+            );
+        }
     }
 }
 

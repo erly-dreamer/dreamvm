@@ -641,6 +641,12 @@ static BS_MATCH_FAIL_RESTORE_BEAM: &[u8] = include_bytes!("../fixtures/bs_match_
 
 static BS_U64_FASTPATH_BEAM: &[u8] = include_bytes!("../fixtures/bs_u64_fastpath.beam");
 
+// Standalone match-side field-size classification.
+// The hand-assembled fixture retains bs_get_binary2, bs_get_integer2,
+// bs_get_float2, and bs_skip_bits2 so the pinned OTP oracle reaches
+// BS_GET_FIELD_SIZE for dynamic runtime operands.
+static BS_MATCH_FIELD_SIZE_BEAM: &[u8] = include_bytes!("../fixtures/bs_match_field_size.beam");
+
 // ---------------------------------------------------------------------------
 // Type and size BIFs on sub-byte BitBinary values
 // Exercises bit_size/1, byte_size/1, and is_binary/1 on Repr::BitBinary
@@ -2082,6 +2088,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bin_match_bits" => BIN_MATCH_BITS_BEAM,
         // Bit-syntax sweep: float-segment match rejects NaN / +/-inf.
         "bs_float_match" => BS_FLOAT_MATCH_BEAM,
+        // Dynamic standalone match-side field-size classification.
+        "bs_match_field_size" => BS_MATCH_FIELD_SIZE_BEAM,
         // A failed sub-byte bs_match must restore the source binary.
         "bs_match_fail_restore" => BS_MATCH_FAIL_RESTORE_BEAM,
         // u64 integer field extraction and construction.
@@ -2514,6 +2522,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bounded_io_parity",
         "bs_float_match",
         "bs_match_fail_restore",
+        "bs_match_field_size",
         "bs_skip_utf_test",
         "bs_test_tail2_fixture",
         "bs_u64_fastpath",

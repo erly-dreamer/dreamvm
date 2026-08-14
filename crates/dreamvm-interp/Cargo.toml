@@ -167,6 +167,7 @@ rustler = { path = "../dreamvm-rustler-shim" }
 inventory = { workspace = true }
 criterion = { workspace = true }
 num-bigint = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 # Dev-only: the top-level `Vm` drives the multi-process scheduler + ETS
 # registry that the top-level-tail HO-BIF resume test needs (`run_scheduled`

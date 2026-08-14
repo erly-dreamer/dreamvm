@@ -2343,9 +2343,9 @@ mod shims_impl {
     /// bit 62 (the Y flag; `dst` is always a register, so bit 63 is clear),
     /// `unit` in bits `[32..48]`, and `size_all` in bit 48. Returns:
     /// - `0`: extracted; context advanced + `dst` written -> continue.
-    /// - `1`: a length shortfall or a negative size -> branch to fail.
-    /// - `2`: the register held no match context, or the size operand was not an
-    ///   integer (a bytecode-invariant violation) -> deopt (`JITFRAME_DEOPT`).
+    /// - `1`: a length shortfall or an invalid match-side field size -> branch
+    ///   to fail.
+    /// - `2`: the register held no match context -> deopt (`JITFRAME_DEOPT`).
     pub extern "C" fn shim_bs_get_binary2(
         frame: *mut JitFrame,
         _ctx: u64,
@@ -2354,7 +2354,7 @@ mod shims_impl {
         packed: u64,
     ) -> u64 {
         let dst_enc = packed & (Y_REG_FLAG | 0x3FF);
-        let unit = ((packed >> 32) & 0xFFFF) as usize;
+        let unit = ((packed >> 32) & 0xFFFF) as u32;
         let size_all = (packed >> 48) & 1 != 0;
 
         // Resolve the requested bit-count up front so a bad size operand fails
@@ -2364,25 +2364,9 @@ mod shims_impl {
         } else {
             // SAFETY: frame is valid.
             let value = unsafe { decode_operand(frame, size_enc) };
-            match value.as_int() {
-                Some(n) if n >= 0 => {
-                    match usize::try_from(n)
-                        .ok()
-                        .and_then(|size| size.checked_mul(unit))
-                    {
-                        Some(bits) => Some(bits),
-                        None => return 1,
-                    }
-                }
-                // Negative size fails the match (BEAM badarg -> fail label).
-                Some(_) => return 1,
-                // A non-integer size is a bytecode-invariant violation; deopt so
-                // the interpreter raises it exactly.
-                None => {
-                    // SAFETY: frame is valid.
-                    unsafe { (*frame).status = JITFRAME_DEOPT };
-                    return 2;
-                }
+            match dreamvm_interp::match_field_size_bits(&value, unit) {
+                Some(bits) => Some(bits),
+                None => return 1,
             }
         };
 
@@ -2404,7 +2388,7 @@ mod shims_impl {
             None => {
                 // i_bs_get_binary_all2: the remaining length must be a multiple
                 // of unit; otherwise branch to fail.
-                if unit > 1 && !ctx.bits_remaining().is_multiple_of(unit) {
+                if unit > 1 && !ctx.bits_remaining().is_multiple_of(unit as usize) {
                     return 1;
                 }
                 ctx.get_tail()
@@ -3446,15 +3430,11 @@ fn helper_address(helper: dreamvm_native_code::NativeHelper) -> usize {
 #[cfg(all(test, feature = "unsafe-jit"))]
 mod tests {
     use std::ptr;
-
-    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
     use std::sync::Arc;
 
     #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
     use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
-    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
-    use dreamvm_term::BinaryMatchContext;
-    use dreamvm_term::{Term, fixnum::FIXNUM_MAX};
+    use dreamvm_term::{BinaryMatchContext, Term, fixnum::FIXNUM_MAX};
 
     use crate::frame::{
         JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_WAIT, JitFrame,
@@ -3675,15 +3655,47 @@ mod tests {
     #[test]
     fn bs_get_binary2_overflow_follows_the_fail_branch() {
         let mut x = vec![Term::nil(); X_REG_COUNT];
-        // The largest fixnum multiplied by the encoded unit cannot fit usize.
-        // Use a fixnum because `as_int` deliberately excludes bignums.
-        x[0] = Term::int(FIXNUM_MAX);
+        x[0] = Term::int(1_i64 << 58);
         let mut frame = frame_for(&mut x);
-        let packed = 2_u64 | (17_u64 << 32);
+        let packed = 2_u64 | (64_u64 << 32);
 
         let status = shim_bs_get_binary2(&mut frame, 0, 1, 0, packed);
 
         assert_eq!(status, 1);
+        assert_eq!(frame.status, JITFRAME_OK);
+    }
+
+    #[test]
+    fn bs_get_binary2_non_small_and_noninteger_fail_without_deopt() {
+        for size in [
+            // One past OTP's i60 small range is still a DREAM i61 immediate.
+            Term::int(1_i64 << 59),
+            Term::atom("not_integer".parse().expect("atom")),
+        ] {
+            let mut x = vec![Term::nil(); X_REG_COUNT];
+            x[0] = size;
+            let mut frame = frame_for(&mut x);
+            let packed = 2_u64 | (64_u64 << 32);
+
+            let status = shim_bs_get_binary2(&mut frame, 0, 1, 0, packed);
+
+            assert_eq!(status, 1);
+            assert_eq!(frame.status, JITFRAME_OK);
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn bs_get_binary2_maximum_word_product_reaches_extraction() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = Term::int((usize::MAX / 64) as i64);
+        x[1] = Term::match_context(BinaryMatchContext::from_bytes(Arc::from([])));
+        let mut frame = frame_for(&mut x);
+        let packed = 2_u64 | (64_u64 << 32);
+
+        let status = shim_bs_get_binary2(&mut frame, 0, 1, 0, packed);
+
+        assert_eq!(status, 1, "the empty context is shorter than the field");
         assert_eq!(frame.status, JITFRAME_OK);
     }
 

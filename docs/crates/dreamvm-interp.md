@@ -175,6 +175,14 @@ state transitions. Source is grouped by behavior:
   context, such as code loading, module metadata, statistics, and native
   introspection.
 
+The standalone `bs_get_binary2`, `bs_get_integer2`, `bs_get_float2`, and
+`bs_skip_bits2` instructions share one match-side field-size classifier with
+the admitted native `bs_get_binary2` helper. In accordance with OTP 29's
+`BS_GET_FIELD_SIZE`, a non-small term, a negative small integer, or an unsigned
+word overflow takes the instruction's fail label without mutating its match
+context. Construction keeps its separate size resolver because its bad sizes
+raise `badarg` or `system_limit` instead of failing a pattern.
+
 Module metadata answers construct export, function, and full-property lists
 directly from reverse iterators. They do not collect temporary pair vectors
 before building the BEAM lists.
