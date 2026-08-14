@@ -371,27 +371,15 @@ impl Scheduler {
             let Some(resident_pid) = self.kernel.table.resident_pid(&pid) else {
                 continue;
             };
-            let Some((status, wake_eligible, pending_spawn)) =
-                self.kernel.table.get(&pid).map(|process| {
-                    (
-                        process.status.clone(),
-                        process.wake_eligible(),
-                        process.spawn_intent.is_some(),
-                    )
-                })
-            else {
+            let Some(process) = self.kernel.table.get(&pid) else {
                 continue;
             };
-
-            // A BEAM child is observable before it owns a Task, but its
-            // SpawnIntent is already the sole owner of the pending execution
-            // payload. Preserve accepted signals and introspection until the
-            // spawn-intent drain installs that Task. Treating this state as an
-            // ordinary taskless process would consume frame requests through
-            // the lifecycle-only fallback before execution exists.
-            if status == ProcessStatus::Created && pending_spawn {
+            if Self::is_pending_spawn_process(process) {
                 continue;
             }
+            let status = process.status.clone();
+            let wake_eligible = process.wake_eligible();
+
             if self.pool.get_task(&resident_pid).is_none() {
                 self.drain_taskless_process_work(&pid);
                 let _ = self.route_fiber_trap_wake(&pid);
@@ -8043,10 +8031,11 @@ impl Scheduler {
 
     /// Drain spawn intents from the `ProcessTable` and create `Task<P>`s.
     ///
-    /// Consumes mutation-indexed `Created` processes whose pending execution
-    /// payload is a `spawn_intent`. For each successful intent, creates a
-    /// `Task<P>` with the resolved entry IP, changes the process to `Runnable`,
-    /// and enqueues it at Normal priority. Terminal intents and unresolved
+    /// Consumes mutation-indexed processes whose pending execution payload is
+    /// a `spawn_intent`. A successful intent seats a `Task<P>` with the
+    /// process's exact priority. `Created` and pre-activation `Runnable`
+    /// children publish one runnable token; `Suspended` children retain their
+    /// hold and seat the Task without a token. Terminal intents and unresolved
     /// entries close the child through the ordinary process-exit path.
     ///
     /// Called after each `run_one` slot and on `Drained` to ensure no orphaned
@@ -8341,11 +8330,13 @@ impl Scheduler {
                     if proc.initial_call.is_none() {
                         proc.initial_call = Some(initial_call_mfa);
                     }
-                    // Seat the Task and Runnable process state privately while
-                    // the exact directory cell is still PendingSpawn. Then
-                    // publish that cell Active, followed by `in_queue` and the
-                    // owner-local token at the FRONT of the priority lane. No
-                    // observer can remove the child before Active.
+                    // Seat the Task privately while the exact directory cell is
+                    // still PendingSpawn. The process status is already
+                    // observable in this window: a live suspend hold must stay
+                    // Suspended and publish no queue token, while Created or a
+                    // pre-activation resume publishes Runnable at the front of
+                    // the priority lane. No observer can remove the child before
+                    // Active.
                     //
                     // The child runs before any process that was already runnable
                     // when the spawn intent was drained.
@@ -8365,7 +8356,12 @@ impl Scheduler {
                     //
                     // Regression pinned by:
                     // `spawn_intent_child_precedes_existing_runnable_process`.
-                    let seated_task = task_admission.seat(proc, task);
+                    let starts_suspended = proc.status == ProcessStatus::Suspended;
+                    let seated_task = if starts_suspended {
+                        task_admission.seat_suspended(proc, task)
+                    } else {
+                        task_admission.seat(proc, task)
+                    };
                     #[cfg(test)]
                     pending_spawn_activation_failpoint(
                         PendingSpawnActivationFailpoint::AfterPrivateSeat,
@@ -8382,7 +8378,11 @@ impl Scheduler {
                         &pid,
                         seated_task.process_status(),
                     );
-                    seated_task.publish_front();
+                    if starts_suspended {
+                        seated_task.publish_suspended();
+                    } else {
+                        seated_task.publish_front();
+                    }
                 }
                 dreamvm_process::SpawnIntent::BadArityFun { closure } => {
                     // `spawn_opt(Fun, _)` with mismatched arity: exit the

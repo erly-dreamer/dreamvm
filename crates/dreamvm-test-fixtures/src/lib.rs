@@ -1010,6 +1010,11 @@ static STATEM_STATE_TIMEOUT_POSTPONE_BEAM: &[u8] =
 /// the "closure child actually runs" behaviour from the unlink machinery.
 static CLOSURE_SPAWN_RUNS_BEAM: &[u8] = include_bytes!("../fixtures/closure_spawn_runs.beam");
 
+/// Pending-spawn suspension differential: a hold taken after `spawn/3`
+/// returns but before the child's first slot survives task activation, keeps
+/// the child off the run queue, and clears only on `resume_process/1`.
+static PENDING_SPAWN_SUSPEND_BEAM: &[u8] = include_bytes!("../fixtures/pending_spawn_suspend.beam");
+
 /// Thin CallExt wrapper around the `unicode:characters_to_{binary,list}/{1,2,3}`
 /// chardata-conversion surface. Drives the conversions through the production
 /// dispatch path so DREAM's native BIFs shadow the loaded `unicode.beam` as they
@@ -2142,6 +2147,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "telemetry_attach_many_probe" => TELEMETRY_ATTACH_MANY_PROBE_BEAM,
         // Process-model fixtures.
         "closure_spawn_runs" => CLOSURE_SPAWN_RUNS_BEAM,
+        "pending_spawn_suspend" => PENDING_SPAWN_SUSPEND_BEAM,
         "unicode_conv_wrapper" => UNICODE_CONV_WRAPPER_BEAM,
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
@@ -2752,6 +2758,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "password_argon2_stub",
         "password_bcrypt_stub",
         "password_fairness_probe",
+        "pending_spawn_suspend",
         "phx_channel_stress",
         "ping_pong_bench",
         "proc_info_self_my_info",

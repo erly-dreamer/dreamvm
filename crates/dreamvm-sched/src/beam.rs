@@ -4373,17 +4373,15 @@ impl Scheduler {
             return;
         };
         let pid_key = pid.clone();
+        if self
+            .kernel
+            .table
+            .get(&pid_key)
+            .is_some_and(Self::is_pending_spawn_process)
+        {
+            return;
+        }
         if self.pool.get_task(&pid).is_none() {
-            // A typed BEAM child is visible as Created/PendingSpawn before its
-            // Task exists. Preserve accepted signals and introspection until
-            // the owner-local spawn-intent activation installs that Task;
-            // classifying it as Taskless here would consume frame work through
-            // the lifecycle-only fallback.
-            if self.kernel.table.get(&pid_key).is_some_and(|process| {
-                matches!(&process.status, ProcessStatus::Created) && process.spawn_intent.is_some()
-            }) {
-                return;
-            }
             self.drain_taskless_process_work(&pid);
             // A fiber may have converted a lifecycle signal into a mailbox
             // message and become pollable. Runtime helpers and Rust hosts have

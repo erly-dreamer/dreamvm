@@ -431,6 +431,23 @@ fn fast_resume_scheduler_quiet_erased(data: *const ()) -> bool {
 }
 
 impl Scheduler {
+    /// Whether a published BEAM child still owns execution only through its
+    /// spawn intent.
+    ///
+    /// Pending activation can be suspended and resumed before its `Task` is
+    /// seated, so status alone is not authoritative. Restrict the classifier
+    /// to the three pre-activation run states: a terminal or lifecycle-only
+    /// resident must keep using the ordinary taskless paths even if defensive
+    /// cleanup has not cleared a stale intent yet.
+    #[inline]
+    pub(crate) fn is_pending_spawn_process(process: &Process) -> bool {
+        process.spawn_intent.is_some()
+            && matches!(
+                &process.status,
+                ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Suspended
+            )
+    }
+
     /// `system_profile(_, [scheduler])` busy edge: this scheduler thread is
     /// about to dispatch a process after being idle. Emit a
     /// `{profile, scheduler, Id, active, NoScheds, Ts}` message and count this
@@ -1324,6 +1341,140 @@ impl Scheduler {
             })
     }
 
+    /// Drain message wakes produced by the just-completed interpreter slot.
+    ///
+    /// The returned count feeds the single-receiver inline switch. Keeping the
+    /// drain as one method also gives focused tests the exact production seam
+    /// without driving the later spawn-intent activation in the same slot.
+    fn drain_slot_local_message_wakeups(
+        &mut self,
+        wakeups: &mut Vec<dreamvm_interp::Wake>,
+    ) -> usize {
+        let mut woken_count = 0usize;
+        for wake in wakeups.drain(..) {
+            if self
+                .kernel
+                .table
+                .get(&wake.pid)
+                .is_some_and(Self::is_pending_spawn_process)
+            {
+                continue;
+            }
+            if self.route_fiber_trap_wake(&wake.pid) {
+                continue;
+            }
+            if let Some(prio) = wake.preflipped {
+                // The sender already changed Waiting -> Runnable and captured
+                // priority under the resident table borrow.
+                woken_count += 1;
+                if let Some(pid) = self.kernel.table.resident_pid(&wake.pid) {
+                    self.pool
+                        .wake_preflipped(pid, Priority::from_process_priority(prio));
+                }
+                continue;
+            }
+
+            let wake_pid = wake.pid;
+            let resident_wake_pid = self.kernel.table.resident_pid(&wake_pid);
+            let mut should_wake = false;
+            let mut prio = dreamvm_process::ProcessPriority::Normal;
+            if let Some(proc) = self.kernel.table.get_mut(&wake_pid)
+                && proc.wake_eligible()
+            {
+                proc.status = ProcessStatus::Runnable;
+                prio = proc.flags.priority;
+                should_wake = true;
+            }
+            if should_wake {
+                if let Some(task) = resident_wake_pid
+                    .as_ref()
+                    .and_then(|pid| self.pool.get_task_mut(pid))
+                {
+                    task.priority = Priority::from_process_priority(prio);
+                }
+                woken_count += 1;
+                if let Some(pid) = resident_wake_pid {
+                    self.pool.wake(pid);
+                }
+            } else if resident_wake_pid
+                .as_ref()
+                .is_none_or(|pid| self.pool.get_task(pid).is_none())
+            {
+                self.drain_taskless_process_work(&wake_pid);
+            }
+        }
+        woken_count
+    }
+
+    /// Drain typed-signal wakes produced by the just-completed slot.
+    ///
+    /// The boolean disables the message-only inline receiver switch when any
+    /// signal made a process runnable.
+    fn drain_slot_local_signal_wakeups(&mut self, signal_wakeups: &mut Vec<DreamPid>) -> bool {
+        let mut signal_woke_any = false;
+        for wake_pid in signal_wakeups.drain(..) {
+            if self
+                .kernel
+                .table
+                .get(&wake_pid)
+                .is_some_and(Self::is_pending_spawn_process)
+            {
+                continue;
+            }
+            if self.route_fiber_trap_wake(&wake_pid) {
+                continue;
+            }
+            let (status, wake_eligible) = self
+                .kernel
+                .table
+                .get(&wake_pid)
+                .map(|process| (Some(process.status.clone()), process.wake_eligible()))
+                .unwrap_or((None, false));
+            match status {
+                Some(_) if wake_eligible => {
+                    if let Some(proc) = self.kernel.table.get_mut(&wake_pid) {
+                        proc.status = ProcessStatus::Runnable;
+                    }
+                    self.sync_task_priority(&wake_pid);
+                    signal_woke_any = true;
+                    if let Some(pid) = self.kernel.table.resident_pid(&wake_pid) {
+                        self.pool.wake(pid);
+                    }
+                }
+                Some(ProcessStatus::TrapWaiting) => {
+                    let interrupt = self
+                        .kernel
+                        .table
+                        .get(&wake_pid)
+                        .map(|p| p.has_pending_trap_interrupt_exit())
+                        .unwrap_or(false);
+                    if interrupt {
+                        self.interrupt_trap_with_exit_signal(&wake_pid);
+                    }
+                }
+                Some(_)
+                    if self
+                        .kernel
+                        .table
+                        .resident_pid(&wake_pid)
+                        .is_none_or(|pid| self.pool.get_task(&pid).is_none()) =>
+                {
+                    self.drain_taskless_process_work(&wake_pid);
+                }
+                Some(ProcessStatus::Runnable) => {
+                    self.resume_after_timeout(&wake_pid);
+                    self.sync_task_priority(&wake_pid);
+                    signal_woke_any = true;
+                    if let Some(pid) = self.kernel.table.resident_pid(&wake_pid) {
+                        self.pool.wake(pid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        signal_woke_any
+    }
+
     /// Picks the highest-priority runnable process, runs it for one
     /// scheduler slot, and returns the outcome. Returns `RunResult::Drained`
     /// if no runnable processes remain.
@@ -1840,6 +1991,18 @@ impl Scheduler {
                     candidate
                         .local_parts(self.kernel.table.identity_domain())
                         .expect("run-queue pid must belong to this VM");
+                    // A stale token can race ahead of pending-spawn activation.
+                    // The child has no Task yet, but it is not lifecycle-only:
+                    // preserve every accepted signal and frame request until
+                    // the intent drain seats execution state.
+                    if self
+                        .kernel
+                        .table
+                        .get(&candidate)
+                        .is_some_and(Self::is_pending_spawn_process)
+                    {
+                        continue;
+                    }
                     // Suspended (`erlang:suspend_process/1,2`): a process suspended after
                     // it was enqueued -- by another process's BIF this or a prior slot,
                     // possibly on a sibling scheduler (the `SuspendProcess` drain applies
@@ -1863,17 +2026,6 @@ impl Scheduler {
                     }
                     if let Some(task) = self.pool.get_task_mut(&candidate) {
                         break (candidate, task);
-                    }
-                    // A Created child with an attached SpawnIntent is not a
-                    // lifecycle-only process. A stale wake token can reach
-                    // this dequeue edge before the slot-tail intent drain;
-                    // leave its pending work parked so activation can install
-                    // the Task before publishing Runnable.
-                    if self.kernel.table.get(&candidate).is_some_and(|process| {
-                        matches!(&process.status, ProcessStatus::Created)
-                            && process.spawn_intent.is_some()
-                    }) {
-                        continue;
                     }
                     // A lifecycle-only process never runs an interpreter slot.
                     // Serve its native signal stream and frame-less introspection
@@ -2869,183 +3021,16 @@ impl Scheduler {
                 }
             }
 
-            // Process wakeups: re-enqueue any Waiting processes that received a message.
-            // ProcessTable::send does NOT change process status; the scheduler is the
-            // sole authority on when a process transitions Waiting -> Runnable and
-            // gets re-enqueued on the run queue.
-            //
-            // `drain(..)` (not `into_iter`) so the Vec keeps its capacity; hand it back
-            // to `wakeups_scratch` afterwards so the next slot reuses the allocation
-            // (the same seed-take-drain-restore shape `drain_table_signal_wakeups`
-            // uses for `pending_wakeups`). Drain order is front-to-back, identical to
-            // the prior `for wake_pid in wakeups` consume, so wakeup processing order
-            // is unchanged.
-            // Switch-to-receiver bookkeeping: count the processes this slot's
-            // message sends actually woke. When exactly one was woken and it is
-            // the sole runnable process, the loop tail runs it inline instead of a
-            // round-trip (the ping-pong / ring token-hop shape). The receiver's
-            // pid is recovered by `dequeue` at the tail, NOT cloned here, so the
-            // common no-switch slot pays only this counter increment -- never a
-            // per-wake domain-bearing pid clone. Reset per slot.
-            let mut woken_count = 0usize;
-            for wake in wakeups.drain(..) {
-                if self.route_fiber_trap_wake(&wake.pid) {
-                    continue;
-                }
-                if let Some(prio) = wake.preflipped {
-                    // Classified-wake fast path: the delivering send already found
-                    // this receiver parked in `receive`, flipped it `Waiting ->
-                    // Runnable` under the borrow that appended its message, and
-                    // read its scheduler priority. Enqueue it WITHOUT re-entering
-                    // the process table -- no `get_mut`, no `wake_eligible`
-                    // re-check, no separate `sync_task_priority` lookup. A
-                    // was-`Waiting` receiver always has a BEAM Task (only a BEAM
-                    // `receive` park reaches `Waiting`), so `wake_preflipped`
-                    // always seats it; the taskless-introspect reap the plain arm
-                    // needs below cannot apply here. Never reuse `wake.pid` on the
-                    // plain arm after a preflip -- that arm's `wake_eligible` check
-                    // sees the already-`Runnable` status and would SKIP the enqueue,
-                    // stranding a Runnable-not-queued process.
-                    woken_count += 1;
-                    if let Some(pid) = self.kernel.table.resident_pid(&wake.pid) {
-                        self.pool
-                            .wake_preflipped(pid, Priority::from_process_priority(prio));
-                    }
-                    continue;
-                }
-                let wake_pid = wake.pid;
-                let resident_wake_pid = self.kernel.table.resident_pid(&wake_pid);
-                // Plain wake: eligibility unresolved by the producer. A single
-                // table.get_mut checks wake_eligible, flips status to Runnable,
-                // and reads the process priority for task sync. Saves 2 table
-                // lookups per wakeup vs the previous get (check) + get_mut (flip)
-                // + sync_task_priority (get priority) pattern.
-                let mut should_wake = false;
-                let mut pending_spawn = false;
-                let mut prio = dreamvm_process::ProcessPriority::Normal;
-                if let Some(proc) = self.kernel.table.get_mut(&wake_pid) {
-                    // Classify PendingSpawn before the taskless fallback below.
-                    // A local send can produce an ordinary `ctx.wakeups` entry
-                    // after the child record and intent are published but
-                    // before the slot-tail drain installs its Task.
-                    pending_spawn = matches!(&proc.status, ProcessStatus::Created)
-                        && proc.spawn_intent.is_some();
-                    if proc.wake_eligible() {
-                        proc.status = ProcessStatus::Runnable;
-                        prio = proc.flags.priority;
-                        should_wake = true;
-                    }
-                }
-                if should_wake {
-                    // Inline sync_task_priority: the priority was already
-                    // read above; sync the task without another table lookup.
-                    if let Some(task) = resident_wake_pid
-                        .as_ref()
-                        .and_then(|pid| self.pool.get_task_mut(pid))
-                    {
-                        task.priority = Priority::from_process_priority(prio);
-                    }
-                    woken_count += 1;
-                    if let Some(pid) = resident_wake_pid {
-                        self.pool.wake(pid);
-                    }
-                } else if !pending_spawn
-                    && resident_wake_pid
-                        .as_ref()
-                        .is_none_or(|pid| self.pool.get_task(pid).is_none())
-                {
-                    // A lifecycle-only target has no interpreter slot. Its owner
-                    // drains native signals and answers frame introspection here.
-                    self.drain_taskless_process_work(&wake_pid);
-                }
-            }
+            // Drain in production order. The buffers are returned to their
+            // per-scheduler scratch fields so steady-state slots retain their
+            // allocation. The message count feeds the single-receiver inline
+            // switch; any typed-signal wake disables that optimization.
+            let woken_count = self.drain_slot_local_message_wakeups(&mut wakeups);
             // Hand the drained (empty, capacity-preserved) buffer back to the
             // per-scheduler scratch so the next slot's `ProcessBifCtx` reuses it.
             self.wakeups_scratch = wakeups;
-
-            // Signal wakeups: re-enqueue any Waiting processes that received a signal.
-            //
-            // A process parked on `receive` must be rescheduled when a typed signal
-            // arrives (Exit, Down, etc.) even if no matching message is in the
-            // mailbox. The signal will be processed at the next `LoopRec` boundary
-            // in the resumed slot.
-            //
-            // OTP: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c` is called
-            // whenever a non-message signal is enqueued in the outer queue. It
-            // transitions the receiving process from `Waiting` to `Runnable` if it
-            // is parked in a receive.
-            // Same drain-and-restore as the message-wakeup loop above.
-            // `signal_woke_any` disables switching for any slot that woke a process via
-            // a typed signal (Exit/Down/...): the switch-to-receiver fast path is
-            // for the clean single-message ping-pong only, so a signal wake takes
-            // the fully-drained normal path.
-            let mut signal_woke_any = false;
-            for wake_pid in signal_wakeups.drain(..) {
-                if self.route_fiber_trap_wake(&wake_pid) {
-                    continue;
-                }
-                let (status, wake_eligible, pending_spawn) = self
-                    .kernel
-                    .table
-                    .get(&wake_pid)
-                    .map(|process| {
-                        (
-                            Some(process.status.clone()),
-                            process.wake_eligible(),
-                            matches!(&process.status, ProcessStatus::Created)
-                                && process.spawn_intent.is_some(),
-                        )
-                    })
-                    .unwrap_or((None, false, false));
-                match status {
-                    // Plain `Waiting`, or a mailbox-aware trap;
-                    // the guard runs ahead of the `TrapWaiting` arm so a
-                    // mailbox-await trap wakes on the signal like `Waiting`.
-                    Some(_) if wake_eligible => {
-                        if let Some(proc) = self.kernel.table.get_mut(&wake_pid) {
-                            proc.status = ProcessStatus::Runnable;
-                        }
-                        self.sync_task_priority(&wake_pid);
-                        signal_woke_any = true;
-                        if let Some(pid) = self.kernel.table.resident_pid(&wake_pid) {
-                            self.pool.wake(pid);
-                        }
-                    }
-                    Some(ProcessStatus::TrapWaiting) => {
-                        // A trap-parked process (blocked in an async-I/O BIF, e.g. a
-                        // supervised acceptor in `gen_tcp:accept`) cannot reach a
-                        // receive boundary, and its trap future may never resolve.
-                        // Fatal exits and direct `exit(Pid, shutdown)` interrupt;
-                        // trapped linked exits remain ordered behind the I/O.
-                        // Mirrors `drain_table_signal_wakeups`.
-                        let interrupt = self
-                            .kernel
-                            .table
-                            .get(&wake_pid)
-                            .map(|p| p.has_pending_trap_interrupt_exit())
-                            .unwrap_or(false);
-                        if interrupt {
-                            self.interrupt_trap_with_exit_signal(&wake_pid);
-                        }
-                    }
-                    Some(_)
-                        if !pending_spawn
-                            && self
-                                .kernel
-                                .table
-                                .resident_pid(&wake_pid)
-                                .is_none_or(|pid| self.pool.get_task(&pid).is_none()) =>
-                    {
-                        // A lifecycle-only resident has no interpreter slot to
-                        // enqueue. Serve its queued signal on this owner just as
-                        // the message and table-level signal drains do. A
-                        // Created/PendingSpawn child stays parked for the
-                        // spawn-intent drain above this fallback.
-                        self.drain_taskless_process_work(&wake_pid);
-                    }
-                    _ => {}
-                }
-            }
+            let signal_woke_any =
+                self.drain_slot_local_signal_wakeups(&mut signal_wakeups);
             self.signal_wakeups_scratch = signal_wakeups;
 
             // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
@@ -5855,6 +5840,333 @@ mod same_process_continuation_tests {
         sched.kernel.table.get(pid).map(|p| p.status.clone())
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum PendingSpawnState {
+        Created,
+        Runnable,
+        Suspended,
+    }
+
+    impl PendingSpawnState {
+        fn status(self) -> ProcessStatus {
+            match self {
+                Self::Created => ProcessStatus::Created,
+                Self::Runnable => ProcessStatus::Runnable,
+                Self::Suspended => ProcessStatus::Suspended,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PendingSpawnWakePath {
+        TableSignal,
+        SlotMessage,
+        SlotSignal,
+        DirectSignal,
+    }
+
+    struct PendingSpawnProbe {
+        child: DreamPid,
+        reply: dreamvm_resources::cross_sched::IntrospectReply,
+    }
+
+    fn pending_spawn_probe(
+        sched: &mut Scheduler,
+        state: PendingSpawnState,
+        ref_id: u32,
+    ) -> PendingSpawnProbe {
+        use dreamvm_process::ProcessPriority;
+        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+
+        let module = sched.atom_table().intern("erlang").unwrap();
+        let function = sched.atom_table().intern("node").unwrap();
+        let child = sched
+            .process_table_mut()
+            .try_spawn_beam(
+                SpawnOpts {
+                    priority: Some(ProcessPriority::High),
+                    ..SpawnOpts::default()
+                },
+                dreamvm_process::SpawnIntent::Mfa {
+                    module,
+                    function,
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending BEAM child admission");
+        let suspender = sched.process_table_mut().spawn(SpawnOpts::default());
+
+        match state {
+            PendingSpawnState::Created => {}
+            PendingSpawnState::Runnable | PendingSpawnState::Suspended => {
+                assert_eq!(
+                    sched
+                        .process_table_mut()
+                        .suspend_target(&suspender, &child),
+                    1
+                );
+                if matches!(state, PendingSpawnState::Runnable) {
+                    assert_eq!(
+                        sched
+                            .process_table_mut()
+                            .resume_target(&suspender, &child),
+                        Some(0)
+                    );
+                    let mut staged = sched.process_table_mut().take_pending_wakeups();
+                    assert_eq!(staged.as_slice(), std::slice::from_ref(&child));
+                    staged.clear();
+                    sched
+                        .process_table_mut()
+                        .restore_wakeups_buffer(staged);
+                }
+            }
+        }
+        assert_eq!(status_of(sched, &child), Some(state.status()));
+
+        // A stale timeout marker catches any accidental passage through the
+        // pre-flipped Runnable arms. Pending activation must not consume it.
+        sched
+            .process_table_mut()
+            .get_mut(&child)
+            .expect("pending child remains resident")
+            .receive_timed_out = Some(777);
+
+        let reply = IntrospectReply::new();
+        let req_ref = sched
+            .process_table()
+            .identity_domain()
+            .mint_ref([ref_id, 0, 0])
+            .expect("valid pending-spawn introspection ref");
+        assert!(sched.process_table_mut().push_pending_introspect(
+            &child,
+            dreamvm_process::PendingIntrospect {
+                requester: child.clone(),
+                req_ref,
+                items: IntrospectItems::CurrentFunction,
+                reply: reply.clone(),
+            },
+        ));
+
+        PendingSpawnProbe { child, reply }
+    }
+
+    fn assert_node_current_function(result: &Term) {
+        let ReprView::Tuple(outer) = result.view() else {
+            panic!("current_function reply must be a tuple: {result:?}");
+        };
+        assert_eq!(outer.len(), 2, "current_function reply arity");
+        assert!(matches!(
+            outer[0].view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "current_function"
+        ));
+        let ReprView::Tuple(mfa) = outer[1].view() else {
+            panic!("current_function must be task-backed: {result:?}");
+        };
+        assert_eq!(mfa.len(), 3, "MFA tuple arity");
+        assert!(matches!(
+            mfa[0].view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "erlang"
+        ));
+        assert!(matches!(
+            mfa[1].view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "node"
+        ));
+        assert!(matches!(mfa[2].view(), ReprView::Int(0)));
+    }
+
+    fn assert_pending_spawn_wake_is_inert(
+        sched: &Scheduler,
+        probe: &PendingSpawnProbe,
+        state: PendingSpawnState,
+        path: PendingSpawnWakePath,
+    ) {
+        use dreamvm_process::ProcessPriority;
+
+        let process = sched
+            .process_table()
+            .get(&probe.child)
+            .expect("pending child remains resident");
+        assert_eq!(process.status, state.status(), "{state:?} via {path:?}");
+        assert_eq!(
+            process.flags.priority,
+            ProcessPriority::High,
+            "priority changed for {state:?} via {path:?}"
+        );
+        assert_eq!(
+            process.receive_timed_out,
+            Some(777),
+            "timeout marker consumed for {state:?} via {path:?}"
+        );
+        assert!(process.spawn_intent.is_some());
+        assert!(
+            !process.pending_introspect_is_empty(),
+            "frame request consumed for {state:?} via {path:?}"
+        );
+        assert!(probe.reply.take().is_none());
+        assert!(!sched.pool.has_task(&probe.child));
+        assert!(!sched.pool.is_in_queue(&probe.child));
+        assert_eq!(sched.pool.runnable_count(), 0);
+    }
+
+    fn assert_pending_spawn_activation(
+        sched: &mut Scheduler,
+        probe: &PendingSpawnProbe,
+        state: PendingSpawnState,
+    ) {
+        use dreamvm_process::ProcessPriority;
+
+        // The synthetic timeout marker was only a wake-path tripwire.
+        sched
+            .process_table_mut()
+            .get_mut(&probe.child)
+            .unwrap()
+            .receive_timed_out = None;
+        sched.drain_spawn_intents();
+
+        let expected_status = if matches!(state, PendingSpawnState::Suspended) {
+            ProcessStatus::Suspended
+        } else {
+            ProcessStatus::Runnable
+        };
+        let process = sched.process_table().get(&probe.child).unwrap();
+        assert_eq!(process.status, expected_status);
+        assert_eq!(process.flags.priority, ProcessPriority::High);
+        assert!(process.spawn_intent.is_none());
+        let task = sched.pool.get_task(&probe.child).expect("Task is seated");
+        assert_eq!(task.priority, Priority::High);
+
+        if matches!(state, PendingSpawnState::Suspended) {
+            assert!(!sched.pool.is_in_queue(&probe.child));
+            assert_eq!(sched.pool.runnable_count(), 0);
+            sched.serve_parked_check_process_code_requests();
+            let result = probe
+                .reply
+                .take()
+                .expect("suspended Task serves current_function off-slot");
+            assert_node_current_function(&result);
+        } else {
+            assert!(sched.pool.is_in_queue(&probe.child));
+            assert_eq!(sched.pool.runnable_count(), 1);
+            let result = sched.run_one();
+            assert!(
+                matches!(result, RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &probe.child),
+                "activated child must run normally: {result:?}"
+            );
+            let result = probe
+                .reply
+                .take()
+                .expect("Runnable Task serves current_function in-slot");
+            assert_node_current_function(&result);
+        }
+    }
+
+    /// Every owner-local wake classifier must recognize all observable
+    /// pre-activation run states and leave the intent as the sole execution
+    /// authority until activation seats a Task.
+    #[test]
+    fn pending_spawn_states_are_inert_across_every_wake_path() {
+        use dreamvm_process::ProcessPriority;
+
+        let states = [
+            PendingSpawnState::Created,
+            PendingSpawnState::Runnable,
+            PendingSpawnState::Suspended,
+        ];
+        let paths = [
+            PendingSpawnWakePath::TableSignal,
+            PendingSpawnWakePath::SlotMessage,
+            PendingSpawnWakePath::SlotSignal,
+            PendingSpawnWakePath::DirectSignal,
+        ];
+
+        for (state_index, state) in states.into_iter().enumerate() {
+            for (path_index, path) in paths.into_iter().enumerate() {
+                let mut sched = new_scheduler();
+                let probe = pending_spawn_probe(
+                    &mut sched,
+                    state,
+                    9_100 + (state_index * paths.len() + path_index) as u32,
+                );
+
+                match path {
+                    PendingSpawnWakePath::TableSignal => {
+                        sched
+                            .process_table_mut()
+                            .pending_wakeups
+                            .push(probe.child.clone());
+                        sched.drain_table_signal_wakeups();
+                    }
+                    PendingSpawnWakePath::SlotMessage => {
+                        let wake = if matches!(state, PendingSpawnState::Runnable) {
+                            dreamvm_interp::Wake::preflipped(
+                                probe.child.clone(),
+                                ProcessPriority::Low,
+                            )
+                        } else {
+                            dreamvm_interp::Wake::plain(probe.child.clone())
+                        };
+                        assert_eq!(
+                            sched.drain_slot_local_message_wakeups(&mut vec![wake]),
+                            0
+                        );
+                    }
+                    PendingSpawnWakePath::SlotSignal => {
+                        assert!(!sched.drain_slot_local_signal_wakeups(&mut vec![
+                            probe.child.clone()
+                        ]));
+                    }
+                    PendingSpawnWakePath::DirectSignal => {
+                        sched.wake_for_signal(probe.child.clone());
+                    }
+                }
+
+                assert_pending_spawn_wake_is_inert(&sched, &probe, state, path);
+                assert_pending_spawn_activation(&mut sched, &probe, state);
+            }
+        }
+    }
+
+    /// A pre-activation resume can leave a Runnable token ahead of Task
+    /// seating. Defensive dequeue must discard that stale token without
+    /// consuming taskless frame work; activation then publishes exactly one
+    /// replacement token at the process's true priority.
+    #[test]
+    fn pending_spawn_runnable_stale_token_waits_for_activation() {
+        let mut sched = new_scheduler();
+        let probe = pending_spawn_probe(&mut sched, PendingSpawnState::Runnable, 9_200);
+        sched
+            .pool
+            .inject_stale_runnable_token(probe.child.clone(), Priority::Low);
+
+        assert!(matches!(sched.run_one(), RunResult::Drained));
+        assert!(probe.reply.take().is_none());
+        let process = sched.process_table().get(&probe.child).unwrap();
+        assert_eq!(process.status, ProcessStatus::Runnable);
+        assert_eq!(process.receive_timed_out, Some(777));
+        assert!(!process.pending_introspect_is_empty());
+        assert!(sched.pool.has_task(&probe.child));
+        assert_eq!(sched.pool.get_task(&probe.child).unwrap().priority, Priority::High);
+        assert!(sched.pool.is_in_queue(&probe.child));
+        assert_eq!(sched.pool.runnable_count(), 1);
+
+        sched
+            .process_table_mut()
+            .get_mut(&probe.child)
+            .unwrap()
+            .receive_timed_out = None;
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &probe.child),
+            "activated child must run normally: {result:?}"
+        );
+        assert_node_current_function(
+            &probe
+                .reply
+                .take()
+                .expect("stale-token child serves task-backed current_function"),
+        );
+    }
+
     /// A message can land after a process's last receive scan but before the
     /// scheduler commits its `Running -> Waiting` park. The park-side recheck
     /// must then restore the process to the run queue. Signals already had this
@@ -5905,6 +6217,41 @@ mod same_process_continuation_tests {
         );
         assert_eq!(status_of(&sched, &pid), Some(ProcessStatus::Waiting));
         assert!(!sched.pool.is_in_queue(&pid));
+    }
+
+    /// `resume_target` owns the Suspended -> Runnable flip and leaves queue
+    /// publication to the scheduler. A resume produced inside a BIF slot moves
+    /// that obligation into the slot-local signal buffer rather than the table
+    /// buffer consumed at the top of `run_one`.
+    #[test]
+    fn slot_local_preflipped_resume_wake_publishes_queue_token() {
+        let mut sched = new_scheduler();
+        let target = spawn_spinner(&mut sched, "slot_resume_target");
+        let suspender = spawn_spinner(&mut sched, "slot_resume_suspender");
+
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&target));
+        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
+        assert_eq!(sched.kernel.table.resume_target(&suspender, &target), Some(0));
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Runnable));
+        assert!(!sched.pool.is_in_queue(&target));
+
+        sched.signal_wakeups_scratch = sched.kernel.table.take_pending_wakeups();
+        assert_eq!(
+            sched.signal_wakeups_scratch.as_slice(),
+            std::slice::from_ref(&target)
+        );
+
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Yielded(ref pid) if pid == &suspender),
+            "the suspender drives the slot-local signal drain: {result:?}"
+        );
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Runnable));
+        assert!(
+            sched.pool.is_in_queue(&target),
+            "the pre-flipped resume wake must publish the missing queue token"
+        );
     }
 
     /// A receiver that blocks on `receive`, consumes the first message, then

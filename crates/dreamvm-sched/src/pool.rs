@@ -3,8 +3,10 @@
 //! A [`Pool`] retains every [`Task`] resident on its scheduler and keeps the
 //! runnable subset in priority order. Process lifecycle state remains canonical
 //! in the scheduler's `ProcessTable`; the pool mutates only the matching
-//! `Created -> Runnable` edge inside its joined pending-spawn activation seam,
-//! where Task installation and queue publication must bracket that transition.
+//! run-status edge inside its joined pending-spawn activation seam, where Task
+//! installation and queue publication must bracket that transition. A child's
+//! status is observable before it owns a Task, so that seam preserves a suspend
+//! hold taken while the spawn was still pending rather than assuming `Created`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -82,18 +84,19 @@ pub(crate) struct PreparedPendingSpawnTaskAdmission<'pool, P: SchedulingPolicy> 
     pool: &'pool mut Pool<P>,
 }
 
-/// A pending spawn whose task and `Runnable` status are still owner-private.
+/// A pending spawn whose task and run status are still owner-private.
 ///
 /// The exact directory cell remains `PendingSpawn` while this value is first
 /// created. The scheduler publishes that cell as `Active`, then consumes this
 /// token to publish `in_queue` and the Chase-Lev token last. Dropping before
-/// that no-error tail restores the process to `Created` and removes its task.
+/// that no-error tail removes the task and restores the status this seat found.
 #[must_use = "a seated pending spawn must publish its run-queue token"]
 pub(crate) struct SeatedPendingSpawnTask<'pool, 'process, P: SchedulingPolicy> {
     pool: &'pool mut Pool<P>,
     process: &'process mut Process,
     pid: Pid,
     priority: Priority,
+    restored: ProcessStatus,
     armed: bool,
 }
 
@@ -420,6 +423,23 @@ impl<P: SchedulingPolicy> Pool<P> {
         self.in_queue.len()
     }
 
+    /// Inject one queue token without a matching Task for defensive scheduler
+    /// tests. Production publication always joins these records; this seam
+    /// models an already-staged wake racing pending-spawn activation.
+    #[cfg(test)]
+    pub(crate) fn inject_stale_runnable_token(&mut self, pid: Pid, priority: Priority) {
+        let key = pool_key(&pid);
+        assert!(
+            !self.tasks.contains_key(&key),
+            "a stale-token probe requires a taskless resident"
+        );
+        assert!(
+            self.in_queue.insert(key),
+            "a stale-token probe starts outside the run queue"
+        );
+        self.run_queue.enqueue(pid, priority);
+    }
+
     /// Whether a PID has a Task in this pool.
     ///
     /// Used by the spawn-intent polling in `Scheduler::run_one`: a PID
@@ -510,47 +530,52 @@ impl<'pool, P: SchedulingPolicy> PreparedDirectTaskAdmission<'pool, P> {
 impl<'pool, P: SchedulingPolicy> PreparedPendingSpawnTaskAdmission<'pool, P> {
     /// Seat execution state and mark its process runnable without publishing a
     /// queue-membership claim or runnable token.
+    ///
+    /// `Runnable` is accepted alongside `Created` because a child suspended and
+    /// resumed before this drain has no task yet but is already schedulable.
+    /// A child under a live suspend hold uses [`Self::seat_suspended`] instead.
     pub(crate) fn seat<'process>(
+        self,
+        process: &'process mut Process,
+        task: Task<P>,
+    ) -> SeatedPendingSpawnTask<'pool, 'process, P> {
+        assert!(
+            matches!(
+                process.status,
+                ProcessStatus::Created | ProcessStatus::Runnable
+            ),
+            "pending-spawn activation requires an unheld process, found {:?}",
+            process.status
+        );
+        assert!(
+            process.spawn_intent.is_none(),
+            "pending-spawn activation requires the owner to consume its intent"
+        );
+        let seat = self.seat_private(process, task);
+        seat.process.status = ProcessStatus::Runnable;
+        seat
+    }
+
+    /// Seat execution state for a child whose pre-activation suspend hold is
+    /// still live, without making the child runnable.
+    ///
+    /// The resume path changes the process to `Runnable` and stages a wake. That
+    /// wake can then find the task installed here and publish its queue token.
+    pub(crate) fn seat_suspended<'process>(
         self,
         process: &'process mut Process,
         task: Task<P>,
     ) -> SeatedPendingSpawnTask<'pool, 'process, P> {
         assert_eq!(
             process.status,
-            ProcessStatus::Created,
-            "pending-spawn activation requires a Created process"
+            ProcessStatus::Suspended,
+            "a suspended pending-spawn seat requires a held process"
         );
         assert!(
             process.spawn_intent.is_none(),
             "pending-spawn activation requires the owner to consume its intent"
         );
-        assert_eq!(
-            pool_key(&process.pid),
-            pool_key(&task.pid),
-            "pending-spawn process and task identities must agree"
-        );
-
-        let pid = process.pid.clone();
-        let key = pool_key(&pid);
-        assert!(
-            !self.pool.tasks.contains_key(&key),
-            "pending-spawn activation must not replace a resident task"
-        );
-        assert!(
-            !self.pool.in_queue.contains(&key),
-            "pending-spawn activation must begin without a run-queue token"
-        );
-        let priority = task.priority;
-        let replaced = self.pool.tasks.insert(key, task);
-        assert!(replaced.is_none(), "a prepared pending task remains vacant");
-        process.status = ProcessStatus::Runnable;
-        SeatedPendingSpawnTask {
-            pool: self.pool,
-            process,
-            pid,
-            priority,
-            armed: true,
-        }
+        self.seat_private(process, task)
     }
 
     /// Seat execution state for an activated child whose first drive remains
@@ -565,6 +590,18 @@ impl<'pool, P: SchedulingPolicy> PreparedPendingSpawnTaskAdmission<'pool, P> {
             ProcessStatus::Created,
             "pending-spawn activation requires a Created process"
         );
+        let seat = self.seat_private(process, task);
+        seat.process.status = ProcessStatus::TrapWaiting;
+        seat
+    }
+
+    /// Install a pending task privately and remember the exact status to
+    /// restore if its publication tail is abandoned.
+    fn seat_private<'process>(
+        self,
+        process: &'process mut Process,
+        task: Task<P>,
+    ) -> SeatedPendingSpawnTask<'pool, 'process, P> {
         assert_eq!(
             pool_key(&process.pid),
             pool_key(&task.pid),
@@ -572,17 +609,24 @@ impl<'pool, P: SchedulingPolicy> PreparedPendingSpawnTaskAdmission<'pool, P> {
         );
         let pid = process.pid.clone();
         let key = pool_key(&pid);
-        assert!(!self.pool.tasks.contains_key(&key));
-        assert!(!self.pool.in_queue.contains(&key));
+        assert!(
+            !self.pool.tasks.contains_key(&key),
+            "pending-spawn activation must not replace a resident task"
+        );
+        assert!(
+            !self.pool.in_queue.contains(&key),
+            "pending-spawn activation must begin without a run-queue token"
+        );
         let priority = task.priority;
         let replaced = self.pool.tasks.insert(key, task);
         assert!(replaced.is_none(), "a prepared pending task remains vacant");
-        process.status = ProcessStatus::TrapWaiting;
+        let restored = process.status.clone();
         SeatedPendingSpawnTask {
             pool: self.pool,
             process,
             pid,
             priority,
+            restored,
             armed: true,
         }
     }
@@ -652,6 +696,16 @@ impl<P: SchedulingPolicy> SeatedPendingSpawnTask<'_, '_, P> {
         );
         self.armed = false;
     }
+
+    /// Publish a suspended task without creating queue membership.
+    pub(crate) fn publish_suspended(mut self) {
+        assert_eq!(
+            self.process.status,
+            ProcessStatus::Suspended,
+            "a held pending spawn activates suspended"
+        );
+        self.armed = false;
+    }
 }
 
 impl<P: SchedulingPolicy> Drop for SeatedPendingSpawnTask<'_, '_, P> {
@@ -660,7 +714,7 @@ impl<P: SchedulingPolicy> Drop for SeatedPendingSpawnTask<'_, '_, P> {
             let key = pool_key(&self.pid);
             self.pool.in_queue.remove(&key);
             self.pool.tasks.remove(&key);
-            self.process.status = ProcessStatus::Created;
+            self.process.status = self.restored.clone();
         }
     }
 }
@@ -897,6 +951,188 @@ mod tests {
                 .is_ok(),
             "abandonment leaves the exact directory cell PendingSpawn"
         );
+    }
+
+    #[test]
+    fn a_suspended_pending_spawn_activates_held_and_off_the_run_queue() {
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atom_table));
+        let child = table
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                SpawnIntent::Mfa {
+                    module: atom_table.intern("pending_suspend").unwrap(),
+                    function: atom_table.intern("run").unwrap(),
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending child admission");
+        drop(
+            table
+                .take_spawn_intent(&child)
+                .expect("the owner consumes the pending intent"),
+        );
+        let suspender = table
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                SpawnIntent::Mfa {
+                    module: atom_table.intern("pending_suspend").unwrap(),
+                    function: atom_table.intern("hold").unwrap(),
+                    args: Vec::new(),
+                },
+            )
+            .expect("suspender admission");
+        table.suspend_target(&suspender, &child);
+        assert_eq!(
+            table.get(&child).expect("child resident").status,
+            ProcessStatus::Suspended,
+            "the hold lands while the child is still pending"
+        );
+
+        let directory = table.pid_directory_handle();
+        let generation = directory
+            .directory_generation(&child)
+            .expect("pending child generation");
+        let activation = directory
+            .prepare_pending_spawn_activation(&child, generation)
+            .expect("exact pending activation");
+
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let new_task = || {
+            Task::new(
+                child.clone(),
+                Process::new(child.clone()),
+                Arc::new(empty_module(&atom_table)),
+                Priority::Normal,
+            )
+        };
+        let seated = pool
+            .prepare_pending_spawn_task_admission()
+            .expect("empty pool retains activation capacity")
+            .seat_suspended(
+                table.get_mut(&child).expect("pending child resident"),
+                new_task(),
+            );
+        drop(seated);
+        assert_eq!(
+            table.get(&child).expect("child resident").status,
+            ProcessStatus::Suspended,
+            "rollback preserves the hold it found"
+        );
+        assert!(!pool.has_task(&child));
+
+        let seated = pool
+            .prepare_pending_spawn_task_admission()
+            .expect("rolled-back seating retained no state")
+            .seat_suspended(
+                table.get_mut(&child).expect("pending child resident"),
+                new_task(),
+            );
+        assert_eq!(seated.process_status(), ProcessStatus::Suspended);
+        activation.publish();
+        seated.publish_suspended();
+
+        assert_eq!(
+            table.get(&child).expect("child resident").status,
+            ProcessStatus::Suspended
+        );
+        assert!(pool.has_task(&child));
+        assert!(!pool.has_runnable());
+        assert!(!pool.is_in_queue(&child));
+
+        assert_eq!(table.resume_target(&suspender, &child), Some(0));
+        assert_eq!(
+            table.get(&child).expect("child resident").status,
+            ProcessStatus::Runnable
+        );
+        pool.wake(child.clone());
+        assert_eq!(pool.dequeue(), Some(child));
+    }
+
+    #[test]
+    fn a_resumed_pending_spawn_still_activates() {
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atom_table));
+        let child = table
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                SpawnIntent::Mfa {
+                    module: atom_table.intern("pending_resume").unwrap(),
+                    function: atom_table.intern("run").unwrap(),
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending child admission");
+        drop(
+            table
+                .take_spawn_intent(&child)
+                .expect("the owner consumes the pending intent"),
+        );
+        let suspender = table
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                SpawnIntent::Mfa {
+                    module: atom_table.intern("pending_resume").unwrap(),
+                    function: atom_table.intern("hold").unwrap(),
+                    args: Vec::new(),
+                },
+            )
+            .expect("suspender admission");
+        table.suspend_target(&suspender, &child);
+        assert_eq!(table.resume_target(&suspender, &child), Some(0));
+        assert_eq!(
+            table.get(&child).expect("child resident").status,
+            ProcessStatus::Runnable,
+            "a resumed pending child is Runnable with no task"
+        );
+
+        let directory = table.pid_directory_handle();
+        let generation = directory
+            .directory_generation(&child)
+            .expect("pending child generation");
+        let activation = directory
+            .prepare_pending_spawn_activation(&child, generation)
+            .expect("exact pending activation");
+
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let new_task = || {
+            Task::new(
+                child.clone(),
+                Process::new(child.clone()),
+                Arc::new(empty_module(&atom_table)),
+                Priority::Normal,
+            )
+        };
+        let seated = pool
+            .prepare_pending_spawn_task_admission()
+            .expect("empty pool retains activation capacity")
+            .seat(
+                table.get_mut(&child).expect("pending child resident"),
+                new_task(),
+            );
+        drop(seated);
+        assert_eq!(
+            table.get(&child).expect("child resident").status,
+            ProcessStatus::Runnable,
+            "rollback preserves the pre-seat Runnable status"
+        );
+        assert!(!pool.has_task(&child));
+
+        let seated = pool
+            .prepare_pending_spawn_task_admission()
+            .expect("rolled-back seating retained no state")
+            .seat(
+                table.get_mut(&child).expect("pending child resident"),
+                new_task(),
+            );
+        activation.publish();
+        seated.publish_front();
+
+        assert_eq!(
+            table.get(&child).expect("child resident").status,
+            ProcessStatus::Runnable
+        );
+        assert_eq!(pool.dequeue(), Some(child));
     }
 
     #[test]

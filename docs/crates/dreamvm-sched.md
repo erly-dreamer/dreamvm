@@ -787,16 +787,32 @@ Every `Runnable` BEAM process must have exactly one run-queue entry and a
 matching `Task`. Every running or parked BEAM process retains its task in the
 pool. Exit removes both records and all stale queue membership.
 
-The one allowed pre-task BEAM state is `Created/PendingSpawn`. The process table
-already owns its detached spawn intent, but the pool has no task. Wakeup
-classification recognizes that state before the taskless-process branch, so
-accepted introspection and signals wait for the spawn-intent drain. This
-classification applies at table wake drains, ordinary slot-local message wakes,
-direct signal wakes, and the defensive dequeue edge. The spawn-intent drain
-then uses one joined owner-local operation to install the task parked, publish
-`Runnable`, and publish the front run-queue seat in that order. Unresolved MFA
-intents and terminal badarity or badfun intents close through the canonical
-exit path.
+The one allowed pre-task BEAM ownership state is `PendingSpawn`. The process
+table already owns its detached spawn intent, but the pool has no task. Its run
+status begins `Created` and remains observable before seating: a suspend can
+change it to `Suspended`, and a matching pre-seat resume can change it to
+`Runnable`. Wakeup classification recognizes pending execution before the
+taskless-process branch, so accepted introspection and signals wait for the
+spawn-intent drain. The exact predicate is a present spawn intent with status
+`Created`, `Runnable`, or `Suspended`; terminal and lifecycle-only residents do
+not enter it. This classification applies at table signal drains, ordinary
+slot-local message wakes, slot-local signal wakes, `wake_for_signal`, and the
+defensive dequeue edge. A pending `current_function` request therefore waits
+for a real task and never receives the taskless `undefined` fallback.
+
+The spawn-intent drain preserves the status it finds. `Created` and `Runnable`
+install the task, publish `Runnable`, and publish the front run-queue seat in
+that order. `Suspended` installs the task but publishes no run-queue seat; the
+resume transition pre-flips the status to `Runnable`, and its wake obligation
+finds that task and publishes the missing queue seat only after the hold
+clears. Both the table-level and slot-local signal drains serve that
+pre-flipped obligation. An abandoned private seat restores its exact prior
+status. The direct
+`ResidentStore` switch must carry the same choice through the
+`ResidentExecution::PendingSpawn` activation so execution and queue membership
+remain one authority instead of being re-derived in a separate pool seam.
+Unresolved MFA intents and terminal badarity or badfun intents close through
+the canonical exit path.
 
 The private `Created` value inside direct `ReservedProcess` is not another
 allowed public pre-task state. It has no `SpawnIntent`, cannot be looked up, and

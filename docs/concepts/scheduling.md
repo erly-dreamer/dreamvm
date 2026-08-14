@@ -27,6 +27,22 @@ This is the property that makes the rest of the model usable. Isolation stops a
 failure from spreading, and preemption stops a *slow* process from spreading
 either.
 
+## Suspending a newly spawned process
+
+`spawn/3` returns the child's pid before that child receives its first
+scheduler slot. A caller can suspend the child in that interval. DREAM retains
+the suspend hold while it prepares the child's execution state, reports the
+child as `suspended`, and runs none of its code until the matching
+`resume_process/1` clears the hold and returns the child to the run queue. This
+matches the pinned BEAM behavior and lets debugger and tracing code control a
+child from its first instruction.
+
+Signals and frame queries accepted in that interval remain attached to the
+pending child. They are not consumed as taskless process work. Once activation
+installs the execution frame, `process_info(Pid, current_function)` reports the
+child's real entry function, including when suspend and resume both happened in
+the spawning process's scheduler slot.
+
 ## Native code is the exception
 
 Reduction accounting works because the VM executes the bytecode and can count
