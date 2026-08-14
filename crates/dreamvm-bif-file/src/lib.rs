@@ -28,6 +28,15 @@
 //! `file_server_2` name owns the non-raw handles and one device process per
 //! open file.
 //!
+//! On Unix, the native surface also provides the private
+//! `prim_file:get_device_cwd_nif/1` boundary used by `file:get_cwd/1`.
+//! Per-drive current directories are a Windows facility, so the Unix boundary
+//! returns `{error, enotsup}` after OTP-compatible argument decoding. DREAM's
+//! file host is currently Unix-only; this entry does not claim Windows
+//! behavior. Like OTP, DREAM binds this helper only to the loaded `prim_file`
+//! NIF stub. It is absent from `prim_file:module_info(exports)` and an external
+//! call raises `undef`.
+//!
 //! ## Main entry points
 //!
 //! - [`BIF_REGISTRY`] / [`BifEntry`]: the static `prim_file`, `erl_prim_loader`,
@@ -98,6 +107,9 @@ mod sync_datasync;
 mod trap;
 
 pub use copy::copy_paths;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use dispatch::PRIVATE_NIF_REGISTRY;
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use encoding::{
     FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode, set_native_name_encoding,

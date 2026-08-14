@@ -35,9 +35,29 @@ inventory share AOT artifacts without depending on linker inventory order.
 Indices remain an internal dispatch detail and are resolved again for each VM.
 `BifTable::abi_fingerprint` is the canonical producer for the final callable
 ABI identity. It covers dense indices, MFA and implementation provenance,
-capability admission, lookup round trips, trap behavior, and wrapper policy.
+capability admission, public BEAM lookup visibility, loader-only NIF lookup
+visibility, lookup round trips, trap behavior, and wrapper policy.
 Backend adapters may convert its typed digest into their artifact vocabulary,
 but do not reproduce the hashing algorithm.
+
+Stateless registrations declare `Public` or `PrivateNif` visibility. Public
+rows enter both the ordinary MFA index and the loader's local-NIF index. A
+private row keeps its dense dispatch slot but enters only the local-NIF index,
+which the IR loader consults while rewriting a matching `nif_start` stub in
+the containing module. The loader resolver also retains the existing
+process-context sentinel index, which is how local Rustler `Env` and
+process-aware NIF stubs reach their live caller capability. External
+`call_ext`, dynamic apply, `function_exported/3`, and ordinary stateless
+runtime intercepts still consult only the public stateless index. This
+reproduces OTP modules that name a helper in `-nifs` without exporting it and
+does not create a second runtime dispatch path.
+
+Builtin enumeration also filters stateless rows to `Public`. This keeps a
+private helper false for `function_exported/3` and prevents safe external-fun
+decoding from treating loader reachability as an exported builtin. The safe
+decoder retains its active export-entry fallback: a trusted decode may stage a
+private helper's external-fun entry, and a later code-index commit makes that
+entry safe-decodable without making the helper callable or exported.
 
 Process BIF bodies cannot recover the mutable process table. `ResidentOps`
 offers only the semantic operation needed by each BIF and returns owned
@@ -60,10 +80,11 @@ every external call.
 
 Executable composition may add complete `BifRegistration` descriptors through
 `BifTable::extend_entries`. Inventory and extension rows expose the same body,
-cost model, capability, scheduling and charge metadata, and declaration
-provenance. Admitted inventory entries retain precedence; later admitted
-duplicates are skipped in traversal order. `BifTable::reduction_cost` evaluates
-the row's model and is the single stateless cost lookup used before dispatch.
+cost model, capability, visibility, scheduling and charge metadata, and
+declaration provenance. Admitted inventory entries retain precedence; later
+admitted duplicates are skipped in traversal order.
+`BifTable::reduction_cost` evaluates the row's model and is the single
+stateless cost lookup used before dispatch.
 Inventory and extension models are resolved once against the table's embedded
 overlay. `BifEntryView` exposes the resolution provenance. `ProcessBifTable`
 uses the same overlay for both its process and environment poles and retains a

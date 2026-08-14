@@ -47,8 +47,8 @@ inventory because its `+fnuw` behavior needs the caller's pid, group leader,
 and access to the registered `logger` process. Together they include:
 
 - whole-file and path operations: read, write, delete, rename, directory
-  listing, directory creation and removal, links, current directory, and file
-  metadata;
+  listing, directory creation and removal, links, current directory, Unix
+  per-drive current-directory rejection, and file metadata;
 - raw handles: open, close, write, read, read-line, position, truncate, sync,
   datasync, and handle metadata;
 - positioned and bulk I/O: `pread`, `pwrite`, `copy`, `sendfile`,
@@ -79,6 +79,19 @@ The adapter preserves the distinction between an Erlang exception and a
 returned error value. For example, malformed paths generally produce
 `{error, badarg}`, while a non-list metadata options argument raises
 `function_clause`.
+
+On a supported Unix host, `file:get_cwd("c:")` and
+`prim_file:get_cwd("c:")` return `{error, enotsup}`. The `prim_file`
+bytecode validates the two-character drive form before it calls the native
+boundary, so longer lists return `{error, einval}` and non-lists return
+`{error, badarg}`. These calls are ordinary replies and leave the same
+`file_server_2` process alive. The NIF helper remains private to the loaded
+`prim_file` module: `module_info(exports)` omits it and an external call raises
+`undef`, while the local bytecode call reaches the registered body. C BEAM
+implements per-drive current directories
+on Windows instead; DREAM's native file crate currently supports Unix hosts,
+and the device-cwd entry is compiled and registered only there. The Unix reply
+is not a claim of Windows parity.
 
 Time options follow OTP's evaluation order, which differs between the read and
 write sides. On the read side the stat runs first, so an existing path produces

@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
+use dreamvm_error::BifVisibility;
 use erly_beam_format::ParsedBeam;
 
 use crate::mfa_set::MfaSet;
@@ -380,7 +381,9 @@ fn known_bifs() -> MfaSet {
     let mut set = MfaSet::default();
 
     for e in BIF_REGISTRY.iter() {
-        set.insert(e.module, e.function, e.arity);
+        if e.visibility == BifVisibility::Public {
+            set.insert(e.module, e.function, e.arity);
+        }
     }
     for e in dreamvm_bif_lists::BIF_REGISTRY {
         set.insert(e.module, e.function, e.arity);
@@ -570,6 +573,16 @@ mod tests {
         assert!(
             known.contains("erlang", "make_ref", 0),
             "erlang:make_ref/0 (ENV_BIF_REGISTRY) must be known"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_bifs_excludes_private_nif_helpers() {
+        let known = known_bifs();
+        assert!(
+            !known.contains("prim_file", "get_device_cwd_nif", 1),
+            "a loader-only native helper is not implemented public BEAM surface"
         );
     }
 

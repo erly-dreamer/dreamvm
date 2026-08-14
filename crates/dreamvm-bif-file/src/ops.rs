@@ -15,6 +15,8 @@
 //!   `SkipInvalid=true` (the OTP `+fnuw` default).
 //! - `prim_file:get_cwd/0`: `{ok, Charlist} | {error, Posix}`, routed through
 //!   `fs_ops::cwd_raw()`.
+//! - `prim_file:get_device_cwd_nif/1`: `{error, enotsup}` on Unix for a drive
+//!   index that fits C `int`; malformed indices raise `badarg`.
 //! - `prim_file:set_cwd/1`: `ok | {error, Posix}`.
 //! - `erl_prim_loader:read_file/1`: `{ok, Bin} | error`. The `error` is the
 //!   bare-atom failure shape of the gen_server query API, not a posix tuple.
@@ -490,6 +492,35 @@ pub fn bif_prim_file_get_cwd_0() -> Result<NativeOutcome, Exception> {
             Err(posix) => error_posix(posix),
         },
     )
+}
+
+// prim_file:get_device_cwd_nif/1
+
+/// `prim_file:get_device_cwd_nif(Drive) -> {error, enotsup}` on Unix.
+///
+/// `prim_file:get_cwd/1` owns the public drive-string validation and converts
+/// `[Letter, $:]` to the one-based integer accepted here. OTP's common NIF
+/// wrapper uses `enif_get_int`, so an integer outside C `int` or any
+/// non-integer raises `badarg` before the host implementation runs. The Unix
+/// backend then reports `ENOTSUP` for every admitted drive index.
+///
+/// OTP's Windows backend implements per-drive current directories. This
+/// entry is Unix-only because DREAM's file host boundary currently supports
+/// Unix; it does not claim the Unix answer as Windows behavior.
+#[cfg(unix)]
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "get_device_cwd_nif",
+    arity = 1,
+    cost = 1,
+    visibility = "private_nif"
+)]
+pub fn bif_prim_file_get_device_cwd_nif_1(drive: Term) -> Result<Term, Exception> {
+    let ReprView::Int(drive) = drive.view() else {
+        return Err(Exception::badarg_no_interner());
+    };
+    std::ffi::c_int::try_from(drive).map_err(|_| Exception::badarg_no_interner())?;
+    Ok(error_named_reason("enotsup"))
 }
 
 // ---------------------------------------------------------------------------

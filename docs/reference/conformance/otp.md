@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 5843 cases. **5266 actually compared**, of which 3897 agree with C BEAM. 75 suites are fully compared and fully agreeing.
+268 suites, 5843 cases. **5266 actually compared**, of which 3898 agree with C BEAM. 75 suites are fully compared and fully agreeing.
 
 **577 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -191,7 +191,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `os_SUITE.erl` (did not finish) | `lib/kernel/test/os_SUITE.erl` | 15 | 0 | 0 | 0 | 15 |
 | `pdict_SUITE.erl` | `lib/kernel/test/pdict_SUITE.erl` | 10 | 10 | 7 | 3 | 0 |
 | `pg_SUITE.erl` | `lib/kernel/test/pg_SUITE.erl` | 32 | 23 | 18 | 5 | 9 |
-| `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 45 | 41 | 4 | 0 |
+| `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 45 | 42 | 3 | 0 |
 | `prim_net_SUITE.erl` | `lib/kernel/test/prim_net_SUITE.erl` | 10 | 6 | 4 | 2 | 4 |
 | `ram_file_SUITE.erl` | `lib/kernel/test/ram_file_SUITE.erl` | 11 | 10 | 10 | 0 | 1 |
 | `rpc_SUITE.erl` | `lib/kernel/test/rpc_SUITE.erl` | 21 | 17 | 8 | 9 | 4 |
@@ -10398,18 +10398,6 @@ fixed: some of these five may be that rather than `pg`.
 
 `lib/kernel/test/prim_file_SUITE.erl`
 
-- **`cur_dir_1`** — ADDRESS. `erlang:nif_error/1` is undefined, so `prim_file`'s own NIF stub raises the
-wrong exception. The case calls `prim_file:get_dcwd/1`, which reaches
-`prim_file:get_device_cwd_nif/1`; DREAM does not intercept that function, so
-the pure-Erlang body runs and calls `erlang:nif_error(_)`, which is itself
-missing: `undefined function erlang:nif_error/1` at `prim_file.erl:869`.
-
-ADDRESS, and two separable pieces. `erlang:nif_error/1,2` is a documented BIF
-whose whole job is to raise on behalf of an unloaded NIF, and every OTP module
-with a NIF stub calls it, so its absence turns "this NIF is not loaded" into
-"the emulator is missing a BIF" everywhere, not only here. Separately,
-`get_device_cwd_nif/1` (the per-drive cwd, a Windows concept) has no DREAM
-implementation; on a POSIX host OTP still answers rather than raising.
 - **`large_write`** — ADDRESS. `os:cmd/1` refuses a deep iolist. The case builds its command as
 `["df -k '", Path, "'"]` and DREAM raises `badarg` from `os:cmd/1`, where OTP
 flattens it and runs the command.

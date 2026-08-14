@@ -285,6 +285,20 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
             "dreamvm_bif_file::dispatch::BIF_REGISTRY",
         )
     }));
+    #[cfg(unix)]
+    table.extend_entries(dreamvm_bif_file::PRIVATE_NIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-file",
+            "dreamvm_bif_file::dispatch::PRIVATE_NIF_REGISTRY",
+        )
+        .private_nif()
+    }));
 
     // --- Elixir.Bcrypt.Base:* + Elixir.Argon2.Base:* ---
     // The community wrappers' NIF-stub MFAs are registered

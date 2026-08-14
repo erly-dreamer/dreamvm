@@ -67,6 +67,25 @@ fn iter_16_prim_file_read_file_info_arities_are_registered() {
     assert_resolves(&t, "prim_file", "read_file_info", 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn prim_file_device_cwd_nif_is_local_stub_only() {
+    let t = table();
+    let module = erly_symbols::Atom::from_utf8(b"prim_file").expect("valid atom");
+    let function = erly_symbols::Atom::from_utf8(b"get_device_cwd_nif").expect("valid atom");
+
+    assert_eq!(t.lookup("prim_file", "get_device_cwd_nif", 1), None);
+    assert_eq!(t.resolve_bif(&module, &function, 1), None);
+    assert_eq!(t.resolve_static_bif(&module, &function, 1), None);
+    let private = t
+        .resolve_nif_intercept(&module, &function, 1)
+        .expect("loaded prim_file NIF stub must bind");
+    assert_eq!(
+        t.entry_view(private).expect("private dense row").visibility,
+        dreamvm_error::BifVisibility::PrivateNif
+    );
+}
+
 #[test]
 fn iter_19_erlang_trunc_bif_is_registered() {
     // beam_lib.beam (autoloaded during kernel boot's code_server start)

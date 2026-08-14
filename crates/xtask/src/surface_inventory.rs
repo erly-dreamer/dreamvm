@@ -8,9 +8,11 @@
 //!
 //! ## Where each fact comes from
 //!
-//! - BEAM-visible verbs come from every `#[bif(module = "dream…", …)]`
-//!   attribute in the workspace. The attribute supplies the MFA and the
-//!   function's `stability:` rustdoc tag supplies the tier.
+//! - Public BEAM-visible verbs come from every public
+//!   `#[bif(module = "dream...", ...)]` attribute in the workspace. The attribute
+//!   supplies the MFA and visibility, while the function's `stability:`
+//!   rustdoc tag supplies the tier. Loader-only private NIF helpers are not a
+//!   public surface.
 //!
 //! - Interpreter interceptions such as `native_info/0,1` come from the
 //!   `INTERCEPTS` table in
@@ -41,6 +43,7 @@ use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
+use dreamvm_error::BifVisibility;
 
 /// The stability tiers accepted by the inventory.
 ///
@@ -159,28 +162,9 @@ fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
         let home = crate_name_of(&file, root)?;
         for item in &parsed.items {
             let syn::Item::Fn(f) = item else { continue };
-            let Some((module, function, arity)) = bif_attr(&f.attrs) else {
-                continue;
-            };
-            if !module.starts_with("dream") {
-                continue;
+            if let Some(verb) = beam_verb(f, &home, &file)? {
+                verbs.push(verb);
             }
-            let tier = doc_tier(&f.attrs).ok_or_else(|| {
-                format!(
-                    "{}: `{module}:{function}/{arity}` has no `stability:` tag in its rustdoc.\n\
-                     Every first-party BEAM verb carries a tier from day one (acceptance gate 4).\n\
-                     Add a doc line, e.g. `/// stability: experimental`. Tiers: {}.",
-                    file.display(),
-                    TIERS.join(" | ")
-                )
-            })?;
-            verbs.push(BeamVerb {
-                module,
-                function,
-                arity,
-                tier,
-                home: home.clone(),
-            });
         }
     }
     Ok(verbs)
@@ -209,16 +193,17 @@ fn line_is_top_level_dream_bif_attr(line: &str) -> bool {
         || (line.starts_with("#[") && line.contains("module = \"dream"))
 }
 
-/// Pull `(module, name, arity)` out of a `#[bif(...)]` /
+/// Pull `(module, name, arity, visibility)` out of a `#[bif(...)]` /
 /// `#[dreamvm_bif_macro::bif(...)]` attribute.
-fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32)> {
+fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32, BifVisibility)> {
     let attr = attrs
         .iter()
         .find(|a| a.path().segments.last().is_some_and(|s| s.ident == "bif"))?;
 
     let (mut module, mut name, mut arity) = (None, None, None);
+    let mut visibility = BifVisibility::Public;
     // Parse every key so unknown ones (`cost_fn = path`, `wants_process = true`)
-    // are consumed rather than aborting the parse; keep only the three we need.
+    // are consumed rather than aborting the parse; keep only the fields we need.
     attr.parse_nested_meta(|meta| {
         let key = meta
             .path
@@ -232,6 +217,9 @@ fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32)> {
                 ("module", syn::Lit::Str(s)) => module = Some(s.value()),
                 ("name", syn::Lit::Str(s)) => name = Some(s.value()),
                 ("arity", syn::Lit::Int(i)) => arity = i.base10_parse::<u32>().ok(),
+                ("visibility", syn::Lit::Str(s)) if s.value() == "private_nif" => {
+                    visibility = BifVisibility::PrivateNif;
+                }
                 _ => {}
             }
         }
@@ -239,7 +227,32 @@ fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32)> {
     })
     .ok()?;
 
-    Some((module?, name?, arity?))
+    Some((module?, name?, arity?, visibility))
+}
+
+fn beam_verb(f: &syn::ItemFn, home: &str, file: &Path) -> Result<Option<BeamVerb>, String> {
+    let Some((module, function, arity, visibility)) = bif_attr(&f.attrs) else {
+        return Ok(None);
+    };
+    if !module.starts_with("dream") || visibility == BifVisibility::PrivateNif {
+        return Ok(None);
+    }
+    let tier = doc_tier(&f.attrs).ok_or_else(|| {
+        format!(
+            "{}: `{module}:{function}/{arity}` has no `stability:` tag in its rustdoc.\n\
+             Every first-party BEAM verb carries a tier from day one (acceptance gate 4).\n\
+             Add a doc line, e.g. `/// stability: experimental`. Tiers: {}.",
+            file.display(),
+            TIERS.join(" | ")
+        )
+    })?;
+    Ok(Some(BeamVerb {
+        module,
+        function,
+        arity,
+        tier,
+        home: home.to_owned(),
+    }))
 }
 
 /// The tier named by a `stability:` line anywhere in an item's rustdoc.
@@ -377,7 +390,7 @@ fn cross_check_against_registry(scanned: &[BeamVerb]) -> Result<(), String> {
 
     let mut missing = Vec::new();
     for e in BIF_REGISTRY.iter() {
-        if !e.module.starts_with("dream") {
+        if e.visibility == BifVisibility::PrivateNif || !e.module.starts_with("dream") {
             continue;
         }
         if !found.contains(&(e.module, e.function, e.arity)) {
@@ -896,7 +909,38 @@ mod tests {
         };
         assert_eq!(
             bif_attr(&f.attrs),
-            Some(("dreamvm".into(), "blocking_pool_info".into(), 0))
+            Some((
+                "dreamvm".into(),
+                "blocking_pool_info".into(),
+                0,
+                BifVisibility::Public,
+            ))
+        );
+    }
+
+    #[test]
+    fn private_dream_bif_is_not_a_public_surface_verb() {
+        let f: syn::ItemFn = syn::parse_quote! {
+            #[bif(
+                module = "dreamvm_internal",
+                name = "loader_helper",
+                arity = 1,
+                visibility = "private_nif"
+            )]
+            fn helper() {}
+        };
+        assert_eq!(
+            bif_attr(&f.attrs),
+            Some((
+                "dreamvm_internal".into(),
+                "loader_helper".into(),
+                1,
+                BifVisibility::PrivateNif,
+            ))
+        );
+        assert_eq!(
+            beam_verb(&f, "dreamvm-private-test", Path::new("private.rs")).unwrap(),
+            None,
         );
     }
 

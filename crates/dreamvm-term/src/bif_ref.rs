@@ -75,6 +75,22 @@ pub trait BifResolver {
         None
     }
 
+    /// Resolve the native body for a loaded module's local `nif_start` stub.
+    ///
+    /// This is intentionally narrower than external MFA resolution. OTP may
+    /// name a function in a module's `-nifs` attribute without exporting it;
+    /// the loader must bind that local stub while `call_ext`, dynamic apply,
+    /// and `function_exported/3` continue to observe `undef` or `false`.
+    /// Implementors without private native rows inherit ordinary BIF lookup.
+    fn resolve_nif_intercept(
+        &self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Option<BifRef> {
+        self.resolve_bif(module, function, arity)
+    }
+
     /// Resolve a process-context BIF to its process-BIF table index.
     ///
     /// IR lowering uses this to cache direct `call_ext` and `call_ext_only`

@@ -36205,6 +36205,22 @@ mod tests {
         let mut bif_table = BifTable::new();
         bif_table.extend_process_bif_resolver();
         let process_bif_table = ProcessBifTable::new();
+        let env_module = erly_symbols::Atom::from_utf8(b"dreamvm_rustler_timeslice_test")
+            .expect("fixture module atom");
+        let env_function = erly_symbols::Atom::from_utf8(b"rustler_consume_timeslice")
+            .expect("fixture function atom");
+        assert_eq!(
+            bif_table.lookup_nif_intercept(env_module.as_str(), env_function.as_str(), 1,),
+            None,
+            "the Env registration must exercise the process-resolver arm",
+        );
+        let expected_sentinel = dreamvm_term::BifResolver::resolve_nif_intercept(
+            &bif_table,
+            &env_module,
+            &env_function,
+            1,
+        )
+        .expect("local Env NIF must resolve through its process sentinel");
 
         let bytes = include_bytes!("../tests/fixtures/dreamvm_rustler_timeslice_test.beam");
         let module_info = parse_beam(bytes)
@@ -36219,6 +36235,10 @@ mod tests {
                 _ => None,
             })
             .expect("the real NIF stub must lower to NifStartBifIntercept");
+        assert_eq!(
+            sentinel, expected_sentinel,
+            "real BEAM lowering must retain the process-resolver sentinel",
+        );
         let process_idx = bif_table
             .process_bif_index(sentinel)
             .expect("the intercept must carry a process-BIF sentinel");
@@ -50230,6 +50250,7 @@ mod tests {
                 None,
             ),
             capability: None,
+            visibility: dreamvm_error::BifVisibility::Public,
             native_impl: env!("CARGO_PKG_NAME"),
             origin: module_path!(),
         }]);

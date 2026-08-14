@@ -776,6 +776,12 @@ impl<B: BifResolver> BifResolver for ValidationBifResolver<'_, B> {
             .resolve_bif(module, function, arity)
             .map(|_| BifRef::new(0))
     }
+
+    fn resolve_nif_intercept(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
+        self.0
+            .resolve_nif_intercept(module, function, arity)
+            .map(|_| BifRef::new(0))
+    }
 }
 
 struct PlanDecoder<'a> {
@@ -2956,17 +2962,17 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 continue;
             };
             if matches!(instructions[body], Instruction::NifStart) {
-                instructions[body] =
-                    match self
-                        .bifs
-                        .resolve_bif(name.atom(), function.name.atom(), function.arity)
-                    {
-                        Some(bif) => Instruction::NifStartBifIntercept {
-                            bif,
-                            arity: function.arity,
-                        },
-                        None => Instruction::NifStart,
-                    };
+                instructions[body] = match self.bifs.resolve_nif_intercept(
+                    name.atom(),
+                    function.name.atom(),
+                    function.arity,
+                ) {
+                    Some(bif) => Instruction::NifStartBifIntercept {
+                        bif,
+                        arity: function.arity,
+                    },
+                    None => Instruction::NifStart,
+                };
             }
         }
         crate::lower::check_label_refs(&instructions, &label_offsets)
@@ -4702,6 +4708,60 @@ mod tests {
             rebound_uncovered.module.instructions[1],
             Instruction::NifStart
         ));
+    }
+
+    #[test]
+    fn nif_start_wire_marker_rebinds_process_resolver_sentinel() {
+        use dreamvm_bif_erlang::BifTable;
+
+        let mut module = simple_module();
+        module.name = indexed("erlang", 0);
+        module.functions[0].name = indexed("spawn_link", 1);
+        module.functions[0].arity = 1;
+        module.instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::NifStart,
+            Instruction::Return,
+        ];
+        let plan = AtomAdmissionPlan::new(vec![atom("erlang"), atom("spawn_link")]).unwrap();
+        let bytes = encode_relocatable_module(&module, &plan, &NoBifs).unwrap();
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let module_atom = atom("erlang");
+        let function_atom = atom("spawn_link");
+        assert_eq!(bifs.lookup_nif_intercept("erlang", "spawn_link", 1), None);
+        assert_eq!(
+            bifs.resolve_static_bif(&module_atom, &function_atom, 1),
+            None
+        );
+        let sentinel = bifs
+            .resolve_bif(&module_atom, &function_atom, 1)
+            .expect("spawn_link/1 process sentinel");
+        assert_eq!(
+            bifs.resolve_nif_intercept(&module_atom, &function_atom, 1),
+            Some(sentinel),
+        );
+
+        let decoded = decode_relocatable_module(
+            &bytes,
+            &CountingLowerer::default(),
+            &bifs,
+            BeamSourceIdentity::Synthetic,
+            true,
+            RelocatableDecodeLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            decoded.module.instructions[1],
+            Instruction::NifStartBifIntercept { bif, arity: 1 } if bif == sentinel
+        ));
+        assert!(bifs.process_bif_index(sentinel).is_some());
+        assert_eq!(
+            encode_relocatable_module(&decoded.module, &decoded.atom_plan, &NoBifs).unwrap(),
+            bytes,
+            "the VM-local process sentinel must remain absent from persistent bytes",
+        );
     }
 
     #[test]

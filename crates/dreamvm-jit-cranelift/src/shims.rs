@@ -3849,6 +3849,7 @@ mod tests {
                 None,
             ),
             capability: None,
+            visibility: dreamvm_error::BifVisibility::Public,
             native_impl: env!("CARGO_PKG_NAME"),
             origin: module_path!(),
         }]);

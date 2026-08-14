@@ -55,6 +55,10 @@ The optional attributes select a different execution context:
 - `charge_owner = "descriptor" | "body" | "continuation" | "intercept"`:
   classify which component owns reduction charging for audit and calibration;
   defaults to `descriptor` and does not alter runtime accounting.
+- `visibility = "private_nif"`: admit the body only for the declaring loaded
+  module's local `nif_start` stub. Ordinary BIFs default to `public` and remain
+  externally resolvable. Use the private form only when OTP names a helper in
+  `-nifs` but omits it from the module exports.
 
 `wants_env`, `wants_process`, and dirty scheduling are mutually exclusive.
 The macro rejects incompatible combinations and parameter-count mismatches.
@@ -218,6 +222,8 @@ Inventory registration follows the function form:
 
 The runtime builds its dispatch tables from those inventories. Process-aware
 BIFs are not maintained in a separate hand-written registry.
+`visibility = "private_nif"` is limited to the stateless registration form
+because local `nif_start` interception dispatches through that table.
 
 All three registration forms carry one executable `BifCostModel` and the same
 cold `BifCostMetadata`. A literal, const path, or default becomes `Constant`; a

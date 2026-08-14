@@ -158,8 +158,11 @@ iterator allocation. The arena build also detaches the continuation before it
 survives another scheduler slot. `term_root_count` is exhaustive over the same
 typed variants and supplies the scheduler's nonmutating capacity declaration.
 
-`BifFn`, `BifRegistration`, and `BifDeclaration` are the shared stateless-BIF
-inventory vocabulary. `BifCostModel` is the executable descriptor vocabulary:
+`BifFn`, `BifRegistration`, `BifVisibility`, and `BifDeclaration` are the
+shared stateless-BIF inventory vocabulary. `BifVisibility` distinguishes an
+ordinary externally resolvable body from an OTP-style private NIF helper that
+only its loaded module's local stub may bind. `BifCostModel` is the executable
+descriptor vocabulary:
 `Constant` holds flat costs and `NativeCallback` holds both the dynamic callback
 and its authored expression. Keeping the expression with the callback gives
 dispatch and census code one authoritative representation. `extra_reductions`

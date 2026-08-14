@@ -407,7 +407,8 @@ pub fn lower(
         // `-nifs([...])` function whose NIF failed to load.
         if let Some(first_idx) = first_body_instruction_index(&instructions, func_start)
             && matches!(instructions[first_idx], Instruction::NifStart)
-            && let Some(bif_ref) = bif_resolver.resolve_bif(&module.name, &func.name, func.arity)
+            && let Some(bif_ref) =
+                bif_resolver.resolve_nif_intercept(&module.name, &func.name, func.arity)
         {
             instructions[first_idx] = Instruction::NifStartBifIntercept {
                 bif: bif_ref,

@@ -1,5 +1,6 @@
 //! End-to-end tests of the registered `prim_file:*` + `erl_prim_loader:*`
-//! BIFs, exercised through `BIF_REGISTRY`.
+//! BIFs, exercised through the public `BIF_REGISTRY` and the distinct local
+//! NIF registry where the loaded OTP module owns a private stub.
 //!
 //! Each test:
 //!
@@ -13,6 +14,8 @@
 use std::fs;
 use std::io::Write;
 
+#[cfg(unix)]
+use dreamvm_bif_file::PRIVATE_NIF_REGISTRY;
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry, list_dir_detached};
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
@@ -52,6 +55,14 @@ fn lookup(module: &str, function: &str, arity: u32) -> &'static BifEntry {
         .iter()
         .find(|e| e.module == module && e.function == function && e.arity == arity)
         .unwrap_or_else(|| panic!("BIF {module}:{function}/{arity} not registered"))
+}
+
+#[cfg(unix)]
+fn lookup_private_nif(module: &str, function: &str, arity: u32) -> &'static BifEntry {
+    PRIVATE_NIF_REGISTRY
+        .iter()
+        .find(|e| e.module == module && e.function == function && e.arity == arity)
+        .unwrap_or_else(|| panic!("private NIF {module}:{function}/{arity} not registered"))
 }
 
 fn call_list_dir(arg: Term) -> Term {
@@ -638,7 +649,7 @@ fn prim_file_list_dir_all_non_path_arg_is_badarg() {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:get_cwd/0 + set_cwd/1
+// prim_file:get_cwd/0 + get_device_cwd_nif/1 + set_cwd/1
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -676,6 +687,30 @@ fn prim_file_get_cwd_matches_process_cwd() {
         expected.to_str().unwrap(),
         "get_cwd/0 must match std::env::current_dir()"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn prim_file_get_device_cwd_matches_unix_nif_argument_precedence() {
+    let bif = lookup_private_nif("prim_file", "get_device_cwd_nif", 1);
+    let enotsup = tuple([atom_term("error"), atom_term("enotsup")]);
+
+    for drive in [1i64, i64::from(i32::MAX), i64::from(i32::MIN)] {
+        assert_eq!(expect_term((bif.func)(&[Term::from(drive)])), enotsup);
+    }
+
+    for malformed in [
+        Term::from(i64::from(i32::MAX) + 1),
+        Term::from(i64::from(i32::MIN) - 1),
+        Term::bigint(num_bigint::BigInt::from(1u8) << 80),
+        binary_term(b"c:"),
+        Term::nil(),
+    ] {
+        let NativeOutcome::Except(exception) = (bif.func)(&[malformed]) else {
+            panic!("expected badarg from a malformed drive index");
+        };
+        assert_eq!(exception.value, atom_term("badarg"));
+    }
 }
 
 // `set_cwd` mutates global process state, so the successful-call path

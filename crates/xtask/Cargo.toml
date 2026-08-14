@@ -26,6 +26,7 @@ erly-symbols = { workspace = true }
 # the read side.
 flate2 = { workspace = true }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }

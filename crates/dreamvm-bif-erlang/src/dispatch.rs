@@ -15,7 +15,7 @@
 use std::sync::LazyLock;
 
 use dreamvm_error::{
-    BifCostPole, BifRegistration, BifSchedule, EmbeddedBifCostOverlay, Exception,
+    BifCostPole, BifRegistration, BifSchedule, BifVisibility, EmbeddedBifCostOverlay, Exception,
     NativeAuthoringSurface, ResolvedBifCostProvenance,
 };
 use dreamvm_term::{BifRef, BifResolver, BifSymbolizer, Pid, Term, VmIdentityDomain};
@@ -311,6 +311,12 @@ fn mfa_index_get(index: &MfaIndex, module: &str, function: &str, arity: u32) -> 
 #[derive(Clone)]
 pub struct BifTable {
     by_mfa: MfaIndex,
+    /// Loader-only index for native rows that may replace local NIF stubs.
+    ///
+    /// Public rows appear in both indexes. `PrivateNif` rows appear only
+    /// here, so the loader can bind the containing module's `nif_start` while
+    /// external and dynamic MFA dispatch remain on `by_mfa`.
+    nif_by_mfa: MfaIndex,
     /// All inventory-collected BIF entries. Indexed by BifRef (0..N).
     /// Owned so dispatch is O(1) by index without re-visiting the inventory.
     entries: Vec<BifRegistration>,
@@ -457,11 +463,13 @@ impl BifTable {
                 registration.function,
                 registration.arity,
                 registration.capability,
+                registration.visibility,
                 registration.native_impl,
                 registration.origin,
             )
         });
         let mut by_mfa = MfaIndex::default();
+        let mut nif_by_mfa = MfaIndex::default();
         let enabled_capabilities: Vec<String> =
             enabled.iter().map(|tag| (*tag).to_string()).collect();
         let mut entries = Vec::with_capacity(raw.len());
@@ -472,14 +480,24 @@ impl BifTable {
                 None => true,
                 Some(tag) => enabled.contains(&tag),
             };
-            if admitted
-                && mfa_index_insert(&mut by_mfa, reg.module, reg.function, reg.arity, bif_ref)
-                    .is_some()
-            {
-                panic!(
-                    "duplicate BIF registration in inventory for {}:{}/{} at index {idx}",
-                    reg.module, reg.function, reg.arity,
-                );
+            if admitted {
+                if mfa_index_insert(
+                    &mut nif_by_mfa,
+                    reg.module,
+                    reg.function,
+                    reg.arity,
+                    bif_ref,
+                )
+                .is_some()
+                {
+                    panic!(
+                        "duplicate BIF registration in inventory for {}:{}/{} at index {idx}",
+                        reg.module, reg.function, reg.arity,
+                    );
+                }
+                if reg.visibility == BifVisibility::Public {
+                    mfa_index_insert(&mut by_mfa, reg.module, reg.function, reg.arity, bif_ref);
+                }
             }
             let resolved = cost_overlay.resolve(
                 BifCostPole::Stateless,
@@ -499,6 +517,7 @@ impl BifTable {
                 func: reg.func,
                 cost_metadata: reg.cost_metadata,
                 capability: reg.capability,
+                visibility: reg.visibility,
                 native_impl: reg.native_impl,
                 origin: reg.origin,
             });
@@ -624,6 +643,7 @@ impl BifTable {
 
         Self {
             by_mfa,
+            nif_by_mfa,
             entries,
             entry_cost_provenance,
             ext: Vec::new(),
@@ -874,7 +894,8 @@ impl BifTable {
                 "runtime Rustler dirty BIF extensions are unsupported: the admission companion \
                  must be linked from the same generated declaration"
             );
-            if mfa_index_get(&self.by_mfa, entry.module, entry.function, entry.arity).is_some() {
+            if mfa_index_get(&self.nif_by_mfa, entry.module, entry.function, entry.arity).is_some()
+            {
                 continue;
             }
             let idx = self.entries.len() + self.ext.len();
@@ -885,12 +906,21 @@ impl BifTable {
             });
             if admitted {
                 mfa_index_insert(
-                    &mut self.by_mfa,
+                    &mut self.nif_by_mfa,
                     entry.module,
                     entry.function,
                     entry.arity,
                     BifRef::new(idx as u32),
                 );
+                if entry.visibility == BifVisibility::Public {
+                    mfa_index_insert(
+                        &mut self.by_mfa,
+                        entry.module,
+                        entry.function,
+                        entry.arity,
+                        BifRef::new(idx as u32),
+                    );
+                }
             }
             let resolved = self.cost_overlay.resolve(
                 BifCostPole::Stateless,
@@ -932,7 +962,8 @@ impl BifTable {
             );
             let idx = self.entries.len() + self.ext.len();
             let bif_ref = BifRef::new(idx as u32);
-            if mfa_index_get(&self.by_mfa, entry.module, entry.function, entry.arity).is_some() {
+            if mfa_index_get(&self.nif_by_mfa, entry.module, entry.function, entry.arity).is_some()
+            {
                 panic!(
                     "duplicate BIF registration for {}:{}/{} at ext index {idx}",
                     entry.module, entry.function, entry.arity,
@@ -945,12 +976,21 @@ impl BifTable {
             });
             if admitted {
                 mfa_index_insert(
-                    &mut self.by_mfa,
+                    &mut self.nif_by_mfa,
                     entry.module,
                     entry.function,
                     entry.arity,
                     bif_ref,
                 );
+                if entry.visibility == BifVisibility::Public {
+                    mfa_index_insert(
+                        &mut self.by_mfa,
+                        entry.module,
+                        entry.function,
+                        entry.arity,
+                        bif_ref,
+                    );
+                }
             }
             let resolved = self.cost_overlay.resolve(
                 BifCostPole::Stateless,
@@ -991,6 +1031,22 @@ impl BifTable {
         mfa_index_get(&self.by_mfa, module, function, arity)
     }
 
+    /// Resolve a native body for the containing loaded module's NIF stub.
+    ///
+    /// This method is loader authority, not an alternate runtime dispatch
+    /// path. It includes public and `PrivateNif` rows admitted for this VM;
+    /// ordinary external and dynamic calls must use [`Self::lookup`].
+    #[inline]
+    pub fn lookup_nif_intercept(&self, module: &str, function: &str, arity: u32) -> Option<BifRef> {
+        mfa_index_get(&self.nif_by_mfa, module, function, arity)
+    }
+
+    #[inline]
+    fn lookup_process_resolver(&self, module: &str, function: &str, arity: u32) -> Option<BifRef> {
+        let key = (module.to_string(), function.to_string(), arity);
+        self.process_resolver.get(&key).copied()
+    }
+
     /// Retrieve the `BifEntry` for a resolved [`BifRef`].
     ///
     /// Returns `None` if the index is out of range. Only covers
@@ -1016,6 +1072,7 @@ impl BifTable {
                 cost_metadata: e.cost_metadata,
                 resolved_cost_provenance: self.entry_cost_provenance[idx],
                 capability: e.capability,
+                visibility: e.visibility,
                 native_impl: e.native_impl,
                 origin: e.origin,
                 func: e.func,
@@ -1031,6 +1088,7 @@ impl BifTable {
                 cost_metadata: e.cost_metadata,
                 resolved_cost_provenance: self.ext_cost_provenance[ext_idx],
                 capability: e.capability,
+                visibility: e.visibility,
                 native_impl: e.native_impl,
                 origin: e.origin,
                 func: e.func,
@@ -1291,15 +1349,16 @@ impl BifTable {
     /// Fingerprint the exact dense BIF inventory represented by this table.
     ///
     /// The table is the canonical producer because it owns the final MFA
-    /// lookup, stable indices, capabilities, implementation provenance, trap
-    /// contract, and wrapper requirements consumed by native lowering.
+    /// lookup, loader-only NIF admission, stable indices, capabilities,
+    /// implementation provenance, trap contract, and wrapper requirements
+    /// consumed by native lowering.
     ///
     /// # Errors
     ///
     /// Returns the first missing dense table row.
     pub fn abi_fingerprint(&self) -> Result<BifAbiFingerprint, BifAbiFingerprintError> {
         let mut hasher = Sha256::new();
-        hasher.update(b"DREAM_STATIC_BIF_ABI_V1");
+        hasher.update(b"DREAM_STATIC_BIF_ABI_V2");
         hasher.update((self.total_len() as u64).to_le_bytes());
         for index in 0..self.total_len() {
             let bif = BifRef::new(index as u32);
@@ -1311,10 +1370,17 @@ impl BifTable {
             hash_bif_abi_string(&mut hasher, entry.function);
             hasher.update(entry.arity.to_le_bytes());
             hash_bif_abi_optional_string(&mut hasher, entry.capability);
+            hasher.update([match entry.visibility {
+                BifVisibility::Public => 0,
+                BifVisibility::PrivateNif => 1,
+            }]);
             hash_bif_abi_string(&mut hasher, entry.native_impl);
             hash_bif_abi_string(&mut hasher, entry.origin);
             hasher.update([u8::from(
                 self.lookup(entry.module, entry.function, entry.arity) == Some(bif),
+            )]);
+            hasher.update([u8::from(
+                self.lookup_nif_intercept(entry.module, entry.function, entry.arity) == Some(bif),
             )]);
             hasher.update([u8::from(self.bif_may_trap(bif))]);
             hasher.update([u8::from(self.requires_wrapper(bif))]);
@@ -1430,6 +1496,8 @@ pub struct BifEntryView<'a> {
     pub resolved_cost_provenance: ResolvedBifCostProvenance,
     /// Optional construction-time capability gate.
     pub capability: Option<&'a str>,
+    /// BEAM-side lookup visibility of this dense dispatch row.
+    pub visibility: BifVisibility,
     /// Cargo package that emitted or owns the registration.
     pub native_impl: &'a str,
     /// Rust declaration or manual-registry provenance.
@@ -1457,14 +1525,7 @@ impl BifResolver for BifTable {
     /// `BifFn` path, [`BifTable::dispatch`] panics with a diagnostic.
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
-            .or_else(|| {
-                let key = (
-                    module.as_str().to_string(),
-                    function.as_str().to_string(),
-                    arity,
-                );
-                self.process_resolver.get(&key).copied()
-            })
+            .or_else(|| self.lookup_process_resolver(module.as_str(), function.as_str(), arity))
     }
 
     /// Static-table-only resolution for the IR external-function BIF cache.
@@ -1479,6 +1540,11 @@ impl BifResolver for BifTable {
         self.lookup(module.as_str(), function.as_str(), arity)
     }
 
+    fn resolve_nif_intercept(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
+        self.lookup_nif_intercept(module.as_str(), function.as_str(), arity)
+            .or_else(|| self.lookup_process_resolver(module.as_str(), function.as_str(), arity))
+    }
+
     /// Process-BIF-table-only resolution for direct `call_ext` hints.
     ///
     /// [`BifTable::extend_process_bif_resolver`] stores sentinel [`BifRef`]
@@ -1487,12 +1553,7 @@ impl BifResolver for BifTable {
     /// builds from the same registry order, so the offset is also the dispatch
     /// slot index.
     fn resolve_process_bif_index(&self, module: &Atom, function: &Atom, arity: u32) -> Option<u32> {
-        let key = (
-            module.as_str().to_string(),
-            function.as_str().to_string(),
-            arity,
-        );
-        let bif = self.process_resolver.get(&key).copied()?;
+        let bif = self.lookup_process_resolver(module.as_str(), function.as_str(), arity)?;
         debug_assert!(bif.index() >= PROCESS_BIF_SENTINEL_BASE);
         Some(bif.index() - PROCESS_BIF_SENTINEL_BASE)
     }
@@ -1580,6 +1641,46 @@ mod tests {
             bare.abi_fingerprint().expect("dense table"),
             capable.abi_fingerprint().expect("dense table"),
             "lookup admission is part of the callable ABI"
+        );
+    }
+
+    #[test]
+    fn abi_fingerprint_tracks_capability_gated_private_nif_admission() {
+        let registration = BifRegistration {
+            module: "private_capability_test",
+            function: "hidden",
+            arity: 1,
+            cost_model: dreamvm_error::BifCostModel::Constant(1),
+            func: dummy_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: Some("private-capability-test"),
+            visibility: BifVisibility::PrivateNif,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        };
+        let mut disabled = BifTable::new();
+        disabled.extend_entries([registration]);
+        let mut enabled = BifTable::with_capabilities(&["private-capability-test"]);
+        enabled.extend_entries([registration]);
+
+        assert_eq!(
+            disabled.lookup("private_capability_test", "hidden", 1),
+            None
+        );
+        assert_eq!(enabled.lookup("private_capability_test", "hidden", 1), None);
+        assert_eq!(
+            disabled.lookup_nif_intercept("private_capability_test", "hidden", 1),
+            None
+        );
+        assert!(
+            enabled
+                .lookup_nif_intercept("private_capability_test", "hidden", 1)
+                .is_some()
+        );
+        assert_ne!(
+            disabled.abi_fingerprint().expect("dense table"),
+            enabled.abi_fingerprint().expect("dense table"),
+            "loader-only capability admission is part of the BIF ABI"
         );
     }
 
@@ -1673,6 +1774,38 @@ mod tests {
         assert_eq!(table.process_bif_index(past_end), None);
     }
 
+    #[test]
+    fn local_nif_resolution_retains_process_bif_sentinels() {
+        let mut table = BifTable::new();
+        table.extend_process_bif_resolver();
+        let (module, function, arity) = table
+            .process_symbols
+            .iter()
+            .find(|(module, function, arity)| {
+                table
+                    .lookup_nif_intercept(module, function, *arity)
+                    .is_none()
+            })
+            .expect("process registry must contain a process-only MFA");
+        let module_atom = atom(module);
+        let function_atom = atom(function);
+        let sentinel = table
+            .resolve_bif(&module_atom, &function_atom, *arity)
+            .expect("process resolver sentinel");
+
+        assert_eq!(table.lookup(module, function, *arity), None);
+        assert_eq!(
+            table.resolve_static_bif(&module_atom, &function_atom, *arity),
+            None
+        );
+        assert_eq!(
+            table.resolve_nif_intercept(&module_atom, &function_atom, *arity),
+            Some(sentinel),
+            "local NIF binding must retain the pre-existing process resolver arm",
+        );
+        assert!(table.process_bif_index(sentinel).is_some());
+    }
+
     // -----------------------------------------------------------------------
     // Structured extensions are reachable via lookup + entry_view
     // -----------------------------------------------------------------------
@@ -1719,6 +1852,41 @@ mod tests {
     }
 
     #[test]
+    fn private_nif_extension_resolves_only_for_local_stub_binding() {
+        use dreamvm_term::BifResolver;
+
+        let mut table = BifTable::new();
+        let private = BifRef::new(table.total_len() as u32);
+        table.extend_entries([
+            test_registration("private_nif_test", "hidden", 1, 1, dummy_bif).private_nif(),
+        ]);
+        let module = atom("private_nif_test");
+        let function = atom("hidden");
+
+        assert_eq!(table.lookup("private_nif_test", "hidden", 1), None);
+        assert_eq!(table.resolve_bif(&module, &function, 1), None);
+        assert_eq!(table.resolve_static_bif(&module, &function, 1), None);
+        assert_eq!(
+            table.resolve_nif_intercept(&module, &function, 1),
+            Some(private)
+        );
+        assert_eq!(
+            table
+                .entry_view(private)
+                .expect("private dense row")
+                .visibility,
+            BifVisibility::PrivateNif
+        );
+        assert_eq!(
+            table
+                .dispatch(private, &[Term::from(42i64)])
+                .into_sync_result()
+                .expect("private row remains dispatchable by its bound handle"),
+            Term::from(42i64)
+        );
+    }
+
+    #[test]
     fn structured_extension_resolves_embedded_overlay_once_when_appended() {
         static ROWS: [dreamvm_error::EmbeddedBifCost; 1] = [dreamvm_error::EmbeddedBifCost {
             pole: dreamvm_error::BifCostPole::Stateless,
@@ -1748,6 +1916,7 @@ mod tests {
                 None,
             ),
             capability: None,
+            visibility: BifVisibility::Public,
             native_impl: "overlay-native",
             origin: "overlay::run",
         }]);
@@ -1861,6 +2030,7 @@ mod tests {
             cost_metadata: metadata,
             func: dummy_bif,
             capability: Some("metadata-test"),
+            visibility: BifVisibility::Public,
             native_impl: "metadata-test-crate",
             origin: "metadata_test::structured",
         }]);
@@ -1893,6 +2063,7 @@ mod tests {
             cost_metadata: metadata,
             func: dummy_bif,
             capability: Some("metadata-test"),
+            visibility: BifVisibility::Public,
             native_impl: "metadata-test-crate",
             origin: "metadata_test::structured",
         }]);
@@ -2290,6 +2461,7 @@ mod tests {
                 Some("1"),
             ),
             capability: None,
+            visibility: BifVisibility::Public,
             native_impl: "jit-dirty-probe",
             origin: "dispatch::tests",
         }]);
@@ -2319,6 +2491,7 @@ mod tests {
                 Some("1"),
             ),
             capability: None,
+            visibility: BifVisibility::Public,
             native_impl: "invalid-rustler-extension",
             origin: "dispatch::tests",
         };

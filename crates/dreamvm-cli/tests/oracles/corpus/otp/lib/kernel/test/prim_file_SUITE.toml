@@ -88,7 +88,7 @@ name = "prim_file_SUITE.erl"
 "append" = "ok"
 "close" = "ok"
 "cur_dir_0" = "ok"
-"cur_dir_1" = "failed"
+"cur_dir_1" = "ok"
 "datasync" = "ok"
 "delete" = "ok"
 "e_del_dir" = "ok"
@@ -130,26 +130,6 @@ name = "prim_file_SUITE.erl"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "cur_dir_1"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-`erlang:nif_error/1` is undefined, so `prim_file`'s own NIF stub raises the
-wrong exception. The case calls `prim_file:get_dcwd/1`, which reaches
-`prim_file:get_device_cwd_nif/1`; DREAM does not intercept that function, so
-the pure-Erlang body runs and calls `erlang:nif_error(_)`, which is itself
-missing: `undefined function erlang:nif_error/1` at `prim_file.erl:869`.
-
-ADDRESS, and two separable pieces. `erlang:nif_error/1,2` is a documented BIF
-whose whole job is to raise on behalf of an unloaded NIF, and every OTP module
-with a NIF stub calls it, so its absence turns "this NIF is not loaded" into
-"the emulator is missing a BIF" everywhere, not only here. Separately,
-`get_device_cwd_nif/1` (the per-drive cwd, a Windows concept) has no DREAM
-implementation; on a POSIX host OTP still answers rather than raising.
-"""
 
 [[suite.divergence]]
 case = "large_write"

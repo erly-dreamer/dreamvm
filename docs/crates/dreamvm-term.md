@@ -58,7 +58,8 @@ The main public types are:
 - `portable_hash`, the borrowed adapter from `Term` to the canonical
   `erly-term-hash` implementation of OTP's `phash2` and legacy `phash`; and
 - `BifRef`, `BifResolver`, and `BifSymbolizer`, the compact BIF operand handle
-  plus its stable MFA binding seams used by the IR and interpreter.
+  plus its stable public-MFA, local-NIF, and inverse binding seams used by the
+  IR and interpreter.
 
 `Term` represents small and large integers, floats, atoms, references and magic
 references, funs, ports, resources, pids, tuples, maps, nil, cons cells,

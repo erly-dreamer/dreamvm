@@ -3,8 +3,8 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::{
-    BifCostMetadata, BifRegistration, BifSchedule, DeclaredBifCostKind, DeclaredBifCostProvenance,
-    NativeAuthoringSurface, ReductionChargeOwner,
+    BifCostMetadata, BifRegistration, BifSchedule, BifVisibility, DeclaredBifCostKind,
+    DeclaredBifCostProvenance, NativeAuthoringSurface, ReductionChargeOwner,
 };
 use dreamvm_process::{ProcessBifRegistration, ResidentOps};
 use dreamvm_resources::cancel::CancelToken;
@@ -88,6 +88,15 @@ fn dynamic(_value: Term) -> i64 {
 }
 
 #[bif(
+    module = "cost_metadata_test",
+    name = "private_helper",
+    visibility = "private_nif"
+)]
+fn private_helper() -> i64 {
+    19
+}
+
+#[bif(
     module = "cost_metadata_process_test",
     name = "process",
     arity = 0,
@@ -132,6 +141,7 @@ fn assert_metadata(
 #[test]
 fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
     let default = registration("default_descriptor");
+    assert_eq!(default.visibility, BifVisibility::Public);
     assert_eq!(default.cost_model.constant(), Some(1));
     assert_eq!(
         default.cost_metadata.declared_cost_kind,
@@ -188,6 +198,9 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
     );
     assert_eq!(dynamic.cost_metadata.declared_cost, None);
 
+    let private = registration("private_helper");
+    assert_eq!(private.visibility, BifVisibility::PrivateNif);
+
     for (function, cost, schedule) in [
         ("dirty_cpu", 6, BifSchedule::DirtyCpu),
         ("dirty_io", 7, BifSchedule::DirtyIo),
@@ -206,7 +219,7 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
         .filter(|reg| reg.module == MODULE)
         .count();
     assert_eq!(
-        module_entries, 8,
+        module_entries, 9,
         "metadata must not duplicate inventory rows"
     );
 

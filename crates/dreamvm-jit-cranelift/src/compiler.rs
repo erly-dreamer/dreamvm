@@ -22402,23 +22402,23 @@ mod tests {
         // and material assertions below must remain stable.
         assert_eq!(
             digest(format!("{graph:#?}").as_bytes()).to_string(),
-            "3ee0a62882282e81abe0314bfdf5166620faf672d381300d09dd3666ff87b2c2"
+            "9a39655f7a85fd7e1f7ac183081e28e87102e99ccafb942191fb050767b8d16f"
         );
         assert_eq!(
             digest(format!("{plan:#?}").as_bytes()).to_string(),
-            "a0d419d238c4688334b3e34e1d8f84880ad8d67c31c4fb5c85e51a91946c69d7"
+            "afba2fc35612960ca8b70d1ed130ef6814ce5532a0da4f3c42c4d89949ab6b61"
         );
 
         assert_eq!(product.object().len(), 6_464);
         assert_eq!(
             digest(product.object()).to_string(),
-            "1b2f6a310d3a41207687603137e4803d498d6ad170132ee8173e6f9020c55770"
+            "1576b1dc647b64a0398c20cc5fe37faaf519c6ad55de70cf61eeca4e6e15eaa2"
         );
         let manifest = product.manifest().canonical_bytes();
         assert_eq!(manifest.len(), 1_109);
         assert_eq!(
             digest(&manifest).to_string(),
-            "a226f698a03bf91e7ddad2c1814d202a9f50d95a1ac26cc68e00ee277b82be2a"
+            "26646e8ed0b3958ea32ac13362f6c52cfb767edf5551724fa092e28e692fe828"
         );
 
         let materials = product
@@ -23363,11 +23363,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "arith",
             key_bytes: 328,
-            key_sha256: "bf0fcb57945e284ef363bfa693975e156be8f489b45e8c7d0c411e1b6ea4f67d",
+            key_sha256: "c2af82f4cfe12c41d6d5482d449770dac4a642972ae6b935f60c67966c599a44",
             object_bytes: 2_392,
-            object_sha256: "6ce2ccc43822ca692545ded343f82b6e3ca1552307edbc91707216460a463b46",
+            object_sha256: "a9cd0e6f8022084dc2785cc017f23f218a46e508e652873fc1e36f4552b957d0",
             manifest_bytes: 668,
-            manifest_sha256: "b8afbc27cf185163ae22a7f726b636f7ab0e0716c5808ca22fd584bebed73835",
+            manifest_sha256: "e8ce1d94d66690017bc764c29e53d614eba41ced4b75be8e537df96233ca7019",
             definition_descriptor_count: 5,
             definition_descriptor_sha256: "27f5b435e8a7b2eb40f9fb58cd5fdf4411679519e031c5ee1a9714cc887a6a58",
             relocation_count: 0,
@@ -23377,11 +23377,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "rec_mutual",
             key_bytes: 328,
-            key_sha256: "f282333e14dd3cbfed99d353cdae43d0bf08dc0ffc02a168b2fe2f15063405b9",
+            key_sha256: "fba9496e2dc537718572fd91329215a74b28429f46e3b1bb6a913bc359ab8ff2",
             object_bytes: 23_296,
-            object_sha256: "526d5522717457ab60726d342ce1be1397aadc1dac7790f024dfd3fdaae7d40d",
+            object_sha256: "5f06cc81f6e35e9de5cde90d0aa67dab12698260eb08cb5f20088856dc831ad8",
             manifest_bytes: 1_611,
-            manifest_sha256: "c50759e8bc2c1705c4b1492d21ee599e73d58f6a1cff9cefb49be9cf693558cc",
+            manifest_sha256: "fbcce7dd5c850f06b0904ce875fd7156ccbf40a521b984d17397f9fab6be37d6",
             definition_descriptor_count: 19,
             definition_descriptor_sha256: "8f61a9bdec8ba9f5a63f17865a557a588aedde31bc67d17a0d080e87c2d7b4ac",
             relocation_count: 13,
@@ -23391,11 +23391,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "sieve",
             key_bytes: 328,
-            key_sha256: "67faa992fa5a5a53f9070ac5ca7df7680a4f75c3a3473c1d2ea8bf6c2ea3c60f",
+            key_sha256: "b37659894d4ef27f484659d6b82b5170b54f4f33e1b8d5fe4c6bf024498adfa1",
             object_bytes: 2_040,
-            object_sha256: "c8fc5b19187a6ccff1a4879a0a2d92cee2ce9a0eec2e393aa129702a7c6a7583",
+            object_sha256: "2fe7026ec3c7f8d2b0972441bde841b6970a326a6b487cf77a091fae2c8bba6b",
             manifest_bytes: 599,
-            manifest_sha256: "01bb4b176ba80c334492c23d3e84b9d9e92f1ab3e52184ec091c37cb4951aa29",
+            manifest_sha256: "c10fd6a7a328d3069bf3d35a84eb77aaced532ea70f5d1742da6e1a5026c7091",
             definition_descriptor_count: 2,
             definition_descriptor_sha256: "147c4d98d9ec54809030e0de5a721d257cc7a45a5991311665ad9b22f8f697b7",
             relocation_count: 1,
@@ -23405,11 +23405,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "jit_shared_callout_literals",
             key_bytes: 328,
-            key_sha256: "f393d6c4af5d19171883c3042ed68ea2b5c56e63504397411226cd1e70198739",
+            key_sha256: "84c141a03f32beaa2b63bf087459ab2e193b9533fc5e8ce6df774554bb1451cc",
             object_bytes: 6_464,
-            object_sha256: "1b2f6a310d3a41207687603137e4803d498d6ad170132ee8173e6f9020c55770",
+            object_sha256: "1576b1dc647b64a0398c20cc5fe37faaf519c6ad55de70cf61eeca4e6e15eaa2",
             manifest_bytes: 1_109,
-            manifest_sha256: "a226f698a03bf91e7ddad2c1814d202a9f50d95a1ac26cc68e00ee277b82be2a",
+            manifest_sha256: "26646e8ed0b3958ea32ac13362f6c52cfb767edf5551724fa092e28e692fe828",
             definition_descriptor_count: 5,
             definition_descriptor_sha256: "cdae55a0c0ab632052279071cfa8201350e6ee1f555a6e2d804fcc78e7a75aea",
             relocation_count: 3,

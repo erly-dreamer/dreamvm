@@ -37,8 +37,8 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
 use dreamvm_error::{
-    BifCostMetadata, BifCostModel, BifCostPole, EmbeddedBifCostOverlay, Exception, NativeOutcome,
-    ResolvedBifCostProvenance,
+    BifCostMetadata, BifCostModel, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, Exception,
+    NativeOutcome, ResolvedBifCostProvenance,
 };
 // Cross-module `wants_process` shims (io / rand / trace / binary_to_term /
 // system_flag) are no longer imported here: the `#[bif]` macro now emits their
@@ -6065,8 +6065,9 @@ fn bif_function_exported(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    // Builtins registered in BIF_REGISTRY or PROCESS_BIF_REGISTRY are always
-    // exported -- they are the `erts_is_builtin` set in OTP `bif.c:4400`.
+    // Public builtins registered in BIF_REGISTRY or PROCESS_BIF_REGISTRY are
+    // always exported. Private local-NIF rows are not part of OTP's
+    // `erts_is_builtin` set and must fall through to the loaded export table.
     if is_builtin_by_idx(&module_name, &function_name, arity) {
         return Ok(cached_atom!("true"));
     }
@@ -6091,8 +6092,8 @@ fn bif_function_exported(
     Ok(cached_atom!("false"))
 }
 
-/// Returns `true` if `(module_atom, function_atom, arity)` matches any entry
-/// in `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY`.
+/// Returns `true` if `(module_atom, function_atom, arity)` matches a public
+/// entry in `BIF_REGISTRY` or any entry in `PROCESS_BIF_REGISTRY`.
 ///
 /// Compares the canonical atom strings directly with the registry entry
 /// strings. Used by both `erlang:function_exported/3` and
@@ -6113,7 +6114,8 @@ pub(crate) fn is_builtin_atoms(
     use crate::dispatch::BIF_REGISTRY;
     // Check pure BIF registry.
     for entry in BIF_REGISTRY.iter() {
-        if entry.arity == arity
+        if entry.visibility == BifVisibility::Public
+            && entry.arity == arity
             && module_atom.as_str() == entry.module
             && function_atom.as_str() == entry.function
         {

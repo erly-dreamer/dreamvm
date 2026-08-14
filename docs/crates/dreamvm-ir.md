@@ -26,7 +26,8 @@ in code order and:
   eager sorted canonical projection;
 - retains source-opcode provenance when one atomic tail call expands into two
   executable instructions;
-- rewrites local `nif_start` stubs to registered native BIF intercepts;
+- rewrites local `nif_start` stubs through the loader-only native resolver,
+  including OTP helpers that ordinary external MFA lookup must not expose;
 - fuses the tail-position `call_fun` sequences recognized by the OTP loader;
   and
 - rejects every dangling label before returning the module.

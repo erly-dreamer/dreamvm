@@ -469,6 +469,16 @@ struct BifArgs {
     /// unconditional BIF. Only supported on the plain form (no `wants_env` /
     /// `wants_process`).
     capability: Option<String>,
+    /// Whether BEAM may resolve this registration through ordinary external
+    /// MFA lookup or only from the declaring module's local NIF stub.
+    visibility: Visibility,
+}
+
+/// BEAM-side lookup visibility of a stateless `#[bif]` registration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    Public,
+    PrivateNif,
 }
 
 /// The scheduling class of a `#[bif]`, selected by the optional
@@ -549,6 +559,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut schedule: Schedule = Schedule::Normal;
     let mut charge_owner: Option<ChargeOwner> = None;
     let mut capability: Option<String> = None;
+    let mut visibility = Visibility::Public;
 
     for meta in &metas {
         match meta {
@@ -718,6 +729,27 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             ));
                         }
                     }
+                    "visibility" => {
+                        if let Lit::Str(s) = lit {
+                            visibility = match s.value().as_str() {
+                                "public" => Visibility::Public,
+                                "private_nif" => Visibility::PrivateNif,
+                                other => {
+                                    return Err(syn::Error::new_spanned(
+                                        lit,
+                                        format!(
+                                            "visibility must be \"public\" or \"private_nif\", got {other:?}"
+                                        ),
+                                    ));
+                                }
+                            };
+                        } else {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                "visibility must be a string literal (\"public\" or \"private_nif\")",
+                            ));
+                        }
+                    }
                     other => {
                         return Err(syn::Error::new_spanned(
                             path,
@@ -790,6 +822,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         schedule,
         charge_owner: charge_owner.unwrap_or(ChargeOwner::Descriptor),
         capability,
+        visibility,
     })
 }
 
@@ -847,6 +880,14 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             "#[bif(capability = \"...\")] is currently supported only on the plain form \
              (no wants_env / wants_process). A tagged BIF that needs process context is \
              a future extension of ADR 0036's capability axis to the Env/Process registries",
+        ));
+    }
+    if args.visibility == Visibility::PrivateNif && (args.wants_env || args.wants_process) {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig,
+            "#[bif(visibility = \"private_nif\")] is currently supported only on the plain form \
+             (no wants_env / wants_process): local nif_start interception dispatches through the \
+             stateless BIF table",
         ));
     }
 
@@ -1375,6 +1416,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             Some(tag) => quote! { ::core::option::Option::Some(#tag) },
             None => quote! { ::core::option::Option::None },
         };
+        let visibility_token = match args.visibility {
+            Visibility::Public => quote! { ::dreamvm_error::BifVisibility::Public },
+            Visibility::PrivateNif => quote! { ::dreamvm_error::BifVisibility::PrivateNif },
+        };
         quote! {
             ::inventory::submit! {
                 ::dreamvm_error::BifRegistration {
@@ -1385,6 +1430,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     func: #shim_name,
                     cost_metadata: #cost_metadata_token,
                     capability: #capability_token,
+                    visibility: #visibility_token,
                     native_impl: ::core::env!("CARGO_PKG_NAME"),
                     origin: ::core::module_path!(),
                 }

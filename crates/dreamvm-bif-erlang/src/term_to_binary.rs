@@ -2381,6 +2381,13 @@ mod tests {
         110, 102, 111, 98, 0, 0, 1, 0,
     ];
 
+    /// EXPORT_EXT for OTP's private `prim_file:get_device_cwd_nif/1` helper.
+    #[cfg(unix)]
+    const EXPORT_EXT_PRIM_FILE_DEVICE_CWD_1: &[u8] = &[
+        131, 113, 119, 9, 112, 114, 105, 109, 95, 102, 105, 108, 101, 119, 18, 103, 101, 116, 95,
+        100, 101, 118, 105, 99, 101, 95, 99, 119, 100, 95, 110, 105, 102, 97, 1,
+    ];
+
     /// Build a process table whose atom set covers `lists`, `reverse`,
     /// `module_info`, and whose active export-entry registry contains
     /// `lists:reverse/1`. The atoms exist for ALL three test MFAs, so the
@@ -2400,6 +2407,93 @@ mod tests {
         )]);
         pt.set_export_lookup(registry);
         pt
+    }
+
+    #[cfg(unix)]
+    fn proc_table_for_private_nif_export() -> ProcessTable {
+        let mut table = make_proc_table();
+        for name in ["prim_file", "get_device_cwd_nif"] {
+            table.atom_table().intern(name).unwrap();
+        }
+        table.set_export_lookup(Arc::new(crate::export_registry::ExportRegistry::new()));
+        table
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bif_safe_decode_requires_an_active_export_entry_for_private_nif_funs() {
+        let module = Atom::from_utf8(b"prim_file").unwrap();
+        let function = Atom::from_utf8(b"get_device_cwd_nif").unwrap();
+        assert!(
+            crate::dispatch::BIF_REGISTRY.iter().any(|entry| {
+                entry.module == "prim_file"
+                    && entry.function == "get_device_cwd_nif"
+                    && entry.arity == 1
+                    && entry.visibility == dreamvm_error::BifVisibility::PrivateNif
+            }),
+            "the supported-host private helper must be linked into this test"
+        );
+        assert!(!crate::process::is_builtin_atoms(&module, &function, 1));
+
+        let mut table = proc_table_for_private_nif_export();
+        let pid = spawn_caller(&mut table);
+        let safe_decode = |table: &mut ProcessTable| {
+            bif_binary_to_term_2_inner(
+                &pid,
+                Term::binary(EXPORT_EXT_PRIM_FILE_DEVICE_CWD_1.to_vec()),
+                list(vec![atom("safe")]),
+                &mut dreamvm_process::ResidentOps::bind(table, None),
+            )
+        };
+        assert!(safe_decode(&mut table).is_err());
+        super::bif_binary_to_term_1_inner(
+            &pid,
+            Term::binary(EXPORT_EXT_PRIM_FILE_DEVICE_CWD_1.to_vec()),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("trusted BEAM decode stages the private external fun");
+        let lookup = Arc::clone(table.export_lookup().expect("test registry installed"));
+        lookup.commit_etf_export_entries(&[]);
+        assert!(safe_decode(&mut table).is_ok());
+        assert!(!lookup.is_exported(&module, &function, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nif_safe_decode_requires_an_active_export_entry_for_private_nif_funs() {
+        let table = proc_table_for_private_nif_export();
+        let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
+
+        assert!(
+            decode_nif_test(
+                EXPORT_EXT_PRIM_FILE_DEVICE_CWD_1,
+                true,
+                table.atom_table(),
+                lookup,
+            )
+            .is_none()
+        );
+        assert!(
+            decode_nif_test(
+                EXPORT_EXT_PRIM_FILE_DEVICE_CWD_1,
+                false,
+                table.atom_table(),
+                lookup,
+            )
+            .is_some()
+        );
+        lookup
+            .expect("test registry installed")
+            .commit_etf_export_entries(&[]);
+        assert!(
+            decode_nif_test(
+                EXPORT_EXT_PRIM_FILE_DEVICE_CWD_1,
+                true,
+                table.atom_table(),
+                lookup,
+            )
+            .is_some()
+        );
     }
 
     #[derive(Clone, Copy)]

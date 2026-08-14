@@ -818,9 +818,9 @@ pub(crate) mod tests {
         )
     }
 
-    fn legacy_bif_abi_fingerprint(table: &BifTable) -> Fingerprint {
+    fn independent_bif_abi_fingerprint(table: &BifTable) -> Fingerprint {
         let mut hasher = Sha256::new();
-        hasher.update(b"DREAM_STATIC_BIF_ABI_V1");
+        hasher.update(b"DREAM_STATIC_BIF_ABI_V2");
         hasher.update((table.total_len() as u64).to_le_bytes());
         for index in 0..table.total_len() {
             let bif = BifRef::new(index as u32);
@@ -832,10 +832,17 @@ pub(crate) mod tests {
             legacy_hash_string(&mut hasher, entry.function);
             hasher.update(entry.arity.to_le_bytes());
             legacy_hash_optional_string(&mut hasher, entry.capability);
+            hasher.update([match entry.visibility {
+                dreamvm_error::BifVisibility::Public => 0,
+                dreamvm_error::BifVisibility::PrivateNif => 1,
+            }]);
             legacy_hash_string(&mut hasher, entry.native_impl);
             legacy_hash_string(&mut hasher, entry.origin);
             hasher.update([u8::from(
                 table.lookup(entry.module, entry.function, entry.arity) == Some(bif),
+            )]);
+            hasher.update([u8::from(
+                table.lookup_nif_intercept(entry.module, entry.function, entry.arity) == Some(bif),
             )]);
             hasher.update([u8::from(table.bif_may_trap(bif))]);
             hasher.update([u8::from(table.requires_wrapper(bif))]);
@@ -1105,7 +1112,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn delegated_bif_fingerprint_preserves_legacy_bytes_and_diagnostic() {
+    fn delegated_bif_fingerprint_preserves_canonical_bytes_and_diagnostic() {
         let mut table = BifTable::with_capabilities(&["clock"]);
         table.extend_entries([dreamvm_error::BifRegistration::manual(
             "dreamvm_provider_test",
@@ -1119,7 +1126,7 @@ pub(crate) mod tests {
         )]);
 
         let delegated = static_bif_abi_fingerprint(&table).expect("dense assembled table");
-        assert_eq!(delegated, legacy_bif_abi_fingerprint(&table));
+        assert_eq!(delegated, independent_bif_abi_fingerprint(&table));
         assert_eq!(
             delegated.as_bytes(),
             table

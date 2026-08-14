@@ -1328,6 +1328,22 @@ impl std::fmt::Display for BifDeclaration {
 
 inventory::collect!(BifDeclaration);
 
+/// Where a stateless BIF registration may be resolved by BEAM code.
+///
+/// Most BIFs are [`Public`](Self::Public): external calls, dynamic MFA lookup,
+/// and a loaded module's local NIF stub may all resolve them. A
+/// [`PrivateNif`](Self::PrivateNif) row exists only to replace the `nif_start`
+/// stub of the same loaded module. It remains absent from external MFA lookup,
+/// builtin enumeration, and public-surface tooling, matching OTP NIF helpers
+/// that are named in `-nifs` but not exported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BifVisibility {
+    /// Ordinary BIF, resolvable through public and local native dispatch.
+    Public,
+    /// Native body reachable only from its containing module's NIF stub.
+    PrivateNif,
+}
+
 /// A BIF registration submitted to the link-time inventory by `#[bif]`.
 ///
 /// The runtime collects these records into its dispatch table at startup.
@@ -1359,6 +1375,8 @@ pub struct BifRegistration {
     /// `function_exported/3`, `call_ext` lowering, and dynamic dispatch. This
     /// is how the `dreamvm_test` veneer stays absent on a production VM.
     pub capability: Option<&'static str>,
+    /// Whether ordinary external MFA lookup may resolve this registration.
+    pub visibility: BifVisibility,
     /// Cargo package that emitted this registration.
     pub native_impl: &'static str,
     /// Rust module path at the declaration site.
@@ -1391,9 +1409,21 @@ impl BifRegistration {
             func,
             cost_metadata,
             capability: None,
+            visibility: BifVisibility::Public,
             native_impl,
             origin,
         }
+    }
+
+    /// Restrict this registration to its loaded module's local NIF stub.
+    ///
+    /// The dense dispatch row remains present, but ordinary MFA lookup cannot
+    /// resolve it. This is a construction helper for the rare manual private
+    /// registration; `#[bif(visibility = "private_nif")]` is the canonical
+    /// declaration form.
+    pub const fn private_nif(mut self) -> Self {
+        self.visibility = BifVisibility::PrivateNif;
+        self
     }
 }
 

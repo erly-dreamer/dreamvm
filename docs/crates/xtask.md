@@ -74,8 +74,9 @@ Layer + integrity gates (wired into `just gate`):
   `events` block is empty. Mirrors `check-fixture-provenance`.
 - `surface-inventory`: render and verify
   `docs/reference/rust-sdk/surface-inventory.md` and fail if a first-party
-  verb or SDK module is untiered or the page drifted. `--write`
-  regenerates the page. Wired into `just gate`.
+  public verb or SDK module is untiered or the page drifted. Loader-only
+  `PrivateNif` helpers are parsed but omitted from this public surface.
+  `--write` regenerates the page. Wired into `just gate`.
 - `check-process-exit-callers`: reject scheduler process-removal call
   sites that bypass owner revocation. Wired into `just gate`.
 
@@ -287,8 +288,10 @@ Reporting + lifecycle:
   excluded from comparison. This is an opt-in maintainer report, not a gate.
 - `bif-gap-sweep`: enumerate BIF MFAs called by OTP modules on disk
   that DREAM does not yet implement and are not autoloadable, grouped
-  by called module and sorted by distinct-caller count. A
-  developer-facing report (plain stdout), not a gate.
+  by called module and sorted by distinct-caller count. Its known-BIF filter
+  includes only public global registrations, so loader-only helpers cannot
+  hide a public compatibility gap. A developer-facing report (plain stdout),
+  not a gate.
 - `prune-worktrees`: remove stale `.claude/worktrees/agent-*`
   worktrees and their `/tmp/dream-wt-*` build caches. Strategies:
   `merged` (default; zero unmerged commits), `ttl` (`--ttl-days N`),

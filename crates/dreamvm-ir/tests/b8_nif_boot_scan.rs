@@ -4,12 +4,13 @@
 //! per function: the boot dispatch table is built once (`BifTable::new` walks
 //! the linker inventory a single time into a hashmap), and per function the
 //! intercept does a bounded `first_body_instruction_index` probe from THAT
-//! function's own start (`lower.rs`: `func_start`) plus -- only when the first
-//! body instruction is `NifStart` -- exactly one O(1) `resolve_bif` hashmap
+//! function's own start (`lower.rs`: `func_start`). Only when the first body
+//! instruction is `NifStart` does it perform exactly one O(1)
+//! `resolve_nif_intercept` hashmap
 //! lookup.
 //!
 //! This test makes the "no per-module scan" property observable: a counting
-//! `BifResolver` records every `resolve_bif` consult while lowering a module
+//! `BifResolver` records every local-NIF consult while lowering a module
 //! that has ONE `-nifs`-shaped function plus a growing tail of ordinary
 //! (call-free) functions. The consult count stays fixed at one -- the single
 //! NIF function -- no matter how many other functions precede or follow it. A
@@ -83,6 +84,20 @@ impl BifResolver for CountingResolver {
     // resolve_static_bif / resolve_process_bif_index keep the trait defaults
     // (None); the call-free functions below never reach the call_ext caching
     // that would use them, so they stay out of the consult count.
+}
+
+/// Resolver that exposes one body only to local NIF-stub binding.
+struct PrivateNifResolver;
+
+impl BifResolver for PrivateNifResolver {
+    fn resolve_bif(&self, _module: &Atom, _function: &Atom, _arity: u32) -> Option<BifRef> {
+        None
+    }
+
+    fn resolve_nif_intercept(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
+        (module.as_str() == "erlang" && function.as_str() == "length" && arity == 1)
+            .then(|| BifRef::new(42))
+    }
 }
 
 // --- module builders -------------------------------------------------------
@@ -189,5 +204,28 @@ fn nif_intercept_consult_count_is_independent_of_module_size() {
     assert!(
         counts.iter().all(|&c| c == 1),
         "resolve_bif consults must stay fixed at 1 across module sizes, got {counts:?}"
+    );
+}
+
+#[test]
+fn local_nif_binding_does_not_require_external_mfa_visibility() {
+    let table = AtomTable::default();
+    let module = nif_plus_fillers(0);
+    let dm = lower(&module, &TableLowerer(&table), &PrivateNifResolver)
+        .expect("private local NIF must lower");
+
+    assert!(matches!(
+        dm.instructions.get(3),
+        Some(Instruction::NifStartBifIntercept { bif, arity: 1 })
+            if *bif == BifRef::new(42)
+    ));
+    assert_eq!(
+        PrivateNifResolver.resolve_bif(
+            &Atom::from_str("erlang").unwrap(),
+            &Atom::from_str("length").unwrap(),
+            1,
+        ),
+        None,
+        "external MFA lookup remains unavailable"
     );
 }
