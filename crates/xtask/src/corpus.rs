@@ -498,6 +498,31 @@ fn run_package_suite(
     let project = crate::ecosystem::package_project(root, package)?;
     let elixir =
         dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
+    // Resolve the package's own deps before compiling it. `corpus-regen-all`
+    // does this in `warm_package_builds` before the fan-out, and ONE suite went
+    // without: `cargo xtask corpus regen <package-suite>` reached
+    // `compile_package` against an unfetched project and recorded `the
+    // dependency is not available` as a per-suite abort. The suite never ran,
+    // and the baseline said so in the engine's voice.
+    //
+    // Recorded rather than raised, and classified as the harness rather than
+    // the engine. Raising it would make an absent network a hard error where
+    // today it is a recorded abort, and an abort is the more useful of the two
+    // when the tier's own message says this "fetches from Hex and needs network
+    // access" -- there is nothing to fix in the tree. But `AbortReason::Exit`
+    // would blame whichever engine happened to arrive first for a step that
+    // runs on C BEAM for BOTH of them (see `fetch_package_deps`), so it is
+    // `Harness`: the run could not be driven to a verdict at all.
+    //
+    // `corpus-regen-all` keeps its hard error in `warm_package_builds` because
+    // that runs BEFORE any suite is recorded: failing there costs one message,
+    // where failing here N times would commit N partial baselines.
+    if let Err(error) = crate::ecosystem::fetch_package_deps(package, &project, &elixir) {
+        return Ok((
+            BTreeMap::new(),
+            Some(Abort::new(engine, AbortReason::Harness, error)),
+        ));
+    }
     // Outside the timing, deliberately. This engine compiles its own tree, and
     // on a cold root that is the whole project; timed, it would be recorded as
     // this one suite's cost. Warm, it costs about a second.
