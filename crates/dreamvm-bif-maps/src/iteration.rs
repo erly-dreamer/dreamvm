@@ -6,7 +6,7 @@ use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
-use crate::helpers::{as_map, badarg, badmap, map_repr};
+use crate::helpers::{as_map, badarg, badmap, enumeration_pairs, map_repr};
 
 // ---------------------------------------------------------------------------
 // maps:keys/1
@@ -15,10 +15,11 @@ use crate::helpers::{as_map, badarg, badmap, map_repr};
 /// `maps:keys/1`: return all keys of `Map` as a list.
 ///
 /// Raises `error:{badmap, Map}` when `Map` is not a map. The keys come out in
-/// ascending BEAM term order. Cost is proportional to the map size.
+/// the map's unspecified enumeration order, the same order `values/1`,
+/// `to_list/1`, and the iterator use. Cost is proportional to the map size.
 #[dreamvm_bif_macro::bif(module = "maps", name = "keys", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_keys(map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
+    let pairs = enumeration_pairs(&map).ok_or_else(|| badmap(map.clone()))?;
     let mut list = Term::nil();
     for (k, _) in pairs.iter().rev() {
         list = Term::cons(k.clone(), list);
@@ -32,11 +33,12 @@ pub fn maps_keys(map: Term) -> Result<Term, Exception> {
 
 /// `maps:values/1`: return all values of `Map` as a list.
 ///
-/// Raises `error:{badmap, Map}` when `Map` is not a map. Values follow key
-/// order. Cost is proportional to the map size.
+/// Raises `error:{badmap, Map}` when `Map` is not a map. Values follow the
+/// same enumeration order `keys/1` reports, so `lists:zip(keys(M), values(M))`
+/// equals `to_list(M)`. Cost is proportional to the map size.
 #[dreamvm_bif_macro::bif(module = "maps", name = "values", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_values(map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
+    let pairs = enumeration_pairs(&map).ok_or_else(|| badmap(map.clone()))?;
     let mut list = Term::nil();
     for (_, v) in pairs.iter().rev() {
         list = Term::cons(v.clone(), list);
@@ -100,8 +102,8 @@ pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
         ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
             Ok(make_iterator(Term::int(0), map))
         }
-        // ordered: ascending BEAM term order. DREAM's Vec is already sorted,
-        // so the key sequence is the keys as-is. Return [Keys | Map].
+        // ordered: ascending BEAM term order -- `as_map`, not the enumeration
+        // order, is the right source here. Return [Keys | Map].
         // Build the cons chain directly off the slice by reverse iteration
         // (no intermediate Vec), matching `keys/1`.
         ReprView::Atom(a) if a.atom().as_str() == "ordered" => {

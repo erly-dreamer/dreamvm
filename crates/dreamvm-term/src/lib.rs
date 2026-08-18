@@ -274,6 +274,7 @@ pub use native_resource::{
     WeakNativeResourceAllocationLease,
 };
 pub use off_heap::{OffHeapTerm, TupleElementError};
+pub use otp_hamt::MapKeyHasher64;
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
 #[cfg(feature = "test-observability")]
@@ -282,8 +283,8 @@ pub use storage_observation::{
     TermStorageObservationSnapshot, reset_term_storage_observation, take_term_storage_observation,
 };
 pub use term::{
-    FunClosure, FunKind, NativeRecord, SortedMap, Term, atom_display_string, bigint_to_f64,
-    biguint_to_f64,
+    FunClosure, FunKind, HamtStore, MapKeyBuildHasher, NativeRecord, SortedMap, Term,
+    atom_display_string, bigint_to_f64, biguint_to_f64,
 };
 #[doc(hidden)]
 pub use term::{

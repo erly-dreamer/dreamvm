@@ -1510,7 +1510,6 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
- "imbl",
  "inventory",
  "num-bigint",
  "num-traits",

@@ -17,8 +17,8 @@ work; it does not own a scheduler, loader, or async runtime.
 DREAM follows OTP's broad representation split:
 
 - maps with at most 32 entries use `SortedMap`, a compact key-sorted vector;
-- larger maps use a persistent `imbl::HashMap` HAMT whose contents are detached
-  from process arenas.
+- larger maps use a persistent `dreamvm_term::HamtStore` HAMT whose contents
+  are detached from process arenas.
 
 Point lookups and mutations dispatch directly to the active representation.
 Small-map operations use binary search over the bounded sorted slice. Large-map
@@ -29,6 +29,29 @@ Bulk operations materialize sorted pairs only when their observable result
 needs key order. `merge/2` avoids that path for large inputs by applying one
 map's entries to a structurally shared HAMT, with the right map winning on
 duplicate keys.
+
+## Enumeration order
+
+BEAM leaves a map's enumeration order unspecified and requires only that every
+undefined-order surface agrees. DREAM enumerates a small map in its stored
+ascending order and a large map in its HAMT representation order, which is
+hash-distributed rather than sorted.
+
+There is one authority for that sequence,
+`Term::hamt_enumeration_order`. `helpers::enumeration_pairs` serves `keys/1`,
+`values/1`, and `to_list/1` from it, and the `erts_internal:map_next/3`
+snapshot is built from it, so the iterator, `maps:fold/3`, and map
+comprehensions cannot drift from the three list-returning BIFs. Anything that
+needs ascending term order asks for it explicitly through `helpers::as_map`:
+`iterator/2`'s `ordered` and `reversed` forms, `with/2`, `without/2`, and the
+mutation helpers that rebuild through the sorted-Vec constructor.
+
+A hash-distributed order is a correctness requirement, not a preference. A
+total order places a key in the same relative position at every size, so an
+upstream loop that grows a map until a probe key has neighbours on both sides
+never terminates; `ets_SUITE:make_lm_with_dollar/3` is that loop.
+`crates/dreamvm-term/tests/large_map_iteration_distribution.rs` is the bounded
+ratchet for it.
 
 Undefined-order large-map iteration lazily builds one immutable snapshot of
 the HAMT's representation order. Construction runs in bounded continuation
@@ -97,8 +120,9 @@ Behavior must match the `maps` module from the OTP version pinned in
   Large-map paths are non-negative integer snapshot offsets. They must be
   treated as opaque and round-tripped to `map_next/3`; their numeric values do
   not reproduce ERTS' private trie-nibble encoding.
-- undefined order is genuinely unspecified for HAMTs. Callers needing stable
-  BEAM term order use `iterator(Map, ordered)`.
+- undefined order is genuinely unspecified for HAMTs, and is DREAM's trie
+  order, not OTP's. Callers needing stable BEAM term order use
+  `iterator(Map, ordered)`.
 - `mc_refill/1` has one OTP clause, `mc_refill([Path | Map])`. Any cons matches
   it, so a non-map tail is decided by `map_next/3` and raises `badarg`; a
   non-cons argument matches no clause and raises `function_clause`.
@@ -147,20 +171,20 @@ or iterator behavior changes. Use `just gate` before committing.
 Point reads and large-map mutations must stay on representation-specific paths;
 collapsing a HAMT into sorted pairs turns repeated updates into quadratic work.
 Ordered enumeration may sort a HAMT because key order is part of the requested
-result.
+result; undefined-order enumeration must not, and no longer does.
 
 `find/2` and `take/2` return the process-wide immediate cached `ok` and `error`
 atoms. Their point-lookup paths perform no atom-registry lookup and acquire no
 shared atom-cache mutex.
 
 `keys/1`, `values/1`, and iterator construction build cons chains directly
-from sorted pairs without an intermediate key/value vector. Iterator protocol
+from the enumeration pairs without an intermediate key/value vector. Iterator protocol
 tuples use the fixed-arity term constructors. Trapping OTP operations charge
 work in proportion to the entries they visit; higher-order operations retain
 explicit continuation progress between callback invocations.
 
 The lazy HAMT snapshot replaces the former eager sort plus complete nested
-tuple chain. Its retained O(N) chunked handle storage is a deliberate
+tuple chain, and no longer sorts at all. Its retained O(N) chunked handle storage is a deliberate
 time/memory tradeoff: the first traversal builds and publishes it in bounded
 slices, subsequent traversals avoid recollection and sorting, and each visible
 batch allocates only its own tuples or list cells. The `maps_iter` Criterion

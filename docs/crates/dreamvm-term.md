@@ -1450,10 +1450,24 @@ that can disagree with OTP's `<`; see
 
 Maps use a sorted flat representation through 32 entries and a HAMT above that
 threshold. Constructors sort and deduplicate keys with later values winning,
-matching `maps:from_list/1`. Large partial bitstrings preserve their bit
+matching `maps:from_list/1`. The HAMT is `HamtStore`, an `imbl` trie keyed by
+`MapKeyBuildHasher`. That `BuildHasher` is fixed rather than `RandomState`, and
+deliberately so: the trie's traversal order is what every undefined-order map
+enumeration reports, so a per-process random seed would make the same program
+enumerate differently on each run. It is the same fixed mixer the in-tree
+persistent kernel routes on, so DREAM has one map-routing hash regardless of
+which owner holds a map. The mixer is version-local and is not a wire contract;
+it makes no claim to reproduce ERTS' private `erts_map_hash` bits. Large partial bitstrings preserve their bit
 window and shared root; small extracted bitstrings use independent,
 offset-zero storage. Whole-byte binaries use their canonical private byte
 window.
+
+`Term::hamt_enumeration_order` is the single authority for that traversal
+order. Every surface BEAM leaves unspecified derives its sequence from it,
+directly or through the snapshot below, which is how `maps:keys/1`,
+`maps:values/1`, `maps:to_list/1`, the iterator, and map comprehensions stay
+consistent with one another. The ordered surfaces (map comparison, `Hash`, and
+ETF encoding) sort for themselves and never consult it.
 
 Each HAMT storage object may lazily retain an immutable representation-order
 snapshot for bounded map iteration. The snapshot clones only recursively

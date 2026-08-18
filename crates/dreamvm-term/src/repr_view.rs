@@ -50,7 +50,7 @@ pub enum ReprView<'a> {
     /// A small (sorted-Vec) map, borrowed.
     Map(&'a SortedMap),
     /// A large (HAMT) map, borrowed.
-    HamtMap(&'a imbl::HashMap<Term, Term>),
+    HamtMap(&'a crate::HamtStore),
     /// The empty list.
     Nil,
     /// A cons cell: head (CAR) and tail (CDR) borrowed.
@@ -106,7 +106,7 @@ pub enum ReprViewMut<'a> {
     /// HAMT nodes are structurally shared and their term entries must remain
     /// heap-independent. Exposing `&mut` would let safe callers insert a
     /// process-arena term that the collector deliberately does not trace.
-    HamtMap(&'a imbl::HashMap<Term, Term>),
+    HamtMap(&'a crate::HamtStore),
     /// The empty list.
     Nil,
     /// A cons cell: head (CAR) and tail (CDR) mutably borrowed.
@@ -155,7 +155,7 @@ pub enum ReprOwned {
     /// A small (sorted-Vec) map, owned.
     Map(SortedMap),
     /// A large (HAMT) map, owned.
-    HamtMap(imbl::HashMap<Term, Term>),
+    HamtMap(crate::HamtStore),
     /// The empty list.
     Nil,
     /// A cons cell: owned head (CAR) and tail (CDR).
@@ -337,7 +337,7 @@ impl Term {
     /// This is the canonical walk used by `erts_debug:flat_size/1` and
     /// `erts_debug:size/1`. It follows OTP 29's `size_object` for the term
     /// shapes DREAM can construct.
-    /// Large maps remain a lower bound because DREAM's `imbl::HashMap` does not
+    /// Large maps remain a lower bound because DREAM's HAMT store does not
     /// expose OTP's HAMT node geometry. Identity wrappers retain their
     /// Internal/External shape, so the walk applies OTP's distinct heap sizes
     /// without guessing from node text.
@@ -374,7 +374,7 @@ impl Term {
     /// those two numbers.
     ///
     /// Still a lower bound for large maps, for the same reason
-    /// [`Self::heap_word_size`] is: DREAM's `imbl::HashMap` does not expose
+    /// [`Self::heap_word_size`] is: DREAM's HAMT store does not expose
     /// OTP's HAMT node geometry.
     ///
     /// OTP source: `erts/emulator/beam/copy.c::size_shared`.

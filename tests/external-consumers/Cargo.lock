@@ -1276,7 +1276,6 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-term",
  "erly-symbols",
- "imbl",
  "inventory",
  "num-bigint",
  "num-traits",

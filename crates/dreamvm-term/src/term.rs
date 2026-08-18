@@ -66,6 +66,25 @@ use crate::{AtomIndex, MagicPayload, NativeResourceBinaryLease, Pid, Port, Ref, 
 /// (`erts/emulator/beam/erl_map.h`, line 96: `#define MAP_SMALL_MAP_LIMIT (32)`).
 const MAP_SMALL_MAP_LIMIT: usize = 32;
 
+/// The `BuildHasher` that routes keys through DREAM's large-map trie.
+///
+/// Deliberately **not** `RandomState`. A per-process random seed would make a
+/// large map's representation order differ between runs of the same program,
+/// and that order is directly observable through `maps:keys/1`,
+/// `maps:values/1`, `maps:to_list/1`, `maps:iterator/1`, `maps:fold/3`, and
+/// map comprehensions. BEAM leaves the order unspecified, but an order that
+/// changes run to run also makes DREAM's own recorded baselines unstable.
+pub type MapKeyBuildHasher = std::hash::BuildHasherDefault<crate::otp_hamt::MapKeyHasher64>;
+
+/// The persistent hash-array-mapped trie backing a `Repr::HamtMap` (>32
+/// entries).
+///
+/// Keys route through [`MapKeyBuildHasher`], so the trie shape -- and with it
+/// the enumeration order every undefined-order map surface reports -- is a
+/// deterministic function of the map's contents.
+pub type HamtStore =
+    imbl::GenericHashMap<Term, Term, MapKeyBuildHasher, imbl::shared_ptr::DefaultSharedPtr>;
+
 /// Shared storage for a large map and its lazily-built iteration snapshot.
 ///
 /// HAMT entries are recursively detached at construction, so both the
@@ -77,7 +96,7 @@ const MAP_SMALL_MAP_LIMIT: usize = 32;
 /// publish one complete immutable snapshot and every loser reuses the winner.
 #[derive(Debug)]
 pub(crate) struct HamtMapStorage {
-    pub(crate) map: imbl::HashMap<Term, Term>,
+    pub(crate) map: HamtStore,
     iteration: OnceLock<Arc<HamtIterationSnapshotData>>,
     canonical_order: OnceLock<Option<Arc<HamtCanonicalOrder>>>,
 }
@@ -90,7 +109,7 @@ impl HamtMapStorage {
     // `Arc<Boxed>` path. `OffHeapTerm`, not this private Arc, remains the typed
     // cross-thread boundary.
     #[allow(clippy::arc_with_non_send_sync)]
-    fn new(map: imbl::HashMap<Term, Term>) -> Arc<Self> {
+    fn new(map: HamtStore) -> Arc<Self> {
         Arc::new(Self {
             map,
             iteration: OnceLock::new(),
@@ -120,7 +139,7 @@ struct HamtCanonicalOrder {
 }
 
 impl HamtCanonicalOrder {
-    fn build(map: &imbl::HashMap<Term, Term>) -> Option<Arc<Self>> {
+    fn build(map: &HamtStore) -> Option<Arc<Self>> {
         if !map.keys().all(term_order_is_stable) {
             return None;
         }
@@ -347,7 +366,7 @@ pub fn bigint_to_f64(value: &NumBigInt) -> Option<f64> {
     })
 }
 
-/// Build an `imbl::HashMap` HAMT interior, copying every key and value into
+/// Build a [`HamtStore`] HAMT interior, copying every key and value into
 /// heap-independent storage when process arenas are enabled. A HAMT is
 /// structurally shared (`Arc`-backed); the in-place boxed-interior trace skips
 /// it (a rewrite of a shared node would alias every clone, in this process and
@@ -359,7 +378,7 @@ pub fn bigint_to_f64(value: &NumBigInt) -> Option<f64> {
 /// Without process arenas this is an ordinary collection because every term is
 /// already independently owned.
 #[inline]
-fn hamt_from_sorted_pairs(pairs: Vec<(Term, Term)>) -> imbl::HashMap<Term, Term> {
+fn hamt_from_sorted_pairs(pairs: Vec<(Term, Term)>) -> HamtStore {
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     {
         let mut off = crate::Arena::off_heap();
@@ -377,7 +396,7 @@ fn hamt_from_sorted_pairs(pairs: Vec<(Term, Term)>) -> imbl::HashMap<Term, Term>
 /// Off-heap every key/value of an already-built HamtMap (the `hamt_map`
 /// direct-construction path). See [`hamt_from_sorted_pairs`].
 #[inline]
-fn hamt_off_heap(hamt: imbl::HashMap<Term, Term>) -> imbl::HashMap<Term, Term> {
+fn hamt_off_heap(hamt: HamtStore) -> HamtStore {
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     {
         let mut off = crate::Arena::off_heap();
@@ -1503,7 +1522,7 @@ impl Term {
     /// Sorts the input in ascending BEAM term order by key and de-duplicates
     /// by key (later value wins, matching `maps:from_list/1`). Maps with
     /// <= `MAP_SMALL_MAP_LIMIT` (32) entries become `Repr::Map(SortedMap)`;
-    /// larger maps become `Repr::HamtMap(imbl::HashMap)`.
+    /// larger maps become `Repr::HamtMap` over a [`HamtStore`].
     ///
     /// OTP source: `maps:from_list/1`, later value for a duplicate key wins;
     /// the BEAM-internal sort uses `cmp_term` (`compare_terms`), which is what
@@ -1596,7 +1615,7 @@ impl Term {
     /// Unlike [`Self::map_from_pairs`], this does not demote small maps. The
     /// caller is explicitly choosing to preserve the HAMT representation.
     #[inline]
-    pub fn hamt_map(hamt: imbl::HashMap<Term, Term>) -> Term {
+    pub fn hamt_map(hamt: HamtStore) -> Term {
         Term::from_boxed(Boxed::HamtMap(HamtMapStorage::new(hamt_off_heap(hamt))))
     }
 
@@ -1666,14 +1685,18 @@ impl Term {
     /// Borrow or begin building the immutable iteration-order snapshot used by
     /// large-map iteration.
     ///
-    /// The snapshot is ordered by ascending key term order, the SAME order
-    /// `maps:keys/1`, `maps:values/1`, and `maps:to_list/1` produce (they sort
-    /// the HAMT's pairs). BEAM leaves a map's iteration order unspecified but
-    /// requires it to be *consistent*: `maps_SUITE:t_order_consistency`
-    /// asserts that `keys/1`, `values/1`, `to_list/1`, `maps:iterator/1`, and
-    /// a `K := V <- Map` comprehension all agree. Walking the HAMT's own
-    /// traversal order here instead would make the iterator and the
-    /// comprehension disagree with the other three.
+    /// The snapshot is in the trie's own traversal order, the SAME order
+    /// [`Term::hamt_enumeration_order`] yields and therefore the same order
+    /// `maps:keys/1`, `maps:values/1`, and `maps:to_list/1` report. BEAM
+    /// leaves a map's iteration order unspecified but requires it to be
+    /// *consistent*: `maps_SUITE:t_order_consistency` asserts that `keys/1`,
+    /// `values/1`, `to_list/1`, `maps:iterator/1`, and a `K := V <- Map`
+    /// comprehension all agree on one map.
+    ///
+    /// It must also be hash-*distributed* rather than sorted. `ets_SUITE`
+    /// grows a map until an atom key lands between integer keys in iteration
+    /// order (`make_lm_with_dollar/3`); under an ascending-term order that
+    /// never happens and the helper cannot terminate.
     ///
     /// Returns `None` for a non-HAMT term. Every builder starts exclusively
     /// from the HAMT's detached interior; callers cannot publish arbitrary
@@ -1685,13 +1708,17 @@ impl Term {
             return Some(HamtIterationSnapshot::Ready(snapshot.clone()));
         }
 
-        let map = storage.map.clone();
-        let remaining = map.len();
-        // Sorted eagerly rather than per chunk: a chunk boundary must not be
-        // able to emit a key that a later chunk would also have to place, so
-        // the order has to be total before the first slice is published.
-        let mut entries: Vec<(Term, Term)> = map.into_iter().collect();
-        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        // Materialised eagerly rather than per chunk: the builder outlives the
+        // borrow of `storage.map`, and a chunk boundary must not be able to
+        // emit a key a later chunk would also place, so the sequence has to be
+        // fixed before the first slice is published. Cloning the entries in
+        // trie order is O(n) with no comparison work.
+        let entries: Vec<(Term, Term)> = storage
+            .map
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let remaining = entries.len();
         Some(HamtIterationSnapshot::Building(
             HamtIterationSnapshotBuilder {
                 storage: storage.clone(),
@@ -1702,6 +1729,27 @@ impl Term {
                 remaining,
             },
         ))
+    }
+
+    /// Enumerate a large map's associations in representation order.
+    ///
+    /// This is the single authority for DREAM's undefined-order map
+    /// enumeration. Every surface that reports "some order" -- `maps:keys/1`,
+    /// `maps:values/1`, `maps:to_list/1`, the `erts_internal:map_next/3`
+    /// iterator, `maps:fold/3`, and map comprehensions -- must derive its
+    /// sequence from this one call (directly, or through the snapshot
+    /// [`Term::hamt_iteration_snapshot`] builds from it), so they cannot drift
+    /// apart. Ordered surfaces (`maps:iterator/2` with `ordered`/`reversed`,
+    /// map comparison, `term_to_binary`) sort for themselves and do not come
+    /// through here.
+    ///
+    /// Returns `None` for a term that is not a large map.
+    #[doc(hidden)]
+    pub fn hamt_enumeration_order(&self) -> Option<impl Iterator<Item = (&Term, &Term)>> {
+        let ReprView::HamtMap(map) = self.view() else {
+            return None;
+        };
+        Some(map.iter())
     }
 
     /// Construct a binary `Term` from owned bytes.
@@ -2628,7 +2676,7 @@ impl Term {
 enum ComparisonMapPairs<'a> {
     Flat(&'a [(Term, Term)]),
     Hamt {
-        map: &'a imbl::HashMap<Term, Term>,
+        map: &'a HamtStore,
         order: Option<Arc<HamtCanonicalOrder>>,
         previous: Option<&'a Term>,
     },
@@ -2640,7 +2688,7 @@ impl<'a> ComparisonMapPairs<'a> {
         Self::Flat(pairs)
     }
 
-    fn hamt(term: &'a Term, map: &'a imbl::HashMap<Term, Term>) -> Self {
+    fn hamt(term: &'a Term, map: &'a HamtStore) -> Self {
         let storage = tagged::hamt_storage(term).expect("HAMT view has HAMT storage");
         Self::Hamt {
             map,
@@ -5844,17 +5892,17 @@ impl Hash for Term {
 
 enum HamtHashPairs<'a> {
     Cached {
-        map: &'a imbl::HashMap<Term, Term>,
+        map: &'a HamtStore,
         order: Arc<HamtCanonicalOrder>,
     },
     Scanning {
-        map: &'a imbl::HashMap<Term, Term>,
+        map: &'a HamtStore,
         previous: Option<&'a Term>,
     },
 }
 
 impl<'a> HamtHashPairs<'a> {
-    fn new(term: &'a Term, map: &'a imbl::HashMap<Term, Term>) -> Self {
+    fn new(term: &'a Term, map: &'a HamtStore) -> Self {
         let storage = tagged::hamt_storage(term).expect("HAMT view has HAMT storage");
         match storage.canonical_order() {
             Some(order) => Self::Cached { map, order },
@@ -6778,10 +6826,7 @@ fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
 /// re-scans the map for the smallest key above the cursor, which costs O(n) per
 /// step; such maps are rare (they hold an internal pid, port, or ref as a key)
 /// and are bounded by the map's own size.
-fn next_hamt_pair<'a>(
-    map: &'a imbl::HashMap<Term, Term>,
-    previous: Option<&Term>,
-) -> (&'a Term, &'a Term) {
+fn next_hamt_pair<'a>(map: &'a HamtStore, previous: Option<&Term>) -> (&'a Term, &'a Term) {
     map.iter()
         .filter(|(key, _)| previous.is_none_or(|previous| *key > previous))
         .min_by(|(left, _), (right, _)| left.cmp(right))

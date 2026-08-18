@@ -5,8 +5,8 @@ use dreamvm_error::{Exception, NativeOutcome, YieldingBifStep};
 use dreamvm_term::{ReprView, Term};
 
 use crate::helpers::{
-    as_map, badarg, badmap, list_to_vec, make_map_from_unsorted, make_map_sorted, map_repr,
-    map_repr_contains, map_repr_len, vec_to_list,
+    badarg, badmap, enumeration_pairs, list_to_vec, make_map_from_unsorted, make_map_sorted,
+    map_repr, map_repr_contains, map_repr_len, vec_to_list,
 };
 
 // ---------------------------------------------------------------------------
@@ -60,15 +60,16 @@ pub fn maps_from_list(list: Term) -> Result<Term, Exception> {
 ///
 /// Accepts a map or a `maps:iterator/1,2` iterator and returns every pair.
 /// Large maps have no default-order guarantee, so use an `ordered` iterator
-/// when order is part of the result.
+/// when order is part of the result. The pairs come out in the same
+/// enumeration order `keys/1`, `values/1`, and the iterator use.
 ///
 /// Raises `error:{badmap, MapOrIterator}` when the argument is neither a map
 /// nor a valid iterator.
 #[dreamvm_bif_macro::bif(module = "maps", name = "to_list", arity = 1, cost = 2)]
 pub fn maps_to_list(map: Term) -> Result<Term, Exception> {
     // Fast path: a direct map term.
-    if let Some(pairs) = as_map(&map) {
-        // Build the cons chain directly off the sorted slice by reverse
+    if let Some(pairs) = enumeration_pairs(&map) {
+        // Build the cons chain directly off the enumeration slice by reverse
         // iteration, skipping the intermediate `Vec<Term>` of tuples the
         // earlier `collect()`-then-`vec_to_list` shape paid. Mirrors the
         // lists wave-1 borrow-stream discipline: per-entry work is one tuple

@@ -6,39 +6,48 @@
 //! ## Two-representation maps
 //!
 //! Small maps (<=32 entries) are `Repr::Map(SortedMap)`; large maps
-//! (>32 entries) are `Repr::HamtMap`, whose shared storage owns an
-//! `imbl::HashMap` and an iteration-snapshot cache. Two helpers give callers
-//! access to the map itself:
+//! (>32 entries) are `Repr::HamtMap`, whose shared storage owns a
+//! [`HamtStore`](dreamvm_term::HamtStore) and an iteration-snapshot cache.
+//! Three helpers give callers access to the map itself.
 //!
 //! ### `map_repr(t)` -- zero-cost dispatch helper (preferred for read-only BIFs)
 //!
-//! Returns `Some(MapRepr::Small(&[...]))` or `Some(MapRepr::Large(&HashMap))`
+//! Returns `Some(MapRepr::Small(&[...]))` or `Some(MapRepr::Large(&HamtStore))`
 //! without any allocation or sort. Callers match on the variant and use the
 //! right access pattern:
 //!
 //! - `MapRepr::Small` -- bounded equality scan on a slice of at most 32
 //!   entries, O(n).
-//! - `MapRepr::Large` -- `HashMap::get` / `contains_key`, O(log n) HAMT.
+//! - `MapRepr::Large` -- `get` / `contains_key`, O(log n) HAMT.
 //!
 //! Use this for single-key read BIFs (`get/2`, `find/2`, `is_key/2`, etc.) --
 //! they do not need to sort the full HAMT for a point lookup.
 //!
-//! ### `as_map(t)` -- sorted-pairs materialiser (needed for bulk/ordered BIFs)
+//! ### `enumeration_pairs(t)` -- the undefined-order enumeration (bulk BIFs)
+//!
+//! Returns the map's pairs in the order every undefined-order surface must
+//! report: stored order for a small map, HAMT representation order for a large
+//! one. `keys/1`, `values/1`, and `to_list/1` use this, and the
+//! `erts_internal:map_next/3` snapshot is built from the same
+//! [`Term::hamt_enumeration_order`](dreamvm_term::Term::hamt_enumeration_order)
+//! authority, which is what keeps them -- plus `maps:fold/3` and map
+//! comprehensions -- consistent with each other.
+//!
+//! ### `as_map(t)` -- sorted-pairs materialiser (needed for ordered BIFs)
 //!
 //! Returns `Cow::Borrowed` for small maps (zero cost) and `Cow::Owned` with a
 //! freshly-collected, sorted Vec for large maps (O(n log n) allocation).
-//! Use this only when the caller genuinely needs sorted pairs: `to_list/1`,
-//! `keys/1`, `values/1`, `without/2`, `with/2`, and multi-pair mutation
-//! helpers. Undefined-order iterator BIFs use the map's lazy representation-
-//! order snapshot instead; `merge/2` preserves the HAMT representation
-//! directly.
+//! Use this only when the caller genuinely needs ascending term order:
+//! `iterator/2`'s `ordered` and `reversed` forms, `without/2`, `with/2`, and
+//! the multi-pair mutation helpers that rebuild through the sorted-Vec
+//! constructor. `merge/2` preserves the HAMT representation directly.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{HamtStore, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Map representation helpers
@@ -50,12 +59,12 @@ use dreamvm_term::{ReprView, Term};
 /// appropriate data structure without a sort allocation for HAMT maps.
 ///
 /// - `Small` wraps a sorted `&[(Term, Term)]` slice from `SortedMap`.
-/// - `Large` wraps a `&imbl::HashMap<Term, Term>` from `HamtMap`.
+/// - `Large` wraps a `&HamtStore` from `HamtMap`.
 pub enum MapRepr<'a> {
     /// Small map (<=32 entries): key-value slice. Equality scan is O(n).
     Small(&'a [(Term, Term)]),
     /// Large map (>32 entries): persistent HAMT. `.get()` / `.contains_key()` are O(log n).
-    Large(&'a imbl::HashMap<Term, Term>),
+    Large(&'a HamtStore),
 }
 
 /// Return the zero-cost map representation, or `None` if `t` is not a map.
@@ -102,6 +111,34 @@ pub fn map_repr_len(repr: &MapRepr<'_>) -> usize {
     match repr {
         MapRepr::Small(pairs) => pairs.len(),
         MapRepr::Large(hamt) => hamt.len(),
+    }
+}
+
+/// Extract map pairs in *enumeration order*, or `None` if `t` is not a map.
+///
+/// This is the order BEAM leaves unspecified but requires to be consistent
+/// across `maps:keys/1`, `maps:values/1`, `maps:to_list/1`, `maps:iterator/1`,
+/// `maps:fold/3`, and `K := V <- Map` comprehensions
+/// (`maps_SUITE:t_order_consistency`). A small map yields its stored slice
+/// with no allocation; a large map yields its HAMT representation order,
+/// cloned into an owned `Vec` with no comparison work.
+///
+/// It is deliberately **not** ascending term order. `ets_SUITE` grows a map
+/// until an atom key falls between integer keys in enumeration order
+/// (`make_lm_with_dollar/3`), which a sorted order can never produce.
+///
+/// Use [`as_map`] instead when a caller genuinely needs ascending term order.
+#[inline]
+pub fn enumeration_pairs(t: &Term) -> Option<Cow<'_, [(Term, Term)]>> {
+    match t.view() {
+        ReprView::Map(sm) => Some(Cow::Borrowed(sm.as_slice())),
+        ReprView::HamtMap(_) => Some(Cow::Owned(
+            t.hamt_enumeration_order()
+                .expect("the HamtMap view confirmed a large map")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )),
+        _ => None,
     }
 }
 

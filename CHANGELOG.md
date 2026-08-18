@@ -11,6 +11,28 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+Large maps (more than 32 associations) now enumerate in their internal
+representation order instead of ascending term order. `maps:keys/1`,
+`maps:values/1`, `maps:to_list/1`, `maps:iterator/1`, `maps:fold/3`,
+`maps:map/2`, `maps:filter/2`, `maps:foreach/2`, and `K := V <- Map`
+comprehensions all report that one order and still agree with each other, but
+the sequence they report has changed and a `~p` of a large map now prints its
+associations in it. Code that folds a non-commutative operation over a large
+map, or that compares formatted output byte for byte, sees the difference. BEAM
+has always documented this order as unspecified; `maps:iterator(Map, ordered)`
+remains the supported way to ask for ascending term order, and small maps,
+map comparison, `erlang:phash2/1,2`, and `term_to_binary/1,2` are unchanged.
+
+The reason for the change is that a total order is not survivable even though
+it is conforming. Ascending term order puts a given key in the same relative
+position at every size, forever, so an upstream loop that grows a map until a
+probe key has neighbours on both sides can never terminate:
+`ets_SUITE:make_lm_with_dollar/3` doubled until DREAM ran out of memory,
+stranding 64 of that suite's cases. Enumeration now follows the map's hash
+trie, and the trie's `BuildHasher` is fixed rather than randomly seeded per
+process, so the order is hash-distributed and still reproducible from run to
+run.
+
 `erlang:purge_module/1` over live old code no longer aborts the VM. A hard
 purge reaches its kill phase only while some process still holds a live frame
 in the old generation, and DREAM reaps those holders in bounded batches,

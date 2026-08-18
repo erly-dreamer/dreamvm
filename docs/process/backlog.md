@@ -441,43 +441,21 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Large-map enumeration order is sorted, and that makes an OTP suite
-  helper non-terminating.** DREAM sorts every large-map enumeration into
-  ascending term order: `Term::hamt_iteration_snapshot` sorts once per map, and
-  `maps:keys/1` sorts per call through `bif-maps`'s `as_map`.
-  `ets_SUITE:make_lm_with_dollar/3` splits `maps:keys/1` on `is_integer/1` and
-  doubles the map until keys sit on both sides of the atom `'$1'`. Under a
-  sorted order the atom is always last, the guard never passes, and the helper
-  doubles until it exhausts memory. The suite states the dependency in its own
-  comments.
+- **Large-map enumeration order depends on insertion history.** DREAM now
+  enumerates a large map in its `imbl` trie order, which is hash-distributed
+  and stable for one map value, but `imbl` places an entry inside a node at the
+  first free SIMD control slot. That slot assignment is insertion-ordered, so
+  two `=:=`-equal maps built differently -- `maps:from_list/1` versus repeated
+  `maps:put/3` -- can report different `maps:keys/1` sequences. ERTS' hashmap is
+  canonical and never does. Bulk constructors insert in sorted order, so the
+  common shapes agree and the divergence needs two differently-built equal maps
+  to observe; the register carries it as DEFERRED.
 
-  Exact sequence parity with C BEAM is not reachable and is not the bar:
-  `erts_map_hash` routes on `ihash_mix64` over the raw tagged word, so ERTS
-  places atom keys by atom-table index and its order is VM-run-local. OTP
-  documents the order as undefined. The bar is that every enumeration surface
-  agrees (`maps_SUITE:t_order_consistency`) and that the order is
-  hash-distributed rather than sorted. Sorted order meets the first and
-  structurally fails the second.
-
-  `crates/dreamvm-term/tests/large_map_iteration_distribution.rs` holds the
-  bounded ratchet, `#[ignore]`d until the order changes; its live sibling pins
-  the consistency invariant the sort was protecting. The obvious vehicle --
-  migrating `HamtMapStorage` onto the in-tree `otp_hamt` kernel -- was measured
-  and rejected on `instructions:u`: 4x to 7.4x on every mutation, 2.9x to 6.4x
-  on iteration, with a win only on shallow point lookup. See
-  `docs/perf/experiments/large-map-storage-kernel.md`. The open decision is
-  whether to take the cheap fallback (keep `imbl`, replace its `RandomState`
-  with a fixed deterministic hasher, build the snapshot in `imbl` trie order),
-  which fixes this now but puts a third order in play and forces a second
-  observable order change when the HAMT train converges.
-
-  Whichever order wins, the change is user-visible -- `maps:fold` with a
-  non-commutative accumulator and `~p` of large maps both move -- so it needs a
-  CHANGELOG entry and a doc statement that enumeration order is unspecified
-  except for `maps:iterator/2 ordered`. Verified unaffected and worth locking:
-  map comparison (a separate `HamtCanonicalOrder` cache), `phash2`, ETF
-  encoding (the encoder sorts independently), `maps:iterator/2 ordered`, and
-  small maps (`SortedMap` already matches OTP flatmap sorting).
+  The two available fixes are sorting enumeration by routing hash, which
+  restores the per-call `O(n log n)` the trie-order change deleted, and a
+  canonical trie, which the in-tree `otp_hamt` kernel already is. Both are
+  decisions for the C1 HAMT train rather than a separate fix, and the second
+  one arrives with the train's own order flip.
 - **Audit the other slot drains for the trap-poll ordering defect, which a
   poke audit cannot see.** A scheduler slot polls trap completions
   (`resume_completed_traps`) and only then runs its inbound drains. Any drain

@@ -52,11 +52,18 @@ impl MapKeyHash64 {
 
 /// Fixed streaming mixer for map routing.
 ///
-/// This is intentionally private and version-local. It gives independently
-/// built DREAM maps the same route for the same local semantic stream while
-/// making no promise about OTP's private `erts_map_hash` bits.
+/// This is version-local, not a wire contract. It gives independently built
+/// DREAM maps the same route for the same local semantic stream while making
+/// no promise about OTP's private `erts_map_hash` bits, and no promise that
+/// two DREAM versions agree.
+///
+/// Both of DREAM's map owners route through this one mixer: the production
+/// large-map store (`imbl` keyed by `BuildHasherDefault<MapKeyHasher64>`) and
+/// the in-tree persistent kernel. A fixed seed rather than a per-process
+/// random one is what makes DREAM's own large-map enumeration order stable
+/// from run to run.
 #[derive(Clone)]
-pub(crate) struct MapKeyHasher64 {
+pub struct MapKeyHasher64 {
     state: u64,
     bytes: u64,
 }
@@ -64,7 +71,9 @@ pub(crate) struct MapKeyHasher64 {
 impl MapKeyHasher64 {
     const SEED: u64 = 0x6a09_e667_f3bc_c909;
 
-    pub(crate) const fn new() -> Self {
+    /// A fresh mixer at the fixed seed.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             state: Self::SEED,
             bytes: 0,
