@@ -17518,6 +17518,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Surrender the slot at a reduction boundary reached inside JIT'd native
+    /// code, draining the signal queue first.
+    ///
+    /// The interpreter's own reduction boundary (in the dispatch loop) runs
+    /// [`drain_signals`] before it yields, because OTP handles a process's
+    /// incoming signals from the scheduler's reduction accounting
+    /// (`erts_proc_sig_handle_incoming`, called from `erts_schedule` in
+    /// `erl_process.c` and charged against the slot's reductions) and not only
+    /// at `receive`. A self-tail loop compiled by the leaf JIT spends its burst
+    /// in native code and reports [`LeafJitOutcome::Yielded`] (or a
+    /// `NativeRecursionYield`); that is the SAME boundary reached through
+    /// different code, so it owes the same drain. Without it a process whose hot
+    /// loop is compiled is scheduled forever without ever looking at its signal
+    /// queue, which makes `loop() -> loop().` unkillable, loses the
+    /// `{'EXIT', ...}` a linked `trap_exit` parent is owed, and hangs every
+    /// `erlang:garbage_collect(Pid)` aimed at it (its `request_system_task`
+    /// reply is produced by the target's own drain, and `garbage_collect/2`
+    /// waits for it in a `receive` with no `after`).
+    ///
+    /// A lethal pending signal surfaces as the returned error instead of the
+    /// yield, exactly as at the interpreter boundary: the process dies at the
+    /// boundary rather than running another burst.
+    ///
+    /// Callers must have already flushed whatever resume state the yield needs
+    /// (`ip`, `native_recursion`, `dispatch_module`); a drain that kills makes
+    /// that state unreachable, and a drain that does not must leave it intact.
+    #[cfg(feature = "unsafe-jit")]
+    fn yield_at_native_reduction_boundary(&mut self, resume_ip: usize) -> InterpError {
+        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+            let caller_erl_pid = self.process.pid.clone();
+            if let Err(error) = drain_signals(ctx, &caller_erl_pid) {
+                return error;
+            }
+        }
+        InterpError::Yielded { resume_ip }
+    }
+
     #[cfg(feature = "unsafe-jit")]
     fn reconstruct_unwind_and_resume(
         &mut self,
@@ -17535,9 +17572,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // exactly as the interpreter's own reduction-yield check is gated on
         // `self.preemptible` (see the `run` loop).
         if self.preemptible && self.process.fcalls <= 0 {
-            Err(InterpError::Yielded {
-                resume_ip: self.process.ip,
-            })
+            let resume_ip = self.process.ip;
+            Err(self.yield_at_native_reduction_boundary(resume_ip))
         } else {
             Ok(DispatchStep::Continue)
         }
@@ -17735,9 +17771,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             LeafJitOutcome::Ran(result) => {
                 self.finish_native_recursion_entry(entry, result).map(Some)
             }
-            LeafJitOutcome::Yielded => Err(InterpError::Yielded {
-                resume_ip: self.process.ip,
-            }),
+            LeafJitOutcome::Yielded => {
+                let resume_ip = self.process.ip;
+                Err(self.yield_at_native_reduction_boundary(resume_ip))
+            }
             LeafJitOutcome::Unwound { frames } => self
                 .reconstruct_unwind_and_resume(
                     frames,
@@ -17759,7 +17796,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     sites: cont.sites,
                 });
                 self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
-                Err(InterpError::Yielded { resume_ip })
+                Err(self.yield_at_native_reduction_boundary(resume_ip))
             }
             LeafJitOutcome::ProcessExit { frames, result } => self
                 .reconstruct_process_jit_exit(
@@ -17903,9 +17940,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // Yield the slot leaving `ip` on THIS call so re-dispatch
                     // re-enters the JIT and resumes -- the interpreter's own
                     // reduction-yield. `self.process.ip` is unchanged (this call).
-                    return Err(InterpError::Yielded {
-                        resume_ip: self.process.ip,
-                    });
+                    let resume_ip = self.process.ip;
+                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
                 }
                 LeafJitOutcome::Unwound { frames } => {
                     // A native non-tail recursion unwound. Rebuild the interp
@@ -17930,7 +17966,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             "initial native-recursion yield carries continuation-site metadata",
                         ),
                     });
-                    return Err(InterpError::Yielded { resume_ip });
+                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
                 }
                 LeafJitOutcome::ProcessExit { frames, result } => {
                     return self.reconstruct_process_jit_exit(
@@ -18058,9 +18094,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // and resumes the loop from the updated x_regs. Mirrors the
                     // interpreter's reduction-yield. This is the tail-recursion
                     // spine's normal path once the loop is JIT'd.
-                    return Err(InterpError::Yielded {
-                        resume_ip: self.process.ip,
-                    });
+                    let resume_ip = self.process.ip;
+                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
                 }
                 LeafJitOutcome::Unwound { frames } => {
                     // A native non-tail recursion unwound at a TAIL call: the
@@ -18079,7 +18114,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             "initial native-recursion yield carries continuation-site metadata",
                         ),
                     });
-                    return Err(InterpError::Yielded { resume_ip });
+                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
                 }
                 LeafJitOutcome::ProcessExit { frames, result } => {
                     return self.reconstruct_process_jit_exit(
@@ -25538,9 +25573,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // Cross-module call to a JIT'd self-tail loop that yielded mid-
                     // iteration: leave `ip` on this `call_ext` so re-dispatch
                     // re-enters the JIT and resumes (mirror the reduction-yield).
-                    return Err(InterpError::Yielded {
-                        resume_ip: self.process.ip,
-                    });
+                    let resume_ip = self.process.ip;
+                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
                 }
                 LeafJitOutcome::Unwound { frames } => {
                     // A native non-tail cross-module recursion unwound. The

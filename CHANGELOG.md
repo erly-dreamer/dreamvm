@@ -11,6 +11,17 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+A process spinning in a self-tail-recursive loop now observes the signals sent
+to it, whatever engine runs the loop. The reduction boundary reached inside
+JIT-compiled native code drains the signal queue before surrendering the slot,
+exactly as the interpreter's own boundary does, so `loop() -> loop().` is
+killable by `exit(Pid, kill)`, a linked `trap_exit` parent receives the
+`{'EXIT', Pid, Reason}` the exit owes it, and `erlang:garbage_collect(Pid)`
+aimed at such a process answers instead of blocking forever. The JIT is
+default-on in the shipped binary, so this was the default path for any hot loop
+it admitted. A real-BEAM differential over five loop shapes locks all three
+guarantees against pinned OTP 29.0.5.
+
 Explicitly suspending a process already parked in `receive` now holds it as
 OTP does: it reports `suspended`, keeps accepting messages in order without
 running, and wakes only after the suspender's last matching resume. While

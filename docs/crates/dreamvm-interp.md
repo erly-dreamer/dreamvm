@@ -605,6 +605,15 @@ process, and code-purge scans can inspect its live frames. A process parked on
 an asynchronous BIF uses a distinct trap-wait state so an unrelated mailbox
 message does not wake it early.
 
+The reduction boundary is one of those safe points, not only `receive`. A
+process that surrenders its slot because the budget ran out drains its signal
+queue first, and a lethal pending signal surfaces there instead of the yield.
+This holds however the boundary is reached: a self-tail loop that spends its
+whole burst inside JIT'd native code owes the same drain as an interpreted one,
+so a compiled busy loop is as killable as an interpreted one, still delivers
+the exit a linked `trap_exit` parent is owed, and still answers a
+`garbage_collect/1` system task aimed at it.
+
 `NativeOutcome::AwaitMailbox` follows the same rule. The watched references,
 deadline, current module, and resume offset travel together until a matching
 reply, timeout, or exit becomes observable.
