@@ -11,6 +11,19 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+Tracing a recursive binary walker now delivers the same term C BEAM delivers.
+The compiler reuses such a function's binary match context as the callee's
+argument register instead of building a fresh sub-binary, so every call after
+the first was traced with an internal, position-carrying value: the tracer saw
+`is_binary/1` answer false, `~p` and `term_to_binary/1` raise `badarg`, and an
+order comparison against the received term abort the VM. A match spec whose
+guard compared the argument aborted the VM from the traced process itself. The
+argument list is now normalized where it is built, so a match context is
+published as an ordinary bitstring of its unconsumed bits, to the match-spec
+evaluator and the tracer alike, with the context's own read position untouched.
+A real-BEAM differential locks byte-aligned and sub-byte walks against pinned
+OTP 29.0.5.
+
 A process spinning in a self-tail-recursive loop now observes the signals sent
 to it, whatever engine runs the loop. The reduction boundary reached inside
 JIT-compiled native code drains the signal queue before surrendering the slot,

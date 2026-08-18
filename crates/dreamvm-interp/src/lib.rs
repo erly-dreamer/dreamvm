@@ -460,10 +460,41 @@ fn maybe_emit_call_trace(
     // the arity integer, but the match-spec still runs against the real
     // argument LIST (OTP: `erts_call_trace` matches `args`/`arity` regardless
     // of `F_TRACE_ARITY_ONLY`, then builds the mfa_tuple with arity).
+    //
+    // Each argument is normalised on the way in, because a live BINARY MATCH
+    // CONTEXT can be sitting in an argument register. The compiler's
+    // match-context reuse turns a recursive binary walker's parameter into a
+    // context rather than a fresh sub-binary: `bs_sum(<<H,T/binary>>, Acc) ->
+    // bs_sum(T, H+Acc)` compiles to `{move,{x,2},{x,0}}` / `{call_only,2,...}`
+    // where `{x,2}` is the context `bs_start_match3` created, under a
+    // `{var_info,{x,0},[accepts_match_context]}` annotation. So every call after
+    // the first is traced with a context in an argument register.
+    //
+    // OTP hands that context to the tracer as an ORDINARY bitstring of the
+    // unconsumed bits. `copy_struct` (`erts/emulator/beam/copy.c`, the
+    // `SUB_BITS_SUBTAG` arm) branches on whether the `ErlSubBits`' `orig` is a
+    // `BinRef`; when it is not, "we need to copy the underlying data instead of
+    // the match context", copying `sb->end - sb->start` bits into a plain heap
+    // bitstring, and `size_object` sizes the same arm the same way. `sb->start`
+    // is the live match position (`erl_bits.c` advances it on every
+    // extraction), so the published term is exactly the not-yet-consumed tail --
+    // which is what `ctx.tail_binary()` builds, without disturbing the position.
+    //
+    // Leaving the raw context in the list published an internal, transient,
+    // position-carrying value into another process's mailbox and into the
+    // match-spec evaluator: `is_binary/1` answered false, `~p` and
+    // `term_to_binary/1` raised `badarg`, and an ordinary order comparison hit
+    // `term_rank`, which panics on a match context by design. Normalising here
+    // is the boundary OTP normalises at, and it serves both consumers of this
+    // list -- the match-spec run below and the delivered message.
     let real_args_list = {
         let mut list = Term::nil();
         for arg in args.iter().rev() {
-            list = Term::cons(arg.clone(), list);
+            let arg = match arg.view() {
+                ReprView::MatchContext(ctx) => ctx.tail_binary(),
+                _ => arg.clone(),
+            };
+            list = Term::cons(arg, list);
         }
         list
     };

@@ -84,6 +84,16 @@ fail, evaluation suppresses that trace action instead of turning invalid source
 into an unconditional emission. Send and receive event patterns are emitted
 by the BIF trace layer and are outside this call evaluator.
 
+A traced call's argument list is normalized once, where it is built, and that
+one list serves both the match-spec run and the delivered trace message. The
+normalization that matters is the binary match context: the compiler reuses a
+recursive binary walker's match context as the callee's argument register
+rather than materializing a fresh sub-binary, so an argument register can hold
+one at a traced call. A match context is an internal value with a live read
+position, never a user-visible term, so it is published as an ordinary
+bitstring of its unconsumed bits (the same term C BEAM copies out of one),
+leaving the context's own position untouched.
+
 The first C3 service split is also in production: a separate
 `ProcessServicesCtx` supplies the exact VM identity and node-global
 registered-name registry. Production slots borrow the `ProcessServices` handle
