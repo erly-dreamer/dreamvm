@@ -252,11 +252,22 @@ of pinning it.
     generation is current, `undef` when none is). Stacktrace shape is covered
     by the exception fixture.
   - Remaining: DISTRIBUTION and cross-VM rejection. Both need a two-node
-    harness (a fun sent over distribution, invoked on the peer, and a fun from
-    a foreign VM refused), which the in-process and single-CLI differentials
-    used here cannot express. Model it on the existing distributed CLI
-    differentials; the fixture module `convergence_fun_gen` already carries
-    two committed generations and needs no change.
+    harness, which the in-process and single-CLI differentials used here
+    cannot express. Everything needed already exists:
+    `crates/dreamvm-cli/tests/dream_dist_spawn_opts_diff.rs` is the closest
+    topology (one constant OTP peer on a private epmd, node under test is
+    `erl` for the reference run and `dreamvm erl` for the DREAM run), and the
+    committed `convergence_fun_gen_v1` / `_v2` generations are exactly the two
+    module versions the cross-VM cases need. Three observations close it:
+    (a) a LOCAL fun created on the node under test, sent to the peer and
+    invoked there, where the peer has the SAME generation loaded;
+    (b) the same fun invoked on a peer holding a DIFFERENT generation, which
+    is the cross-VM rejection case;
+    (c) `erlang:fun_info(Fun, pid)` read on the peer for a fun created on the
+    node under test, which must report the PEER's local `init` process per
+    OTP 27+'s creator normalisation. Expect (c) to reproduce the already
+    registered dead-`<0.0.0>` divergence; assert it as a recorded divergence
+    the way the other differentials do rather than leaving the test red.
 - [x] Add one application-shaped mixed Rust loop and one yielding or receiving
   target. Keep source and committed `.beam` provenance together.
 - [x] Define counter reset, readiness, terminal snapshot, aggregation, and
