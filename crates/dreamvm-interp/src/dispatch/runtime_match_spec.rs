@@ -84,7 +84,7 @@ pub(crate) fn dispatch_match_spec_test(args: &[Term]) -> Option<Result<Term, Exc
 /// target.
 fn run_table(object: &Term, spec: &Term) -> Term {
     match compile_match_spec(spec) {
-        Err(reason) => compile_error(&reason),
+        Err(reason) => compile_error(reason.message()),
         Ok(compiled) => {
             let result = compiled.run(object).unwrap_or_else(|| atom("false"));
             ok_tuple(result, Term::nil())
@@ -100,7 +100,7 @@ fn run_table(object: &Term, spec: &Term) -> Term {
 ///     was seen in the body.
 fn run_trace(object: &Term, spec: &Term) -> Term {
     match compile_trace_match_spec(spec) {
-        Err(reason) => compile_error(&reason),
+        Err(reason) => compile_error(reason.message()),
         Ok(compiled) => {
             let res = compiled.run_trace(object, &MatchEnv::detached());
             let result = if !res.should_emit() {

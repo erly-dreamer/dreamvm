@@ -1248,41 +1248,118 @@ impl MatchSpec {
 // `DCOMP_TRACE`, `erl_db_util.h`): the trace special forms (`message`,
 // `return_trace`, `exception_trace`, `silent`, `caller`, `enable_trace`, ...)
 // are legal ONLY when `cflags & DCOMP_TRACE`, and the ETS-only forms differ in
-// turn. DREAM threads the dialect through a thread-local set for the duration
-// of one (synchronous, single-threaded) compile so the recursive
+// turn. Trace targets further narrow the permitted special forms: receive
+// events get the base trace dialect, send events also get process-trace
+// operations, and call/on-load patterns additionally get call-only forms.
+// DREAM threads that dialect through a thread-local cell for the duration of
+// one (synchronous, single-threaded) compile so the recursive
 // `compile_expr` / `compile_expr_call` helpers do not each need an extra
 // parameter. The flag is saved/restored by [`with_trace_dialect`] so nested or
 // re-entrant compiles stay correct.
 
 thread_local! {
-    /// `true` while compiling a TRACE-dialect match spec.
-    static TRACE_DIALECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The active trace target, or `None` for the ETS table dialect.
+    static TRACE_DIALECT: std::cell::Cell<Option<dreamvm_bif_traits::TraceMatchSpecTarget>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct TraceDialectGuard {
+    previous: Option<dreamvm_bif_traits::TraceMatchSpecTarget>,
+}
+
+impl TraceDialectGuard {
+    fn enter(target: dreamvm_bif_traits::TraceMatchSpecTarget) -> Self {
+        let previous = TRACE_DIALECT.with(|dialect| dialect.replace(Some(target)));
+        Self { previous }
+    }
+}
+
+impl Drop for TraceDialectGuard {
+    fn drop(&mut self) {
+        TRACE_DIALECT.with(|dialect| dialect.set(self.previous));
+    }
 }
 
 /// Run `f` with the trace dialect active, restoring the previous flag after.
-fn with_trace_dialect<T>(f: impl FnOnce() -> T) -> T {
-    let prev = TRACE_DIALECT.with(|c| c.replace(true));
-    let out = f();
-    TRACE_DIALECT.with(|c| c.set(prev));
-    out
+fn with_trace_dialect<T>(
+    target: dreamvm_bif_traits::TraceMatchSpecTarget,
+    f: impl FnOnce() -> T,
+) -> T {
+    let _dialect = TraceDialectGuard::enter(target);
+    f()
 }
 
 /// Whether the trace dialect is active for the current compile.
 fn trace_dialect() -> bool {
-    TRACE_DIALECT.with(|c| c.get())
+    trace_compile_target().is_some()
+}
+
+fn trace_compile_target() -> Option<dreamvm_bif_traits::TraceMatchSpecTarget> {
+    TRACE_DIALECT.with(std::cell::Cell::get)
+}
+
+/// Whether this trace target permits process-trace operations.
+fn trace_operations_allowed() -> bool {
+    matches!(
+        trace_compile_target(),
+        Some(
+            dreamvm_bif_traits::TraceMatchSpecTarget::Call
+                | dreamvm_bif_traits::TraceMatchSpecTarget::Send
+        )
+    )
+}
+
+/// Whether this trace target permits call-only inspection forms.
+fn call_trace_operations_allowed() -> bool {
+    matches!(
+        trace_compile_target(),
+        Some(dreamvm_bif_traits::TraceMatchSpecTarget::Call)
+    )
 }
 
 /// Compile a trace-dialect match specification (`erlang:trace_pattern/3,4`).
 ///
 /// Identical to [`compile_match_spec`] except the trace special forms
 /// (`{message, X}`, `{return_trace}`, `{exception_trace}`, `{silent, Bool}`)
-/// are accepted in body position. Run the result with [`MatchSpec::run_trace`].
+/// are accepted in body position. This public entry selects OTP's function
+/// trace dialect, which also serves `erlang:match_spec_test/3`; runtime
+/// validation narrows event patterns to their target-specific dialect. Run the
+/// result with [`MatchSpec::run_trace`].
 ///
 /// # Errors
 ///
-/// Returns `Err(String)` under the same conditions as [`compile_match_spec`].
-pub fn compile_trace_match_spec(spec: &Term) -> Result<MatchSpec, String> {
-    with_trace_dialect(|| compile_match_spec(spec))
+/// Returns [`MatchSpecCompileError::Invalid`] for malformed source and
+/// [`MatchSpecCompileError::SystemLimit`] at the recursion safety bound.
+pub fn compile_trace_match_spec(spec: &Term) -> Result<MatchSpec, MatchSpecCompileError> {
+    compile_trace_match_spec_for_target(spec, dreamvm_bif_traits::TraceMatchSpecTarget::Call)
+}
+
+fn compile_trace_match_spec_for_target(
+    spec: &Term,
+    target: dreamvm_bif_traits::TraceMatchSpecTarget,
+) -> Result<MatchSpec, MatchSpecCompileError> {
+    with_trace_dialect(target, || compile_match_spec(spec))
+}
+
+/// Validate trace-pattern source through the sole match-spec compiler.
+///
+/// Runtime assembly passes this function through the process-aware BIF
+/// context. That keeps `trace_pattern` publication below the interpreter while
+/// preserving one compiler authority and the workspace layer DAG.
+#[doc(hidden)]
+pub fn validate_trace_match_spec(
+    spec: &Term,
+    target: dreamvm_bif_traits::TraceMatchSpecTarget,
+) -> Result<(), dreamvm_bif_traits::TraceMatchSpecValidationError> {
+    compile_trace_match_spec_for_target(spec, target)
+        .map(|_| ())
+        .map_err(|error| {
+            if error.is_system_limit() {
+                dreamvm_bif_traits::TraceMatchSpecValidationError::SystemLimit
+            } else {
+                dreamvm_bif_traits::TraceMatchSpecValidationError::Invalid
+            }
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1295,25 +1372,27 @@ pub fn compile_trace_match_spec(spec: &Term) -> Result<MatchSpec, String> {
 ///
 /// # Errors
 ///
-/// Returns `Err(String)` when the spec is not a list, a clause is not a
-/// 3-tuple, or a head, guard, or body expression fails to compile.
-pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
+/// Returns [`MatchSpecCompileError::Invalid`] when the spec is not a list, a
+/// clause is not a 3-tuple, or a head, guard, or body expression is malformed.
+/// Returns [`MatchSpecCompileError::SystemLimit`] when recursive compilation
+/// crosses the native-stack safety bound.
+pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, MatchSpecCompileError> {
     let clauses_raw = term_to_list(spec).ok_or("match spec must be a list")?;
     let mut clauses = Vec::with_capacity(clauses_raw.len());
     let mut binding_count = 0;
     for (i, clause) in clauses_raw.into_iter().enumerate() {
         let ReprView::Tuple(elems) = clause.view() else {
-            return Err(format!(
-                "clause {i}: must be a 3-tuple {{Head, Guards, Body}}"
-            ));
+            return Err(format!("clause {i}: must be a 3-tuple {{Head, Guards, Body}}").into());
         };
         if elems.len() != 3 {
             return Err(format!(
                 "clause {i}: match-spec clause must be a 3-tuple, got arity {}",
                 elems.len()
-            ));
+            )
+            .into());
         }
-        let head = compile_pattern(&elems[0]).map_err(|e| format!("clause {i} head: {e}"))?;
+        let head = compile_pattern(&elems[0])
+            .map_err(|error| error.with_context(|| format!("clause {i} head")))?;
         binding_count = binding_count.max(binding_count_for_pattern(&head));
         // Collect the set of variables bound by this clause's head.  Used
         // below to detect unbound variable references in guards and body.
@@ -1331,8 +1410,10 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
         // runs `dmc_expr` on every guard-list element and pushes `matchTrue`
         // after each (line 5690).
         for g in guard_list {
-            let guard = compile_expr(&g).map_err(|e| format!("clause {i} guard: {e}"))?;
-            check_expr_vars(&guard, &bound).map_err(|e| format!("clause {i} guard: {e}"))?;
+            let guard = compile_expr(&g)
+                .map_err(|error| error.with_context(|| format!("clause {i} guard")))?;
+            check_expr_vars(&guard, &bound)
+                .map_err(|error| error.with_context(|| format!("clause {i} guard")))?;
             guards.push(guard);
         }
         // OTP: match-spec body is `[Expr]` -- a list of expressions; the value
@@ -1345,8 +1426,10 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
         //
         // For backwards compatibility with callers that pass a bare Expr (not a
         // list), we also keep the bare-Expr path working.
-        let result = compile_body(&elems[2]).map_err(|e| format!("clause {i} body: {e}"))?;
-        check_expr_vars(&result, &bound).map_err(|e| format!("clause {i} body: {e}"))?;
+        let result = compile_body(&elems[2])
+            .map_err(|error| error.with_context(|| format!("clause {i} body")))?;
+        check_expr_vars(&result, &bound)
+            .map_err(|error| error.with_context(|| format!("clause {i} body")))?;
         clauses.push(MatchSpecClause {
             head,
             guards,
@@ -1443,7 +1526,7 @@ thread_local! {
 /// spec is not a list, a clause is not a 3-tuple, or a head, guard, or body
 /// expression fails to compile. A cache hit cannot fail -- see the
 /// correctness note above.
-pub fn compile_match_spec_cached(spec: &Term) -> Result<Rc<MatchSpec>, String> {
+pub fn compile_match_spec_cached(spec: &Term) -> Result<Rc<MatchSpec>, MatchSpecCompileError> {
     // Structural hit: return the memoized program and promote it to MRU.
     let hit = SPEC_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
@@ -1477,7 +1560,8 @@ pub fn compile_match_spec_cached(spec: &Term) -> Result<Rc<MatchSpec>, String> {
 // Pattern compilation
 // ---------------------------------------------------------------------------
 
-fn compile_pattern(t: &Term) -> Result<Pattern, String> {
+fn compile_pattern(t: &Term) -> CompileResult<Pattern> {
+    let _depth = CompileDepth::enter()?;
     match t.view() {
         ReprView::Atom(a) => {
             let name = a.atom().as_str();
@@ -1520,15 +1604,15 @@ fn compile_pattern(t: &Term) -> Result<Pattern, String> {
 /// Rejects a `'$N'` variable or `'_'` wildcard in key position (OTP:
 /// "Variable found in map key." / "Underscore found in map key.",
 /// `erl_db_util.c:1790`); values are compiled as sub-patterns.
-fn compile_map_pattern(entries: impl Iterator<Item = (Term, Term)>) -> Result<Pattern, String> {
+fn compile_map_pattern(entries: impl Iterator<Item = (Term, Term)>) -> CompileResult<Pattern> {
     let mut pairs = Vec::new();
     for (k, v) in entries {
         if let Some(name) = atom_name(&k) {
             if name == "_" {
-                return Err("Underscore found in map key.".to_string());
+                return Err("Underscore found in map key.".into());
             }
             if parse_dollar_var(name).is_some() {
-                return Err("Variable found in map key.".to_string());
+                return Err("Variable found in map key.".into());
             }
         }
         pairs.push((k, compile_pattern(&v)?));
@@ -1540,12 +1624,126 @@ fn compile_map_pattern(entries: impl Iterator<Item = (Term, Term)>) -> Result<Pa
 // Guard compilation
 // ---------------------------------------------------------------------------
 
-fn compile_guard(t: &Term) -> Result<Guard, String> {
+/// The compile error a match spec nested past [`MAX_COMPILE_DEPTH`] produces.
+///
+/// Worded after OTP's own message so a reader who greps either source finds
+/// both. `erlang:match_spec_test/3` surfaces it as an ordinary compile error.
+const EXCESSIVE_NESTING: &str = "Excessive nesting; system limit reached";
+
+/// A match-spec compilation failure.
+///
+/// Invalid source maps to `badarg` at the ETS BIF boundary. Excessive native
+/// stack demand is distinct because OTP's `dmc_expr` reports `SYSTEM_LIMIT`
+/// when its stack guard fires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchSpecCompileError {
+    /// The source is not a valid match specification.
+    Invalid(String),
+    /// Recursive compilation crossed the native-stack safety bound.
+    SystemLimit,
+}
+
+impl MatchSpecCompileError {
+    /// The compiler diagnostic used by `erlang:match_spec_test/3`.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Invalid(message) => message,
+            Self::SystemLimit => EXCESSIVE_NESTING,
+        }
+    }
+
+    /// Whether this failure is the native-stack resource boundary.
+    pub fn is_system_limit(&self) -> bool {
+        matches!(self, Self::SystemLimit)
+    }
+
+    fn with_context(self, context: impl FnOnce() -> String) -> Self {
+        match self {
+            Self::Invalid(message) => Self::Invalid(format!("{}: {message}", context())),
+            Self::SystemLimit => Self::SystemLimit,
+        }
+    }
+}
+
+impl std::fmt::Display for MatchSpecCompileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for MatchSpecCompileError {}
+
+impl From<String> for MatchSpecCompileError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<&str> for MatchSpecCompileError {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_string())
+    }
+}
+
+type CompileResult<T> = Result<T, MatchSpecCompileError>;
+
+/// How deep a match spec may nest before compilation refuses it.
+///
+/// `compile_guard` and `compile_expr` call each other once per nesting level,
+/// so an unbounded spec runs the scheduler thread out of its native stack and
+/// aborts the OS process. OTP 29.0.5 probes remaining C-stack headroom in
+/// `dmc_expr` (`erts/emulator/beam/erl_db_util.c`, the
+/// `stack_guard(context->stack_limit)` arm) and answers `SYSTEM_LIMIT` with
+/// "Excessive nesting". DREAM uses an explicit depth because the recursive
+/// compiler frames are bounded. A nested boolean expression alternates
+/// `compile_expr` and `compile_guard` and is the largest measured recursive
+/// path. The bound accepts OTP's 100-level regression while retaining ample
+/// headroom on DREAM's 16 MiB debug and release scheduler stacks.
+pub(crate) const MAX_COMPILE_DEPTH: u32 = 256;
+
+thread_local! {
+    static COMPILE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of match-spec compilation recursion, released on any exit path.
+///
+/// Compilation returns `Err` from many branches, so the decrement belongs to
+/// a drop guard rather than to each branch.
+struct CompileDepth;
+
+impl CompileDepth {
+    fn enter() -> CompileResult<Self> {
+        COMPILE_DEPTH.with(|depth| {
+            let next = depth
+                .get()
+                .checked_add(1)
+                .ok_or(MatchSpecCompileError::SystemLimit)?;
+            if next > MAX_COMPILE_DEPTH {
+                return Err(MatchSpecCompileError::SystemLimit);
+            }
+            depth.set(next);
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for CompileDepth {
+    fn drop(&mut self) {
+        COMPILE_DEPTH.with(|depth| {
+            let current = depth.get();
+            debug_assert!(current > 0, "compile-depth guard underflow");
+            depth.set(current.saturating_sub(1));
+        });
+    }
+}
+
+fn compile_guard(t: &Term) -> CompileResult<Guard> {
+    let _depth = CompileDepth::enter()?;
     let ReprView::Tuple(elems) = t.view() else {
-        return Err(format!("guard must be a tuple, got {:?}", t));
+        return Err(format!("guard must be a tuple, got {:?}", t).into());
     };
     if elems.is_empty() {
-        return Err("guard tuple is empty".to_string());
+        return Err("guard tuple is empty".into());
     }
     let op = atom_name(&elems[0]).ok_or_else(|| "guard operator must be an atom".to_string())?;
     match op {
@@ -1606,9 +1804,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
                 compile_expr(&elems[2])?,
                 compile_expr(&elems[3])?,
             )),
-            other => Err(format!(
-                "'is_integer' requires 2 or 4 elements but got {other}"
-            )),
+            other => Err(format!("'is_integer' requires 2 or 4 elements but got {other}").into()),
         },
         "is_atom" => {
             check_arity(elems, 2, op)?;
@@ -1657,9 +1853,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
                 compile_expr(&elems[1])?,
                 compile_expr(&elems[2])?,
             )),
-            other => Err(format!(
-                "'is_function' requires 2 or 3 elements but got {other}"
-            )),
+            other => Err(format!("'is_function' requires 2 or 3 elements but got {other}").into()),
         },
         "is_record" => {
             // ONLY the 4-element form {is_record, E, Tag, Size} is legal:
@@ -1709,7 +1903,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
         // `a < 2` check; probed badarg on 29.0.5).
         "and" | "or" => {
             if elems.len() < 2 {
-                return Err(format!("special form '{op}' called without arguments"));
+                return Err(format!("special form '{op}' called without arguments").into());
             }
             let operands: Vec<Expr> = elems[1..]
                 .iter()
@@ -1737,7 +1931,8 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
              is_float, is_list, is_tuple, is_binary, is_bitstring, is_pid, \
              is_number, is_reference, is_port, is_function, is_record, \
              is_map, is_map_key, is_boolean, not, and, or, xor."
-        )),
+        )
+        .into()),
     }
 }
 
@@ -1745,7 +1940,8 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
 // Result expression compilation
 // ---------------------------------------------------------------------------
 
-fn compile_expr(t: &Term) -> Result<Expr, String> {
+fn compile_expr(t: &Term) -> CompileResult<Expr> {
+    let _depth = CompileDepth::enter()?;
     match t.view() {
         ReprView::Atom(a) => {
             let name = a.atom().as_str();
@@ -1806,7 +2002,8 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
                  (tuples are written {{{{ ... }}}}); OTP erl_db_util.c::dmc_expr \
                  rejects a bare tuple here",
                 t
-            ))
+            )
+            .into())
         }
         // A LIST is `dmc_list` (erl_db_util.c:4269, dispatched from dmc_expr
         // at line 5610): compile CAR and CDR recursively as expressions so
@@ -1833,7 +2030,7 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
 
 /// Compile the key/value entries of a map constructor expression. Both the key
 /// and the value of each entry are full expressions (OTP `dmc_map`).
-fn compile_map_expr(entries: impl Iterator<Item = (Term, Term)>) -> Result<Expr, String> {
+fn compile_map_expr(entries: impl Iterator<Item = (Term, Term)>) -> CompileResult<Expr> {
     let mut pairs = Vec::new();
     for (k, v) in entries {
         pairs.push((compile_expr(&k)?, compile_expr(&v)?));
@@ -1853,7 +2050,7 @@ fn compile_map_expr(entries: impl Iterator<Item = (Term, Term)>) -> Result<Expr,
 ///
 /// OTP source: `dmc_fun` in `erl_db_util.c` -- looks up the atom in
 /// `guard_tab[]` and routes to the corresponding compile step.
-fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, String> {
+fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> CompileResult<Expr> {
     match (op, args.len()) {
         // `{const, Value}` -- an explicit constant in guard/body position.
         //
@@ -1942,7 +2139,8 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
                 return Err(format!(
                     "element/2: first argument must be an integer literal, got {:?}",
                     args[0]
-                ));
+                )
+                .into());
             };
             let n = n as usize;
             Ok(Expr::Element(n, Box::new(compile_expr(&args[1])?)))
@@ -1990,7 +2188,7 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
         // `andthen` is the OTP synonym for `andalso` (dmc_fun, line 5482).
         ("andalso" | "andthen" | "orelse", n) => {
             if n < 1 {
-                return Err(format!("special form '{op}' called without arguments"));
+                return Err(format!("special form '{op}' called without arguments").into());
             }
             let operands: Vec<Expr> = args.iter().map(compile_expr).collect::<Result<_, _>>()?;
             if op == "orelse" {
@@ -2021,12 +2219,15 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
             _,
         ) => Ok(Expr::BoolGuard(Box::new(compile_guard(full_term)?))),
 
-        // --- TRACE-dialect special forms (DCOMP_TRACE only) -----------------
+        // Trace-dialect special forms.
         //
         // Legal only when compiling for tracing; in the ETS dialect they fall
         // through to the catch-all error, mirroring OTP's
         // "Special form 'X' used in wrong dialect." (`dmc_message`,
-        // `dmc_return_trace`, `dmc_exception_trace`, `dmc_silent`).
+        // `dmc_return_trace`, and `dmc_exception_trace`). OTP additionally
+        // selects target flags in `erts_match_set_compile_trace`: receive gets
+        // `DCOMP_TRACE`, send adds `DCOMP_ALLOW_TRACE_OPS`, and function plus
+        // on-load patterns also add `DCOMP_CALL_TRACE`.
         //
         // `{message, X}` is NOT a distinct runtime form: OTP's `dmc_message`
         // (`erl_db_util.c:4860`) compiles to `dmc_expr(X)` + `matchReturn`,
@@ -2042,27 +2243,30 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
         ("exception_trace", 0) if trace_dialect() => Ok(Expr::ExceptionTrace),
         // `{silent, Bool}` -- toggle F_TRACE_SILENT on the process.
         // OTP: `dmc_silent` (`erl_db_util.c:5430`) compiles the operand then
-        // emits `matchSilent`.
-        ("silent", 1) if trace_dialect() => Ok(Expr::Silent(Box::new(compile_expr(&args[0])?))),
+        // emits `matchSilent`; `check_trace` requires
+        // `DCOMP_ALLOW_TRACE_OPS`, so receive-event patterns reject it.
+        ("silent", 1) if trace_operations_allowed() => {
+            Ok(Expr::Silent(Box::new(compile_expr(&args[0])?)))
+        }
         // `{enable_trace, Flag}` / `{enable_trace, P, Flag}` -- set a trace flag
         // on the calling process / process P. OTP: `dmc_enable_trace`
         // (`erl_db_util.c:5157`) accepts arity 2 (flag only) and 3 (proc + flag),
         // compiling each operand via `dmc_expr`; any other arity is an error.
-        ("enable_trace", 1) if trace_dialect() => Ok(Expr::EnableTrace {
+        ("enable_trace", 1) if trace_operations_allowed() => Ok(Expr::EnableTrace {
             flag: Box::new(compile_expr(&args[0])?),
             proc: None,
         }),
-        ("enable_trace", 2) if trace_dialect() => Ok(Expr::EnableTrace {
+        ("enable_trace", 2) if trace_operations_allowed() => Ok(Expr::EnableTrace {
             proc: Some(Box::new(compile_expr(&args[0])?)),
             flag: Box::new(compile_expr(&args[1])?),
         }),
         // `{disable_trace, Flag}` / `{disable_trace, P, Flag}` -- clear a trace
         // flag. OTP: `dmc_disable_trace` (`erl_db_util.c:5209`), same arity rules.
-        ("disable_trace", 1) if trace_dialect() => Ok(Expr::DisableTrace {
+        ("disable_trace", 1) if trace_operations_allowed() => Ok(Expr::DisableTrace {
             flag: Box::new(compile_expr(&args[0])?),
             proc: None,
         }),
-        ("disable_trace", 2) if trace_dialect() => Ok(Expr::DisableTrace {
+        ("disable_trace", 2) if trace_operations_allowed() => Ok(Expr::DisableTrace {
             proc: Some(Box::new(compile_expr(&args[0])?)),
             flag: Box::new(compile_expr(&args[1])?),
         }),
@@ -2071,33 +2275,36 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
         // `dmc_trace` (`erl_db_util.c:5261`) accepts arity 2 and 3, compiling
         // each operand via `dmc_expr`; any other arity errors (`p[0] !=
         // make_arityval(3|4)`, probed: `{trace, [call]}` -> badarg).
-        ("trace", 2) if trace_dialect() => Ok(Expr::Trace {
+        ("trace", 2) if trace_operations_allowed() => Ok(Expr::Trace {
             proc: None,
             disable: Box::new(compile_expr(&args[0])?),
             enable: Box::new(compile_expr(&args[1])?),
         }),
-        ("trace", 3) if trace_dialect() => Ok(Expr::Trace {
+        ("trace", 3) if trace_operations_allowed() => Ok(Expr::Trace {
             proc: Some(Box::new(compile_expr(&args[0])?)),
             disable: Box::new(compile_expr(&args[1])?),
             enable: Box::new(compile_expr(&args[2])?),
         }),
         // `{caller}` -- the caller frame's `{M, F, Arity}`. Zero-arg
-        // value-producing form, trace dialect only.
+        // value-producing form, call and on-load dialect only.
         // OTP: `dmc_caller` (`erl_db_util.c:5327`) requires exactly the 1-tuple
-        // `{caller}` (`p[0] != make_arityval(1)` errors, `:5341`).
-        ("caller", 0) if trace_dialect() => Ok(Expr::Caller),
+        // `{caller}` (`p[0] != make_arityval(1)` errors, `:5341`) plus both
+        // `DCOMP_CALL_TRACE` and `DCOMP_ALLOW_TRACE_OPS`.
+        ("caller", 0) if call_trace_operations_allowed() => Ok(Expr::Caller),
         // `{process_dump}` -- the text backtrace binary. Zero-arg
-        // value-producing form, trace dialect only.
+        // value-producing form for send, call, and on-load patterns.
         // OTP: `dmc_process_dump` (`erl_db_util.c:5133`) requires exactly the
-        // 1-tuple `{process_dump}` (`p[0] != make_arityval(1)` errors, `:5146`).
-        ("process_dump", 0) if trace_dialect() => Ok(Expr::ProcessDump),
+        // 1-tuple `{process_dump}` (`p[0] != make_arityval(1)` errors, `:5146`)
+        // and `DCOMP_ALLOW_TRACE_OPS`.
+        ("process_dump", 0) if trace_operations_allowed() => Ok(Expr::ProcessDump),
 
         _ => Err(format!(
             "{:?} is neither a supported function call nor a tuple in expr position \
              (tuples are written {{{{ ... }}}}); OTP erl_db_util.c::dmc_fun \
              consults guard_tab[] for legal call forms.",
             full_term
-        )),
+        )
+        .into()),
     }
 }
 
@@ -2119,7 +2326,7 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
 /// OTP source: `erl_db_util.c::compile_guard_expr` -- iterates the body
 /// list, emitting `matchWaste` for intermediate elements and `matchReturn`
 /// for the last.
-fn compile_body(t: &Term) -> Result<Expr, String> {
+fn compile_body(t: &Term) -> CompileResult<Expr> {
     match t.view() {
         // List form: [Expr1, Expr2, ..., ExprN] -- return value of ExprN.
         ReprView::Cons(_, _) | ReprView::Nil => {
@@ -2138,7 +2345,7 @@ fn compile_body(t: &Term) -> Result<Expr, String> {
                 if trace_dialect() {
                     return Ok(Expr::Literal(crate::table::atom_term("true")));
                 }
-                return Err("match-spec body list is empty".to_string());
+                return Err("match-spec body list is empty".into());
             }
             // ETS dialect: only the last expression's value is observable and
             // ETS bodies have no side effects, so earlier elements are
@@ -2170,7 +2377,7 @@ fn compile_body(t: &Term) -> Result<Expr, String> {
         // integer, or tuple here is malformed user input, not a 1-element body.
         // Verified against OTP 29.0.5: `ets:select(T, [{'_',[],not_a_list}])`,
         // `[{'_',[],5}]`, and `[{'_',[],{{ok}}}]` all raise `error:badarg`.
-        _ => Err("match-spec body must be a list of expressions".to_string()),
+        _ => Err("match-spec body must be a list of expressions".into()),
     }
 }
 
@@ -2303,7 +2510,7 @@ fn collect_bound_vars(pat: &Pattern, out: &mut std::collections::HashSet<u32>) {
 /// OTP: `dmc_variable` in `erl_db_util.c` line 4651 raises
 /// `RETURN_VAR_ERROR("Variable $%d is unbound.", ...)` at compile time
 /// when `n >= heap->vars_used || !heap->vars[n].is_bound`.
-fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Result<(), String> {
+fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> CompileResult<()> {
     match expr {
         Expr::MatchedObject | Expr::AllVars | Expr::Literal(_) => Ok(()),
         Expr::Var(n) => {
@@ -2315,7 +2522,8 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
                      OTP erl_db_util.c::dmc_variable raises badarg for \
                      unbound variable references",
                     n
-                ))
+                )
+                .into())
             }
         }
         Expr::Tuple(exprs) => {
@@ -2418,7 +2626,7 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
 }
 
 /// Check that every `Expr::Var(n)` inside a guard references a bound var.
-fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Result<(), String> {
+fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> CompileResult<()> {
     match guard {
         Guard::Eq(a, b)
         | Guard::Ne(a, b)
@@ -3911,12 +4119,13 @@ fn atom_name(t: &Term) -> Option<&str> {
     }
 }
 
-fn check_arity(elems: &[Term], expected: usize, op: &str) -> Result<(), String> {
+fn check_arity(elems: &[Term], expected: usize, op: &str) -> CompileResult<()> {
     if elems.len() != expected {
         Err(format!(
             "'{op}' requires {expected} elements but got {}",
             elems.len()
-        ))
+        )
+        .into())
     } else {
         Ok(())
     }
@@ -3956,6 +4165,7 @@ pub fn vec_to_list(v: Vec<Term>) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_bif_traits::TraceMatchSpecTarget;
 
     fn int(n: i64) -> Term {
         Term::int(n)
@@ -3971,6 +4181,197 @@ mod tests {
             0,
             0,
         ))
+    }
+
+    /// Excessive nesting in every recursive compiler arm is a typed compile
+    /// failure rather than a native-stack overflow. The source stays borrowed,
+    /// and the thread-local depth is released before the next compilation.
+    ///
+    /// OTP 29.0.5's `trace_SUITE:ms_excessive_nesting` first compiles 100
+    /// nested `or` expressions and then submits one million levels. It accepts
+    /// `system_limit` or successful explicit-stack compilation, never a dead
+    /// emulator. DREAM's compiler returns the same named refusal once its
+    /// explicit active-frame bound is crossed.
+    #[test]
+    fn excessive_nesting_is_bounded_across_head_guard_and_body_compilation() {
+        std::thread::Builder::new()
+            // This is the production BEAM scheduler stack. A larger helper
+            // stack would mask the exact abort this test guards against.
+            .stack_size(16 * 1024 * 1024)
+            .spawn(excessive_nesting_body)
+            .expect("spawn a deep-term fixture thread")
+            .join()
+            .expect("the compile-depth cap must keep the fixture thread alive");
+    }
+
+    fn excessive_nesting_body() {
+        fn nested_singleton_lists(depth: u32, leaf: Term) -> Term {
+            let mut nested = leaf;
+            for _ in 0..depth {
+                nested = list(vec![nested]);
+            }
+            nested
+        }
+
+        fn nested_or(depth: u32) -> Term {
+            let mut cond = atom("true");
+            for n in 0..depth {
+                cond = tuple(vec![
+                    atom("or"),
+                    tuple(vec![atom("=:="), int(i64::from(n)), atom("$1")]),
+                    cond,
+                ]);
+            }
+            cond
+        }
+
+        fn assert_refused_without_consuming_source(label: &str, source: Term) {
+            let source_before = source.clone();
+            let error = compile_match_spec(&source).expect_err("past the cap must not compile");
+            assert_eq!(
+                error,
+                MatchSpecCompileError::SystemLimit,
+                "{label} refusal must retain the system-limit error class"
+            );
+            assert!(
+                matches!(
+                    compile_match_spec_cached(&source),
+                    Err(MatchSpecCompileError::SystemLimit)
+                ),
+                "{label} cached refusal must retain the error class"
+            );
+            SPEC_CACHE.with(|cache| {
+                assert!(
+                    cache.borrow().is_empty(),
+                    "{label} refusal published a cache entry"
+                );
+            });
+            assert_eq!(
+                source, source_before,
+                "{label} compile must borrow its source"
+            );
+            COMPILE_DEPTH
+                .with(|depth| assert_eq!(depth.get(), 0, "{label} refusal leaked compile depth"));
+
+            let recovery = build_spec(atom("_"), vec![], atom("true"));
+            assert!(
+                compile_match_spec(&recovery).is_ok(),
+                "{label} refusal must not poison the next compilation"
+            );
+        }
+
+        let reasonable = build_spec(list(vec![atom("$1")]), vec![nested_or(100)], atom("$1"));
+        assert!(
+            compile_match_spec(&reasonable).is_ok(),
+            "the substantial nesting accepted by OTP must remain legal"
+        );
+
+        let excessive = MAX_COMPILE_DEPTH + 16;
+        assert_refused_without_consuming_source(
+            "head",
+            build_spec(
+                nested_singleton_lists(excessive, atom("_")),
+                vec![],
+                atom("true"),
+            ),
+        );
+        assert_refused_without_consuming_source(
+            "guard",
+            build_spec(
+                list(vec![atom("$1")]),
+                vec![nested_or(excessive)],
+                atom("$1"),
+            ),
+        );
+        assert_refused_without_consuming_source(
+            "body",
+            build_spec(
+                atom("_"),
+                vec![],
+                list(vec![nested_singleton_lists(excessive, atom("true"))]),
+            ),
+        );
+    }
+
+    #[test]
+    fn trace_dialect_and_compile_depth_restore_after_unwind() {
+        assert_eq!(trace_compile_target(), None);
+        COMPILE_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
+
+        let unwind = std::panic::catch_unwind(|| {
+            with_trace_dialect(TraceMatchSpecTarget::Call, || {
+                let _depth = CompileDepth::enter().expect("first depth");
+                assert_eq!(trace_compile_target(), Some(TraceMatchSpecTarget::Call));
+                panic!("injected compile panic");
+            });
+        });
+        assert!(unwind.is_err());
+        assert_eq!(
+            trace_compile_target(),
+            None,
+            "panic leaked trace dialect state"
+        );
+        COMPILE_DEPTH.with(|depth| assert_eq!(depth.get(), 0, "panic leaked compile depth"));
+
+        with_trace_dialect(TraceMatchSpecTarget::Call, || {
+            assert_eq!(trace_compile_target(), Some(TraceMatchSpecTarget::Call));
+            with_trace_dialect(TraceMatchSpecTarget::Send, || {
+                assert_eq!(trace_compile_target(), Some(TraceMatchSpecTarget::Send));
+            });
+            assert_eq!(
+                trace_compile_target(),
+                Some(TraceMatchSpecTarget::Call),
+                "nested compile lost the outer dialect"
+            );
+        });
+        assert_eq!(trace_compile_target(), None);
+    }
+
+    #[test]
+    fn trace_targets_apply_otp_special_form_permissions() {
+        let message = build_spec(
+            atom("_"),
+            vec![],
+            list(vec![tuple(vec![atom("message"), atom("true")])]),
+        );
+        let process_dump = build_spec(
+            atom("_"),
+            vec![],
+            list(vec![tuple(vec![
+                atom("message"),
+                tuple(vec![atom("process_dump")]),
+            ])]),
+        );
+        let caller = build_spec(
+            atom("_"),
+            vec![],
+            list(vec![tuple(vec![
+                atom("message"),
+                tuple(vec![atom("caller")]),
+            ])]),
+        );
+
+        assert!(
+            compile_trace_match_spec_for_target(&message, TraceMatchSpecTarget::Receive).is_ok(),
+            "receive patterns retain base trace forms"
+        );
+        assert!(
+            compile_trace_match_spec_for_target(&process_dump, TraceMatchSpecTarget::Receive)
+                .is_err(),
+            "receive patterns reject process-trace operations"
+        );
+        assert!(
+            compile_trace_match_spec_for_target(&process_dump, TraceMatchSpecTarget::Send).is_ok(),
+            "send patterns permit process-trace operations"
+        );
+        assert!(
+            compile_trace_match_spec_for_target(&caller, TraceMatchSpecTarget::Send).is_err(),
+            "send patterns reject call-only inspection"
+        );
+        assert!(
+            compile_trace_match_spec_for_target(&caller, TraceMatchSpecTarget::Call).is_ok(),
+            "function and on-load patterns permit call inspection"
+        );
     }
 
     #[test]
@@ -7432,12 +7833,18 @@ mod tests {
         let var_key = map(vec![(atom("$1"), atom("v"))]);
         let spec_term = build_spec(var_key, vec![], list(vec![atom("ok")]));
         let err = compile_match_spec(&spec_term).unwrap_err();
-        assert!(err.contains("Variable found in map key"), "got: {err}");
+        assert!(
+            err.message().contains("Variable found in map key"),
+            "got: {err}"
+        );
 
         let underscore_key = map(vec![(atom("_"), atom("v"))]);
         let spec_term = build_spec(underscore_key, vec![], list(vec![atom("ok")]));
         let err = compile_match_spec(&spec_term).unwrap_err();
-        assert!(err.contains("Underscore found in map key"), "got: {err}");
+        assert!(
+            err.message().contains("Underscore found in map key"),
+            "got: {err}"
+        );
     }
 
     /// OTP 29.0.5: body `[#{first=>'$1',second=>'$2'}]` over `{x,1,2}` builds

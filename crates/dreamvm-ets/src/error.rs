@@ -160,11 +160,22 @@ pub enum EtsError {
     /// `access` cause other operations use for a protection violation.
     NotOwner,
 
-    /// The VM-wide ETS table limit (`+e`) has been reached.
+    /// An ETS-owned system resource limit has been reached.
     ///
     /// `ets:new/2` raises `error:system_limit` when the live table count reaches
-    /// the configured limit.
+    /// the configured limit. Match-spec compilation raises the same exception
+    /// when recursive source crosses the native-stack safety bound.
     SystemLimit,
+}
+
+impl From<crate::match_spec::MatchSpecCompileError> for EtsError {
+    fn from(error: crate::match_spec::MatchSpecCompileError) -> Self {
+        if error.is_system_limit() {
+            Self::SystemLimit
+        } else {
+            Self::BadArg
+        }
+    }
 }
 
 impl EtsError {
@@ -196,7 +207,8 @@ impl EtsError {
     /// Convert this error into a BEAM exception.
     ///
     /// Most ETS errors surface as `error:badarg`. [`Self::SystemLimit`] surfaces
-    /// as `error:system_limit`, matching `ets:new/2` when the table cap is hit.
+    /// as `error:system_limit`, matching `ets:new/2` at the table cap and
+    /// match-spec compilation at its native-stack safety bound.
     ///
     /// The exception carries the EEP-54 top-frame `error_info` map OTP attaches
     /// to a faulting ETS BIF: `#{cause => <Cause>, module => erl_stdlib_errors}`

@@ -3158,7 +3158,7 @@ fn oracle_select3_batches_ordered_set_then_end_of_table() {
         list(vec![atom_term("$_")]),
     ])]);
 
-    let b1 = reg.select3(&tid, &owner, &ms, 2).unwrap();
+    let b1 = reg.select3(&tid, &owner, &ms, &Term::int(2)).unwrap();
     let ReprView::Tuple(b1e) = b1.view() else {
         panic!("select/3 must return a 2-tuple");
     };
@@ -3192,7 +3192,7 @@ fn oracle_select3_limit_ge_size_then_end_of_table() {
         nil(),
         list(vec![atom_term("$_")]),
     ])]);
-    let b = reg.select3(&tid, &owner, &ms, 10).unwrap();
+    let b = reg.select3(&tid, &owner, &ms, &Term::int(10)).unwrap();
     let ReprView::Tuple(be) = b.view() else {
         panic!()
     };
@@ -3220,7 +3220,7 @@ fn oracle_select3_no_match_returns_end_of_table() {
         list(vec![guard]),
         list(vec![atom_term("$_")]),
     ])]);
-    let r = reg.select3(&tid, &owner, &ms, 2).unwrap();
+    let r = reg.select3(&tid, &owner, &ms, &Term::int(2)).unwrap();
     assert_eq!(r, atom_term("$end_of_table"));
 }
 
@@ -3235,7 +3235,7 @@ fn oracle_select3_nonpositive_limit_raises_badarg() {
         nil(),
         list(vec![atom_term("$_")]),
     ])]);
-    assert!(reg.select3(&tid, &owner, &ms, 0).is_err());
+    assert!(reg.select3(&tid, &owner, &ms, &Term::int(0)).is_err());
 }
 
 #[test]
@@ -3752,7 +3752,7 @@ fn oracle_select3_empty_table_returns_end_of_table() {
         nil(),
         list(vec![atom_term("$_")]),
     ])]);
-    let r = reg.select3(&tid, &owner, &ms, 10).unwrap();
+    let r = reg.select3(&tid, &owner, &ms, &Term::int(10)).unwrap();
     assert_eq!(r, atom_term("$end_of_table"));
 }
 
@@ -4341,7 +4341,7 @@ fn oracle_repair_continuation_returns_cont_unchanged() {
         list(vec![atom_term("$_")]),
     ])]);
     // Get a real continuation from select/3.
-    let b1 = reg.select3(&tid, &owner, &ms, 2).unwrap();
+    let b1 = reg.select3(&tid, &owner, &ms, &Term::int(2)).unwrap();
     let ReprView::Tuple(b1e) = b1.view() else {
         panic!()
     };
@@ -4651,7 +4651,7 @@ fn oracle_match3_paginates_ordered_set_short_last_page() {
     }
     let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
 
-    let p1 = reg.match3(&tid, &owner, &pattern, 2).unwrap();
+    let p1 = reg.match3(&tid, &owner, &pattern, &Term::int(2)).unwrap();
     let ReprView::Tuple(p1e) = p1.view() else {
         panic!("match/3 must return a 2-tuple, got {p1:?}");
     };
@@ -4702,7 +4702,7 @@ fn oracle_match3_full_last_page_then_end_of_table() {
     }
     let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
 
-    let p1 = reg.match3(&tid, &owner, &pattern, 2).unwrap();
+    let p1 = reg.match3(&tid, &owner, &pattern, &Term::int(2)).unwrap();
     let ReprView::Tuple(p1e) = p1.view() else {
         panic!()
     };
@@ -4738,7 +4738,7 @@ fn oracle_match3_limit_ge_size_one_page() {
             .unwrap();
     }
     let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
-    let r = reg.match3(&tid, &owner, &pattern, 10).unwrap();
+    let r = reg.match3(&tid, &owner, &pattern, &Term::int(10)).unwrap();
     let ReprView::Tuple(re) = r.view() else {
         panic!("must be a single page tuple");
     };
@@ -4760,7 +4760,7 @@ fn oracle_match3_no_match_returns_end_of_table() {
         .unwrap();
     let pattern = tuple(vec![atom_term("nope"), atom_term("$1")]);
     assert_eq!(
-        reg.match3(&tid, &owner, &pattern, 2).unwrap(),
+        reg.match3(&tid, &owner, &pattern, &Term::int(2)).unwrap(),
         atom_term("$end_of_table"),
     );
 }
@@ -4777,7 +4777,9 @@ fn oracle_match_object3_paginates_full_objects() {
             .unwrap();
     }
     let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
-    let p1 = reg.match_object3(&tid, &owner, &pattern, 2).unwrap();
+    let p1 = reg
+        .match_object3(&tid, &owner, &pattern, &Term::int(2))
+        .unwrap();
     let ReprView::Tuple(p1e) = p1.view() else {
         panic!()
     };

@@ -1400,20 +1400,20 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
-    /// match spec (see [`compile_match_spec_cached`]), [`EtsError::NoSuchTable`]
-    /// if `tid` does not resolve, or [`EtsError::AccessDenied`] if `caller`
-    /// lacks read access.
+    /// Returns [`EtsError::BadArg`] if `spec_term` is malformed,
+    /// [`EtsError::SystemLimit`] if compilation crosses the recursion bound,
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn select(
         &self,
         tid: &Term,
         caller: &DreamPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
-        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(EtsError::from)?;
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         // Keyed fast paths, narrowest first (all behavior-identical -- each
         // yields a SUPERSET of matching candidates that the spec then filters):
@@ -1453,27 +1453,22 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
-    /// match spec or `limit` is not positive, [`EtsError::NoSuchTable`] if
-    /// `tid` does not resolve, or [`EtsError::AccessDenied`] if `caller`
-    /// lacks read access.
+    /// Returns [`EtsError::BadArg`] if `spec_term` is malformed or `limit` is
+    /// not positive, [`EtsError::SystemLimit`] if compilation crosses the
+    /// recursion bound, [`EtsError::NoSuchTable`] if `tid` does not resolve,
+    /// or [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn select3(
         &self,
         tid: &Term,
         caller: &DreamPid,
         spec_term: &Term,
-        limit: i64,
+        limit: &Term,
     ) -> Result<Term, EtsError> {
-        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        // OTP: a non-positive Limit raises badarg.
-        // Source: erl_db.c::ets_select_3 checks `is_small(BIF_ARG_3)` and
-        // `Sint chunk_size > 0`.
-        if limit < 1 {
-            return Err(EtsError::BadArg);
-        }
+        let limit = positive_select_limit(limit)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(EtsError::from)?;
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         // Keyed fast paths, narrowest first (identical to `select/2`): the
         // candidate set is a superset the spec re-filters, and both keyed paths
@@ -1481,10 +1476,6 @@ impl EtsRegistry {
         // (range_objects walks the BTree in order; a bound-key lookup is a
         // single key's objects).
         let all = run_spec(t, &ms, &env);
-        // `limit >= 1` is guaranteed above; `try_from` is infallible on 64-bit.
-        // Cap (rather than truncate via `as usize`) on the theoretical 32-bit
-        // overflow -- `batch_results` clamps with `.min(len)` regardless.
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(batch_results(all, limit))
     }
 
@@ -1537,8 +1528,9 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
-    /// match spec, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// Returns [`EtsError::BadArg`] if `spec_term` is malformed,
+    /// [`EtsError::SystemLimit`] if compilation crosses the recursion bound,
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve, or
     /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn select_reverse(
         &self,
@@ -1546,10 +1538,10 @@ impl EtsRegistry {
         caller: &DreamPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
-        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(EtsError::from)?;
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         let is_ordered = t.options.table_type.is_ordered();
         // Keyed fast paths (see `select`): ordered_set RANGE, then bound KEY,
@@ -1586,26 +1578,21 @@ impl EtsRegistry {
     /// # Errors
     ///
     /// Returns [`EtsError::BadArg`] if `limit` is not positive or `spec_term`
-    /// does not compile as a match spec, [`EtsError::NoSuchTable`] if `tid`
-    /// does not resolve, or [`EtsError::AccessDenied`] if `caller` lacks read
-    /// access.
+    /// is malformed, [`EtsError::SystemLimit`] if compilation crosses the
+    /// recursion bound, [`EtsError::NoSuchTable`] if `tid` does not resolve,
+    /// or [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn select_reverse3(
         &self,
         tid: &Term,
         caller: &DreamPid,
         spec_term: &Term,
-        limit: i64,
+        limit: &Term,
     ) -> Result<Term, EtsError> {
-        // OTP: a non-positive Limit raises badarg.
-        // Source: ets_select_reverse_3 delegates to the same DB chunk machinery
-        // as ets_select_3; the limit check is identical.
-        if limit < 1 {
-            return Err(EtsError::BadArg);
-        }
-        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
+        let limit = positive_select_limit(limit)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(EtsError::from)?;
         let is_ordered = t.options.table_type.is_ordered();
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         // Keyed fast paths, narrowest first (identical to `select/2`). The
@@ -1616,7 +1603,6 @@ impl EtsRegistry {
         if is_ordered {
             results.reverse();
         }
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(batch_results(results, limit))
     }
 
@@ -1707,8 +1693,9 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
-    /// match spec, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// Returns [`EtsError::BadArg`] if `spec_term` is malformed,
+    /// [`EtsError::SystemLimit`] if compilation crosses the recursion bound,
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve, or
     /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn select_delete(
         &self,
@@ -1716,10 +1703,10 @@ impl EtsRegistry {
         caller: &DreamPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
-        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(EtsError::from)?;
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         let deleted = t.select_delete(&ms, &env);
         Ok(Term::int(deleted))
@@ -1737,8 +1724,9 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::BadArg`] if the derived match spec does not
-    /// compile, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// Returns [`EtsError::BadArg`] if the derived match spec is malformed,
+    /// [`EtsError::SystemLimit`] if compilation crosses the recursion bound,
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve, or
     /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn match_delete(
         &self,
@@ -1748,10 +1736,10 @@ impl EtsRegistry {
     ) -> Result<Term, EtsError> {
         // match_delete(Tab, Pattern) == select_delete(Tab, [{Pattern,[],[true]}]).
         let spec_term = build_match_delete_spec(pattern);
-        let ms = compile_match_spec_cached(&spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
+        let ms = compile_match_spec_cached(&spec_term).map_err(EtsError::from)?;
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         let _ = t.match_delete(&ms, &env);
         Ok(atom_term("true"))
@@ -1837,7 +1825,7 @@ impl EtsRegistry {
         tid: &Term,
         caller: &DreamPid,
         pattern: &Term,
-        limit: i64,
+        limit: &Term,
     ) -> Result<Term, EtsError> {
         let spec_term = build_dollar_dollar_spec(pattern);
         self.select3(tid, caller, &spec_term, limit)
@@ -1883,7 +1871,7 @@ impl EtsRegistry {
         tid: &Term,
         caller: &DreamPid,
         pattern: &Term,
-        limit: i64,
+        limit: &Term,
     ) -> Result<Term, EtsError> {
         let spec_term = build_dollar_underscore_spec(pattern);
         self.select3(tid, caller, &spec_term, limit)
@@ -2257,8 +2245,9 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
-    /// match spec, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// Returns [`EtsError::BadArg`] if `spec_term` is malformed,
+    /// [`EtsError::SystemLimit`] if compilation crosses the recursion bound,
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve, or
     /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn select_count(
         &self,
@@ -2266,10 +2255,10 @@ impl EtsRegistry {
         caller: &DreamPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
-        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(EtsError::from)?;
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         // Keyed fast paths (see `select`): ordered_set RANGE, then bound KEY,
         // then full scan -- count over the narrowed candidate set.
@@ -2321,9 +2310,10 @@ impl EtsRegistry {
     /// # Errors
     ///
     /// Returns [`EtsError::BadArg`] if the table is a `bag`, `spec_term`
-    /// would change a clause's key element, or `spec_term` does not compile
-    /// as a match spec; [`EtsError::NoSuchTable`] if `tid` does not resolve;
-    /// or [`EtsError::AccessDenied`] if `caller` lacks write access.
+    /// would change a clause's key element, or `spec_term` is malformed;
+    /// [`EtsError::SystemLimit`] if compilation crosses the recursion bound;
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve; or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn select_replace(
         &self,
         tid: &Term,
@@ -2338,14 +2328,16 @@ impl EtsRegistry {
         if t.options.table_type == TableType::Bag {
             return Err(EtsError::BadArg);
         }
-        // Static per-clause key-preservation check, run before any object is
-        // touched (mirrors OTP's compile-time `db_match_keeps_key`). A spec
-        // that could change a key raises `badarg` even on an empty table.
+        // OTP's backend analyzes every clause with `db_match_keeps_key` before
+        // it invokes `db_match_compile`. The iterative structural check keeps
+        // that precedence without consuming native stack: a key-changing
+        // clause is `badarg` even when a later clause crosses DREAM's compiler
+        // depth bound.
         let keypos = t.options.keypos;
         if !spec_keeps_key(spec_term, keypos) {
             return Err(EtsError::BadArg);
         }
-        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(EtsError::from)?;
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         let replaced = t.select_replace(&ms, &env, keypos)?;
         Ok(Term::int(replaced))
@@ -2757,8 +2749,9 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
-    /// match spec (see [`compile_match_spec`]).
+    /// Returns [`EtsError::BadArg`] if `spec_term` is malformed (see
+    /// [`compile_match_spec`]), or [`EtsError::SystemLimit`] if compilation
+    /// crosses the recursion bound.
     ///
     /// # Panics
     ///
@@ -2769,7 +2762,7 @@ impl EtsRegistry {
     /// earlier panic elsewhere in the registry.
     pub fn match_spec_compile(&mut self, spec_term: &Term) -> Result<Term, EtsError> {
         let source = dreamvm_term::OffHeapTerm::detach(spec_term);
-        compile_match_spec(source.as_term()).map_err(|_| EtsError::BadArg)?;
+        compile_match_spec(source.as_term()).map_err(EtsError::from)?;
         let reference = self
             .identity_domain
             .mint_magic_ref(magic_ref_counter_words(next_ref_counter()))
@@ -2848,7 +2841,7 @@ impl EtsRegistry {
         let ms = self
             .compiled_ms_program(compiled_ms)
             .ok_or(EtsError::BadArg)?;
-        let ms = compile_match_spec(ms.source.as_term()).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec(ms.source.as_term()).map_err(EtsError::from)?;
         let items = term_to_list(list_term).ok_or(EtsError::BadArg)?;
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         Ok(items
@@ -2875,9 +2868,10 @@ impl EtsRegistry {
     /// # Errors
     ///
     /// Returns [`EtsError::BadArg`] if `compiled_ms` is not a live
-    /// compiled-match-spec handle, its retained source no longer compiles,
-    /// `list_term` is not a proper list, or `caller` is not local to this
-    /// registry's identity domain.
+    /// compiled-match-spec handle, its retained source is invalid, `list_term`
+    /// is not a proper list, or `caller` is not local to this registry's
+    /// identity domain. Returns [`EtsError::SystemLimit`] if recompiling the
+    /// retained source crosses the native-stack safety bound.
     pub fn match_spec_run(
         &self,
         list_term: &Term,
@@ -2900,10 +2894,10 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// See [`Self::match_spec_run`]: returns [`EtsError::BadArg`] if
-    /// `compiled_ms` is not a live compiled-match-spec handle, its retained
-    /// source no longer compiles, `list_term` is not a proper list, or
-    /// `caller` is not local to this registry's identity domain.
+    /// See [`Self::match_spec_run`]: returns [`EtsError::BadArg`] for an
+    /// invalid handle, source, list, or caller, and [`EtsError::SystemLimit`]
+    /// if recompiling the retained source crosses the native-stack safety
+    /// bound.
     pub fn match_spec_run_r(
         &self,
         list_term: &Term,
@@ -2951,14 +2945,16 @@ impl EtsRegistry {
     /// # Errors
     ///
     /// Returns [`EtsError::BadArg`] if `ms` is neither a live compiled-MS
-    /// reference nor a match spec that compiles, or if `cont` is neither
-    /// `'$end_of_table'` nor a well-formed DREAM continuation.
+    /// reference nor a valid match spec, or if `cont` is neither
+    /// `'$end_of_table'` nor a well-formed DREAM continuation. Returns
+    /// [`EtsError::SystemLimit`] if raw match-spec compilation crosses the
+    /// recursion bound.
     pub fn repair_continuation(&self, cont: &Term, ms: &Term) -> Result<Term, EtsError> {
         // Validate the match-spec. A compiled-MS ref (`match_spec_compile/1`
         // result) is an opaque handle and is accepted as-is; only a raw spec
         // list is run through `compile_match_spec` to reject malformed input.
         if !self.is_compiled_ms(ms) {
-            compile_match_spec(ms).map_err(|_| EtsError::BadArg)?;
+            compile_match_spec(ms).map_err(EtsError::from)?;
         }
 
         // '$end_of_table' is a valid exhausted continuation; pass through.
@@ -3187,6 +3183,22 @@ fn ets_transfer_msg(tid_term: Term, from: DreamPid, data: Term) -> Term {
 /// out of any namespace a user program would construct deliberately.
 const SELECT_CONT_TAG: &str = "$dream_ets_cont";
 
+/// Parse the positive small-integer chunk bound used by the select, match, and
+/// match-object families.
+///
+/// Callers invoke this only after table resolution and access validation,
+/// matching OTP's `DB_BIF_GET_TABLE` followed by its `chunk_size` check. The
+/// saturating conversion keeps this total on narrower Rust targets.
+fn positive_select_limit(limit: &Term) -> Result<usize, EtsError> {
+    let ReprView::Int(limit) = limit.view() else {
+        return Err(EtsError::BadArg);
+    };
+    if limit < 1 {
+        return Err(EtsError::BadArg);
+    }
+    Ok(usize::try_from(limit).unwrap_or(usize::MAX))
+}
+
 /// Split `results` into a batch of at most `limit` items plus a continuation.
 ///
 /// Returns `'$end_of_table'` when `results` is empty (OTP returns
@@ -3393,68 +3405,83 @@ fn tuple_key_at(obj: &Term, keypos: usize) -> Option<&Term> {
 /// (`erl_db_util.c:1333`).
 ///
 /// In non-`const_mode`, `b`'s tuple constructions are unwrapped: `{{T}}` ->
-/// `T`, `{const, T}` switches to const mode for that subtree. Special match
-/// atoms (`_`, `$$`, `$_`, and any `$N` variable while in const mode) never
-/// compare equal -- they are not literal data, so a body that re-emits them
-/// is not a key-preserving constant.
+/// `T` only when `T` is a tuple, while `{const, T}` requeues any shape of `T`
+/// in const mode for that subtree. Special match atoms (`_`, `$$`, `$_`, and
+/// any `$N` variable while in const mode) never compare equal: they are not
+/// literal data, so a body that re-emits them is not a key-preserving constant.
+///
+/// OTP uses an `ESTACK` here because select-replace validation runs before the
+/// bounded match-spec compiler. DREAM likewise carries pending comparisons on
+/// an explicit vector so an arbitrarily deep key cannot exhaust native stack.
 fn match_eq_body(a: &Term, b: &Term, const_mode: bool) -> bool {
-    match b.view() {
-        ReprView::Tuple(bp) => {
-            // Resolve tuple-construction syntax in non-const mode.
-            let (target, const_mode) = if !const_mode {
-                if bp.len() == 1 {
-                    if let ReprView::Tuple(_) = bp[0].view() {
-                        (&bp[0], false) // double-tuple `{{...}}`
-                    } else {
+    let mut pending = vec![(a, b, const_mode)];
+
+    while let Some((a, b, const_mode)) = pending.pop() {
+        match b.view() {
+            ReprView::Cons(b_head, b_tail) => {
+                let ReprView::Cons(a_head, a_tail) = a.view() else {
+                    return false;
+                };
+                pending.push((a_tail, b_tail, const_mode));
+                pending.push((a_head, b_head, const_mode));
+            }
+            ReprView::Tuple(parts) => {
+                let body_parts = if const_mode {
+                    parts
+                } else if parts.len() == 1 && matches!(parts[0].view(), ReprView::Tuple(_)) {
+                    let ReprView::Tuple(body_parts) = parts[0].view() else {
+                        unreachable!("the tuple payload was checked above")
+                    };
+                    body_parts
+                } else if parts.len() == 2 && atom_name_str(&parts[0]) == Some("const") {
+                    // OTP switches mode and resumes its outer term switch with
+                    // T. It does not require T to be a tuple. Requeueing also
+                    // keeps the caller's mode on already-pending siblings,
+                    // which is the explicit-worklist equivalent of OTP's
+                    // CONST_MODE_OFF stack sentinel.
+                    pending.push((a, &parts[1], true));
+                    continue;
+                } else {
+                    return false;
+                };
+
+                let ReprView::Tuple(match_parts) = a.view() else {
+                    return false;
+                };
+                if match_parts.len() != body_parts.len() {
+                    return false;
+                }
+                pending.extend(
+                    match_parts
+                        .iter()
+                        .zip(body_parts.iter())
+                        .rev()
+                        .map(|(match_part, body_part)| (match_part, body_part, const_mode)),
+                );
+            }
+            ReprView::Map(_) | ReprView::HamtMap(_) => {
+                // A matched map may carry unknown extra pairs.
+                return false;
+            }
+            _ => {
+                // Immediates and other boxed values must be exactly equal and
+                // must not be match syntax.
+                if let Some(name) = atom_name_str(b) {
+                    if name == "_" || name == "$$" || name == "$_" {
                         return false;
                     }
-                } else if bp.len() == 2 && atom_name_str(&bp[0]) == Some("const") {
-                    return match_eq_body(a, &bp[1], true); // `{const, T}`
-                } else {
-                    return false; // function call / invalid tuple syntax
+                    if const_mode && is_dollar_var(name) {
+                        return false;
+                    }
                 }
-            } else {
-                (b, true)
-            };
-            let ReprView::Tuple(bt) = target.view() else {
-                return false;
-            };
-            let ReprView::Tuple(at) = a.view() else {
-                return false;
-            };
-            if at.len() != bt.len() {
-                return false;
-            }
-            at.iter()
-                .zip(bt.iter())
-                .all(|(ae, be)| match_eq_body(ae, be, const_mode))
-        }
-        ReprView::Cons(_, _) | ReprView::Nil => {
-            // Lists compare element-wise (always structural; no syntax to unwrap).
-            let (Some(al), Some(bl)) = (term_to_list(a), term_to_list(b)) else {
-                return false;
-            };
-            al.len() == bl.len()
-                && al
-                    .iter()
-                    .zip(bl.iter())
-                    .all(|(ae, be)| match_eq_body(ae, be, const_mode))
-        }
-        ReprView::Map(_) | ReprView::HamtMap(_) => false, // a matched map may carry unknown extra pairs
-        _ => {
-            // Immediates / other boxed: must be exactly equal, and must not be
-            // a special match atom (or a `$N` variable while in const mode).
-            if let Some(name) = atom_name_str(b) {
-                if name == "_" || name == "$$" || name == "$_" {
-                    return false;
-                }
-                if const_mode && is_dollar_var(name) {
+                if a != b {
                     return false;
                 }
             }
-            a == b
         }
     }
+
+    true
 }
 
 /// `true` if `name` is a `'$N'` match-spec variable atom (`$0`, `$1`, ...).
@@ -3910,6 +3937,67 @@ mod tests {
 
     fn list_term(v: Vec<Term>) -> Term {
         vec_to_list(v)
+    }
+
+    fn deeply_nested_guard() -> Term {
+        let mut guard = atom("true");
+        for n in 0..crate::match_spec::MAX_COMPILE_DEPTH {
+            guard = tuple(vec![
+                atom("or"),
+                tuple(vec![atom("=:="), int(i64::from(n)), atom("$1")]),
+                guard,
+            ]);
+        }
+        guard
+    }
+
+    fn deeply_nested_match_spec() -> Term {
+        list_term(vec![tuple(vec![
+            tuple(vec![atom("$1"), atom("_")]),
+            list_term(vec![deeply_nested_guard()]),
+            list_term(vec![atom("$_")]),
+        ])])
+    }
+
+    fn deeply_nested_pattern() -> Term {
+        let mut pattern = atom("key");
+        for _ in 0..crate::match_spec::MAX_COMPILE_DEPTH + 16 {
+            pattern = list_term(vec![pattern]);
+        }
+        pattern
+    }
+
+    fn deeply_nested_select_replace_spec() -> Term {
+        let mut head_key = atom("key");
+        let mut body_key = atom("key");
+        for _ in 0..crate::match_spec::MAX_COMPILE_DEPTH + 16 {
+            head_key = list_term(vec![head_key]);
+            body_key = list_term(vec![body_key]);
+        }
+        let head = tuple(vec![head_key, atom("$1")]);
+        let replacement = tuple(vec![body_key, atom("$1")]);
+        let body_expr = tuple(vec![replacement]);
+        list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![body_expr]),
+        ])])
+    }
+
+    fn key_changing_then_deep_select_replace_spec() -> Term {
+        let changing_head = tuple(vec![atom("key"), atom("$1")]);
+        let changing_replacement = tuple(vec![atom("changed"), atom("$1")]);
+        let changing_clause = tuple(vec![
+            changing_head,
+            Term::nil(),
+            list_term(vec![tuple(vec![changing_replacement])]),
+        ]);
+        let deep_clause = tuple(vec![
+            tuple(vec![atom("key"), atom("$1")]),
+            list_term(vec![deeply_nested_guard()]),
+            list_term(vec![atom("$_")]),
+        ]);
+        list_term(vec![changing_clause, deep_clause])
     }
 
     fn default_opts() -> TableOptions {
@@ -4975,11 +5063,14 @@ mod tests {
             out
         };
 
-        let paged = drain(reg.select3(&tid, &owner, &spec, 2).unwrap());
+        let paged = drain(reg.select3(&tid, &owner, &spec, &Term::int(2)).unwrap());
         assert_eq!(paged, oracle, "select/3 keyed pages must equal select/2");
 
         // select_reverse/3 over the same range: same multiset, reversed order.
-        let paged_rev = drain(reg.select_reverse3(&tid, &owner, &spec, 2).unwrap());
+        let paged_rev = drain(
+            reg.select_reverse3(&tid, &owner, &spec, &Term::int(2))
+                .unwrap(),
+        );
         let mut expect_rev = oracle.clone();
         expect_rev.reverse();
         assert_eq!(
@@ -5031,6 +5122,94 @@ mod tests {
         assert_eq!(
             reg.select_replace(&tid, &owner, &spec_absent).unwrap(),
             int(0)
+        );
+    }
+
+    /// `{const, T}` resumes `db_match_eq_body` with any term shape, while the
+    /// one-element tuple-construction form remains tuple-only.
+    ///
+    /// OTP source: `erl_db_util.c::db_match_eq_body`. The `{const, term()}` arm
+    /// sets `const_mode` and loops back through the normal term switch. The
+    /// `{{tuple()}}` arm unwraps only when its sole element is itself a tuple.
+    #[test]
+    fn select_replace_const_wrapper_matches_otp_term_shapes() {
+        let wrap_const = |value: &Term| tuple(vec![atom("const"), value.clone()]);
+        let values = [
+            int(42),
+            atom("key"),
+            Term::binary(vec![1, 2, 3]),
+            Term::bitstring(std::sync::Arc::from([0b1010_0000].as_slice()), 0, 3),
+            Term::nil(),
+            list_term(vec![atom("a"), atom("b")]),
+            Term::cons(atom("head"), atom("tail")),
+            tuple(vec![atom("tuple"), int(7)]),
+            tuple(vec![atom("const"), int(42)]),
+        ];
+        for value in values {
+            assert!(
+                match_eq_body(&value, &wrap_const(&value), false),
+                "{{const, T}} must resume comparison for {value:?}"
+            );
+        }
+
+        let map = Term::map_from_pairs(vec![(atom("a"), int(1))]);
+        assert!(
+            !match_eq_body(&map, &wrap_const(&map), false),
+            "a map head may match unknown extra pairs"
+        );
+
+        let scalar = int(42);
+        assert!(
+            !match_eq_body(&scalar, &wrap_const(&wrap_const(&scalar)), false),
+            "a wrapper reached in const mode is literal, not reinterpreted"
+        );
+
+        let tuple_value = tuple(vec![int(42)]);
+        assert!(match_eq_body(
+            &tuple_value,
+            &tuple(vec![tuple_value.clone()]),
+            false
+        ));
+        assert!(
+            !match_eq_body(&scalar, &tuple(vec![scalar.clone()]), false),
+            "the one-element construction arm requires a tuple payload"
+        );
+
+        let match_key = tuple(vec![int(42), atom("$1")]);
+        let body_key = tuple(vec![tuple(vec![wrap_const(&int(42)), atom("$1")])]);
+        assert!(
+            match_eq_body(&match_key, &body_key, false),
+            "const mode must be restored before a sibling variable"
+        );
+    }
+
+    /// The canonical scalar example is valid on an empty set, while a changed
+    /// constant key remains `badarg`.
+    #[test]
+    fn select_replace_accepts_const_wrapped_scalar_key() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let tid = reg
+            .new_table(atom("const_scalar"), default_opts(), owner.clone())
+            .unwrap()
+            .to_term();
+        let spec = |replacement_key: i64| {
+            let head = tuple(vec![int(42), atom("$1")]);
+            let replacement = tuple(vec![
+                tuple(vec![atom("const"), int(replacement_key)]),
+                atom("$1"),
+            ]);
+            list_term(vec![tuple(vec![
+                head,
+                Term::nil(),
+                list_term(vec![tuple(vec![replacement])]),
+            ])])
+        };
+
+        assert_eq!(reg.select_replace(&tid, &owner, &spec(42)).unwrap(), int(0));
+        assert_eq!(
+            reg.select_replace(&tid, &owner, &spec(43)),
+            Err(EtsError::BadArg)
         );
     }
 
@@ -7339,8 +7518,9 @@ mod tests {
     //     delegates to ets_match_spec_run_r_3 BIF
     //     (erts/emulator/beam/erl_db_util.c::ets_match_spec_run_r_3).
     //
-    // DREAM: match_spec_compile returns a payload-bearing magic reference and
-    // match_spec_run executes the retained typed program directly.
+    // DREAM: match_spec_compile returns a payload-bearing magic reference that
+    // retains validated source. match_spec_run recompiles that source into
+    // scheduler-local typed IR before evaluation.
     // -----------------------------------------------------------------------
 
     /// `match_spec_compile/1` accepts a valid spec and returns an opaque
@@ -7429,6 +7609,178 @@ mod tests {
         // A non-list is not a valid spec.
         let result = reg.match_spec_compile(&atom("not_a_list"));
         assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    /// OTP's `dmc_expr` reports `SYSTEM_LIMIT` when its native-stack guard
+    /// fires. Direct and cached ETS compiler entry points must preserve that
+    /// class instead of folding it into malformed-source `badarg`.
+    #[test]
+    fn excessive_match_spec_nesting_maps_to_system_limit_across_registry_paths() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(excessive_match_spec_nesting_registry_body)
+            .expect("spawn a scheduler-sized test thread")
+            .join()
+            .expect("system-limit paths must not overflow the test thread");
+    }
+
+    #[test]
+    fn select_family_validation_precedes_match_spec_compilation() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(select_family_validation_precedence_body)
+            .expect("spawn a scheduler-sized test thread")
+            .join()
+            .expect("precedence paths must not overflow the test thread");
+    }
+
+    fn select_family_validation_precedence_body() {
+        let owner = make_pid(1);
+        let other = make_pid(2);
+        let mut reg = new_registry();
+        let mut options = default_opts();
+        options.access = AccessMode::Private;
+        let tid = reg
+            .new_table(atom("private_deep_ms"), options, owner.clone())
+            .unwrap()
+            .to_term();
+        let missing = atom("missing_deep_ms_table");
+        let source = deeply_nested_match_spec();
+        let pattern = deeply_nested_pattern();
+        let one = Term::int(1);
+
+        for result in [
+            reg.select(&missing, &owner, &source),
+            reg.select3(&missing, &owner, &source, &one),
+            reg.select_reverse(&missing, &owner, &source),
+            reg.select_reverse3(&missing, &owner, &source, &one),
+            reg.select_delete(&missing, &owner, &source),
+            reg.select_count(&missing, &owner, &source),
+            reg.match_delete(&missing, &owner, &pattern),
+            reg.match_pattern(&missing, &owner, &pattern),
+            reg.match3(&missing, &owner, &pattern, &one),
+            reg.match_object(&missing, &owner, &pattern),
+            reg.match_object3(&missing, &owner, &pattern, &one),
+        ] {
+            assert_eq!(result, Err(EtsError::NoSuchTable));
+        }
+
+        for result in [
+            reg.select(&tid, &other, &source),
+            reg.select3(&tid, &other, &source, &one),
+            reg.select_reverse(&tid, &other, &source),
+            reg.select_reverse3(&tid, &other, &source, &one),
+            reg.select_delete(&tid, &other, &source),
+            reg.select_count(&tid, &other, &source),
+            reg.match_delete(&tid, &other, &pattern),
+            reg.match_pattern(&tid, &other, &pattern),
+            reg.match3(&tid, &other, &pattern, &one),
+            reg.match_object(&tid, &other, &pattern),
+            reg.match_object3(&tid, &other, &pattern, &one),
+        ] {
+            assert_eq!(result, Err(EtsError::AccessDenied));
+        }
+
+        let zero = Term::int(0);
+        assert_eq!(
+            reg.select3(&tid, &owner, &source, &zero),
+            Err(EtsError::BadArg)
+        );
+        assert_eq!(
+            reg.select_reverse3(&tid, &owner, &source, &zero),
+            Err(EtsError::BadArg)
+        );
+        assert_eq!(
+            reg.match3(&tid, &owner, &pattern, &zero),
+            Err(EtsError::BadArg)
+        );
+        assert_eq!(
+            reg.match_object3(&tid, &owner, &pattern, &zero),
+            Err(EtsError::BadArg)
+        );
+
+        assert_eq!(
+            reg.select_replace(&tid, &owner, &key_changing_then_deep_select_replace_spec()),
+            Err(EtsError::BadArg),
+            "key validation must precede compilation of later clauses"
+        );
+    }
+
+    fn excessive_match_spec_nesting_registry_body() {
+        let owner = make_pid(1);
+        let mut reg = new_registry();
+        let tid = reg
+            .new_table(atom("deep_ms"), default_opts(), owner.clone())
+            .unwrap()
+            .to_term();
+        let source = deeply_nested_match_spec();
+        let source_before = source.clone();
+
+        assert_eq!(reg.match_spec_compile(&source), Err(EtsError::SystemLimit));
+        assert_eq!(
+            reg.select(&tid, &owner, &source),
+            Err(EtsError::SystemLimit)
+        );
+        assert_eq!(
+            reg.select3(&tid, &owner, &source, &Term::int(1)),
+            Err(EtsError::SystemLimit)
+        );
+        assert_eq!(
+            reg.select_reverse(&tid, &owner, &source),
+            Err(EtsError::SystemLimit)
+        );
+        assert_eq!(
+            reg.select_reverse3(&tid, &owner, &source, &Term::int(1)),
+            Err(EtsError::SystemLimit)
+        );
+        assert_eq!(
+            reg.select_count(&tid, &owner, &source),
+            Err(EtsError::SystemLimit)
+        );
+        assert_eq!(
+            reg.select_delete(&tid, &owner, &source),
+            Err(EtsError::SystemLimit)
+        );
+        assert_eq!(
+            reg.select_replace(&tid, &owner, &source),
+            Err(EtsError::SystemLimit)
+        );
+        let replace_source = deeply_nested_select_replace_spec();
+        let replace_source_before = replace_source.clone();
+        assert_eq!(
+            reg.select_replace(&tid, &owner, &replace_source),
+            Err(EtsError::SystemLimit),
+            "iterative key validation must pass before bounded compilation"
+        );
+        assert_eq!(
+            replace_source, replace_source_before,
+            "select_replace compilation must borrow its source"
+        );
+        let deeply_nested_pattern = deeply_nested_pattern();
+        let deeply_nested_pattern_before = deeply_nested_pattern.clone();
+        assert_eq!(
+            reg.match_delete(&tid, &owner, &deeply_nested_pattern),
+            Err(EtsError::SystemLimit)
+        );
+        assert_eq!(
+            deeply_nested_pattern, deeply_nested_pattern_before,
+            "derived-spec compilation must borrow the input pattern"
+        );
+        assert_eq!(
+            reg.repair_continuation(&atom("bad_continuation"), &source),
+            Err(EtsError::SystemLimit)
+        );
+        assert_eq!(source, source_before, "compilation must borrow its source");
+
+        let shallow = list_term(vec![tuple(vec![
+            atom("_"),
+            Term::nil(),
+            list_term(vec![atom("true")]),
+        ])]);
+        assert!(
+            reg.match_spec_compile(&shallow).is_ok(),
+            "system-limit refusal must not poison the next compilation"
+        );
     }
 
     /// `match_spec_run/2` applies a compiled spec to a list and collects results.
@@ -7573,7 +7925,7 @@ mod tests {
             Term::nil(),
             list_term(vec![atom("$_")]),
         ])]);
-        let select_result = reg.select3(&tid, &owner, &spec, 2).unwrap();
+        let select_result = reg.select3(&tid, &owner, &spec, &Term::int(2)).unwrap();
         // select/3 returns {[...], Continuation}.
         let ReprView::Tuple(pair) = select_result.view() else {
             panic!("select3 must return a tuple, got {select_result:?}");
@@ -7659,7 +8011,7 @@ mod tests {
             Term::nil(),
             list_term(vec![atom("$_")]),
         ])]);
-        let select_result = reg.select3(&tid, &owner, &spec, 2).unwrap();
+        let select_result = reg.select3(&tid, &owner, &spec, &Term::int(2)).unwrap();
         let ReprView::Tuple(pair) = select_result.view() else {
             panic!("select3 must return a tuple, got {select_result:?}");
         };
@@ -7897,7 +8249,9 @@ mod tests {
         let spec = match_all_spec_2();
 
         // Page 1: limit 2 -> [{5,50},{4,40}] + Cont1.
-        let page1 = reg.select_reverse3(&tid, &owner, &spec, 2).unwrap();
+        let page1 = reg
+            .select_reverse3(&tid, &owner, &spec, &Term::int(2))
+            .unwrap();
         let ReprView::Tuple(p1_elems) = page1.view() else {
             panic!("page1 must be a {{Batch, Cont}} tuple, got {page1:?}");
         };
@@ -7964,7 +8318,9 @@ mod tests {
                 .unwrap();
         }
         let spec = match_all_spec_2();
-        let result = reg.select_reverse3(&tid, &owner, &spec, 100).unwrap();
+        let result = reg
+            .select_reverse3(&tid, &owner, &spec, &Term::int(100))
+            .unwrap();
         let ReprView::Tuple(elems) = result.view() else {
             panic!("must be a tuple");
         };
@@ -7987,7 +8343,9 @@ mod tests {
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         let spec = match_all_spec_2();
-        let result = reg.select_reverse3(&tid, &owner, &spec, 10).unwrap();
+        let result = reg
+            .select_reverse3(&tid, &owner, &spec, &Term::int(10))
+            .unwrap();
         assert!(
             matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "$end_of_table"),
             "empty table must return $end_of_table, got {result:?}"
@@ -8002,11 +8360,11 @@ mod tests {
         let tid = ordered_set_table(&mut reg, &owner);
         let spec = match_all_spec_2();
         assert_eq!(
-            reg.select_reverse3(&tid, &owner, &spec, 0),
+            reg.select_reverse3(&tid, &owner, &spec, &Term::int(0)),
             Err(EtsError::BadArg)
         );
         assert_eq!(
-            reg.select_reverse3(&tid, &owner, &spec, -1),
+            reg.select_reverse3(&tid, &owner, &spec, &Term::int(-1)),
             Err(EtsError::BadArg)
         );
     }

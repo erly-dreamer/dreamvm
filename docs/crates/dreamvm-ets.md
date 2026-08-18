@@ -332,11 +332,21 @@ limits are honored.
 
 ## Match specifications
 
-One compiler and evaluator supports two explicit dialects:
+One compiler and evaluator supports the ETS table dialect and OTP's
+target-specific trace dialects:
 
 - `compile_match_spec` and `MatchSpec::run` implement the ETS table dialect;
 - `compile_trace_match_spec` and `MatchSpec::run_trace` add trace-only forms and
-  return both a value and requested `TraceActions`.
+  return both a value and requested `TraceActions`. The public compiler selects
+  the Call target used by call-trace runtime evaluation and
+  `match_spec_test/3`.
+
+Pre-publication validation carries an explicit target. Receive patterns get
+OTP's base trace forms, Send patterns additionally permit process-trace forms
+such as `{process_dump}`, and Call plus on-load patterns also permit call-only
+forms such as `{caller}`. These correspond to the `DCOMP_TRACE`,
+`DCOMP_ALLOW_TRACE_OPS`, and `DCOMP_CALL_TRACE` flags selected by OTP's
+`erts_match_set_compile_trace`.
 
 The interpreter applies trace actions because process flags and the live call
 stack belong above this crate. It also supplies the caller MFA and process dump
@@ -358,6 +368,40 @@ a scheduler-thread binding buffer across objects and resets its values between
 clauses, mirroring OTP's compiled `num_bindings` and reusable match
 pseudo-process. Table scans therefore do not traverse the pattern again or
 allocate a fresh binding vector for every candidate.
+
+Recursive match-spec compilation is capped at 256 active compiler frames.
+Deeper heads, guards, or bodies return the named compile error `Excessive
+nesting; system limit reached` and ETS BIFs raise `error:system_limit` rather
+than exhausting the scheduler thread's native stack. A failed compile releases
+its depth state before the next spec is compiled. This mirrors the
+native-stack guard in OTP 29.0.5's `dmc_expr` while using a conservative bound
+measured against DREAM's 16 MiB debug and release scheduler stacks. OTP may
+compile deeper source when its native stack still has room, so the exact depth
+at which the resource limit is observed is implementation-dependent.
+
+BEAM-facing table operations preserve OTP's validation precedence around that
+typed compiler failure. They resolve the table and check access first, then
+validate a chunk limit where present, and only then compile the source. A
+missing or inaccessible table and a nonpositive chunk therefore remain
+`badarg` even when the source would cross DREAM's compiler bound. Match and
+match-object use the same ordered select path after lifting their pattern.
+`select_replace/2` additionally checks every clause's key preservation before
+compilation, as OTP's backend `analyze_pattern` does. Its structural comparison
+uses an explicit worklist, so this earlier check is not a second recursive
+native-stack hazard. Within a constructed key, `{const, T}` resumes literal
+comparison for scalar, list, tuple, and bitstring shapes just as OTP does; it is
+not restricted to tuple payloads. Map patterns remain non-preserving because
+they can match unknown extra pairs. A key-changing clause remains `badarg` even
+when a later clause would reach the compilation limit.
+
+The same target-aware trace compiler validates every `trace_pattern` entry
+point, including MFA, event, and on-load patterns, before the trace registry
+changes. Invalid syntax remains `badarg`; crossing DREAM's compiler depth bound
+is `system_limit` and preserves the previously installed pattern. Runtime call
+trace evaluation recompiles with the same Call dialect and never treats a
+compiler failure as an unconditional match. Event match-spec source is
+currently retained for read-back but is not yet evaluated during send or
+receive emission.
 
 ## Snapshot files
 

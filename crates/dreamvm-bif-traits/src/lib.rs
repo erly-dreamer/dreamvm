@@ -239,6 +239,48 @@ pub trait ExportLookup: Send + Sync {
     }
 }
 
+/// Why a trace-dialect match specification could not be validated.
+///
+/// The concrete compiler lives in the layer-7 ETS subsystem. This small
+/// runtime-neutral error lets the layer-6 `trace_pattern` BIF preserve OTP's
+/// distinction between malformed source and a native-stack safety refusal
+/// without depending upward on that compiler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum TraceMatchSpecValidationError {
+    /// The source is not a valid trace match specification.
+    Invalid,
+    /// Recursive compilation crossed the native-stack safety bound.
+    SystemLimit,
+}
+
+/// The trace-pattern target whose compiler dialect applies.
+///
+/// OTP permits only the base trace forms for receive events, adds process
+/// trace operations for send events, and adds call-only forms for function
+/// and on-load patterns. Carrying that distinction through the runtime-neutral
+/// validator prevents a lower-layer BIF from approximating the compiler rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum TraceMatchSpecTarget {
+    /// A function or on-load trace pattern.
+    Call,
+    /// A send-event trace pattern.
+    Send,
+    /// A receive-event trace pattern.
+    Receive,
+}
+
+/// Pre-publication validation for a trace-dialect match specification.
+///
+/// Runtime assembly installs the one compiler-owned implementation into the
+/// executing process context. The BIF invokes it before publishing an MFA,
+/// event, or on-load pattern. A function pointer is sufficient because the
+/// compiler is synchronous and owns no VM-specific mutable state.
+#[doc(hidden)]
+pub type TraceMatchSpecValidator =
+    fn(&Term, TraceMatchSpecTarget) -> Result<(), TraceMatchSpecValidationError>;
+
 /// Narrow VM-owned decoder used only by Rustler's `Env::binary_to_term`
 /// methods.
 ///

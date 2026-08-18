@@ -512,13 +512,9 @@ fn shim_select_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let limit = match args[2].view() {
-        ReprView::Int(n) => n,
-        _ => return Err(crate::EtsError::BadArg.into_exception()),
-    };
     ets.read()
         .expect("ets registry lock poisoned")
-        .select3(&args[0], caller, &args[1], limit)
+        .select3(&args[0], caller, &args[1], &args[2])
         .map_err(|e| e.into_exception())
 }
 
@@ -552,13 +548,9 @@ fn shim_select_reverse_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let limit = match args[2].view() {
-        ReprView::Int(n) => n,
-        _ => return Err(crate::EtsError::BadArg.into_exception()),
-    };
     ets.read()
         .expect("ets registry lock poisoned")
-        .select_reverse3(&args[0], caller, &args[1], limit)
+        .select_reverse3(&args[0], caller, &args[1], &args[2])
         .map_err(|e| e.into_exception())
 }
 
@@ -648,13 +640,9 @@ fn shim_match_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let limit = match args[2].view() {
-        ReprView::Int(n) => n,
-        _ => return Err(crate::EtsError::BadArg.into_exception()),
-    };
     ets.read()
         .expect("ets registry lock poisoned")
-        .match3(&args[0], caller, &args[1], limit)
+        .match3(&args[0], caller, &args[1], &args[2])
         .map_err(|e| e.into_exception())
 }
 
@@ -676,13 +664,9 @@ fn shim_match_object_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let limit = match args[2].view() {
-        ReprView::Int(n) => n,
-        _ => return Err(crate::EtsError::BadArg.into_exception()),
-    };
     ets.read()
         .expect("ets registry lock poisoned")
-        .match_object3(&args[0], caller, &args[1], limit)
+        .match_object3(&args[0], caller, &args[1], &args[2])
         .map_err(|e| e.into_exception())
 }
 
@@ -999,8 +983,10 @@ fn shim_repair_continuation_2(
     }
 
     let registry = ets.read().expect("ets registry lock poisoned");
-    if !registry.is_compiled_ms(&args[1]) && compile_match_spec(&args[1]).is_err() {
-        return Err(crate::EtsError::BadArg
+    if !registry.is_compiled_ms(&args[1])
+        && let Err(error) = compile_match_spec(&args[1])
+    {
+        return Err(crate::EtsError::from(error)
             .into_exception()
             .with_synthetic_top_frame(
                 atom_term("ets"),
@@ -2748,20 +2734,28 @@ mod tests {
     fn argument_validation_keeps_eep54_error_info() {
         let table = EtsBifTable::new();
         let ets = make_ets();
+        let tid = {
+            let mut registry = ets.write().unwrap();
+            let id = registry
+                .new_table(
+                    atom_arg("error_info_limit"),
+                    crate::TableOptions::default(),
+                    caller_pid(),
+                )
+                .expect("create limit-validation table");
+            registry.tid_term_for(id).expect("table tid")
+        };
         let bad_limit = atom_arg("not_an_integer");
         let cases = [
             ("whereis", vec![Term::int(1)]),
             ("info", vec![Term::int(1), Term::int(2)]),
-            ("select", vec![Term::int(1), Term::nil(), bad_limit.clone()]),
+            ("select", vec![tid.clone(), Term::nil(), bad_limit.clone()]),
             (
                 "select_reverse",
-                vec![Term::int(1), Term::nil(), bad_limit.clone()],
+                vec![tid.clone(), Term::nil(), bad_limit.clone()],
             ),
-            ("match", vec![Term::int(1), Term::nil(), bad_limit.clone()]),
-            (
-                "match_object",
-                vec![Term::int(1), Term::nil(), bad_limit.clone()],
-            ),
+            ("match", vec![tid.clone(), Term::nil(), bad_limit.clone()]),
+            ("match_object", vec![tid, Term::nil(), bad_limit.clone()]),
             (
                 "lookup_element",
                 vec![Term::int(1), Term::int(1), bad_limit.clone()],

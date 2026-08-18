@@ -136,9 +136,9 @@ pub use ets_bif_table::{
 // `head` / `guards` / `result`, so they are nameable here rather than only
 // inside the private module that defines them.
 pub use match_spec::{
-    Expr, MatchEnv, MatchSpec, MatchSpecClause, Pattern, TraceActions, TraceFlagAction,
-    TraceMatchResult, compile_match_spec, compile_match_spec_cached, compile_trace_match_spec,
-    term_to_list, vec_to_list,
+    Expr, MatchEnv, MatchSpec, MatchSpecClause, MatchSpecCompileError, Pattern, TraceActions,
+    TraceFlagAction, TraceMatchResult, compile_match_spec, compile_match_spec_cached,
+    compile_trace_match_spec, term_to_list, validate_trace_match_spec, vec_to_list,
 };
 pub use owner_exit::EtsOwnerExitHook;
 // `Tab2FileMeta` is `EtsRegistry::tab2file_meta`'s return type.
