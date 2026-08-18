@@ -34,3 +34,7 @@ acceptance/phoenix_app/.elixir_ls/
 /examples/*/dreamvm
 /examples/*/build/assembled/
 /acceptance/*/build/assembled/
+
+# Crashdumps are runtime artifacts. A CLI test that aborts the VM writes one
+# into its CWD; one was committed by accident and rewrote itself in place.
+erl_crash.dump*
