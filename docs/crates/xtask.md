@@ -327,6 +327,16 @@ merely CONTAINS one may still be a log that died on its feet. Both
 are Common Test gates and so cover the OTP corpus only; ExUnit writes no
 equivalent trailer and the Elixir and Phoenix corpora are not covered by them.
 
+A case name is not unique within a Common Test suite. A group is expanded
+wherever `all/0` names it, so a case listed in two groups runs twice, and a
+baseline records the second and later runs under `<case> #2`, `<case> #3`.
+Numbering is by occurrence, which compares across the two engines because both
+run the same `.beam` and Common Test writes a result even for a case it
+auto-skips. Common Test's own `init_per_*` and `end_per_*` fixtures are
+excluded and stay collapsed under one key: they repeat once per group by
+construction, and numbering them would add a row per group to every grouped
+baseline without measuring anything more.
+
 - `prune-worktrees`: remove stale `.claude/worktrees/agent-*`
   worktrees and their `/tmp/dream-wt-*` build caches. Strategies:
   `merged` (default; zero unmerged commits), `ttl` (`--ttl-days N`),
@@ -411,6 +421,11 @@ equivalent trailer and the Elixir and Phoenix corpora are not covered by them.
   and divergence counting. Focused unit tests over real captured logs pin the
   finished case, the stops-mid-case case, the trailer-then-crash case that
   makes position rather than presence the test, and the empty log.
+- A case a suite runs more than once is recorded more than once. A repeated
+  name takes `#2`, `#3` and so on by occurrence, Common Test's own fixtures
+  stay collapsed, and a case that runs once keeps its bare name unchanged. A
+  focused test over a real captured log pins all three, including that the
+  earlier PASS survives a later group's skip.
 - `prune-worktrees` never deletes the worktree it runs from.
 - `capture-native-code` refuses a populated output directory, non-Entry roots,
   missing or multiply observed records, and any mismatch in either the shared

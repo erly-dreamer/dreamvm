@@ -1054,6 +1054,20 @@ fn parse_suite_log(logdir: &Path) -> Result<CtRunLog, String> {
         find_suite_log(logdir).ok_or_else(|| format!("no suite.log under {}", logdir.display()))?;
     let text =
         std::fs::read_to_string(&log).map_err(|e| format!("reading {}: {e}", log.display()))?;
+    let parsed = parse_suite_log_text(&text);
+    if parsed.verdicts.is_empty() {
+        return Err(format!("{} recorded no test cases", log.display()));
+    }
+    Ok(parsed)
+}
+
+/// The whole reading of a `suite.log`, as a pure function of its text.
+///
+/// Separated from the file handling because every question this module asks of
+/// a run -- which cases it reached, which verdict each got, and whether it
+/// finished -- is answered by the text alone, and a real log is a string a test
+/// can hold.
+fn parse_suite_log_text(text: &str) -> CtRunLog {
     let mut verdicts = BTreeMap::new();
     let mut current: Option<String> = None;
     for line in text.lines() {
@@ -1068,16 +1082,62 @@ fn parse_suite_log(logdir: &Path) -> Result<CtRunLog, String> {
         } else if let Some(rest) = line.strip_prefix("=result")
             && let Some(case) = current.take()
         {
-            verdicts.insert(case, Verdict::parse(rest));
+            verdicts.insert(repeat_key(&verdicts, case), Verdict::parse(rest));
         }
     }
-    if verdicts.is_empty() {
-        return Err(format!("{} recorded no test cases", log.display()));
-    }
-    Ok(CtRunLog {
+    CtRunLog {
         verdicts,
-        unfinished_tail: unfinished_tail(&text),
-    })
+        unfinished_tail: unfinished_tail(text),
+    }
+}
+
+/// The key one `=result` line is recorded under, given what the run has
+/// already recorded.
+///
+/// A case name is not unique within a suite. Common Test expands a group
+/// wherever `all/0` names it, so a case listed in two groups runs twice and
+/// writes two `=case` entries under the one name. Inserting both under that
+/// name kept only the LAST, which is not a near miss -- it is the wrong
+/// answer, recorded as though it were measured.
+///
+/// `pg_SUITE` lists seven cases in `cluster` and again in `old_release`, whose
+/// `init_per_group` skips the whole group when the previous OTP release is not
+/// installed. Seven cases that ran and PASSED were therefore recorded as
+/// `skipped` on both engines, which the status page reads as unmeasured: the
+/// opposite of what happened, and seven comparisons silently dropped.
+/// `interactive_shell_SUITE` does the same to twenty-one cases through its
+/// `tty` and `ssh` groups, which run `tty_tests` and `ssh_tests` twice each.
+///
+/// Numbered by OCCURRENCE, and that is stable across the two engines because
+/// both run the same `.beam`: the case list comes from `all/0` and `groups/0`,
+/// and Common Test writes a `=case` and a `=result` even for a case it
+/// auto-skips because the group's `init_per_group` refused. A run that stopped
+/// early WOULD shift the numbering, and such a run is now recorded as an abort
+/// rather than compared at all.
+///
+/// Common Test's own fixtures are excluded and stay collapsed. `init_per_group`
+/// runs once per group -- twelve times in `interactive_shell_SUITE` -- and
+/// those are the framework setting the suite up rather than the suite measuring
+/// anything, so numbering them would add a row per group to every grouped
+/// baseline and a divergence row for every group the two engines did not both
+/// reach. The cost is that a group fixture that fails in one group and succeeds
+/// in a later one is still recorded only by the later; that is unchanged, and
+/// the cases it guards carry their own keys regardless.
+fn repeat_key(verdicts: &BTreeMap<String, Verdict>, case: String) -> String {
+    if !verdicts.contains_key(&case) || is_ct_fixture(&case) {
+        return case;
+    }
+    let mut run = 2;
+    while verdicts.contains_key(&format!("{case} #{run}")) {
+        run += 1;
+    }
+    format!("{case} #{run}")
+}
+
+/// Whether a case name is one of Common Test's own per-suite, per-group or
+/// per-testcase fixtures rather than a test the suite lists in `all/0`.
+fn is_ct_fixture(case: &str) -> bool {
+    case.starts_with("init_per_") || case.starts_with("end_per_")
 }
 
 /// Common Test's end-of-run trailer, and the last thing a finished run writes
@@ -3458,8 +3518,9 @@ mod tests {
 
     use super::{
         Abort, AbortReason, BaselineProvenance, Engine, SuiteId, SuiteStatus, Verdict,
-        driver_verdict, included_headers, incomplete_record, qualified_modules, render_baseline,
-        render_status, suite_status, toml_multiline, unfinished_tail,
+        driver_verdict, included_headers, incomplete_record, parse_suite_log_text,
+        qualified_modules, render_baseline, render_status, suite_status, toml_multiline,
+        unfinished_tail,
     };
 
     fn provenance() -> BaselineProvenance {
@@ -3870,6 +3931,59 @@ mod tests {
             unfinished_tail(crashed).is_some(),
             "a trailer with a crash printed after it is not the end of a suite"
         );
+    }
+
+    /// A case that runs in two groups is recorded twice, not once.
+    ///
+    /// This is `pg_SUITE`'s shape reduced to its essentials, and the text is a
+    /// real `suite.log` from the pinned OTP: `shared` runs in `alpha` and
+    /// passes, then `beta`'s `init_per_group` skips the whole group and Common
+    /// Test auto-skips `shared` there. Under one key the later run wins, so a
+    /// case that ran and passed is recorded as `skipped` -- unmeasured, on the
+    /// status page, when it was measured and it agreed.
+    ///
+    /// Note also what the auto-skipped entries prove: Common Test writes a
+    /// `=case` and a `=result` for a case it never ran. The occurrence count is
+    /// therefore a property of the suite's declared case list, not of how far
+    /// either engine got, which is what makes numbering by occurrence
+    /// comparable across the two engines.
+    #[test]
+    fn a_case_that_runs_in_two_groups_keeps_both_verdicts() {
+        let log = "\
+=case          skip_SUITE:init_per_group
+=group_props   [{name,alpha}]
+=result        ok
+=case          skip_SUITE:shared
+=result        ok
+=case          skip_SUITE:only_alpha
+=result        ok
+=case          skip_SUITE:end_per_group
+=group_props   [{name,alpha}]
+=result        ok
+=case          skip_SUITE:init_per_group
+=group_props   [{name,beta}]
+=result        skipped: \"no old release here\"
+=case          skip_SUITE:shared
+=group_props   [{name,\"beta\"}]
+=result        skipped: no old release here
+=case          skip_SUITE:only_beta
+=group_props   [{name,\"beta\"}]
+=result        skipped: no old release here
+=elapsed_time  216980
+";
+        let verdicts = parse_suite_log_text(log).verdicts;
+
+        // The pass in `alpha` survives, where it used to be overwritten.
+        assert_eq!(verdicts.get("shared"), Some(&Verdict::Ok));
+        // And the skip in `beta` is recorded rather than replacing it.
+        assert_eq!(verdicts.get("shared #2"), Some(&Verdict::Skipped));
+        // A fixture stays collapsed: one key, the last group's verdict, and no
+        // per-group row added to every grouped baseline in the corpus.
+        assert_eq!(verdicts.get("init_per_group"), Some(&Verdict::Skipped));
+        assert!(!verdicts.contains_key("init_per_group #2"));
+        // A case that runs once is untouched, which is what keeps this change
+        // off every baseline whose suite has no repeats.
+        assert_eq!(verdicts.get("only_alpha"), Some(&Verdict::Ok));
     }
 
     /// A log with nothing in it is unfinished, not finished. The `find` that
