@@ -651,6 +651,46 @@ fn build_root(engine: &str) -> String {
     format!("_build/{engine}")
 }
 
+/// The bare `@moduletag :atom` tags a test file declares about itself.
+///
+/// A project's `test_helper.exs` may `ExUnit.start(exclude: [...])` a tag that
+/// one of its own files then carries, on the understanding that whoever wants
+/// that file passes `--include`. Phoenix does exactly this: `test_helper.exs`
+/// excludes `:mix_phx_new` and `test/mix/tasks/phx.gen.auth_test.exs` opens
+/// with `@moduletag :mix_phx_new`. Naming the file on the command line is NOT
+/// enough to defeat the exclude, so the run reported `0 tests, 33 excluded` on
+/// both engines: a file present in the corpus, counting for coverage, and
+/// measuring nothing.
+///
+/// Only bare atom tags are returned. `@moduletag capture_log: true` and
+/// friends are keyword configuration rather than a selector, and passing them
+/// to `--include` would be meaningless.
+///
+/// A missing or unreadable file yields no tags: this is a convenience read for
+/// building the command, and the run itself is where a bad path must be
+/// reported.
+fn module_tags(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut tags = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("@moduletag :") else {
+            continue;
+        };
+        let tag: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        // `@moduletag :foo` and nothing else on the line. A trailing `,` or
+        // `:` means the tag was a keyword key, not a selector.
+        if !tag.is_empty() && rest[tag.len()..].trim().is_empty() && !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
 /// One test file on ONE engine, as per-case verdicts.
 ///
 /// Shared by recording (which calls it twice) and by `cargo xtask corpus run`
@@ -687,6 +727,9 @@ pub(crate) fn run_package_file(
         c.args(["mix", "test"]);
         c
     };
+    for tag in module_tags(&project.join(file)) {
+        command.arg("--include").arg(tag);
+    }
     let output = command
         .arg("--trace")
         .arg(file)
@@ -843,6 +886,26 @@ fn record_one_file(
 #[cfg(test)]
 mod tests {
     use super::mix_lock_version;
+    use super::module_tags;
+
+    /// A bare `@moduletag :atom` is a selector and has to reach `--include`;
+    /// a keyword `@moduletag key: value` is configuration and must not.
+    #[test]
+    fn module_tags_reads_selectors_and_skips_keyword_configuration() {
+        let dir = std::env::temp_dir().join(format!("dvm-moduletag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("some_test.exs");
+        std::fs::write(
+            &path,
+            "defmodule SomeTest do\n  use ExUnit.Case\n\n  @moduletag :mix_phx_new\n  \
+             @moduletag capture_log: true\n  @moduletag :slow\n  @moduletag :mix_phx_new\nend\n",
+        )
+        .expect("write");
+        assert_eq!(module_tags(&path), vec!["mix_phx_new", "slow"]);
+        // An absent file is not an error here: the run reports a bad path.
+        assert!(module_tags(&dir.join("absent_test.exs")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The version is the THIRD element of the tuple, after the two atoms. A
     /// naive "first quoted string" read returns the package name.
