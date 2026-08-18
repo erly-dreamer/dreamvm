@@ -19,14 +19,18 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dreamvm_bif_traits::{
+    TraceMatchSpecTarget, TraceMatchSpecValidationError, TraceMatchSpecValidator,
+};
 use dreamvm_error::Exception;
 use dreamvm_process::{GcInfoSnapshot, PreparedNifSend};
 use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term};
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
 use dreamvm_trace::registry::{
-    CallMemoryFrame, CallTimeFrame, EventTracing, MatchSpecValue, MfaKey, SESSION_DEFAULT,
-    SessionMap, TraceRegistry, TraceSessionHandle, monotonic_micros,
+    CallMemoryFrame, CallTimeFrame, EventTracing, MatchSpecValue, MetaPattern, MetaTracer, MfaKey,
+    ProfilePatternState, SESSION_DEFAULT, SessionMap, TraceRegistry, TraceSessionHandle,
+    monotonic_micros,
 };
 use erly_symbols::Atom;
 
@@ -55,8 +59,8 @@ fn next_session_id() -> u64 {
 // counters because DREAM does not embed breakpoint bits in the code layout.
 // OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_generic_breakpoint`.
 
-/// Notify that a session's `call_count_enabled` set just became non-empty (delta=+1)
-/// or empty (delta=-1).
+/// Notify that a session's call-count patterns gained or lost all active
+/// coverage.
 ///
 /// Writes through to the current VM's `sessions_with_call_count` counter.
 fn call_count_session_delta(delta: i64) {
@@ -73,8 +77,8 @@ fn call_count_session_delta(delta: i64) {
     }
 }
 
-/// Notify that a session's `call_time_enabled` set just became non-empty
-/// (delta=+1) or empty (delta=-1).
+/// Notify that a session's call-time patterns gained or lost all active
+/// coverage.
 ///
 /// Writes through to the current VM's `sessions_with_call_time` counter. The
 /// `call_time` analogue of [`call_count_session_delta`].
@@ -92,8 +96,8 @@ fn call_time_session_delta(delta: i64) {
     }
 }
 
-/// Notify that a session's `call_memory_enabled` set just became non-empty
-/// (delta=+1) or empty (delta=-1).
+/// Notify that a session's call-memory patterns gained or lost all active
+/// coverage.
 ///
 /// Writes through to the current VM's `sessions_with_call_memory` counter. The
 /// `call_memory` analogue of [`call_time_session_delta`].
@@ -228,17 +232,18 @@ pub(crate) fn trace_session_destroy(session_term: &Term) -> Result<bool, Excepti
         if registry
             .patterns
             .values()
+            .chain(registry.local_patterns.values())
             .any(|value| !matches!(value, MatchSpecValue::Disable))
         {
             decrement_session_counter(&vm.sessions_with_patterns);
         }
-        if !registry.call_count_enabled.is_empty() {
+        if profile_patterns_have_active(&registry.call_count_patterns) {
             decrement_session_counter(&vm.sessions_with_call_count);
         }
-        if !registry.call_time_enabled.is_empty() {
+        if profile_patterns_have_active(&registry.call_time_patterns) {
             decrement_session_counter(&vm.sessions_with_call_time);
         }
-        if !registry.call_memory_enabled.is_empty() {
+        if profile_patterns_have_active(&registry.call_memory_patterns) {
             decrement_session_counter(&vm.sessions_with_call_memory);
         }
     }
@@ -1275,12 +1280,47 @@ pub fn bif_erts_internal_trace_4(
 // Match-spec parsing
 // ---------------------------------------------------------------------------
 
-/// `(module, function, arity)` decomposition from `trace_pattern/3`'s MFA arg.
-/// `None` in any slot means wildcard (`'_'`).
-type MfaParts = (Option<String>, Option<String>, Option<u32>);
+/// The distinct subjects accepted by `trace_pattern/3`.
+///
+/// Keeping events and `on_load` typed prevents legal MFA tuples whose module
+/// atom happens to be `$event$` or `$on_load$` from colliding with an internal
+/// string sentinel.
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum TracePatternSubject {
+    /// A function pattern. `None` in any slot is the `'_'` wildcard.
+    Mfa {
+        module: Option<String>,
+        function: Option<String>,
+        arity: Option<i64>,
+    },
+    /// The session's send-event pattern.
+    Send,
+    /// The session's receive-event pattern.
+    Receive,
+    /// The deferred module-load pattern.
+    OnLoad,
+}
 
-fn parse_mfa_spec(mfa: &Term) -> Result<MfaParts, Exception> {
-    match mfa.view() {
+/// Select the trace compiler dialect from the raw subject, before validating
+/// its MFA shape.
+///
+/// OTP passes the raw `MFA` term to `erts_match_set_compile_trace`. That
+/// function special-cases only the atoms `send` and `receive`; malformed
+/// tuples and every other term compile with the Call flags before
+/// `trace_pattern` validates the subject itself.
+fn trace_match_spec_target(subject: &Term) -> TraceMatchSpecTarget {
+    match subject.view() {
+        ReprView::Atom(atom) if atom.atom().as_str() == "send" => TraceMatchSpecTarget::Send,
+        ReprView::Atom(atom) if atom.atom().as_str() == "receive" => TraceMatchSpecTarget::Receive,
+        _ => TraceMatchSpecTarget::Call,
+    }
+}
+
+fn parse_trace_pattern_subject(subject: &Term) -> Result<TracePatternSubject, Exception> {
+    const OTP_SMALL_MIN: i64 = -(1_i64 << 59);
+    const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
+
+    match subject.view() {
         ReprView::Tuple(elems) if elems.len() == 3 => {
             let m = match elems[0].view() {
                 ReprView::Atom(a) if a.atom().as_str() == "_" => None,
@@ -1294,21 +1334,29 @@ fn parse_mfa_spec(mfa: &Term) -> Result<MfaParts, Exception> {
             };
             let a = match elems[2].view() {
                 ReprView::Atom(a) if a.atom().as_str() == "_" => None,
-                ReprView::Int(n) if (0..=255).contains(&n) => Some(n as u32),
+                // OTP accepts every small integer here. Values outside the
+                // executable arity range simply match no loaded function.
+                ReprView::Int(n) if (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(&n) => Some(n),
                 _ => return Err(Exception::badarg_no_interner()),
             };
-            Ok((m, f, a))
+            // `erl_bif_trace.c::trace_pattern` counts a specified prefix,
+            // then requires every remaining tuple slot to be `_`. A wildcard
+            // can therefore appear only as part of a suffix: `{M,F,'_'}` and
+            // `{M,'_','_'}` are legal, while `{'_',F,A}` and `{M,'_',A}` are
+            // `badarg`.
+            if (m.is_none() && (f.is_some() || a.is_some())) || (f.is_none() && a.is_some()) {
+                return Err(Exception::badarg_no_interner());
+            }
+            Ok(TracePatternSubject::Mfa {
+                module: m,
+                function: f,
+                arity: a,
+            })
         }
-        ReprView::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
-            // Event pattern sentinel.
-            Ok((
-                Some("$event$".to_string()),
-                Some(a.atom().as_str().to_string()),
-                Some(0),
-            ))
-        }
+        ReprView::Atom(a) if a.atom().as_str() == "send" => Ok(TracePatternSubject::Send),
+        ReprView::Atom(a) if a.atom().as_str() == "receive" => Ok(TracePatternSubject::Receive),
         ReprView::Atom(a) if a.atom().as_str() == "on_load" => {
-            // `on_load` is a valid MFA-spec atom per OTP's `trace_pattern/3`
+            // `on_load` is a valid subject atom per OTP's `trace_pattern/3`
             // (documented in `erts/preloaded/src/erlang.erl` and handled in
             // `erts/emulator/beam/erl_bif_trace.c::erts_bif_trace_pattern_helper`,
             // `am_on_load` branch).  In OTP it records a per-session deferred
@@ -1317,11 +1365,12 @@ fn parse_mfa_spec(mfa: &Term) -> Result<MfaParts, Exception> {
             // loading.
             //
             // DREAM v0.6 does not yet wire the on-load hook into the code-server
-            // load path, so this is a sentinel no-op: we accept the call without
-            // badarg so that `tprof:profile/4` does not crash (Gap 1), but no
-            // functions are actually traced at load time.  The limitation is
-            // documented in the tprof_probe.rs module-level gap commentary.
-            Ok((Some("$on_load$".to_string()), None, None))
+            // load path, so this remains a typed no-op: we accept the call
+            // without badarg so that `tprof:profile/4` does not crash (Gap 1),
+            // but no functions are actually traced at load time. The
+            // limitation is documented in the tprof_probe.rs module-level gap
+            // commentary.
+            Ok(TracePatternSubject::OnLoad)
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -1357,7 +1406,7 @@ fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
 /// The breakpoint-flag verdict from `trace_pattern/3`'s third argument.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_trace.c::trace_pattern`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct PatternFlags {
     /// `call_count` present (cprof).
     call_count: bool,
@@ -1369,6 +1418,9 @@ struct PatternFlags {
     /// also arms `return_to`, vs the default `global` (exported-entry-only)
     /// pattern. Reported by `trace_info(MFA, traced)` as `local` vs `global`.
     local: bool,
+    /// Tracer selected by `meta` or a `{meta, Tracer}` option. Its presence is
+    /// the sole authority that the distinct meta breakpoint is selected.
+    meta_tracer: Option<MetaTracer>,
     /// At least one breakpoint option (`local`, `meta`, or a profile flag).
     breakpoint: bool,
     /// The explicit `global` scope option is mutually exclusive with every
@@ -1413,6 +1465,9 @@ fn parse_pattern_flag_list(
                                 return Err(Exception::badarg_no_interner());
                             }
                             out.breakpoint = true;
+                            if out.meta_tracer.is_none() {
+                                out.meta_tracer = Some(MetaTracer::Default);
+                            }
                         }
                         "call_count" => {
                             if out.global {
@@ -1438,21 +1493,35 @@ fn parse_pattern_flag_list(
                         _ => return Err(Exception::badarg_no_interner()),
                     },
                     ReprView::Tuple(elems) if !session_has_tracer => {
-                        let valid_meta_tracer = match elems {
-                            [tag, target] if matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "meta") =>
-                            {
-                                matches!(target.view(), ReprView::Pid(_) | ReprView::Port(_))
+                        let meta_tracer = match elems {
+                            [tag, target] if matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "meta") => {
+                                match target.view() {
+                                    ReprView::Pid(pid) => Some(MetaTracer::Process(pid.clone())),
+                                    ReprView::Port(port) => Some(MetaTracer::Port(port.clone())),
+                                    _ => None,
+                                }
                             }
-                            [tag, module, _state] if matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "meta") =>
-                            {
-                                matches!(module.view(), ReprView::Atom(_))
+                            [tag, module, state] if matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "meta") => {
+                                match module.view() {
+                                    ReprView::Atom(module) => Some(MetaTracer::Module {
+                                        module: module.atom().clone(),
+                                        state: dreamvm_term::OffHeapTerm::detach(state),
+                                    }),
+                                    _ => None,
+                                }
                             }
-                            _ => false,
+                            _ => None,
                         };
-                        if !valid_meta_tracer || out.global {
+                        let Some(meta_tracer) = meta_tracer else {
+                            return Err(Exception::badarg_no_interner());
+                        };
+                        if out.global {
                             return Err(Exception::badarg_no_interner());
                         }
                         out.breakpoint = true;
+                        // OTP's option loop replaces an earlier tracer tuple,
+                        // while a later bare `meta` keeps the explicit choice.
+                        out.meta_tracer = Some(meta_tracer);
                     }
                     _ => return Err(Exception::badarg_no_interner()),
                 }
@@ -1462,6 +1531,20 @@ fn parse_pattern_flag_list(
         }
     }
     Ok(out)
+}
+
+/// Build the EEP-54 error OTP reports when real match-spec source is paired
+/// only with a call-profile breakpoint.
+///
+/// OTP sets `fvalue = am_call_count` for all three profile classes after the
+/// compiler succeeds, then raises `BADARG | EXF_HAS_EXT_INFO`.
+fn trace_pattern_profile_source_badarg() -> Exception {
+    let atom =
+        |name: &str| Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid static atom"));
+    Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
+        (atom("cause"), atom("call_count")),
+        (atom("module"), atom("erl_erts_errors")),
+    ]))
 }
 
 /// The breakpoint operation a `trace_pattern/3` call performs on a
@@ -1477,9 +1560,12 @@ fn parse_pattern_flag_list(
 enum ProfileBreakpointOp {
     /// `true` / match spec: arm the breakpoint and ZERO its accumulator.
     Set,
-    /// `restart`: zero and re-activate, but never create a new breakpoint.
+    /// `restart`: zero and re-activate; on a function that already carries
+    /// another breakpoint class it materializes this one active instead.
     Restart,
-    /// `pause`: stop accumulating; the accumulator stays readable.
+    /// `pause`: stop accumulating; the accumulator stays readable. On a
+    /// function that already carries another breakpoint class it materializes
+    /// this one ACTIVE (the OTP quirk), never paused.
     Pause,
     /// `false`: remove the breakpoint and drop its accumulator.
     Clear,
@@ -1501,14 +1587,136 @@ fn pattern_key_covers(pattern: &MfaKey, other: &MfaKey) -> bool {
         && (pattern.arity == u32::MAX || pattern.arity == other.arity)
 }
 
+/// Replace the part of one independently stored ordinary pattern surface
+/// selected by `key`.
+///
+/// A wildcard operation subsumes narrower stored keys. A narrow `Disable`
+/// stays as a tombstone so it can shadow a broader active wildcard on the
+/// same surface without affecting the other ordinary surface.
+fn replace_pattern_coverage(
+    patterns: &mut std::collections::HashMap<MfaKey, MatchSpecValue>,
+    key: &MfaKey,
+    value: MatchSpecValue,
+) {
+    patterns.retain(|other, _| !pattern_key_covers(key, other));
+    patterns.insert(key.clone(), value);
+}
+
+/// Resolve the most specific call-profile pattern covering `key`.
+///
+/// A `Disabled` entry is authoritative for its coverage and shadows broader
+/// active or paused wildcards.
+fn profile_pattern_state(
+    patterns: &std::collections::HashMap<MfaKey, ProfilePatternState>,
+    key: &MfaKey,
+) -> Option<ProfilePatternState> {
+    covering_call_count_keys(key)
+        .into_iter()
+        .find_map(|candidate| patterns.get(&candidate).copied())
+}
+
+fn profile_pattern_is_active(
+    patterns: &std::collections::HashMap<MfaKey, ProfilePatternState>,
+    key: &MfaKey,
+) -> bool {
+    matches!(
+        profile_pattern_state(patterns, key),
+        Some(ProfilePatternState::Active)
+    )
+}
+
+fn profile_pattern_is_installed(
+    patterns: &std::collections::HashMap<MfaKey, ProfilePatternState>,
+    key: &MfaKey,
+) -> bool {
+    matches!(
+        profile_pattern_state(patterns, key),
+        Some(ProfilePatternState::Active | ProfilePatternState::Paused)
+    )
+}
+
+fn profile_patterns_have_active(
+    patterns: &std::collections::HashMap<MfaKey, ProfilePatternState>,
+) -> bool {
+    patterns
+        .values()
+        .any(|state| matches!(state, ProfilePatternState::Active))
+}
+
+/// Number of wildcard components in a pattern key: 3 for `{'_','_','_'}`, 0
+/// for a concrete `{M,F,A}`. Because pattern keys are strictly prefix-shaped,
+/// a key with more wildcards is never covered by one with fewer.
+fn pattern_key_breadth(key: &MfaKey) -> u8 {
+    u8::from(key.module == "$all$")
+        + u8::from(key.function == "$all$")
+        + u8::from(key.arity == u32::MAX)
+}
+
+/// Whether the function(s) named by `key` carry any breakpoint class in this
+/// session's registry: a non-`Disable` local pattern, a retained meta pattern,
+/// or an installed (active or paused) call-profile class.
+///
+/// OTP keeps ONE `GenericBp` per function and trace session, shared by the
+/// `ERTS_BPF_LOCAL_TRACE`, `ERTS_BPF_META_TRACE`, `ERTS_BPF_COUNT`,
+/// `ERTS_BPF_TIME_TRACE`, and `ERTS_BPF_MEM_TRACE` classes; a breakpoint whose
+/// flags drop to zero is unlinked and freed by
+/// `beam_bp.c::consolidate_bp_data`. Global (export) tracing lives on the
+/// export entry's code info and is deliberately not part of this predicate.
+fn shared_breakpoint_exists(reg: &TraceRegistry, key: &MfaKey) -> bool {
+    let local = surface_covering_pattern(&reg.local_patterns, key)
+        .is_some_and(|(_, value)| !matches!(value, MatchSpecValue::Disable));
+    let meta = covering_call_count_keys(key)
+        .iter()
+        .any(|candidate| reg.meta_patterns.contains_key(candidate));
+    local
+        || meta
+        || profile_pattern_is_installed(&reg.call_count_patterns, key)
+        || profile_pattern_is_installed(&reg.call_time_patterns, key)
+        || profile_pattern_is_installed(&reg.call_memory_patterns, key)
+}
+
+/// The pattern-granular view of OTP's per-function shared breakpoint under
+/// `key`: every stored key `key` covers on any breakpoint surface (plus `key`
+/// itself), coarsest first, each paired with [`shared_breakpoint_exists`].
+///
+/// OTP applies `pause` / `restart` per matched function. DREAM stores prefix
+/// patterns whose coverage sets nest as a tree, so a function's breakpoint
+/// state is piecewise constant over the cells these keys delimit; deciding
+/// each key once reproduces the per-function result exactly.
+fn shared_breakpoint_view(reg: &TraceRegistry, key: &MfaKey) -> Vec<(MfaKey, bool)> {
+    let mut keys: Vec<&MfaKey> = reg
+        .local_patterns
+        .keys()
+        .chain(reg.meta_patterns.keys())
+        .chain(reg.call_count_patterns.keys())
+        .chain(reg.call_time_patterns.keys())
+        .chain(reg.call_memory_patterns.keys())
+        .chain(std::iter::once(key))
+        .filter(|other| pattern_key_covers(key, other))
+        .collect();
+    keys.sort_by(|a, b| {
+        pattern_key_breadth(b)
+            .cmp(&pattern_key_breadth(a))
+            .then_with(|| (&a.module, &a.function, a.arity).cmp(&(&b.module, &b.function, b.arity)))
+    });
+    keys.dedup();
+    keys.into_iter()
+        .map(|refinement| {
+            (
+                refinement.clone(),
+                shared_breakpoint_exists(reg, refinement),
+            )
+        })
+        .collect()
+}
+
 /// Apply one breakpoint operation to a call-profile class's registry state.
 ///
 /// OTP installs a breakpoint on each function the pattern matches, so a
 /// pattern operation is really a bulk operation over the matched *functions*.
 /// DREAM stores the pattern itself (so a wildcard need not enumerate every
-/// loaded function at install time) and resolves coverage at count time, which
-/// makes each operation here a bulk operation over the pattern keys and
-/// accumulators the new pattern subsumes:
+/// loaded function at install time) and resolves coverage at count time.
+/// Narrow state entries act as exclusions or overrides under broader patterns:
 ///
 /// - `Set` arms `key` and zeroes every accumulator it covers. OTP zeroes on
 ///   *every* set, not only on `restart`: `set_function_break`'s
@@ -1516,75 +1724,84 @@ fn pattern_key_covers(pattern: &MfaKey, other: &MfaKey) -> bool {
 ///   for any `count_op` other than `ERTS_BREAK_PAUSE`, and a freshly allocated
 ///   breakpoint starts at zero. Without this a second `cprof:start/0` in the
 ///   same VM reported the first run's calls plus the second run's.
-/// - `Restart` does the same but never creates a breakpoint where none exists
-///   (`set_function_break` returns early for `ERTS_BREAK_RESTART` on a fresh
-///   `GenericBp`), so it only re-arms and zeroes what is already installed.
-/// - `Pause` moves the covered armed patterns into the paused set; the
+/// - `Restart` re-arms and zeroes the class where it is installed.
+/// - `Pause` changes the selected active coverage to `Paused`; the
 ///   accumulators stay readable, which is what `cprof:pause/0`,
 ///   `eprof:stop_profiling/0` and `tprof`'s pause-then-read sequence rely on.
-///   A pattern that matches nothing armed is a no-op, again matching
-///   `set_function_break`'s early return.
-/// - `Clear` removes the covered patterns from both sets and drops their
-///   accumulators (`erts_clear_count_break` frees the whole breakpoint).
+/// - `Clear` installs a `Disabled` tombstone and drops selected accumulators
+///   (`erts_clear_count_break` frees the whole breakpoint). The tombstone is
+///   required when a narrow MFA is cleared under a broader active wildcard.
 ///
-/// Returns nothing; the caller reads the `enabled` set's emptiness before and
-/// after to maintain the VM-level fast-path session counters.
+/// `Pause` and `Restart` share OTP's `GenericBp` rule, supplied as `shared`
+/// (see [`shared_breakpoint_view`]): where this class is absent they install
+/// nothing on a function with no breakpoint at all
+/// (`set_function_break`'s "Do not insert a new breakpoint" early return),
+/// but on a function that already carries another class they fall through to
+/// "Initialize the new breakpoint data" and OR in the ACTIVE flag that
+/// `erts_set_count_break` / `erts_set_time_break` / `erts_set_memory_break`
+/// always pass. A `pause` on an absent class therefore materializes an ACTIVE
+/// zeroed accumulator, never a paused one (verified on OTP 29.0.5).
 ///
-/// Residual gap versus OTP: because the armed state is a set of patterns
-/// rather than per-function state, a NARROWER `Pause` / `Clear` underneath a
-/// still-armed BROADER pattern cannot deactivate just its own functions --
-/// the broader pattern keeps covering them. Every profiler in OTP's `tools`
-/// pauses and clears with the same pattern it started with, so this is not
-/// reachable through `cprof` / `eprof` / `fprof` / `tprof`.
+/// Returns nothing; the caller compares the map's active-state presence before
+/// and after to maintain the VM-level fast-path session counters.
 fn apply_profile_breakpoint_op<V>(
     key: &MfaKey,
     op: ProfileBreakpointOp,
-    enabled: &mut std::collections::HashSet<MfaKey>,
-    paused: &mut std::collections::HashSet<MfaKey>,
+    shared: &[(MfaKey, bool)],
+    patterns: &mut std::collections::HashMap<MfaKey, ProfilePatternState>,
     accumulators: &mut std::collections::HashMap<MfaKey, V>,
 ) {
-    let covered_enabled: Vec<MfaKey> = enabled
-        .iter()
-        .filter(|k| pattern_key_covers(key, k))
-        .cloned()
-        .collect();
-    let covered_paused: Vec<MfaKey> = paused
-        .iter()
-        .filter(|k| pattern_key_covers(key, k))
-        .cloned()
-        .collect();
-
     match op {
-        ProfileBreakpointOp::Set | ProfileBreakpointOp::Restart => {
-            if op == ProfileBreakpointOp::Restart
-                && covered_enabled.is_empty()
-                && covered_paused.is_empty()
-            {
-                // Nothing installed under this pattern: `restart` must not
-                // create a breakpoint.
-                return;
-            }
+        ProfileBreakpointOp::Set => {
+            patterns.retain(|other, _| !pattern_key_covers(key, other));
+            patterns.insert(key.clone(), ProfilePatternState::Active);
             accumulators.retain(|k, _| !pattern_key_covers(key, k));
-            for k in &covered_paused {
-                paused.remove(k);
-                enabled.insert(k.clone());
-            }
-            if op == ProfileBreakpointOp::Set {
-                enabled.insert(key.clone());
-            }
         }
-        ProfileBreakpointOp::Pause => {
-            for k in &covered_enabled {
-                enabled.remove(k);
-                paused.insert(k.clone());
+        ProfileBreakpointOp::Restart | ProfileBreakpointOp::Pause => {
+            let installed_becomes = if op == ProfileBreakpointOp::Pause {
+                ProfilePatternState::Paused
+            } else {
+                ProfilePatternState::Active
+            };
+            // Decide every cell against the state before this operation, then
+            // write coarsest first so a finer cell can shadow a coarser one.
+            let decided: Vec<(&MfaKey, Option<ProfilePatternState>)> = shared
+                .iter()
+                .map(|(refinement, breakpoint_exists)| {
+                    let state = match profile_pattern_state(patterns, refinement) {
+                        Some(ProfilePatternState::Active | ProfilePatternState::Paused) => {
+                            Some(installed_becomes)
+                        }
+                        Some(ProfilePatternState::Disabled) | None if *breakpoint_exists => {
+                            Some(ProfilePatternState::Active)
+                        }
+                        Some(ProfilePatternState::Disabled) | None => None,
+                    };
+                    (refinement, state)
+                })
+                .collect();
+            for (refinement, state) in decided {
+                match state {
+                    Some(state) => {
+                        patterns.insert(refinement.clone(), state);
+                    }
+                    None if profile_pattern_is_installed(patterns, refinement) => {
+                        patterns.insert(refinement.clone(), ProfilePatternState::Disabled);
+                    }
+                    None => {}
+                }
+            }
+            if op == ProfileBreakpointOp::Restart {
+                accumulators.retain(|k, _| !pattern_key_covers(key, k));
             }
         }
         ProfileBreakpointOp::Clear => {
-            for k in &covered_enabled {
-                enabled.remove(k);
-            }
-            for k in &covered_paused {
-                paused.remove(k);
+            patterns.retain(|other, _| !pattern_key_covers(key, other));
+            if matches!(
+                profile_pattern_state(patterns, key),
+                Some(ProfilePatternState::Active | ProfilePatternState::Paused)
+            ) {
+                patterns.insert(key.clone(), ProfilePatternState::Disabled);
             }
             accumulators.retain(|k, _| !pattern_key_covers(key, k));
         }
@@ -1603,38 +1820,89 @@ fn apply_trace_pattern_body(
     flag_list: &Term,
     session_id: u64,
 ) -> Result<Term, Exception> {
-    apply_trace_pattern_body_with_exports(mfa, match_spec, flag_list, session_id, None)
+    fn accept_test_match_spec(
+        _: &Term,
+        _: TraceMatchSpecTarget,
+    ) -> Result<(), TraceMatchSpecValidationError> {
+        Ok(())
+    }
+
+    apply_trace_pattern_body_with_exports(
+        mfa,
+        match_spec,
+        flag_list,
+        session_id,
+        None,
+        None,
+        Some(accept_test_match_spec),
+    )
 }
 
 /// `session_id` identifies which per-session registry to update.
 /// Legacy `/3` callers pass `SESSION_DEFAULT`; session-scoped `/4` callers
-/// pass the ID extracted from the `TraceSessionHandle` resource. `exports` is
-/// the loaded-module function table the match-count enumeration walks (`None`
-/// only for the `#[cfg(test)]` wrapper above).
+/// pass the ID extracted from the `TraceSessionHandle` resource. `caller`
+/// resolves the bare `meta` tracer for public BIFs. `exports` is the
+/// loaded-module function table the match-count enumeration walks (`None` only
+/// for the `#[cfg(test)]` wrapper above). `validator` is the sole trace-dialect
+/// compiler capability installed by runtime assembly.
 fn apply_trace_pattern_body_with_exports(
-    mfa: &Term,
+    subject_term: &Term,
     match_spec: &Term,
     flag_list: &Term,
     session_id: u64,
+    caller: Option<&DreamPid>,
     exports: Option<&std::sync::Arc<dyn dreamvm_bif_traits::ExportLookup>>,
+    validator: Option<TraceMatchSpecValidator>,
 ) -> Result<Term, Exception> {
-    let (m_opt, f_opt, a_opt) = parse_mfa_spec(mfa)?;
-    let msv = parse_match_spec(match_spec)?;
-
-    let session_has_tracer = {
+    let session_tracer = {
         let vm = trace_vm();
         let map = vm.trace.read().unwrap();
         if session_id == SESSION_DEFAULT {
             map.get(session_id)
-                .is_some_and(|reg| reg.session_tracer.is_some())
+                .and_then(|reg| reg.session_tracer.clone())
         } else {
             map.get(session_id)
                 .ok_or_else(Exception::badarg_no_interner)?
                 .session_tracer
-                .is_some()
+                .clone()
         }
     };
-    let pflags = parse_pattern_flag_list(flag_list, session_has_tracer)?;
+    let mut pflags = parse_pattern_flag_list(flag_list, session_tracer.is_some())?;
+    if matches!(&pflags.meta_tracer, Some(MetaTracer::Default))
+        && let Some(tracer) = session_tracer.or_else(|| caller.cloned())
+    {
+        pflags.meta_tracer = Some(MetaTracer::Process(tracer));
+    }
+    let msv = parse_match_spec(match_spec)?;
+
+    // OTP validates flags first, then compiles a real match specification with
+    // a dialect selected from the raw target, and only then validates and
+    // dispatches the MFA, event, or on-load subject. Keep the compiler in
+    // `dreamvm-ets` and invoke it through the typed capability supplied by the
+    // layer-7 runtime. Bare constructed process tables cannot validate source
+    // and therefore reject it instead of publishing an unchecked program.
+    if let MatchSpecValue::MatchSpec(source) = &msv {
+        let target = trace_match_spec_target(subject_term);
+        let validate = validator.ok_or_else(Exception::badarg_no_interner)?;
+        validate(source.as_term(), target).map_err(|error| match error {
+            TraceMatchSpecValidationError::Invalid => Exception::badarg_no_interner(),
+            TraceMatchSpecValidationError::SystemLimit => Exception::system_limit_no_interner(),
+        })?;
+    }
+
+    // OTP rejects a compiled program paired only with a profiling breakpoint.
+    // This check deliberately follows compilation, so Invalid/SystemLimit wins,
+    // and precedes subject parsing, so a valid program reports `call_count`
+    // even when the raw MFA is malformed. `true` and `[]` are short forms, not
+    // compiled programs, and remain legal with profile-only flags.
+    let profile_requested = pflags.call_count || pflags.call_time || pflags.call_memory;
+    let meta_requested = pflags.meta_tracer.is_some();
+    let profile_only = profile_requested && !pflags.local && !meta_requested;
+    if matches!(msv, MatchSpecValue::MatchSpec(_)) && profile_only {
+        return Err(trace_pattern_profile_source_badarg());
+    }
+
+    let subject = parse_trace_pattern_subject(subject_term)?;
 
     // `send` and `'receive'` name the session's message-event pattern, not a
     // function. A session holds exactly one slot per event class, so setting
@@ -1657,7 +1925,12 @@ fn apply_trace_pattern_body_with_exports(
     // `call_count`, `call_time`, `call_memory`, a `{meta, Tracer}` tuple), and
     // the `restart` / `pause` match-spec atoms, whose break operations sort
     // above `ERTS_BREAK_SET` (`beam_bp.h:104`).
-    if m_opt.as_deref() == Some("$event$") {
+    let event_is_receive = match &subject {
+        TracePatternSubject::Send => Some(false),
+        TracePatternSubject::Receive => Some(true),
+        TracePatternSubject::Mfa { .. } | TracePatternSubject::OnLoad => None,
+    };
+    if let Some(is_receive) = event_is_receive {
         if pflags.global || pflags.breakpoint {
             return Err(Exception::badarg_no_interner());
         }
@@ -1666,7 +1939,6 @@ fn apply_trace_pattern_body_with_exports(
         {
             return Err(Exception::badarg_no_interner());
         }
-        let is_receive = f_opt.as_deref() == Some("receive");
         let slot = match msv {
             MatchSpecValue::Disable => EventTracing {
                 on: false,
@@ -1692,18 +1964,40 @@ fn apply_trace_pattern_body_with_exports(
         return Ok(Term::int(1));
     }
 
-    // `on_load` sentinel: accepted without error so that callers such as
+    // `on_load`: accepted without error so that callers such as
     // `tprof:profile/4` do not crash (Gap 1 in tprof_probe.rs), but DREAM
     // does not yet apply deferred patterns at module-load time.  Return 0
     // (no functions matched), which is the OTP convention when the on_load
     // pattern is set to false / no matching functions exist.
-    if m_opt.as_deref() == Some("$on_load$") {
+    if matches!(&subject, TracePatternSubject::OnLoad) {
         return Ok(Term::int(0));
     }
+
+    let TracePatternSubject::Mfa {
+        module: m_opt,
+        function: f_opt,
+        arity: a_opt,
+    } = subject
+    else {
+        unreachable!("event and on-load subjects return above")
+    };
 
     let call_count_flag = pflags.call_count;
     let call_time_flag = pflags.call_time;
     let call_memory_flag = pflags.call_memory;
+
+    // The subject grammar admits every BEAM small integer, but only a
+    // representable concrete arity can name a loaded function. `u32::MAX` is
+    // DREAM's internal wildcard sentinel and must never be constructed from a
+    // literal arity. OTP enumerates no functions and leaves every surface
+    // untouched for these out-of-range values.
+    let a_opt = match a_opt {
+        Some(a) => match u32::try_from(a) {
+            Ok(a) if a != u32::MAX => Some(a),
+            _ => return Ok(Term::int(0)),
+        },
+        None => None,
+    };
 
     // `trace_pattern/3` returns the count of functions the pattern matched. OTP
     // enumerates the target module's code-info function table (the exported
@@ -1717,7 +2011,7 @@ fn apply_trace_pattern_body_with_exports(
     //
     // Scope (`include_locals`): `[local]` or any breakpoint flag counts all
     // functions; the default `global` scope counts only exports.
-    let include_locals = pflags.local || call_count_flag || call_time_flag || call_memory_flag;
+    let include_locals = pflags.breakpoint;
     let match_count = compute_trace_pattern_count(
         exports,
         m_opt.as_deref(),
@@ -1725,6 +2019,9 @@ fn apply_trace_pattern_body_with_exports(
         a_opt,
         include_locals,
     );
+    if match_count == 0 {
+        return Ok(Term::int(0));
+    }
 
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
@@ -1752,56 +2049,82 @@ fn apply_trace_pattern_body_with_exports(
         },
     };
 
-    // A breakpoint-only pattern (`[call_count]` / `[call_time]`) installs ONLY
-    // the counting/timing breakpoint -- it does NOT install a `global`/`local`
-    // call-MESSAGE trace pattern. OTP confirms this: after
-    // `trace_pattern(MFA, true, [call_time])`, `trace_info(MFA, traced)` is
-    // `{traced, false}` (vs `{traced, global}` for `[]` and `{traced, local}`
-    // for `[local]`). So such a pattern must NOT enter `reg.patterns` (the
-    // call-message table) -- otherwise a process with the `call` flag set (which
-    // eprof sets on its rootset) would spuriously emit `{trace, _, call, MFA}`
-    // messages to its tracer for every call, even though OTP emits none. eprof's
-    // gen_server has no `handle_info` clause for `call` messages, so a spurious
-    // emit crashes it with a `function_clause` -- the exact symptom this guards.
+    // `pause` and `restart` are profile operations only when a profile class
+    // is selected. On a local, meta, or global trace surface OTP installs an
+    // unconditional pattern for both atoms. Keep the raw operation available
+    // for the profile state machine while publishing `Enable` to that second
+    // surface.
+    let is_pause = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "pause");
+    let is_restart =
+        matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "restart");
+    let is_false = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "false");
+    let trace_surface_msv = if is_pause || is_restart {
+        MatchSpecValue::Enable
+    } else {
+        msv.clone()
+    };
+
+    // Global and local ordinary patterns are independent OTP breakpoint
+    // classes. A global `false` clears only the global surface. Activating any
+    // breakpoint class clears the global surface, while activating a global
+    // pattern clears every local, meta, and profile class. A `false` carrying
+    // breakpoint flags clears only the explicitly selected classes.
     //
-    // OTP source: `erl_bif_trace.c::erts_bif_trace_pattern_helper` routes
-    // `call_count`/`call_time`/`call_memory` to `erts_set_{count,time,mem}_
-    // trace_pattern` (breakpoint install) -- distinct from the `global`/`local`
-    // call-trace pattern set (`erts_set_trace_pattern` match-spec path).
-    let breakpoint_only = call_count_flag || call_time_flag || call_memory_flag;
-    if !breakpoint_only {
-        // Maintain the SESSIONS_WITH_PATTERNS fast-path counter.
-        //
-        // We only need the 0->1 (session gains its first active pattern) and
-        // 1->0 (session loses its last active pattern) transitions.  Active
-        // means non-Disable (i.e. Enable or MatchSpec).
-        //
-        // Snapshot the "had active" state BEFORE the insert, then insert, then
-        // check the "has active" state AFTER.
-        let had_active = reg
-            .patterns
-            .values()
-            .any(|v| !matches!(v, MatchSpecValue::Disable));
-        reg.patterns.insert(key.clone(), msv.clone());
-        // Track the local/global scope for `trace_info(MFA, traced)` read-back.
-        // An active (non-Disable) pattern records its scope; a `Disable` clears
-        // it (a disabled pattern reads back as `{traced, false}`, not local or
-        // global).
-        if matches!(msv, MatchSpecValue::Disable) {
-            reg.local_patterns.remove(&key);
-        } else if pflags.local {
-            reg.local_patterns.insert(key.clone());
+    // OTP source: `erl_bif_trace.c::erts_bif_trace_pattern_helper` and
+    // `beam_bp.c::set_function_break` keep `ERTS_BPF_GLOBAL_TRACE` and
+    // `ERTS_BPF_LOCAL_TRACE` as separate bits and clear the conflicting bits
+    // before setting a non-false operation.
+    let global_pattern_requested = !pflags.breakpoint;
+    let local_pattern_requested = pflags.local;
+    let activating_breakpoint = pflags.breakpoint && !is_false;
+    let clear_all_classes = global_pattern_requested && !is_false;
+    let had_active = reg
+        .patterns
+        .values()
+        .chain(reg.local_patterns.values())
+        .any(|value| !matches!(value, MatchSpecValue::Disable));
+
+    if activating_breakpoint {
+        replace_pattern_coverage(&mut reg.patterns, &key, MatchSpecValue::Disable);
+    }
+    if global_pattern_requested {
+        replace_pattern_coverage(&mut reg.patterns, &key, trace_surface_msv.clone());
+    }
+    if local_pattern_requested {
+        replace_pattern_coverage(&mut reg.local_patterns, &key, trace_surface_msv.clone());
+    }
+    if clear_all_classes {
+        replace_pattern_coverage(&mut reg.local_patterns, &key, MatchSpecValue::Disable);
+    }
+
+    let has_active = reg
+        .patterns
+        .values()
+        .chain(reg.local_patterns.values())
+        .any(|value| !matches!(value, MatchSpecValue::Disable));
+    match (had_active, has_active) {
+        (false, true) => session_pattern_count_delta(1),
+        (true, false) => session_pattern_count_delta(-1),
+        _ => {}
+    }
+
+    // Meta tracing is a separate OTP breakpoint class
+    // (`ERTS_BPF_META_TRACE`). Retain the validated pattern and typed tracer in
+    // its own table so it cannot activate ordinary call emission or ordinary
+    // `trace_info(MFA, traced | match_spec)` read-back. Meta execution and its
+    // dedicated read-back remain explicitly deferred.
+    if let Some(meta_tracer) = pflags.meta_tracer.clone() {
+        if is_false {
+            reg.meta_patterns
+                .retain(|other, _| !pattern_key_covers(&key, other));
         } else {
-            reg.local_patterns.remove(&key);
-        }
-        let has_active = reg
-            .patterns
-            .values()
-            .any(|v| !matches!(v, MatchSpecValue::Disable));
-        match (had_active, has_active) {
-            (false, true) => session_pattern_count_delta(1),
-            (true, false) => session_pattern_count_delta(-1),
-            _ => {}
+            reg.meta_patterns.insert(
+                key.clone(),
+                MetaPattern {
+                    match_spec: trace_surface_msv.clone(),
+                    tracer: meta_tracer,
+                },
+            );
         }
     }
 
@@ -1813,29 +2136,44 @@ fn apply_trace_pattern_body_with_exports(
     //   trace_pattern(MFA, pause,     [Class]) -- stop accumulating; stay readable.
     //   trace_pattern(MFA, false,     [Class]) -- remove the breakpoint + accumulator.
     //
-    // `pause` and `false` both parse to `MatchSpecValue::Disable` for the
-    // pattern table (neither traces), but they differ for the profile classes,
-    // so the operation is derived from the raw match-spec atom.
+    // `pause` and `false` both classify as `MatchSpecValue::Disable`, but they
+    // differ for profile classes, so derive the operation from the raw atom.
+    //
+    // `pause` and `restart` consult the shared per-function breakpoint (OTP's
+    // `GenericBp`), which the local and meta publications above have already
+    // updated: `erts_set_trace_pattern` visits local, meta, count, time, and
+    // memory in that order within one call, so `pause [local, call_count]` on
+    // a fresh function first installs the local breakpoint and then
+    // materializes an active counter. A pause or restart never changes which
+    // functions carry a breakpoint, so one view serves all three classes.
     //
     // Each class also maintains its VM-level fast-path session counter
     // (`SESSIONS_WITH_CALL_COUNT` and friends), tracking the 0->1 and 1->0
     // transitions of the session's armed set.
-    let is_pause = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "pause");
-    // `restart` is the match-spec atom (second argument), not an option.
-    // OTP routes it to the zero-and-reenable operation for profile breakpoints.
-    let is_restart =
-        matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "restart");
     let breakpoint_op = match &msv {
         MatchSpecValue::Disable if is_pause => ProfileBreakpointOp::Pause,
         MatchSpecValue::Disable => ProfileBreakpointOp::Clear,
         MatchSpecValue::Enable if is_restart => ProfileBreakpointOp::Restart,
         MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_) => ProfileBreakpointOp::Set,
     };
-    // `trace_pattern(MFA, false, [])` -- no breakpoint flag at all -- also
-    // clears every profile class, matching OTP's `erts_clear_all_breaks` reach.
-    let clear_all_classes = matches!(msv, MatchSpecValue::Disable) && !is_pause;
+    // Installing any global trace pattern clears every local, meta, and
+    // profile breakpoint first (`erts_clear_all_breaks`). Clearing a global
+    // pattern with `false` does not touch those breakpoint surfaces.
+    if clear_all_classes {
+        reg.meta_patterns
+            .retain(|other, _| !pattern_key_covers(&key, other));
+    }
 
-    let had_call_count = !reg.call_count_enabled.is_empty();
+    let shared = if matches!(
+        breakpoint_op,
+        ProfileBreakpointOp::Pause | ProfileBreakpointOp::Restart
+    ) {
+        shared_breakpoint_view(reg, &key)
+    } else {
+        Vec::new()
+    };
+
+    let had_call_count = profile_patterns_have_active(&reg.call_count_patterns);
     if call_count_flag || clear_all_classes {
         apply_profile_breakpoint_op(
             &key,
@@ -1844,12 +2182,12 @@ fn apply_trace_pattern_body_with_exports(
             } else {
                 ProfileBreakpointOp::Clear
             },
-            &mut reg.call_count_enabled,
-            &mut reg.call_count_paused,
+            &shared,
+            &mut reg.call_count_patterns,
             &mut reg.call_counts,
         );
     }
-    let has_call_count = !reg.call_count_enabled.is_empty();
+    let has_call_count = profile_patterns_have_active(&reg.call_count_patterns);
     match (had_call_count, has_call_count) {
         (false, true) => call_count_session_delta(1),
         (true, false) => call_count_session_delta(-1),
@@ -1863,7 +2201,7 @@ fn apply_trace_pattern_body_with_exports(
     // on every set (`set_function_break`'s `ERTS_BPF_TIME_TRACE` arm calls
     // `bp_hash_reset(&bp->time)`), so a second `eprof:profile/*` in the same VM
     // starts from zero rather than inheriting the first run's samples.
-    let had_call_time = !reg.call_time_enabled.is_empty();
+    let had_call_time = profile_patterns_have_active(&reg.call_time_patterns);
     if call_time_flag || clear_all_classes {
         apply_profile_breakpoint_op(
             &key,
@@ -1872,12 +2210,12 @@ fn apply_trace_pattern_body_with_exports(
             } else {
                 ProfileBreakpointOp::Clear
             },
-            &mut reg.call_time_enabled,
-            &mut reg.call_time_paused,
+            &shared,
+            &mut reg.call_time_patterns,
             &mut reg.call_times,
         );
     }
-    let has_call_time = !reg.call_time_enabled.is_empty();
+    let has_call_time = profile_patterns_have_active(&reg.call_time_patterns);
     match (had_call_time, has_call_time) {
         (false, true) => call_time_session_delta(1),
         (true, false) => call_time_session_delta(-1),
@@ -1899,7 +2237,7 @@ fn apply_trace_pattern_body_with_exports(
     // Words are non-zero for allocating MFAs, so `tprof`'s `combine_trace` keeps
     // every function (it dropped them all when DREAM returned `{call_memory,
     // false}`, and the `Words > 0` filter dropped them when Words was 0).
-    let had_call_memory = !reg.call_memory_enabled.is_empty();
+    let had_call_memory = profile_patterns_have_active(&reg.call_memory_patterns);
     if call_memory_flag || clear_all_classes {
         apply_profile_breakpoint_op(
             &key,
@@ -1908,12 +2246,12 @@ fn apply_trace_pattern_body_with_exports(
             } else {
                 ProfileBreakpointOp::Clear
             },
-            &mut reg.call_memory_enabled,
-            &mut reg.call_memory_paused,
+            &shared,
+            &mut reg.call_memory_patterns,
             &mut reg.call_memories,
         );
     }
-    let has_call_memory = !reg.call_memory_enabled.is_empty();
+    let has_call_memory = profile_patterns_have_active(&reg.call_memory_patterns);
     match (had_call_memory, has_call_memory) {
         (false, true) => call_memory_session_delta(1),
         (true, false) => call_memory_session_delta(-1),
@@ -1985,6 +2323,31 @@ fn compute_trace_pattern_count(
     exports.count_matching_functions(module_atom.as_ref(), f_atom.as_ref(), arity, include_locals)
 }
 
+/// Run the installed post-publication code barrier after a successful
+/// `trace_pattern` publication.
+///
+/// OTP's `trace_pattern` patches breakpoints into code behind a scheduled code
+/// barrier (`erl_bif_trace.c` schedules `smp_bp_finisher` through
+/// `erts_schedule_code_barrier`), so a new pattern is honored by every
+/// subsequent call, including calls made by code that was already running.
+/// DREAM's registry publication above is immediate for interpreted code, but
+/// native code regions re-check trace authorities only at region entry and at
+/// guarded external-call sites. Bumping the VM's code-generation epoch here
+/// fails those guards, deopting stale regions to the interpreter, which reads
+/// the registry. Without this, a `trace_pattern` call made from inside a
+/// compiled region (cprof-style setup followed by calls in the same caller)
+/// left the remainder of that region uncounted and untraced.
+fn run_trace_code_barrier(
+    table: &dreamvm_process::ResidentOps<'_>,
+    result: &Result<Term, Exception>,
+) {
+    if result.is_ok()
+        && let Some(barrier) = table.trace_code_barrier()
+    {
+        barrier();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // erts_internal:trace_pattern/3 -- session-less legacy
 // ---------------------------------------------------------------------------
@@ -2002,19 +2365,24 @@ fn compute_trace_pattern_count(
     wants_process = true
 )]
 pub fn bif_erts_internal_trace_pattern_3(
-    _caller: &DreamPid,
+    caller: &DreamPid,
     mfa: Term,
     match_spec: Term,
     flag_list: Term,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
-    apply_trace_pattern_body_with_exports(
+    let validator = table.trace_match_spec_validator();
+    let result = apply_trace_pattern_body_with_exports(
         &mfa,
         &match_spec,
         &flag_list,
         SESSION_DEFAULT,
+        Some(caller),
         table.export_lookup(),
-    )
+        validator,
+    );
+    run_trace_code_barrier(table, &result);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -2042,18 +2410,23 @@ pub fn bif_erts_internal_trace_pattern_3(
     wants_process = true
 )]
 pub fn bif_erlang_trace_pattern_2(
-    _caller: &DreamPid,
+    caller: &DreamPid,
     mfa: Term,
     match_spec: Term,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
-    apply_trace_pattern_body_with_exports(
+    let validator = table.trace_match_spec_validator();
+    let result = apply_trace_pattern_body_with_exports(
         &mfa,
         &match_spec,
         &Term::nil(),
         SESSION_DEFAULT,
+        Some(caller),
         table.export_lookup(),
-    )
+        validator,
+    );
+    run_trace_code_barrier(table, &result);
+    result
 }
 
 /// `erlang:trace_pattern(MFAorEvent, MatchSpec, FlagList) -> integer()`.
@@ -2068,19 +2441,24 @@ pub fn bif_erlang_trace_pattern_2(
     wants_process = true
 )]
 pub fn bif_erlang_trace_pattern_3(
-    _caller: &DreamPid,
+    caller: &DreamPid,
     mfa: Term,
     match_spec: Term,
     flag_list: Term,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
-    apply_trace_pattern_body_with_exports(
+    let validator = table.trace_match_spec_validator();
+    let result = apply_trace_pattern_body_with_exports(
         &mfa,
         &match_spec,
         &flag_list,
         SESSION_DEFAULT,
+        Some(caller),
         table.export_lookup(),
-    )
+        validator,
+    );
+    run_trace_code_barrier(table, &result);
+    result
 }
 
 /// `erlang:trace(PidPortSpec, How, FlagList) -> integer()`.
@@ -2146,7 +2524,7 @@ pub fn bif_erlang_trace_3(
     wants_process = true
 )]
 pub fn bif_erts_internal_trace_pattern_4_impl(
-    _caller: &DreamPid,
+    caller: &DreamPid,
     session: Term,
     mfa: Term,
     match_spec: Term,
@@ -2154,13 +2532,18 @@ pub fn bif_erts_internal_trace_pattern_4_impl(
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let session_id = live_session_id_from_term(&session)?;
-    apply_trace_pattern_body_with_exports(
+    let validator = table.trace_match_spec_validator();
+    let result = apply_trace_pattern_body_with_exports(
         &mfa,
         &match_spec,
         &flag_list,
         session_id,
+        Some(caller),
         table.export_lookup(),
-    )
+        validator,
+    );
+    run_trace_code_barrier(table, &result);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -2327,12 +2710,16 @@ pub(crate) fn trace_info_session_list(target: &Term) -> Term {
             list
         }
         ReprView::Pid(p) => map.custom_sessions_tracing(p),
-        ReprView::Tuple(elems) if elems.len() == 3 => match parse_mfa_spec(target) {
-            Ok((Some(m), Some(f), Some(a))) => {
+        ReprView::Tuple(elems) if elems.len() == 3 => match parse_trace_pattern_subject(target) {
+            Ok(TracePatternSubject::Mfa {
+                module: Some(m),
+                function: Some(f),
+                arity: Some(a),
+            }) if u32::try_from(a).is_ok_and(|a| a != u32::MAX) => {
                 let key = MfaKey {
                     module: m,
                     function: f,
-                    arity: a,
+                    arity: a as u32,
                 };
                 map.custom_sessions_with_pattern(&key)
             }
@@ -2402,23 +2789,18 @@ fn trace_info_mfa_item_with_key(
             // `am_call_count` -- reads `erts_smp_atomic_read_nob(&ci->call_count)`.
             // A concrete MFA is "counted" if its exact key OR any covering
             // wildcard key (`M:_/_`, `M:F/_` would never reach here as a read
-            // target, but `{'_','_','_'}` and `M:'_'/'_'` patterns must) is in
-            // `call_count_enabled`. cprof installs the `{'_','_','_'}` wildcard
-            // and then reads back per-MFA with `trace_info({M,F,A}, call_count)`,
-            // so the read must consult the wildcard coverage, not just the exact
-            // key. The accumulator always lives on the concrete key (see
-            // `maybe_increment_call_count`).
-            // A paused breakpoint (`cprof:pause/0`) is still readable, so the
-            // coverage check spans both the active and the paused key sets.
-            let covering = covering_call_count_keys(key);
+            // target, but `{'_','_','_'}` and `M:'_'/'_'` patterns must) is
+            // installed. cprof installs the `{'_','_','_'}` wildcard and then
+            // reads back per-MFA with `trace_info({M,F,A}, call_count)`, so the
+            // read must consult the most-specific covering state, not just the
+            // exact key. The accumulator always lives on the concrete key (see
+            // `maybe_increment_call_count`). A paused breakpoint remains
+            // readable, while a disabled exact entry shadows a broader active
+            // wildcard.
             let vm = trace_vm();
             let map = vm.trace.read().unwrap();
             match map.get(session_id) {
-                Some(reg)
-                    if covering.iter().any(|k| {
-                        reg.call_count_enabled.contains(k) || reg.call_count_paused.contains(k)
-                    }) =>
-                {
+                Some(reg) if profile_pattern_is_installed(&reg.call_count_patterns, key) => {
                     let count = reg.call_counts.get(key).copied().unwrap_or(0);
                     Term::int(count as i64)
                 }
@@ -2440,23 +2822,18 @@ fn trace_info_mfa_item_with_key(
             // `eprof.erl::collect_bpdf` (`tools/src/eprof.erl:667-681`) branches
             // on exactly the `[]` / `Data` / `false` trichotomy.
             //
-            // A concrete MFA is "timed" if its exact key OR any covering
-            // wildcard key (the `{'_','_','_'}` eprof installs) is in
-            // `call_time_enabled` or `call_time_paused` (a paused breakpoint is
-            // still readable -- eprof pauses BEFORE collecting). The accumulator
+            // A concrete MFA is timed when its most-specific covering state is
+            // active or paused. eprof installs the `{'_','_','_'}` wildcard and
+            // pauses it before collecting, so paused state remains readable.
+            // A narrow disabled state shadows that wildcard. The accumulator
             // always lives on the concrete key (see `call_time_enter`).
             //
             // OTP source: `erl_bif_trace.c::trace_info_func` case `am_call_time`
             // -> `erts_build_timem_info` (`beam_bp.c`) builds the per-pid list.
-            let covering = covering_call_count_keys(key);
             let vm = trace_vm();
             let map = vm.trace.read().unwrap();
             match map.get(session_id) {
-                Some(reg)
-                    if covering.iter().any(|k| {
-                        reg.call_time_enabled.contains(k) || reg.call_time_paused.contains(k)
-                    }) =>
-                {
+                Some(reg) if profile_pattern_is_installed(&reg.call_time_patterns, key) => {
                     match reg.call_times.get(key) {
                         Some(per_pid) if !per_pid.is_empty() => {
                             let elems: Vec<Term> = per_pid
@@ -2506,15 +2883,10 @@ fn trace_info_mfa_item_with_key(
             //
             // OTP source: `erl_bif_trace.c::trace_info_func` case
             // `am_call_memory` -> `erts_build_mem_info` (`beam_bp.c`).
-            let covering = covering_call_count_keys(key);
             let vm = trace_vm();
             let map = vm.trace.read().unwrap();
             match map.get(session_id) {
-                Some(reg)
-                    if covering.iter().any(|k| {
-                        reg.call_memory_enabled.contains(k) || reg.call_memory_paused.contains(k)
-                    }) =>
-                {
+                Some(reg) if profile_pattern_is_installed(&reg.call_memory_patterns, key) => {
                     match reg.call_memories.get(key) {
                         Some(per_pid) if !per_pid.is_empty() => {
                             let elems: Vec<Term> = per_pid
@@ -2541,10 +2913,10 @@ fn trace_info_mfa_item_with_key(
         }
         "traced" => trace_info_mfa_traced(key, session_id),
         "match_spec" => trace_info_mfa_match_spec(key, session_id),
-        // DREAM has no meta-tracer breakpoint install path yet, so `meta` and
-        // `meta_match_spec` read back `false` (no meta breakpoint set). When a
-        // meta breakpoint exists OTP returns the meta-tracer pid / its spec;
-        // that is a separate feature, bounded here.
+        // DREAM retains meta breakpoints separately from ordinary call
+        // patterns, but does not execute or expose that retained state yet.
+        // OTP returns the meta tracer and its source here; keep the current
+        // read-back gap explicit without polluting `traced` / `match_spec`.
         "meta" | "meta_match_spec" => atom_named("false"),
         // `all` aggregates the per-item read-backs in OTP's exact order, or the
         // bare atom `false` when the function is wholly untraced.
@@ -2563,50 +2935,61 @@ fn resolve_mfa_pattern(key: &MfaKey, session_id: u64) -> Option<(MatchSpecValue,
     let vm = trace_vm();
     let map = vm.trace.read().unwrap();
     let reg = map.get(session_id)?;
-    let msv = registry_mfa_pattern(reg, &key.module, &key.function, key.arity)?;
-    if matches!(msv, MatchSpecValue::Disable) {
-        return None;
-    }
-    // The scope (local/global) is tracked on the *exact* covering key. Find
-    // which stored key matched so the local-set lookup is accurate.
-    let covering_key = covering_pattern_key(reg, key)?;
-    let is_local = reg.local_patterns.contains(&covering_key);
-    Some((msv.clone(), is_local))
+    let (covering_key, is_local) = covering_pattern_key(reg, key)?;
+    let surface = if is_local {
+        &reg.local_patterns
+    } else {
+        &reg.patterns
+    };
+    Some((surface.get(&covering_key)?.clone(), is_local))
 }
 
 /// Find the stored pattern key that covers `key`, mirroring the precedence in
 /// [`registry_mfa_pattern`] (exact, then `M:F/_`, then `M:_/_`, then
-/// `_:_/_`). Returns `None` when no key covers it.
-fn covering_pattern_key(reg: &TraceRegistry, key: &MfaKey) -> Option<MfaKey> {
-    let exact = key.clone();
-    if reg.patterns.contains_key(&exact) {
-        return Some(exact);
+/// `_:_/_`). Local patterns take precedence over global patterns. A
+/// `Disable` tombstone shadows broader entries on its own surface, then lookup
+/// falls through to the other surface. Returns `(key, is_local)` only for an
+/// active pattern.
+fn covering_pattern_key(reg: &TraceRegistry, key: &MfaKey) -> Option<(MfaKey, bool)> {
+    if let Some((covering_key, value)) = surface_covering_pattern(&reg.local_patterns, key)
+        && !matches!(value, MatchSpecValue::Disable)
+    {
+        return Some((covering_key, true));
     }
-    let wild_arity = MfaKey {
-        module: key.module.clone(),
-        function: key.function.clone(),
-        arity: u32::MAX,
-    };
-    if reg.patterns.contains_key(&wild_arity) {
-        return Some(wild_arity);
-    }
-    let wild_func = MfaKey {
-        module: key.module.clone(),
-        function: "$all$".to_string(),
-        arity: u32::MAX,
-    };
-    if reg.patterns.contains_key(&wild_func) {
-        return Some(wild_func);
-    }
-    let wild_all = MfaKey {
-        module: "$all$".to_string(),
-        function: "$all$".to_string(),
-        arity: u32::MAX,
-    };
-    if reg.patterns.contains_key(&wild_all) {
-        return Some(wild_all);
+    if let Some((covering_key, value)) = surface_covering_pattern(&reg.patterns, key)
+        && !matches!(value, MatchSpecValue::Disable)
+    {
+        return Some((covering_key, false));
     }
     None
+}
+
+/// Resolve one independently stored ordinary pattern surface.
+fn surface_covering_pattern<'a>(
+    patterns: &'a std::collections::HashMap<MfaKey, MatchSpecValue>,
+    key: &MfaKey,
+) -> Option<(MfaKey, &'a MatchSpecValue)> {
+    let candidates = [
+        key.clone(),
+        MfaKey {
+            module: key.module.clone(),
+            function: key.function.clone(),
+            arity: u32::MAX,
+        },
+        MfaKey {
+            module: key.module.clone(),
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+        MfaKey {
+            module: "$all$".to_string(),
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+    ];
+    candidates
+        .into_iter()
+        .find_map(|candidate| patterns.get(&candidate).map(|value| (candidate, value)))
 }
 
 /// `trace_info(MFA, traced)` value: `local` / `global` / `false`.
@@ -3539,14 +3922,12 @@ fn tracee_ts_type(table: &dreamvm_process::ResidentOps<'_>, tracee: &DreamPid) -
 // emit_call_event -- called by the interpreter's call hook
 // ---------------------------------------------------------------------------
 
-/// The set of registry keys whose presence in `call_count_enabled` means a
-/// call to the concrete `(module, function, arity)` is being counted:
-/// the exact key, the func+arity-wildcard, the module-wildcard, and the
-/// global catch-all (`{'_','_','_'}`). Used by both the increment path
-/// ([`maybe_increment_call_count`]) and the per-MFA read-back
-/// (`trace_info({M,F,A}, call_count)`) so a wildcard pattern (what
-/// `cprof:start/0` installs) is observable per-MFA, mirroring OTP's
-/// per-code-info `call_count` word.
+/// Registry keys that can cover a concrete `(module, function, arity)`.
+///
+/// Most-specific state wins: the exact key, the arity wildcard, the function
+/// wildcard, then the global catch-all (`{'_','_','_'}`). The order lets a
+/// narrow disabled or paused entry override a broader active wildcard while
+/// retaining the broader pattern for sibling functions.
 fn covering_call_count_keys(concrete: &MfaKey) -> [MfaKey; 4] {
     [
         concrete.clone(),
@@ -3695,15 +4076,11 @@ pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
         return;
     }
 
-    // Covering keys: exact -> func+arity-wildcard -> module-wildcard ->
-    // catch-all. The concrete call site is counted if any is enabled.
     let concrete_key = MfaKey {
         module: module.to_string(),
         function: function.to_string(),
         arity,
     };
-    let keys = covering_call_count_keys(&concrete_key);
-
     // The concrete call-site key. OTP keeps a per-code-info `call_count` word
     // for every function the breakpoint covers, so the count for a wildcard
     // pattern (`{'_','_','_'}` -- what `cprof:start/0` installs) still lands on
@@ -3712,16 +4089,15 @@ pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
     // the concrete MFA key whenever *any* covering pattern (exact or wildcard)
     // is enabled -- never on the wildcard bucket itself -- so per-MFA read-back
     // works for cprof's module-wide profile.
-    let concrete = &keys[0];
+    let concrete = &concrete_key;
 
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
     for reg in map.0.values_mut() {
-        if reg.call_count_enabled.is_empty() {
+        if !profile_patterns_have_active(&reg.call_count_patterns) {
             continue;
         }
-        // A covering pattern is the exact MFA or any of the wildcard keys.
-        if keys.iter().any(|k| reg.call_count_enabled.contains(k)) {
+        if profile_pattern_is_active(&reg.call_count_patterns, concrete) {
             *reg.call_counts.entry(concrete.clone()).or_insert(0) += 1;
         }
     }
@@ -3814,15 +4190,13 @@ pub fn maybe_increment_call_memory(
         function: function.to_string(),
         arity,
     };
-    let keys = covering_call_count_keys(&concrete);
-
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
     for reg in map.0.values_mut() {
-        if reg.call_memory_enabled.is_empty() {
+        if !profile_patterns_have_active(&reg.call_memory_patterns) {
             continue;
         }
-        if !keys.iter().any(|k| reg.call_memory_enabled.contains(k)) {
+        if !profile_pattern_is_active(&reg.call_memory_patterns, &concrete) {
             // This MFA is not covered by this session's call_memory patterns.
             continue;
         }
@@ -3874,14 +4248,10 @@ pub fn call_memory_return(pid: &DreamPid, now_words: u64, caller: Option<(&str, 
     if !any_call_memory_active() {
         return;
     }
-    let caller_keys = caller.map(|(m, f, a)| {
-        let concrete = MfaKey {
-            module: m.to_string(),
-            function: f.to_string(),
-            arity: a,
-        };
-        let covering = covering_call_count_keys(&concrete);
-        (concrete, covering)
+    let caller_key = caller.map(|(m, f, a)| MfaKey {
+        module: m.to_string(),
+        function: f.to_string(),
+        arity: a,
     });
 
     let vm = trace_vm();
@@ -3894,10 +4264,8 @@ pub fn call_memory_return(pid: &DreamPid, now_words: u64, caller: Option<(&str, 
         call_memory_flush_cursor(reg, pid, now_words);
         // Re-arm onto the caller MFA if it is covered by this session's
         // call_memory patterns; otherwise clear the cursor.
-        match &caller_keys {
-            Some((concrete, covering))
-                if covering.iter().any(|k| reg.call_memory_enabled.contains(k)) =>
-            {
+        match &caller_key {
+            Some(concrete) if profile_pattern_is_active(&reg.call_memory_patterns, concrete) => {
                 reg.call_memory_cursors.insert(
                     pid.clone(),
                     CallMemoryFrame {
@@ -4001,15 +4369,13 @@ pub fn call_time_enter(
         function: function.to_string(),
         arity,
     };
-    let keys = covering_call_count_keys(&concrete);
-
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
     for reg in map.0.values_mut() {
-        if reg.call_time_enabled.is_empty() {
+        if !profile_patterns_have_active(&reg.call_time_patterns) {
             continue;
         }
-        if !keys.iter().any(|k| reg.call_time_enabled.contains(k)) {
+        if !profile_pattern_is_active(&reg.call_time_patterns, &concrete) {
             // This MFA is not covered by this session's call_time patterns.
             continue;
         }
@@ -4272,17 +4638,17 @@ pub fn emit_call_event_ms_silent(
             // return_to arming (`local` half): a `[local]` breakpoint that
             // emits a call message arms the process's `return_to` event (OTP
             // `erl_trace.c:1300`). The covering pattern's scope is tracked in
-            // `reg.local_patterns` against the exact key the wildcard
-            // precedence resolved to. A `global` (`dbg:tp`) breakpoint never
-            // arms `return_to`. The process-flag half (`F_TRACE_RETURN_TO`) is
-            // checked by the interpreter at the call site.
+            // distinct `reg.local_patterns` surface. A `global` (`dbg:tp`)
+            // breakpoint never arms `return_to`. The process-flag half
+            // (`F_TRACE_RETURN_TO`) is checked by the interpreter at the call
+            // site.
             let key = MfaKey {
                 module: module.to_string(),
                 function: function.to_string(),
                 arity,
             };
             decision.return_to = covering_pattern_key(reg, &key)
-                .map(|k| reg.local_patterns.contains(&k))
+                .map(|(_, is_local)| is_local)
                 .unwrap_or(false);
 
             targets.push((session_tracer, decision));
@@ -5109,14 +5475,9 @@ pub fn call_trace_active(
     false
 }
 
-/// Check whether `reg` has an active pattern for `(module, function, arity)`.
-///
-/// Probe order: exact MFA, arity-wildcard, function-wildcard, catch-all.
-/// Returns `true` when the first matching entry is not `Disable`, or when
-/// the registry has no patterns at all (flag alone is sufficient).
 /// Return the [`MatchSpecValue`] that governs `(module, function, arity)` in
-/// `reg`, using the same probe order as [`registry_mfa_trace_active`]:
-/// exact MFA -> arity-wildcard -> function-wildcard -> catch-all.
+/// `reg`. The local surface is resolved first, then the global surface. Each
+/// uses exact MFA, arity-wildcard, function-wildcard, catch-all precedence.
 ///
 /// Always returns `Some`: when no installed pattern covers this MFA (including
 /// the case where the session has no call-trace patterns at all), returns
@@ -5133,42 +5494,22 @@ fn registry_mfa_pattern<'a>(
     function: &str,
     arity: u32,
 ) -> Option<&'a MatchSpecValue> {
-    if reg.patterns.is_empty() {
+    if reg.patterns.is_empty() && reg.local_patterns.is_empty() {
         // No call-trace pattern -> no breakpoint -> the `call` flag traces
         // nothing for this session (OTP whitelist semantics).
         return Some(&DISABLE_SENTINEL);
     }
-    let exact = MfaKey {
+    let key = MfaKey {
         module: module.to_string(),
         function: function.to_string(),
         arity,
     };
-    if let Some(msv) = reg.patterns.get(&exact) {
-        return Some(msv);
-    }
-    let wild_arity = MfaKey {
-        module: module.to_string(),
-        function: function.to_string(),
-        arity: u32::MAX,
-    };
-    if let Some(msv) = reg.patterns.get(&wild_arity) {
-        return Some(msv);
-    }
-    let wild_func = MfaKey {
-        module: module.to_string(),
-        function: "$all$".to_string(),
-        arity: u32::MAX,
-    };
-    if let Some(msv) = reg.patterns.get(&wild_func) {
-        return Some(msv);
-    }
-    let wild_all = MfaKey {
-        module: "$all$".to_string(),
-        function: "$all$".to_string(),
-        arity: u32::MAX,
-    };
-    if let Some(msv) = reg.patterns.get(&wild_all) {
-        return Some(msv);
+    for surface in [&reg.local_patterns, &reg.patterns] {
+        if let Some((_, msv)) = surface_covering_pattern(surface, &key)
+            && !matches!(msv, MatchSpecValue::Disable)
+        {
+            return Some(msv);
+        }
     }
     // Patterns exist but none cover this MFA: caller must NOT trace. Return a
     // sentinel Disable so the caller's `Some(Disable) => continue` arm fires.
@@ -5185,51 +5526,10 @@ fn registry_mfa_trace_active(
     function: &str,
     arity: u32,
 ) -> bool {
-    if reg.patterns.is_empty() {
-        // No call-trace pattern in this session -- no MFA carries a breakpoint,
-        // so the `call` flag alone traces nothing (OTP whitelist semantics).
-        return false;
-    }
-
-    let exact = MfaKey {
-        module: module.to_string(),
-        function: function.to_string(),
-        arity,
-    };
-    if let Some(msv) = reg.patterns.get(&exact) {
-        return !matches!(msv, MatchSpecValue::Disable);
-    }
-
-    let wild_arity = MfaKey {
-        module: module.to_string(),
-        function: function.to_string(),
-        arity: u32::MAX,
-    };
-    if let Some(msv) = reg.patterns.get(&wild_arity) {
-        return !matches!(msv, MatchSpecValue::Disable);
-    }
-
-    let wild_func = MfaKey {
-        module: module.to_string(),
-        function: "$all$".to_string(),
-        arity: u32::MAX,
-    };
-    if let Some(msv) = reg.patterns.get(&wild_func) {
-        return !matches!(msv, MatchSpecValue::Disable);
-    }
-
-    let wild_all = MfaKey {
-        module: "$all$".to_string(),
-        function: "$all$".to_string(),
-        arity: u32::MAX,
-    };
-    if let Some(msv) = reg.patterns.get(&wild_all) {
-        return !matches!(msv, MatchSpecValue::Disable);
-    }
-
-    // No matching pattern -- Disable is the default when patterns exist but
-    // none cover this MFA (OTP: explicit patterns are whitelists).
-    false
+    !matches!(
+        registry_mfa_pattern(reg, module, function, arity),
+        None | Some(MatchSpecValue::Disable)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -5256,6 +5556,35 @@ mod tests {
 
     fn list2(a: Term, b: Term) -> Term {
         Term::cons(a, list1(b))
+    }
+
+    fn exception_reason(error: &Exception) -> &str {
+        match error.value.view() {
+            ReprView::Atom(atom) => atom.atom().as_str(),
+            other => panic!("exception reason must be an atom, got {other:?}"),
+        }
+    }
+
+    fn assert_exception_cause(error: &Exception, expected: &str) {
+        let info = error
+            .top_frame_error_info
+            .as_ref()
+            .expect("exception must carry EEP-54 error info");
+        let ReprView::Map(map) = info.view() else {
+            panic!("error info must be a map, got {info:?}");
+        };
+        let cause = map
+            .as_slice()
+            .iter()
+            .find(|(key, _)| {
+                matches!(key.view(), ReprView::Atom(atom) if atom.atom().as_str() == "cause")
+            })
+            .map(|(_, value)| value)
+            .expect("error info must include a cause");
+        assert!(
+            matches!(cause.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected),
+            "expected cause {expected}, got {cause:?}"
+        );
     }
 
     /// Flatten a proper Erlang list term into a `Vec<Term>` of its elements.
@@ -5393,8 +5722,8 @@ mod tests {
         assert!(matches!(msv, MatchSpecValue::Disable));
     }
 
-    /// `parse_mfa_spec(on_load)` must succeed (not badarg) and return the
-    /// internal `$on_load$` sentinel.
+    /// `on_load` is represented by its own subject variant rather than an MFA
+    /// string sentinel.
     ///
     /// OTP source: `erts/emulator/beam/erl_bif_trace.c`, `am_on_load` branch in
     /// `erts_bif_trace_pattern_helper`; `erts/preloaded/src/erlang.erl` type
@@ -5404,11 +5733,106 @@ mod tests {
     /// `tprof:profile/4` does not crash (Gap 1 per tprof_probe.rs), but the
     /// deferred per-module pattern is not yet applied at module-load time.
     #[test]
-    fn parse_mfa_spec_on_load_returns_sentinel() {
-        let result = parse_mfa_spec(&atom("on_load")).unwrap();
-        assert_eq!(result.0.as_deref(), Some("$on_load$"));
-        assert!(result.1.is_none());
-        assert!(result.2.is_none());
+    fn parse_trace_pattern_subject_on_load_is_typed() {
+        assert_eq!(
+            parse_trace_pattern_subject(&atom("on_load")).unwrap(),
+            TracePatternSubject::OnLoad
+        );
+    }
+
+    /// Legal MFA module atoms that resemble the old implementation sentinels
+    /// remain ordinary function subjects.
+    #[test]
+    fn trace_pattern_subject_mfa_atoms_do_not_collide_with_special_subjects() {
+        for module in ["$event$", "$on_load$"] {
+            assert_eq!(
+                parse_trace_pattern_subject(&mfa_tuple(module, "send", 0)).unwrap(),
+                TracePatternSubject::Mfa {
+                    module: Some(module.to_string()),
+                    function: Some("send".to_string()),
+                    arity: Some(0),
+                }
+            );
+        }
+    }
+
+    /// MFA wildcards form a suffix, and the arity slot accepts every BEAM
+    /// small integer before loaded-function enumeration narrows it.
+    #[test]
+    fn trace_pattern_subject_requires_a_wildcard_suffix() {
+        let tuple = |m: Term, f: Term, a: Term| Term::tuple(vec![m, f, a]);
+
+        for subject in [
+            tuple(atom("lists"), atom("seq"), atom("_")),
+            tuple(atom("lists"), atom("_"), atom("_")),
+            tuple(atom("_"), atom("_"), atom("_")),
+            tuple(atom("lists"), atom("seq"), Term::int(-1)),
+            tuple(atom("lists"), atom("seq"), Term::int(256)),
+            tuple(
+                atom("lists"),
+                atom("seq"),
+                Term::int(576_460_752_303_423_487),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse_trace_pattern_subject(&subject),
+                    Ok(TracePatternSubject::Mfa { .. })
+                ),
+                "legal suffix subject {subject:?}"
+            );
+        }
+
+        for subject in [
+            tuple(atom("_"), atom("seq"), Term::int(2)),
+            tuple(atom("lists"), atom("_"), Term::int(2)),
+            tuple(atom("_"), atom("_"), Term::int(2)),
+            tuple(
+                atom("lists"),
+                atom("seq"),
+                Term::int(576_460_752_303_423_488),
+            ),
+            tuple(
+                atom("lists"),
+                atom("seq"),
+                Term::int(-576_460_752_303_423_489),
+            ),
+        ] {
+            let error = parse_trace_pattern_subject(&subject)
+                .expect_err("non-suffix wildcard must be badarg");
+            assert_eq!(exception_reason(&error), "badarg");
+        }
+    }
+
+    #[test]
+    fn sentinel_named_mfa_publishes_only_as_a_call_pattern() {
+        let _vm = VmGuard::new();
+        apply_trace_pattern_body(&atom("send"), &atom("false"), &nil(), SESSION_DEFAULT)
+            .expect("disable the event slot");
+
+        for module in ["$event$", "$on_load$"] {
+            let subject = mfa_tuple(module, "send", 0);
+            apply_trace_pattern_body(&subject, &atom("true"), &nil(), SESSION_DEFAULT)
+                .expect("publish the legal MFA pattern");
+        }
+
+        let vm = trace_vm();
+        let map = vm.trace.read().unwrap();
+        let registry = map.get(SESSION_DEFAULT).expect("default session");
+        assert!(
+            !registry.send_tracing.on,
+            "the send slot must stay disabled"
+        );
+        for module in ["$event$", "$on_load$"] {
+            assert!(matches!(
+                registry.patterns.get(&MfaKey {
+                    module: module.to_string(),
+                    function: "send".to_string(),
+                    arity: 0,
+                }),
+                Some(MatchSpecValue::Enable)
+            ));
+        }
     }
 
     /// `apply_trace_pattern_body` with `on_load` must return `Ok(Int(0))`
@@ -5447,6 +5871,905 @@ mod tests {
             reg.patterns.get(&key),
             Some(MatchSpecValue::Enable)
         ));
+    }
+
+    /// Every real match-spec path validates before it can replace an MFA,
+    /// event, or on-load pattern. OTP propagates the compiler's `freason`, so
+    /// the native-stack refusal is `system_limit` while malformed source stays
+    /// `badarg`.
+    #[test]
+    fn trace_match_spec_validation_is_typed_and_precedes_publication() {
+        fn reject_call_system_limit(
+            _: &Term,
+            target: TraceMatchSpecTarget,
+        ) -> Result<(), TraceMatchSpecValidationError> {
+            assert_eq!(target, TraceMatchSpecTarget::Call);
+            Err(TraceMatchSpecValidationError::SystemLimit)
+        }
+        fn reject_send_system_limit(
+            _: &Term,
+            target: TraceMatchSpecTarget,
+        ) -> Result<(), TraceMatchSpecValidationError> {
+            assert_eq!(target, TraceMatchSpecTarget::Send);
+            Err(TraceMatchSpecValidationError::SystemLimit)
+        }
+        fn reject_receive_system_limit(
+            _: &Term,
+            target: TraceMatchSpecTarget,
+        ) -> Result<(), TraceMatchSpecValidationError> {
+            assert_eq!(target, TraceMatchSpecTarget::Receive);
+            Err(TraceMatchSpecValidationError::SystemLimit)
+        }
+        fn reject_invalid(
+            _: &Term,
+            target: TraceMatchSpecTarget,
+        ) -> Result<(), TraceMatchSpecValidationError> {
+            assert_eq!(target, TraceMatchSpecTarget::Call);
+            Err(TraceMatchSpecValidationError::Invalid)
+        }
+        fn reason(error: &Exception) -> &str {
+            match error.value.view() {
+                ReprView::Atom(atom) => atom.atom().as_str(),
+                other => panic!("trace-pattern exception reason must be an atom, got {other:?}"),
+            }
+        }
+
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("lists", "sort", 1);
+        apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT)
+            .expect("establish prior MFA pattern");
+        let source = list1(Term::tuple(vec![atom("_"), nil(), nil()]));
+
+        let error = apply_trace_pattern_body_with_exports(
+            &mfa,
+            &source,
+            &nil(),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(reject_call_system_limit),
+        )
+        .expect_err("the compiler cap must reject before MFA publication");
+        assert_eq!(reason(&error), "system_limit");
+        let vm = trace_vm();
+        let map = vm.trace.read().unwrap();
+        let key = MfaKey {
+            module: "lists".to_string(),
+            function: "sort".to_string(),
+            arity: 1,
+        };
+        assert!(matches!(
+            map.get(SESSION_DEFAULT)
+                .and_then(|registry| registry.patterns.get(&key)),
+            Some(MatchSpecValue::Enable)
+        ));
+        drop(map);
+
+        let error = apply_trace_pattern_body_with_exports(
+            &mfa_tuple("$event$", "send", 0),
+            &source,
+            &nil(),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(reject_call_system_limit),
+        )
+        .expect_err("an MFA tuple resembling an event sentinel must use Call");
+        assert_eq!(reason(&error), "system_limit");
+
+        let malformed_subject = Term::tuple(vec![Term::int(1), atom("f"), Term::int(0)]);
+        let error = apply_trace_pattern_body_with_exports(
+            &malformed_subject,
+            &source,
+            &nil(),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(reject_call_system_limit),
+        )
+        .expect_err("OTP compiles source before rejecting a malformed MFA");
+        assert_eq!(reason(&error), "system_limit");
+
+        let error = apply_trace_pattern_body_with_exports(
+            &atom("send"),
+            &source,
+            &nil(),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(reject_send_system_limit),
+        )
+        .expect_err("the compiler cap must reject before event publication");
+        assert_eq!(reason(&error), "system_limit");
+        assert_event_match_spec_atom("send", "true");
+
+        let error = apply_trace_pattern_body_with_exports(
+            &atom("receive"),
+            &source,
+            &nil(),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(reject_receive_system_limit),
+        )
+        .expect_err("the compiler cap must reject before receive publication");
+        assert_eq!(reason(&error), "system_limit");
+        assert_event_match_spec_atom("receive", "true");
+
+        let error = apply_trace_pattern_body_with_exports(
+            &atom("on_load"),
+            &source,
+            &nil(),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(reject_call_system_limit),
+        )
+        .expect_err("on-load source must validate before the current no-op arm");
+        assert_eq!(reason(&error), "system_limit");
+
+        let error = apply_trace_pattern_body_with_exports(
+            &mfa,
+            &source,
+            &nil(),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(reject_invalid),
+        )
+        .expect_err("malformed source must remain badarg");
+        assert_eq!(reason(&error), "badarg");
+    }
+
+    /// Compilation precedes the profile-only cross-flag check, which in turn
+    /// precedes subject parsing. Every rejection leaves both trace surfaces
+    /// and all three profiler classes unchanged.
+    #[test]
+    fn profile_source_rejection_has_otp_precedence_cause_and_atomicity() {
+        fn accept(_: &Term, _: TraceMatchSpecTarget) -> Result<(), TraceMatchSpecValidationError> {
+            Ok(())
+        }
+        fn reject_invalid(
+            _: &Term,
+            _: TraceMatchSpecTarget,
+        ) -> Result<(), TraceMatchSpecValidationError> {
+            Err(TraceMatchSpecValidationError::Invalid)
+        }
+        fn reject_system_limit(
+            _: &Term,
+            _: TraceMatchSpecTarget,
+        ) -> Result<(), TraceMatchSpecValidationError> {
+            Err(TraceMatchSpecValidationError::SystemLimit)
+        }
+        fn must_not_compile(
+            _: &Term,
+            _: TraceMatchSpecTarget,
+        ) -> Result<(), TraceMatchSpecValidationError> {
+            panic!("invalid flags must win before source compilation")
+        }
+
+        fn snapshot(mfa: &Term) -> Vec<Term> {
+            [
+                "traced",
+                "match_spec",
+                "call_count",
+                "call_time",
+                "call_memory",
+            ]
+            .into_iter()
+            .map(|item| trace_info_body(None, mfa, &atom(item), SESSION_DEFAULT).unwrap())
+            .collect()
+        }
+
+        let vm = VmGuard::new();
+        let mfa = mfa_tuple("profile_atomic", "f", 1);
+        let key = MfaKey {
+            module: "profile_atomic".to_string(),
+            function: "f".to_string(),
+            arity: 1,
+        };
+        let source = list1(Term::tuple(vec![list1(atom("$1")), nil(), nil()]));
+
+        apply_trace_pattern_body(&mfa, &atom("true"), &list1(atom("local")), SESSION_DEFAULT)
+            .expect("seed the local call pattern");
+        for class in ["call_count", "call_time", "call_memory"] {
+            apply_trace_pattern_body(&mfa, &atom("true"), &list1(atom(class)), SESSION_DEFAULT)
+                .expect("seed the profile breakpoint");
+        }
+        {
+            let trace_vm = trace_vm();
+            let mut map = trace_vm.trace.write().unwrap();
+            let registry = map.get_or_default_mut(SESSION_DEFAULT);
+            registry.call_counts.insert(key.clone(), 7);
+            registry.call_times.insert(
+                key.clone(),
+                std::collections::HashMap::from([(
+                    vm.pid(41),
+                    dreamvm_trace::registry::CallTimeAcc {
+                        count: 5,
+                        time_us: 11,
+                    },
+                )]),
+            );
+            registry.call_memories.insert(
+                key,
+                std::collections::HashMap::from([(
+                    vm.pid(42),
+                    dreamvm_trace::registry::CallMemoryAcc {
+                        count: 3,
+                        words: 13,
+                    },
+                )]),
+            );
+        }
+        let before = snapshot(&mfa);
+        let malformed_subject = Term::tuple(vec![Term::int(1), atom("f"), Term::int(1)]);
+
+        let error = apply_trace_pattern_body_with_exports(
+            &malformed_subject,
+            &source,
+            &list1(atom("unknown_flag")),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(must_not_compile),
+        )
+        .expect_err("invalid flags must reject before compilation");
+        assert_eq!(exception_reason(&error), "badarg");
+        assert_eq!(snapshot(&mfa), before);
+
+        let error = apply_trace_pattern_body_with_exports(
+            &malformed_subject,
+            &source,
+            &call_count_list(),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(reject_invalid),
+        )
+        .expect_err("invalid source must win before cross-flag and subject checks");
+        assert_eq!(exception_reason(&error), "badarg");
+        assert!(
+            error.top_frame_error_info.is_none(),
+            "compiler invalid must not be relabelled as call_count"
+        );
+        assert_eq!(snapshot(&mfa), before);
+
+        let error = apply_trace_pattern_body_with_exports(
+            &malformed_subject,
+            &source,
+            &call_count_list(),
+            SESSION_DEFAULT,
+            None,
+            None,
+            Some(reject_system_limit),
+        )
+        .expect_err("system limit must win before cross-flag and subject checks");
+        assert_eq!(exception_reason(&error), "system_limit");
+        assert_eq!(snapshot(&mfa), before);
+
+        for class in ["call_count", "call_time", "call_memory"] {
+            let error = apply_trace_pattern_body_with_exports(
+                &malformed_subject,
+                &source,
+                &list1(atom(class)),
+                SESSION_DEFAULT,
+                None,
+                None,
+                Some(accept),
+            )
+            .expect_err("compiled source with profile-only flags must reject");
+            assert_eq!(exception_reason(&error), "badarg");
+            assert_exception_cause(&error, "call_count");
+            assert_eq!(snapshot(&mfa), before);
+        }
+    }
+
+    /// Profile-only short forms publish just the profiler breakpoint. `local`
+    /// publishes an ordinary pattern, while `meta` publishes only the distinct
+    /// meta record. `false` clears every selected surface.
+    #[test]
+    fn profile_short_forms_and_combined_trace_surfaces_are_independent() {
+        #[derive(Clone, Copy)]
+        enum TraceState {
+            MatchSpec,
+            Enable,
+            Disable,
+        }
+
+        fn profile_enabled(registry: &TraceRegistry, class: &str, key: &MfaKey) -> bool {
+            match class {
+                "call_count" => profile_pattern_is_active(&registry.call_count_patterns, key),
+                "call_time" => profile_pattern_is_active(&registry.call_time_patterns, key),
+                "call_memory" => profile_pattern_is_active(&registry.call_memory_patterns, key),
+                other => panic!("unexpected profile class {other}"),
+            }
+        }
+
+        fn profile_paused(registry: &TraceRegistry, class: &str, key: &MfaKey) -> bool {
+            match class {
+                "call_count" => matches!(
+                    profile_pattern_state(&registry.call_count_patterns, key),
+                    Some(ProfilePatternState::Paused)
+                ),
+                "call_time" => matches!(
+                    profile_pattern_state(&registry.call_time_patterns, key),
+                    Some(ProfilePatternState::Paused)
+                ),
+                "call_memory" => matches!(
+                    profile_pattern_state(&registry.call_memory_patterns, key),
+                    Some(ProfilePatternState::Paused)
+                ),
+                other => panic!("unexpected profile class {other}"),
+            }
+        }
+
+        fn assert_trace_surface(
+            registry: &TraceRegistry,
+            scope: &str,
+            key: &MfaKey,
+            expected: TraceState,
+        ) {
+            if scope == "local" {
+                let matches = match expected {
+                    TraceState::MatchSpec => matches!(
+                        registry.local_patterns.get(key),
+                        Some(MatchSpecValue::MatchSpec(_))
+                    ),
+                    TraceState::Enable => {
+                        matches!(
+                            registry.local_patterns.get(key),
+                            Some(MatchSpecValue::Enable)
+                        )
+                    }
+                    TraceState::Disable => {
+                        matches!(
+                            registry.local_patterns.get(key),
+                            Some(MatchSpecValue::Disable)
+                        )
+                    }
+                };
+                assert!(matches, "local surface has the expected ordinary pattern");
+                assert!(!matches!(
+                    registry.patterns.get(key),
+                    Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+                ));
+                assert!(!registry.meta_patterns.contains_key(key));
+                return;
+            }
+
+            assert_eq!(scope, "meta");
+            assert!(!matches!(
+                registry.patterns.get(key),
+                Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+            ));
+            assert!(!matches!(
+                registry.local_patterns.get(key),
+                Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+            ));
+            let matches = match expected {
+                TraceState::MatchSpec => matches!(
+                    registry.meta_patterns.get(key),
+                    Some(MetaPattern {
+                        match_spec: MatchSpecValue::MatchSpec(_),
+                        tracer: MetaTracer::Default,
+                    })
+                ),
+                TraceState::Enable => matches!(
+                    registry.meta_patterns.get(key),
+                    Some(MetaPattern {
+                        match_spec: MatchSpecValue::Enable,
+                        tracer: MetaTracer::Default,
+                    })
+                ),
+                TraceState::Disable => !registry.meta_patterns.contains_key(key),
+            };
+            assert!(matches, "meta surface has the expected distinct pattern");
+        }
+
+        let vm = VmGuard::new();
+        let source = list1(Term::tuple(vec![list1(atom("$1")), nil(), nil()]));
+
+        for (index, class) in ["call_count", "call_time", "call_memory"]
+            .into_iter()
+            .enumerate()
+        {
+            let pure_mfa = mfa_tuple(&format!("profile_pure_{index}"), "f", 1);
+            let pure_key = MfaKey {
+                module: format!("profile_pure_{index}"),
+                function: "f".to_string(),
+                arity: 1,
+            };
+            let class_flags = list1(atom(class));
+            apply_trace_pattern_body(&pure_mfa, &atom("true"), &class_flags, SESSION_DEFAULT)
+                .expect("true is legal for a profile-only breakpoint");
+            apply_trace_pattern_body(&pure_mfa, &nil(), &class_flags, SESSION_DEFAULT)
+                .expect("nil is legal for a profile-only breakpoint");
+            {
+                let trace_vm = trace_vm();
+                let map = trace_vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert!(profile_enabled(registry, class, &pure_key));
+                assert!(
+                    !matches!(
+                        registry.patterns.get(&pure_key),
+                        Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+                    ),
+                    "profile-only short forms must not publish a call pattern"
+                );
+            }
+            let error = apply_trace_pattern_body(&pure_mfa, &source, &class_flags, SESSION_DEFAULT)
+                .expect_err("real source is illegal with profile-only flags");
+            assert_exception_cause(&error, "call_count");
+
+            for scope in ["local", "meta"] {
+                let module = format!("profile_{scope}_{index}");
+                let mfa = mfa_tuple(&module, "f", 1);
+                let key = MfaKey {
+                    module,
+                    function: "f".to_string(),
+                    arity: 1,
+                };
+                let flags = list2(atom(scope), atom(class));
+                apply_trace_pattern_body(&mfa, &source, &flags, SESSION_DEFAULT)
+                    .expect("combined trace and profile flags accept real source");
+                {
+                    let trace_vm = trace_vm();
+                    let map = trace_vm.trace.read().unwrap();
+                    let registry = map.get(SESSION_DEFAULT).expect("default session");
+                    assert_trace_surface(registry, scope, &key, TraceState::MatchSpec);
+                    assert!(profile_enabled(registry, class, &key));
+                    assert_eq!(
+                        matches!(
+                            registry.local_patterns.get(&key),
+                            Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+                        ),
+                        scope == "local",
+                        "only local scope activates the local surface"
+                    );
+                }
+
+                apply_trace_pattern_body(&mfa, &atom("pause"), &flags, SESSION_DEFAULT)
+                    .expect("combined pause keeps the trace surface and pauses the profile");
+                {
+                    let trace_vm = trace_vm();
+                    let map = trace_vm.trace.read().unwrap();
+                    let registry = map.get(SESSION_DEFAULT).expect("default session");
+                    assert_trace_surface(registry, scope, &key, TraceState::Enable);
+                    assert_eq!(
+                        matches!(
+                            registry.local_patterns.get(&key),
+                            Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+                        ),
+                        scope == "local"
+                    );
+                    assert!(!profile_enabled(registry, class, &key));
+                    assert!(profile_paused(registry, class, &key));
+                }
+
+                apply_trace_pattern_body(&mfa, &atom("restart"), &flags, SESSION_DEFAULT)
+                    .expect("combined restart keeps the trace surface and restarts the profile");
+                {
+                    let trace_vm = trace_vm();
+                    let map = trace_vm.trace.read().unwrap();
+                    let registry = map.get(SESSION_DEFAULT).expect("default session");
+                    assert_trace_surface(registry, scope, &key, TraceState::Enable);
+                    assert_eq!(
+                        matches!(
+                            registry.local_patterns.get(&key),
+                            Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+                        ),
+                        scope == "local"
+                    );
+                    assert!(profile_enabled(registry, class, &key));
+                    assert!(!profile_paused(registry, class, &key));
+                }
+
+                apply_trace_pattern_body(&mfa, &atom("false"), &flags, SESSION_DEFAULT)
+                    .expect("combined false clears both selected surfaces");
+                let trace_vm = trace_vm();
+                let map = trace_vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert_trace_surface(registry, scope, &key, TraceState::Disable);
+                assert!(!matches!(
+                    registry.local_patterns.get(&key),
+                    Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+                ));
+                assert!(!profile_enabled(registry, class, &key));
+            }
+        }
+
+        let explicit_mfa = mfa_tuple("profile_meta_explicit", "f", 1);
+        let explicit_key = MfaKey {
+            module: "profile_meta_explicit".to_string(),
+            function: "f".to_string(),
+            arity: 1,
+        };
+        let explicit_tracer = vm.pid(91);
+        let flags = list2(
+            Term::tuple(vec![atom("meta"), Term::pid(explicit_tracer.clone())]),
+            atom("call_count"),
+        );
+        apply_trace_pattern_body(&explicit_mfa, &source, &flags, SESSION_DEFAULT)
+            .expect("an explicit meta process tracer is retained independently");
+        let trace_vm = trace_vm();
+        let map = trace_vm.trace.read().unwrap();
+        let registry = map.get(SESSION_DEFAULT).expect("default session");
+        assert!(!matches!(
+            registry.patterns.get(&explicit_key),
+            Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+        ));
+        let meta = registry
+            .meta_patterns
+            .get(&explicit_key)
+            .expect("meta pattern must have its own record");
+        let MetaTracer::Process(actual_tracer) = &meta.tracer else {
+            panic!("explicit process tracer must retain its typed identity");
+        };
+        assert_eq!(actual_tracer.id(), explicit_tracer.id());
+        assert_eq!(actual_tracer.serial(), explicit_tracer.serial());
+    }
+
+    /// Enabling a global pattern clears the matching meta breakpoint, while
+    /// disabling only the global surface preserves independently retained meta
+    /// state. Neither transition exposes meta state as an ordinary pattern.
+    #[test]
+    fn global_pattern_transitions_keep_meta_state_distinct() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("global_meta_distinct", "f", 1);
+        let key = MfaKey {
+            module: "global_meta_distinct".to_string(),
+            function: "f".to_string(),
+            arity: 1,
+        };
+        let meta_flags = list1(atom("meta"));
+
+        apply_trace_pattern_body(&mfa, &atom("true"), &meta_flags, SESSION_DEFAULT)
+            .expect("seed the distinct meta pattern");
+        apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT)
+            .expect("global enable clears every breakpoint class");
+        {
+            let trace_vm = trace_vm();
+            let map = trace_vm.trace.read().unwrap();
+            let registry = map.get(SESSION_DEFAULT).expect("default session");
+            assert!(!registry.meta_patterns.contains_key(&key));
+            assert!(matches!(
+                registry.patterns.get(&key),
+                Some(MatchSpecValue::Enable)
+            ));
+        }
+
+        apply_trace_pattern_body(&mfa, &atom("true"), &meta_flags, SESSION_DEFAULT)
+            .expect("reseed the meta pattern");
+        apply_trace_pattern_body(&mfa, &atom("false"), &nil(), SESSION_DEFAULT)
+            .expect("global false clears only the ordinary surface");
+        let trace_vm = trace_vm();
+        let map = trace_vm.trace.read().unwrap();
+        let registry = map.get(SESSION_DEFAULT).expect("default session");
+        assert!(registry.meta_patterns.contains_key(&key));
+        assert!(matches!(
+            registry.patterns.get(&key),
+            Some(MatchSpecValue::Disable)
+        ));
+        assert!(!matches!(
+            registry.local_patterns.get(&key),
+            Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+        ));
+    }
+
+    /// Global, local, meta, and profile breakpoints retain OTP's independent
+    /// surface transitions. In particular, global `false` preserves local,
+    /// breakpoint `false` preserves global, and every non-false breakpoint
+    /// operation clears global before mutating its own class.
+    #[test]
+    fn ordinary_global_and_breakpoint_surfaces_transition_independently() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("ordinary_surface_split", "f", 1);
+        let key = MfaKey {
+            module: "ordinary_surface_split".to_string(),
+            function: "f".to_string(),
+            arity: 1,
+        };
+        let scope = || resolve_mfa_pattern(&key, SESSION_DEFAULT).map(|(_, local)| local);
+
+        apply_trace_pattern_body(&mfa, &atom("true"), &list1(atom("local")), SESSION_DEFAULT)
+            .expect("seed local surface");
+        apply_trace_pattern_body(&mfa, &atom("false"), &nil(), SESSION_DEFAULT)
+            .expect("global false preserves local");
+        assert_eq!(scope(), Some(true));
+        apply_trace_pattern_body(&mfa, &atom("false"), &list1(atom("local")), SESSION_DEFAULT)
+            .expect("clear local surface");
+
+        apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT)
+            .expect("seed global for local checks");
+        apply_trace_pattern_body(&mfa, &atom("false"), &list1(atom("local")), SESSION_DEFAULT)
+            .expect("local false preserves global");
+        assert_eq!(scope(), Some(false));
+        apply_trace_pattern_body(&mfa, &atom("true"), &list1(atom("local")), SESSION_DEFAULT)
+            .expect("local enable clears global");
+        assert_eq!(scope(), Some(true));
+        apply_trace_pattern_body(&mfa, &atom("false"), &list1(atom("local")), SESSION_DEFAULT)
+            .expect("clear local after activation");
+
+        apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT)
+            .expect("seed global for meta checks");
+        apply_trace_pattern_body(&mfa, &atom("false"), &list1(atom("meta")), SESSION_DEFAULT)
+            .expect("meta false preserves global");
+        assert_eq!(scope(), Some(false));
+        apply_trace_pattern_body(&mfa, &atom("true"), &list1(atom("meta")), SESSION_DEFAULT)
+            .expect("meta enable clears global");
+        assert_eq!(scope(), None);
+        {
+            let vm = trace_vm();
+            let map = vm.trace.read().unwrap();
+            assert!(
+                map.get(SESSION_DEFAULT)
+                    .expect("default session")
+                    .meta_patterns
+                    .contains_key(&key)
+            );
+        }
+        apply_trace_pattern_body(&mfa, &atom("false"), &list1(atom("meta")), SESSION_DEFAULT)
+            .expect("clear meta after activation");
+
+        for class in ["call_count", "call_time", "call_memory"] {
+            for operation in ["true", "pause", "restart"] {
+                apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT)
+                    .expect("seed global for profile operation");
+                apply_trace_pattern_body(
+                    &mfa,
+                    &atom(operation),
+                    &list1(atom(class)),
+                    SESSION_DEFAULT,
+                )
+                .expect("non-false profile operation clears global");
+                assert_eq!(scope(), None, "{class} {operation} must clear global");
+                apply_trace_pattern_body(
+                    &mfa,
+                    &atom("false"),
+                    &list1(atom(class)),
+                    SESSION_DEFAULT,
+                )
+                .expect("clear selected profile class");
+            }
+
+            apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT)
+                .expect("seed global for profile false");
+            apply_trace_pattern_body(&mfa, &atom("false"), &list1(atom(class)), SESSION_DEFAULT)
+                .expect("profile false preserves global");
+            assert_eq!(scope(), Some(false), "{class} false must preserve global");
+        }
+    }
+
+    /// Narrow profile operations and global activation override a broader
+    /// profile wildcard only for the selected function. Local and meta
+    /// activation coexist with the profile breakpoint until a global pattern
+    /// clears every breakpoint class for that MFA.
+    #[test]
+    fn profile_wildcard_exclusions_are_mfa_specific() {
+        fn state(registry: &TraceRegistry, class: &str, key: &MfaKey) -> ProfilePatternState {
+            let patterns = match class {
+                "call_count" => &registry.call_count_patterns,
+                "call_time" => &registry.call_time_patterns,
+                "call_memory" => &registry.call_memory_patterns,
+                other => panic!("unexpected profile class {other}"),
+            };
+            profile_pattern_state(patterns, key).expect("profile state")
+        }
+
+        let _vm = VmGuard::new();
+        let wildcard = Term::tuple(vec![atom("_"), atom("_"), atom("_")]);
+        let exact = mfa_tuple("profile_exclusion", "exact", 1);
+        let exact_key = MfaKey {
+            module: "profile_exclusion".to_string(),
+            function: "exact".to_string(),
+            arity: 1,
+        };
+        let sibling_key = MfaKey {
+            module: "profile_exclusion".to_string(),
+            function: "sibling".to_string(),
+            arity: 1,
+        };
+
+        for class in ["call_count", "call_time", "call_memory"] {
+            let class_flags = list1(atom(class));
+
+            apply_trace_pattern_body(&wildcard, &atom("true"), &class_flags, SESSION_DEFAULT)
+                .expect("seed broad profile wildcard");
+            apply_trace_pattern_body(&exact, &atom("true"), &nil(), SESSION_DEFAULT)
+                .expect("global activation clears only the exact profile breakpoint");
+            {
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert_eq!(
+                    state(registry, class, &exact_key),
+                    ProfilePatternState::Disabled
+                );
+                assert_eq!(
+                    state(registry, class, &sibling_key),
+                    ProfilePatternState::Active
+                );
+            }
+            if class == "call_count" {
+                maybe_increment_call_count("profile_exclusion", "exact", 1);
+                maybe_increment_call_count("profile_exclusion", "sibling", 1);
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert!(!registry.call_counts.contains_key(&exact_key));
+                assert_eq!(registry.call_counts.get(&sibling_key), Some(&1));
+            }
+
+            apply_trace_pattern_body(&wildcard, &atom("true"), &class_flags, SESSION_DEFAULT)
+                .expect("reset broad profile wildcard");
+            apply_trace_pattern_body(&exact, &atom("false"), &class_flags, SESSION_DEFAULT)
+                .expect("narrow profile false creates an exclusion");
+            {
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert_eq!(
+                    state(registry, class, &exact_key),
+                    ProfilePatternState::Disabled
+                );
+                assert_eq!(
+                    state(registry, class, &sibling_key),
+                    ProfilePatternState::Active
+                );
+            }
+
+            apply_trace_pattern_body(&wildcard, &atom("true"), &class_flags, SESSION_DEFAULT)
+                .expect("reset before narrow pause");
+            apply_trace_pattern_body(&exact, &atom("pause"), &class_flags, SESSION_DEFAULT)
+                .expect("pause overrides broad active state narrowly");
+            {
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert_eq!(
+                    state(registry, class, &exact_key),
+                    ProfilePatternState::Paused
+                );
+                assert_eq!(
+                    state(registry, class, &sibling_key),
+                    ProfilePatternState::Active
+                );
+            }
+            apply_trace_pattern_body(&exact, &atom("restart"), &class_flags, SESSION_DEFAULT)
+                .expect("restart reactivates only the selected paused MFA");
+            {
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert_eq!(
+                    state(registry, class, &exact_key),
+                    ProfilePatternState::Active
+                );
+                assert_eq!(
+                    state(registry, class, &sibling_key),
+                    ProfilePatternState::Active
+                );
+            }
+
+            apply_trace_pattern_body(
+                &exact,
+                &atom("true"),
+                &list1(atom("local")),
+                SESSION_DEFAULT,
+            )
+            .expect("local pattern coexists with profile state");
+            {
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert_eq!(
+                    state(registry, class, &exact_key),
+                    ProfilePatternState::Active
+                );
+            }
+            apply_trace_pattern_body(
+                &exact,
+                &atom("false"),
+                &list1(atom("local")),
+                SESSION_DEFAULT,
+            )
+            .expect("clear local surface");
+
+            apply_trace_pattern_body(&exact, &atom("true"), &list1(atom("meta")), SESSION_DEFAULT)
+                .expect("meta pattern coexists with profile state");
+            {
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert_eq!(
+                    state(registry, class, &exact_key),
+                    ProfilePatternState::Active
+                );
+                assert!(registry.meta_patterns.contains_key(&exact_key));
+            }
+            apply_trace_pattern_body(&exact, &atom("true"), &nil(), SESSION_DEFAULT)
+                .expect("global activation clears exact meta and profile state");
+            {
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert_eq!(
+                    state(registry, class, &exact_key),
+                    ProfilePatternState::Disabled
+                );
+                assert_eq!(
+                    state(registry, class, &sibling_key),
+                    ProfilePatternState::Active
+                );
+                assert!(!registry.meta_patterns.contains_key(&exact_key));
+            }
+
+            apply_trace_pattern_body(&wildcard, &atom("false"), &class_flags, SESSION_DEFAULT)
+                .expect("clear class before the next matrix row");
+            apply_trace_pattern_body(&exact, &atom("false"), &nil(), SESSION_DEFAULT)
+                .expect("clear exact global surface");
+        }
+    }
+
+    /// Global `pause` and `restart` install an unconditional global pattern
+    /// and clear all breakpoint classes. Global `false` only clears the global
+    /// pattern and must preserve independently selected profiler breakpoints.
+    #[test]
+    fn global_pause_restart_and_false_keep_breakpoint_surfaces_separate() {
+        fn profile_enabled(registry: &TraceRegistry, class: &str, key: &MfaKey) -> bool {
+            match class {
+                "call_count" => profile_pattern_is_active(&registry.call_count_patterns, key),
+                "call_time" => profile_pattern_is_active(&registry.call_time_patterns, key),
+                "call_memory" => profile_pattern_is_active(&registry.call_memory_patterns, key),
+                other => panic!("unexpected profile class {other}"),
+            }
+        }
+
+        let _vm = VmGuard::new();
+        for (index, class) in ["call_count", "call_time", "call_memory"]
+            .into_iter()
+            .enumerate()
+        {
+            let module = format!("global_profile_{index}");
+            let mfa = mfa_tuple(&module, "f", 1);
+            let key = MfaKey {
+                module,
+                function: "f".to_string(),
+                arity: 1,
+            };
+            let class_flags = list1(atom(class));
+
+            apply_trace_pattern_body(&mfa, &atom("true"), &class_flags, SESSION_DEFAULT)
+                .expect("seed the profile breakpoint");
+            apply_trace_pattern_body(&mfa, &atom("false"), &nil(), SESSION_DEFAULT)
+                .expect("global false clears only the global surface");
+            {
+                let trace_vm = trace_vm();
+                let map = trace_vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert!(matches!(
+                    registry.patterns.get(&key),
+                    Some(MatchSpecValue::Disable)
+                ));
+                assert!(profile_enabled(registry, class, &key));
+            }
+
+            for operation in ["pause", "restart"] {
+                apply_trace_pattern_body(&mfa, &atom("true"), &class_flags, SESSION_DEFAULT)
+                    .expect("reseed the profile breakpoint");
+                apply_trace_pattern_body(&mfa, &atom(operation), &nil(), SESSION_DEFAULT)
+                    .expect("global operation installs the trace surface");
+                let trace_vm = trace_vm();
+                let map = trace_vm.trace.read().unwrap();
+                let registry = map.get(SESSION_DEFAULT).expect("default session");
+                assert!(matches!(
+                    registry.patterns.get(&key),
+                    Some(MatchSpecValue::Enable)
+                ));
+                assert!(!profile_enabled(registry, class, &key));
+            }
+        }
     }
 
     /// Call-trace patterns are a strict whitelist. With the TRACE_CALLS flag
@@ -6122,7 +7445,7 @@ mod tests {
         // pause: counting stops, but the count of 4 stays readable.
         apply_trace_pattern_body(&mfa, &atom("pause"), &call_count_list(), SESSION_DEFAULT)
             .unwrap();
-        // Further increments are inert while paused (not in call_count_enabled).
+        // Further increments are inert while the covering state is paused.
         for _ in 0..10 {
             maybe_increment_call_count("cc_pause_mod", "fun_pause", 0);
         }
@@ -6560,6 +7883,160 @@ mod tests {
             "false must clear the counts -> false; got {:?}",
             tuple_value(&cleared)
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Shared-breakpoint tests: OTP's one `GenericBp` per function and session
+    // ---------------------------------------------------------------------------
+
+    fn profile_info(mfa: &Term, class: &str) -> Term {
+        tuple_value(&trace_info_body(None, mfa, &atom(class), SESSION_DEFAULT).unwrap())
+    }
+
+    fn is_false(term: &Term) -> bool {
+        matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == "false")
+    }
+
+    /// `pause` and `restart` never install a breakpoint on a function that has
+    /// none, but they DO materialize an absent profile class as ACTIVE when the
+    /// function already carries any other local, meta, or profile breakpoint in
+    /// the same session.
+    ///
+    /// OTP: `beam_bp.c::set_function_break` returns early on
+    /// `ERTS_BREAK_PAUSE` / `ERTS_BREAK_RESTART` only when
+    /// `get_staging_bp_session` finds no `GenericBp`; when one exists for
+    /// another class it falls through to "Initialize the new breakpoint data"
+    /// and ORs in `ERTS_BPF_COUNT|ERTS_BPF_COUNT_ACTIVE` (the flags
+    /// `erts_set_count_break` always passes), so the materialized class counts.
+    /// Verified on OTP 29.0.5: `true [call_count]`, `pause [call_time]`, three
+    /// calls -> `{call_count,3}`, `{call_time,[]}` (one entry with the caller
+    /// call-traced).
+    #[test]
+    fn pause_materializes_absent_class_active_when_another_class_is_installed() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("shared_bp_mod", "fun_a", 1);
+
+        // Fresh function: pause and restart install nothing.
+        apply_trace_pattern_body(&mfa, &atom("pause"), &call_count_list(), SESSION_DEFAULT)
+            .unwrap();
+        apply_trace_pattern_body(&mfa, &atom("restart"), &call_time_list(), SESSION_DEFAULT)
+            .unwrap();
+        assert!(is_false(&profile_info(&mfa, "call_count")));
+        assert!(is_false(&profile_info(&mfa, "call_time")));
+
+        // call_time present: pause on the absent call_count materializes an
+        // ACTIVE counter, and it counts.
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
+        apply_trace_pattern_body(&mfa, &atom("pause"), &call_count_list(), SESSION_DEFAULT)
+            .unwrap();
+        for _ in 0..3 {
+            maybe_increment_call_count("shared_bp_mod", "fun_a", 1);
+        }
+        assert!(
+            matches!(profile_info(&mfa, "call_count").view(), ReprView::Int(3)),
+            "materialized call_count must be active: got {:?}",
+            profile_info(&mfa, "call_count")
+        );
+        // The class that was present is untouched.
+        assert!(matches!(
+            profile_info(&mfa, "call_time").view(),
+            ReprView::Nil
+        ));
+
+        // Clearing every class frees the shared breakpoint; pause is inert again.
+        apply_trace_pattern_body(
+            &mfa,
+            &atom("false"),
+            &list2(atom("call_count"), atom("call_time")),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        apply_trace_pattern_body(&mfa, &atom("pause"), &call_memory_list(), SESSION_DEFAULT)
+            .unwrap();
+        assert!(is_false(&profile_info(&mfa, "call_memory")));
+
+        // A local breakpoint counts as the shared breakpoint too, and within one
+        // call OTP installs `local` (count_op 0) before it visits the profile
+        // classes, so `pause [local, call_count]` on a fresh function yields an
+        // active counter.
+        let mfa_b = mfa_tuple("shared_bp_mod", "fun_b", 1);
+        apply_trace_pattern_body(
+            &mfa_b,
+            &atom("pause"),
+            &list2(atom("local"), atom("call_count")),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            maybe_increment_call_count("shared_bp_mod", "fun_b", 1);
+        }
+        assert!(
+            matches!(profile_info(&mfa_b, "call_count").view(), ReprView::Int(2)),
+            "local + pause call_count in one call must count: got {:?}",
+            profile_info(&mfa_b, "call_count")
+        );
+    }
+
+    /// The shared breakpoint is per function, so a wildcard pause materializes
+    /// a class only underneath the functions that already carry one.
+    ///
+    /// OTP 29.0.5: `local` on `t/1`, `pause [call_count]` on `{M,'_','_'}` ->
+    /// `t/1` `{call_count,N}`, sibling `u/1` `{call_count,false}`; and
+    /// `call_count` on `{M,'_','_'}`, `false [call_count]` on `t/1`,
+    /// `pause [call_time]` on `{M,'_','_'}` -> `u/1` `{call_time,[]}`, `t/1`
+    /// `{call_time,false}`.
+    #[test]
+    fn wildcard_pause_materializes_only_under_existing_breakpoints() {
+        let _vm = VmGuard::new();
+        let wildcard = Term::tuple(vec![atom("shared_bp_wild"), atom("_"), atom("_")]);
+        let t = mfa_tuple("shared_bp_wild", "t", 1);
+        let u = mfa_tuple("shared_bp_wild", "u", 1);
+
+        apply_trace_pattern_body(&t, &atom("true"), &list1(atom("local")), SESSION_DEFAULT)
+            .unwrap();
+        apply_trace_pattern_body(
+            &wildcard,
+            &atom("pause"),
+            &call_count_list(),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        maybe_increment_call_count("shared_bp_wild", "t", 1);
+        maybe_increment_call_count("shared_bp_wild", "u", 1);
+        assert!(matches!(
+            profile_info(&t, "call_count").view(),
+            ReprView::Int(1)
+        ));
+        assert!(is_false(&profile_info(&u, "call_count")));
+
+        apply_trace_pattern_body(
+            &wildcard,
+            &atom("false"),
+            &list2(atom("local"), atom("call_count")),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        apply_trace_pattern_body(
+            &wildcard,
+            &atom("true"),
+            &call_count_list(),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        apply_trace_pattern_body(&t, &atom("false"), &call_count_list(), SESSION_DEFAULT).unwrap();
+        apply_trace_pattern_body(
+            &wildcard,
+            &atom("pause"),
+            &call_time_list(),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        assert!(matches!(
+            profile_info(&u, "call_time").view(),
+            ReprView::Nil
+        ));
+        assert!(is_false(&profile_info(&t, "call_time")));
+        assert!(is_false(&profile_info(&t, "call_count")));
     }
 
     /// `any_call_memory_active` tracks the enable/disable transition, gating the

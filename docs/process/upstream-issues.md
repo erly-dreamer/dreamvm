@@ -323,6 +323,35 @@ bug-for-bug): it returns the same `{error, {invalid, {ioctl_flag, _}}}` value
 `enc_ioctl_flags` built, and stays up. Pinned by
 `dream_socket_modern_ops_diff::dream_rejects_unencodable_sifflags_where_otp_crashes`.
 
+### `trace_pattern` `pause`/`restart` arm an absent profile class when the function has any other breakpoint
+
+- **Project / module:** `erlang/otp`, `erts/emulator/beam/beam_bp.c` /
+  `erl_bif_trace.c`
+- **Found while:** modeling call-profile breakpoint state for
+  `erlang:trace_pattern/3` cross-class `pause` and `restart`.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+The documentation describes `pause` and `restart` as operations on an existing
+`call_count`/`call_time`/`call_memory` breakpoint, and on a function with no
+breakpoint they are no-ops beyond the match count. But `set_function_break`
+returns early ("Do not insert a new breakpoint") only when the function has NO
+`GenericBp` for the session at all. When the function already carries any
+other class (local trace, meta, or another profile class), the same call
+falls through to fresh initialization and ORs in the flags
+`erts_set_count_break`/`erts_set_time_break`/`erts_set_memory_break` always
+pass, which include the ACTIVE bit. So `trace_pattern(MFA, true,
+[call_count])` followed by `trace_pattern(MFA, pause, [call_time])` leaves the
+function with an ACTIVE zeroed `call_time` breakpoint: `trace_info(MFA,
+call_time)` reads `[]` instead of `false`, and a call-traced caller starts
+accumulating samples that a "pause" nominally should not have started. The
+same holds for every ordered class pair and for `restart`, and per matched
+function under wildcards. Probably surprising rather than intended, since a
+pause that arms an active breakpoint reads like a fallthrough artifact, but it
+is stable, observable behavior profilers could depend on.
+DREAM reproduces it exactly; pinned by the `shared_breakpoint_*` rows of
+`dream_trace_pattern_profile_diff` against pinned OTP.
+
 <a id="otp-cmp-term-map-order"></a>
 
 ### `erts_internal:cmp_term/2` returns an intern-order-dependent sign for maps

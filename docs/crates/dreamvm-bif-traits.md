@@ -62,6 +62,21 @@ pub trait ExportLookup: Send + Sync {
     ) -> usize { 0 }
 }
 
+pub enum TraceMatchSpecValidationError {
+    Invalid,
+    SystemLimit,
+}
+
+pub enum TraceMatchSpecTarget {
+    Call,
+    Send,
+    Receive,
+}
+
+pub type TraceMatchSpecValidator =
+    fn(&Term, TraceMatchSpecTarget)
+        -> Result<(), TraceMatchSpecValidationError>;
+
 pub trait BifProcess {
     /// The per-call process context an implementor threads into apply_fun.
     /// The interpreter sets this to `ProcessBifCtx<'a>` (a layer-7 type).
@@ -146,6 +161,28 @@ here (layer 5) so `dreamvm-process` (layer 6) can hold an
 `Arc<dyn ExportLookup>` without depending on `dreamvm-bif-erlang` (a
 same-layer dep that the layer rule forbids);
 `dreamvm-bif-erlang::ExportRegistry` is the concrete impl.
+
+`TraceMatchSpecValidator` is the separate synchronous compiler capability
+behind `erlang:trace_pattern/2,3` and `erts_internal:trace_pattern/3,4`. The
+error enum preserves malformed-source `badarg` versus compiler-resource
+`system_limit` without moving the match-spec compiler into this lower crate.
+`TraceMatchSpecTarget` carries OTP's Call, Send, or Receive compiler dialect
+without teaching the lower-layer BIF surface compiler policy. Runtime assembly
+supplies `dreamvm-ets`'s implementation through the current resident-operation
+context before any trace registry can publish the source.
+
+```rust
+pub type TraceCodeBarrier = std::sync::Arc<dyn Fn() + Send + Sync>;
+```
+
+`TraceCodeBarrier` is the post-publication half of the same trace-pattern
+contract. OTP patches breakpoints into code behind a scheduled code barrier,
+so a new pattern is honored by code that was already running. Runtime assembly
+installs the VM's code-generation bump here; a successful `trace_pattern`
+publication invokes it so native code compiled before the mutation
+re-validates at its next guarded external-call site. An `Arc` closure rather
+than a function pointer because the barrier captures the owning VM's epoch
+handle.
 
 `BifProcess` is the per-call hook surface used by process-aware and
 higher-order BIF bodies. `apply_fun` / `setup_closure_entry` re-enter BEAM code;

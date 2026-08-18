@@ -223,8 +223,10 @@ pub use resident_ops::{
     IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot, NativeSpawnAuthority,
     NativeSpawnerCallback as ResidentNativeSpawnerCallback, ResidentCallbacks,
     ResidentExecutionSnapshot, ResidentExitSignalOutcome, ResidentExitWatch, ResidentInfoSnapshot,
-    ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag, VisitProcess as ResidentVisitProcess,
-    VisitProcessByKey as ResidentVisitProcessByKey,
+    ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag,
+    TraceCodeBarrierCallback as ResidentTraceCodeBarrierCallback,
+    TraceMatchSpecValidatorCallback as ResidentTraceMatchSpecValidatorCallback,
+    VisitProcess as ResidentVisitProcess, VisitProcessByKey as ResidentVisitProcessByKey,
     VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,
     VisitProcessMut as ResidentVisitProcessMut,
 };

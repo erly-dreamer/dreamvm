@@ -281,6 +281,24 @@ pub enum TraceMatchSpecTarget {
 pub type TraceMatchSpecValidator =
     fn(&Term, TraceMatchSpecTarget) -> Result<(), TraceMatchSpecValidationError>;
 
+/// Post-publication code barrier for trace-pattern mutations.
+///
+/// OTP's `trace_pattern` patches breakpoints into code behind a scheduled
+/// code barrier, so a pattern takes effect for every subsequent call, even
+/// from code already running when the pattern was set. DREAM's native code
+/// regions skip the interpreter's observability hooks and re-check trace
+/// authorities only at region entry and guarded external-call sites, so a
+/// registry-only publication would leave an already-running region blind to
+/// the new pattern. Runtime assembly installs the VM's code-generation bump
+/// here; the trace-pattern BIFs invoke it after a successful publication so
+/// the per-site epoch guards deopt stale regions to the interpreter, which
+/// honors the new pattern immediately.
+///
+/// An `Arc` closure rather than a function pointer because the barrier
+/// captures the owning VM's epoch handle.
+#[doc(hidden)]
+pub type TraceCodeBarrier = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Narrow VM-owned decoder used only by Rustler's `Env::binary_to_term`
 /// methods.
 ///

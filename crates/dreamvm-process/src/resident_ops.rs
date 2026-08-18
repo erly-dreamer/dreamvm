@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use std::sync::Arc;
 
-use dreamvm_bif_traits::ExportLookup;
+use dreamvm_bif_traits::{ExportLookup, TraceCodeBarrier, TraceMatchSpecValidator};
 use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{
@@ -55,6 +55,10 @@ pub type AtomTable<C> = for<'context> fn(&'context C) -> &'context dreamvm_atom_
 #[doc(hidden)]
 pub type ExportLookupCallback<C> =
     for<'context> fn(&'context C) -> Option<&'context Arc<dyn ExportLookup>>;
+#[doc(hidden)]
+pub type TraceMatchSpecValidatorCallback<C> = fn(&C) -> Option<TraceMatchSpecValidator>;
+#[doc(hidden)]
+pub type TraceCodeBarrierCallback<C> = fn(&C) -> Option<TraceCodeBarrier>;
 #[doc(hidden)]
 pub type NativeSpawnerCallback<C> =
     for<'context> fn(&'context C) -> Option<&'context Arc<dyn dreamvm_bif_traits::NativeSpawner>>;
@@ -297,6 +301,8 @@ pub struct ResidentCallbacks<C> {
     atom_table: AtomTable<C>,
     atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
     export_lookup: ExportLookupCallback<C>,
+    trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
+    trace_code_barrier: TraceCodeBarrierCallback<C>,
     native_spawner: NativeSpawnerCallback<C>,
     #[cfg(feature = "test-observability")]
     record_selective_receive_scan: fn(&mut C, bool),
@@ -320,6 +326,8 @@ impl<C> ResidentCallbacks<C> {
         atom_table: AtomTable<C>,
         atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
         export_lookup: ExportLookupCallback<C>,
+        trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
+        trace_code_barrier: TraceCodeBarrierCallback<C>,
         native_spawner: NativeSpawnerCallback<C>,
         #[cfg(feature = "test-observability")] record_selective_receive_scan: fn(&mut C, bool),
         #[cfg(feature = "test-observability")] record_selective_receive_removal: fn(&mut C),
@@ -334,6 +342,8 @@ impl<C> ResidentCallbacks<C> {
             atom_table,
             atom_table_handle,
             export_lookup,
+            trace_match_spec_validator,
+            trace_code_barrier,
             native_spawner,
             #[cfg(feature = "test-observability")]
             record_selective_receive_scan,
@@ -376,6 +386,10 @@ trait ResidentBackend: ResidentSemanticBackend {
     fn atom_table_handle(&self) -> Arc<dreamvm_atom_table::AtomTable>;
 
     fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>>;
+
+    fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator>;
+
+    fn trace_code_barrier(&self) -> Option<TraceCodeBarrier>;
 
     fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>>;
 
@@ -438,6 +452,14 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
 
     fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
         (self.callbacks.export_lookup)(self.context)
+    }
+
+    fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
+        (self.callbacks.trace_match_spec_validator)(self.context)
+    }
+
+    fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
+        (self.callbacks.trace_code_barrier)(self.context)
     }
 
     fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
@@ -570,6 +592,14 @@ impl ResidentBackend for ProcessTable {
 
     fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
         ProcessTable::export_lookup(self)
+    }
+
+    fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
+        ProcessTable::trace_match_spec_validator(self)
+    }
+
+    fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
+        ProcessTable::trace_code_barrier(self)
     }
 
     fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
@@ -1698,6 +1728,24 @@ impl<'a> ResidentOps<'a> {
     #[must_use]
     pub fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
         self.backend.export_lookup()
+    }
+
+    /// Return the compiler capability used to validate trace match specs
+    /// before a trace registry can publish them.
+    #[must_use]
+    pub fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
+        self.backend.trace_match_spec_validator()
+    }
+
+    /// Return the post-publication trace code barrier, if installed.
+    ///
+    /// A successful `trace_pattern` publication invokes this so native code
+    /// regions compiled before the mutation deopt at their next guarded
+    /// external-call site instead of running blind to the new pattern; see
+    /// [`dreamvm_bif_traits::TraceCodeBarrier`].
+    #[must_use]
+    pub fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
+        self.backend.trace_code_barrier()
     }
 
     /// Admit an unlinked BEAM child carrying its pending execution intent.
@@ -4297,6 +4345,8 @@ mod tests {
             ProcessTable::atom_table,
             ProcessTable::arc_atom_table,
             ProcessTable::export_lookup,
+            ProcessTable::trace_match_spec_validator,
+            ProcessTable::trace_code_barrier,
             ProcessTable::native_spawner,
             #[cfg(feature = "test-observability")]
             ProcessTable::record_selective_receive_scan,

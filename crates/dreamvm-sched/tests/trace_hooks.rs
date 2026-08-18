@@ -918,9 +918,8 @@ fn return_to_trace_event_emitted() {
     let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
 
     // Install a `[local]` call-trace breakpoint on `{trace_events, add, 2}`
-    // ONLY -- the function being RETURNED FROM. Both `patterns` and
-    // `local_patterns` must be populated: `return_to` arms only for LOCAL
-    // breakpoints.
+    // ONLY, the function being RETURNED FROM. `return_to` arms only for LOCAL
+    // breakpoints, so this belongs solely to the distinct local surface.
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
@@ -930,8 +929,7 @@ fn return_to_trace_event_emitted() {
             function: "add".to_string(),
             arity: 2,
         };
-        reg.patterns.insert(key.clone(), MatchSpecValue::Enable);
-        reg.local_patterns.insert(key);
+        reg.local_patterns.insert(key, MatchSpecValue::Enable);
         vm.sessions_with_patterns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1075,8 +1073,8 @@ fn stacked_tail_return_to_collapses_to_one() {
     let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
 
     // Install `[local]` call-trace breakpoints on all three stacked-tail
-    // callees. `return_to` arms only for LOCAL breakpoints, so both `patterns`
-    // and `local_patterns` must carry each key.
+    // callees. `return_to` arms only for LOCAL breakpoints, so the distinct
+    // local surface must carry each key.
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
@@ -1087,8 +1085,7 @@ fn stacked_tail_return_to_collapses_to_one() {
                 function: func.to_string(),
                 arity: 1,
             };
-            reg.patterns.insert(key.clone(), MatchSpecValue::Enable);
-            reg.local_patterns.insert(key);
+            reg.local_patterns.insert(key, MatchSpecValue::Enable);
         }
         vm.sessions_with_patterns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

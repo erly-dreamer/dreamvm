@@ -58,7 +58,9 @@ use crate::message_observation::{
     AliasStageOutcome, LocalDeliveryOutcome, MailboxTargetState, MessageCounters, MessageSnapshot,
 };
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, NativeSpawner};
+use dreamvm_bif_traits::{
+    ExportLookup, LocalPidDomain, NativeSpawner, TraceCodeBarrier, TraceMatchSpecValidator,
+};
 use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, CrossSchedulerActivity};
@@ -2716,6 +2718,14 @@ pub struct ProcessTable {
     /// Scheduler per process so this only mattered in multi-Vm test runs.
     export_lookup: Option<Arc<dyn ExportLookup>>,
 
+    /// Trace-dialect match-spec validation installed by runtime assembly.
+    ///
+    /// The compiler belongs to `dreamvm-ets` above this crate. Keeping only
+    /// its typed function capability here lets process-aware trace BIFs
+    /// validate before publication without reversing the layer DAG.
+    trace_match_spec_validator: Option<TraceMatchSpecValidator>,
+    trace_code_barrier: Option<TraceCodeBarrier>,
+
     /// This scheduler's native child-spawn seam, installed at daemon boot by
     /// `dreamvm-host-runtime`. `None` until then, and on any node that hosts no
     /// native processes, which is why `dreamvm:spawn_native` can answer `notsup`
@@ -3377,6 +3387,8 @@ impl ProcessTable {
             name_registry: crate::name_registry::new_shared(),
             timers,
             export_lookup: Some(Arc::new(EmptyExportLookup)),
+            trace_match_spec_validator: None,
+            trace_code_barrier: None,
             native_spawner: None,
             cross_sched: None,
             inbox_directory: None,
@@ -3498,6 +3510,35 @@ impl ProcessTable {
     /// The installed export-lookup hook, if any.
     pub fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
         self.export_lookup.as_ref()
+    }
+
+    /// Install the sole trace-dialect match-spec compiler capability.
+    #[doc(hidden)]
+    pub fn set_trace_match_spec_validator(&mut self, validator: TraceMatchSpecValidator) {
+        self.trace_match_spec_validator = Some(validator);
+    }
+
+    /// Return the installed trace-dialect match-spec compiler capability.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
+        self.trace_match_spec_validator
+    }
+
+    /// Install the post-publication trace code barrier (the VM's
+    /// code-generation bump). Installed by the layer-7 scheduler alongside the
+    /// match-spec compiler capability; see
+    /// [`dreamvm_bif_traits::TraceCodeBarrier`].
+    #[doc(hidden)]
+    pub fn set_trace_code_barrier(&mut self, barrier: TraceCodeBarrier) {
+        self.trace_code_barrier = Some(barrier);
+    }
+
+    /// Return the installed post-publication trace code barrier.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
+        self.trace_code_barrier.clone()
     }
 
     /// Install this scheduler's native child-spawn seam (the reachability
@@ -3711,6 +3752,8 @@ impl ProcessTable {
             name_registry,
             timers,
             export_lookup,
+            trace_match_spec_validator,
+            trace_code_barrier,
             native_spawner,
             cross_sched,
             inbox_directory,
@@ -3785,6 +3828,8 @@ impl ProcessTable {
         let _: &HashMap<DreamRef, dreamvm_term::OffHeapTerm> = monitor_tags;
         let _: &SharedNameRegistry = name_registry;
         let _: &Option<Arc<dyn ExportLookup>> = export_lookup;
+        let _: &Option<TraceMatchSpecValidator> = trace_match_spec_validator;
+        let _: &Option<TraceCodeBarrier> = trace_code_barrier;
         let _: &Option<Arc<dyn NativeSpawner>> = native_spawner;
         let _: &Option<CrossSchedOutbox> = cross_sched;
         let _: &Option<Arc<InboxDirectory>> = inbox_directory;

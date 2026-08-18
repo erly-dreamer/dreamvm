@@ -45,7 +45,8 @@
 //! tracing on for a process and selects which event classes to emit;
 //! `erlang:trace_pattern/3` selects which module, function, and arity
 //! triples produce `call` events. A trace session owns one set of tracee
-//! flags, one pattern table, and one tracer destination. The `dbg`,
+//! flags, independent global, local, and meta pattern tables, and one tracer
+//! destination. The `dbg`,
 //! `seq_trace`, and system-monitor tools all build on this substrate. OTP
 //! 27 adds named sessions via `trace:session_create/3`; this crate models
 //! both the legacy default session (id 0) and named ones.

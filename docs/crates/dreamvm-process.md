@@ -1078,6 +1078,7 @@ to match.
 The scheduler installs the dependencies that require higher layers:
 
 - export lookup for spawn and apply decisions;
+- target-aware trace-dialect validation before trace-pattern publication;
 - native spawning support;
 - receive tracing;
 - sibling-scheduler delivery and wake routing;
@@ -1089,6 +1090,20 @@ construct the concrete adapter and hand it to that scheduler boundary; they do
 not receive the table setter. `ResidentOps` remains the semantic lookup and
 request surface used by BIF dispatch. The resident-store switch relocates the
 sole backing slot rather than adding a second installation path.
+
+Trace-pattern validation uses a separate synchronous function capability in
+the same table and `ResidentOps` boundary. Runtime assembly installs the sole
+`dreamvm-ets` compiler wrapper on the primary scheduler and copies that
+capability to siblings. Standalone tables have no compiler authority and
+therefore cannot publish nonempty trace match-spec source. The capability
+carries Call, Send, or Receive so the compiler, rather than the process layer,
+owns OTP's target-specific form permissions.
+
+The trace code barrier is the post-publication companion capability: runtime
+assembly installs the VM's code-generation bump, and a successful
+`trace_pattern` publication invokes it so native code compiled before the
+mutation re-validates instead of running blind to the new pattern. Standalone
+tables carry no barrier, matching their lack of generated code.
 
 `ProcessBifRegistration` is the process-aware BIF inventory used by
 `#[bif(..., wants_process)]`. It gives a BIF the caller pid and one exclusive,

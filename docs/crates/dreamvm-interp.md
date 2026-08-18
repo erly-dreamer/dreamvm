@@ -76,6 +76,14 @@ observations for one call. It cannot dereference to raw storage, lend a
 resident or collection, cross a thread, or outlive the call. The mutable table
 remains its sole live backend until the boxed-resident switch.
 
+Trace-pattern installation reaches the sole `dreamvm-ets` trace compiler
+through this call-scoped service boundary before registry publication. The
+interpreter evaluates admitted function-call source with the same Call target
+used during validation. If an internal inconsistency ever makes recompilation
+fail, evaluation suppresses that trace action instead of turning invalid source
+into an unconditional emission. Send and receive event patterns are emitted
+by the BIF trace layer and are outside this call evaluator.
+
 The first C3 service split is also in production: a separate
 `ProcessServicesCtx` supplies the exact VM identity and node-global
 registered-name registry. Production slots borrow the `ProcessServices` handle

@@ -504,22 +504,19 @@ pub struct VmRegistries {
     /// Read by `call_trace_active` with `Ordering::Relaxed` to skip the full
     /// registry scan in the common case where no pattern has been set.
     pub sessions_with_patterns: AtomicU64,
-    /// Number of sessions that currently have at least one MFA in
-    /// `call_count_enabled`.
+    /// Number of sessions with at least one active call-count pattern.
     ///
     /// Read by `maybe_increment_call_count` with `Ordering::Relaxed` to skip
     /// the write-lock acquisition when no session has call_count tracking.
     pub sessions_with_call_count: AtomicU64,
-    /// Number of sessions that currently have at least one MFA in
-    /// `call_time_enabled`.
+    /// Number of sessions with at least one active call-time pattern.
     ///
     /// Read by the interpreter's call-enter / `return_to` hooks (via
     /// `any_call_time_active`) with `Ordering::Relaxed` to skip the write-lock
     /// acquisition when no session has call_time tracking. The `call_time`
     /// analogue of `sessions_with_call_count` (the `:eprof` substrate).
     pub sessions_with_call_time: AtomicU64,
-    /// Number of sessions that currently have at least one MFA in
-    /// `call_memory_enabled`.
+    /// Number of sessions with at least one active call-memory pattern.
     ///
     /// Read by the interpreter's call-enter hook (via `any_call_memory_active`)
     /// with `Ordering::Relaxed` to skip the write-lock acquisition when no

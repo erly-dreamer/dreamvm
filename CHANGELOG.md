@@ -43,6 +43,15 @@ cached handle, and continuation preserves OTP's malformed-source `badarg`
 versus resource `system_limit` distinction, including `select_replace`'s
 badarg precedence for key-changing clauses.
 
+`erlang:trace_pattern/2,3` and the session forms now publish call profiles
+with OTP's semantics: real source compiles before profile-only and subject
+checks, `local`, `meta`, and the profile classes publish to independent
+surfaces, and `pause`/`restart` follow OTP's shared per-function breakpoint:
+on a function that already carries any breakpoint class they materialize an
+absent profile class as an active zeroed breakpoint, while on a bare function
+they install nothing. Every rule is pinned by a live differential against
+pinned OTP 29.0.5.
+
 Map term ordering now follows BEAM: two maps compare by size, then by their
 key sets in ascending term order, then by their values in ascending key order,
 with all keys compared before any value. The previous comparator reached the

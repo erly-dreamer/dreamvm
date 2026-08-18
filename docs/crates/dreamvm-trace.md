@@ -32,6 +32,11 @@ Three modules, all pure (no per-VM container, no I/O):
     per-MFA pattern; the full match spec rides as a `Term` and is evaluated at
     the call site by the L7 interpreter via the shared `dreamvm-ets` TRACE
     dialect.
+  - `MetaPattern` and `MetaTracer`: the validated per-MFA meta source and its
+    process, port, or module tracer selection. Meta records live in a table
+    distinct from ordinary call patterns, matching OTP's separate
+    `ERTS_BPF_META_TRACE` class. DREAM retains this state but does not yet
+    execute meta events or expose meta `trace_info` read-back.
   - `MfaKey`: the `{module, function, arity}` pattern-table key (`arity =
     u32::MAX` is the wildcard).
   - `EventTracing`: the session's `send` / `'receive'` message-event pattern,
@@ -39,15 +44,22 @@ Three modules, all pure (no per-VM container, no I/O):
     one slot per event class, which is why `trace:send/3` and `trace:recv/3`
     always answer `1`. Both slots default to on with no match spec, matching
     the `on = 1, match_spec = NULL` seed every session gets in
-    `erl_bif_trace.c`.
+    `erl_bif_trace.c`. Nonempty source is retained for `trace_info` read-back,
+    but the current emission path still consults only the slot's `on` bit and
+    does not evaluate the source.
   - `TraceRegistry`: a session's name (for the `trace:session_info/1`
-    `{Name, Index}` read-back) + pattern table + new-process flags +
-    session-level tracer + `call_count` accumulators (`call_count_enabled` +
-    `call_count_paused` + `call_counts`) + the per-process tracee membership map.
-    `call_count_paused` mirrors OTP's `ERTS_BPF_COUNT` without
-    `ERTS_BPF_COUNT_ACTIVE`: a `pause`d breakpoint stops incrementing but its
-    counter stays readable via `trace_info({M,F,A}, call_count)` (what
-    `cprof:pause/0` relies on); `false` clears all three.
+    `{Name, Index}` read-back) + independent global, local, and meta pattern
+    tables + new-process flags + session-level tracer + call-profile pattern
+    maps and accumulators + the per-process tracee membership map. Each
+    call-profile map stores active, paused, and disabled states. A narrow
+    disabled state shadows a broader wildcard without disabling sibling
+    functions. A paused breakpoint stops accumulating but remains readable via
+    `trace_info({M,F,A}, Class)`; `false` clears the selected accumulators.
+    The local, meta, and profile tables together model OTP's one shared
+    breakpoint per function and session: a `pause` or `restart` of an absent
+    profile class installs nothing on a function with no breakpoint, but
+    materializes that class as an active zeroed breakpoint on a function that
+    already carries any other class, per covered function under wildcards.
   - `SessionMap`: the per-VM `HashMap<u64, TraceRegistry>`; session 0
     (`SESSION_DEFAULT`) is the legacy `erlang:trace/3` path, IDs >= 1 are
     created/destroyed by `erts_internal:trace_session_create/destroy`.

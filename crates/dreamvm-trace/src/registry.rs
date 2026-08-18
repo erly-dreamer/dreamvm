@@ -14,10 +14,10 @@
 //! metadata.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use dreamvm_term::Pid as ErlPid;
-use dreamvm_term::{ErasedResource, OffHeapTerm};
+use dreamvm_term::{ErasedResource, OffHeapTerm, Pid as ErlPid, Port as ErlPort};
+use erly_symbols::Atom;
 
 /// The `MatchSpec` value stored per MFA.
 ///
@@ -37,6 +37,61 @@ pub enum MatchSpecValue {
     MatchSpec(OffHeapTerm),
 }
 
+/// One call-profile breakpoint's effective state.
+///
+/// The `Disabled` variant is an exclusion tombstone. It lets a narrow clear
+/// shadow a broader wildcard without discarding the broader pattern for other
+/// functions, mirroring OTP's per-function breakpoint bits while DREAM stores
+/// wildcard patterns compactly.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ProfilePatternState {
+    /// The breakpoint is installed and accumulating.
+    Active,
+    /// The breakpoint is installed and readable but not accumulating.
+    Paused,
+    /// No breakpoint is installed for this coverage, even under a broader
+    /// active or paused wildcard.
+    Disabled,
+}
+
+/// The tracer selected for one retained meta-trace pattern.
+///
+/// OTP keeps this identity beside the meta match program in
+/// `BpMetaTracer`. DREAM retains the same state separately from ordinary call
+/// patterns so a meta install cannot activate the ordinary call-trace path.
+/// Meta-event execution and `trace_info` read-back are not implemented yet.
+#[derive(Debug, Clone)]
+pub enum MetaTracer {
+    /// Resolve to the calling process at the internal test seam. Public BIF
+    /// entry points replace this with [`Self::Process`] before publication.
+    Default,
+    /// A process tracer selected by `meta` or `{meta, Pid}`.
+    Process(ErlPid),
+    /// A port tracer selected by `{meta, Port}`.
+    Port(ErlPort),
+    /// A tracer module and its detached state from `{meta, Module, State}`.
+    Module {
+        /// Tracer module atom.
+        module: Atom,
+        /// Tracer callback state retained outside the caller's heap.
+        state: OffHeapTerm,
+    },
+}
+
+/// One retained per-MFA meta-trace breakpoint.
+///
+/// This record is deliberately distinct from [`TraceRegistry::patterns`].
+/// The ordinary call emitter and `trace_info(MFA, traced | match_spec)` consult
+/// only that ordinary table, so retained meta state cannot leak into the
+/// ordinary call surface while meta execution remains unfinished.
+#[derive(Debug, Clone)]
+pub struct MetaPattern {
+    /// Validated meta match source, or an unconditional enable.
+    pub match_spec: MatchSpecValue,
+    /// Tracer selected for meta events.
+    pub tracer: MetaTracer,
+}
+
 /// A session's trace pattern for one message-event class (`send` or
 /// `'receive'`).
 ///
@@ -45,10 +100,11 @@ pub enum MatchSpecValue {
 /// (and the legacy `erlang:trace_pattern(send | 'receive', ...)`) replace the
 /// whole slot rather than adding a table entry.
 ///
-/// A session starts with both slots enabled and unconditional, so a process
-/// that gains the `send` or `'receive'` trace flag reports every message until
-/// the pattern narrows it. Setting the pattern to `false` turns the slot off
-/// and reports nothing; a match-spec list keeps the slot on and filters.
+/// A session starts with both slots enabled and unconditional. Setting the
+/// pattern to `false` turns the slot off and reports nothing. A match-spec list
+/// is retained for `trace_info` read-back after the BIF layer validates it.
+/// The current send/receive emission path still gates only on [`Self::on`]; it
+/// does not yet evaluate this retained source to narrow reported messages.
 ///
 /// OTP analog: `ErtsTracingEvent` (`erts/emulator/beam/erl_trace.h:99`), held
 /// per session as the `send_tracing[]` / `receive_tracing[]` arrays;
@@ -59,8 +115,9 @@ pub struct EventTracing {
     /// Whether the event class is reported at all. `false` suppresses every
     /// event of the class for this session regardless of process trace flags.
     pub on: bool,
-    /// The match-spec list filtering the reported events, or `None` for an
-    /// unconditional pattern. Only meaningful while `on` is `true`.
+    /// The validated match-spec list retained for read-back, or `None` for an
+    /// unconditional pattern. Event-time evaluation is not implemented yet.
+    /// Only meaningful while `on` is `true`.
     pub match_spec: Option<OffHeapTerm>,
 }
 
@@ -179,8 +236,26 @@ pub struct TraceRegistry {
     ///
     /// OTP analog: the `name` field on `ErtsTraceSession`.
     pub name: Option<String>,
-    /// Per-MFA call trace patterns.
+    /// Per-MFA global call-trace patterns.
+    ///
+    /// OTP keeps global export tracing distinct from local call
+    /// breakpoints. A breakpoint install can clear this surface without
+    /// disturbing an independently retained local pattern, and a global
+    /// `false` can clear this surface while leaving the local one active.
     pub patterns: HashMap<MfaKey, MatchSpecValue>,
+    /// Per-MFA local call-trace patterns.
+    ///
+    /// These values are stored independently from [`Self::patterns`], not as
+    /// scope markers for entries in that table. The separation preserves
+    /// OTP's independent `ERTS_BPF_GLOBAL_TRACE` and
+    /// `ERTS_BPF_LOCAL_TRACE` breakpoint classes.
+    pub local_patterns: HashMap<MfaKey, MatchSpecValue>,
+    /// Per-MFA meta-trace patterns and their independently selected tracers.
+    ///
+    /// OTP stores these under `ERTS_BPF_META_TRACE`, separate from the local
+    /// and global call pattern. DREAM retains publication state here but does
+    /// not yet execute meta events or expose meta `trace_info` read-back.
+    pub meta_patterns: HashMap<MfaKey, MetaPattern>,
     /// The session's `send` message-event pattern, set by `trace:send/3` and
     /// by the legacy `erlang:trace_pattern(send, MatchSpec, [])`.
     ///
@@ -210,62 +285,54 @@ pub struct TraceRegistry {
     /// OTP analog: the `tracer` field on `ErtsTraceSession`, seeded by
     /// `erts_internal:trace_session_create/3`.
     pub session_tracer: Option<ErlPid>,
-    /// MFAs for which call-count tracking is enabled.
+    /// Per-MFA call-count breakpoint patterns.
     ///
     /// Set by `trace_pattern(MFA, MatchSpec, [call_count])`. Cleared when
     /// `trace_pattern(MFA, false, [call_count])` or `trace_pattern(MFA, false, [])`
     /// disables the pattern.
     ///
-    /// OTP: `ERTS_PAT_META_FLAGS` + `erts_smp_atomic_t call_count` per-function
-    /// on the BEAM code pointer's `ErtsCodeInfo`. DREAM stores a registry-level
-    /// set to avoid embedding counters in the code layout.
-    pub call_count_enabled: HashSet<MfaKey>,
-    /// MFAs whose call-count breakpoint is installed but *paused*.
-    ///
-    /// Set by `trace_pattern(MFA, pause, [call_count])`. A paused counter stops
-    /// incrementing (so the key leaves `call_count_enabled`) but its accumulator
-    /// stays readable: `trace_info({M,F,A}, call_count)` still returns the
-    /// preserved count, mirroring OTP. `false` (clear) removes the key from both
-    /// sets and drops the counter; `restart`/`true` re-arms it.
+    /// [`ProfilePatternState::Paused`] keeps its accumulator readable without
+    /// incrementing. [`ProfilePatternState::Disabled`] is a narrow exclusion
+    /// under a broader wildcard.
     ///
     /// OTP: `pause` clears `ERTS_BPF_COUNT_ACTIVE` but keeps `ERTS_BPF_COUNT`;
     /// `erts_is_count_break` reads the count off `ERTS_BPF_COUNT`, so a paused
     /// count is still observable. `cprof:pause/0` (`tr({'_','_','_'}, pause)`)
     /// relies on exactly this: it pauses the wildcard breakpoint, then
     /// `cprof:analyse/1` reads the per-MFA counts back.
-    pub call_count_paused: HashSet<MfaKey>,
+    ///
+    /// OTP: `ERTS_PAT_META_FLAGS` + `erts_smp_atomic_t call_count` per-function
+    /// on the BEAM code pointer's `ErtsCodeInfo`. DREAM stores a compact
+    /// registry pattern map rather than embedding counters in the code layout.
+    pub call_count_patterns: HashMap<MfaKey, ProfilePatternState>,
     /// Per-MFA call-count accumulators.
     ///
-    /// Incremented in `emit_call_event` when the MFA is in `call_count_enabled`.
-    /// Reset to 0 when `trace_pattern(MFA, restart, [call_count])` is called.
+    /// Incremented when the most-specific covering pattern is active. Reset to
+    /// 0 when `trace_pattern(MFA, restart, [call_count])` is called.
     ///
     /// OTP analog: `call_count_get_and_reset`.
     pub call_counts: HashMap<MfaKey, u64>,
     /// MFAs for which call-time tracking is enabled (`:eprof` substrate).
     ///
     /// Set by `trace_pattern(MFA, MatchSpec, [call_time])`. The `call_time`
-    /// analogue of [`Self::call_count_enabled`]: where `call_count` records
+    /// analogue of [`Self::call_count_patterns`]: where `call_count` records
     /// only a per-MFA hit count, `call_time` additionally accumulates the
     /// (exclusive) wall time spent inside the function, broken out per pid.
     ///
     /// OTP: `ERTS_BPF_TIME_TRACE | ERTS_BPF_TIME_TRACE_ACTIVE` set by
     /// `erts_set_time_trace_bif`; the per-function `BpDataTime` word holds the
     /// accumulator. `eprof:set_pattern_trace/2` installs `[call_time]` on the
-    /// `{'_','_','_'}` wildcard.
-    pub call_time_enabled: HashSet<MfaKey>,
-    /// MFAs whose call-time breakpoint is installed but *paused*.
+    /// `{'_','_','_'}` wildcard. Paused and disabled entries have the same
+    /// override semantics as [`Self::call_count_patterns`].
+    pub call_time_patterns: HashMap<MfaKey, ProfilePatternState>,
+    /// Per-MFA, per-pid call-time accumulators.
     ///
-    /// Set by `trace_pattern(MFA, pause, [call_time])`. `eprof` pauses the
-    /// pattern on `profile_stop` and *then* reads the accumulators back via
+    /// `eprof` pauses the pattern on `profile_stop` and then reads the
+    /// accumulators back via
     /// `trace_info(Mfa, call_time)`, so a paused breakpoint must keep its
     /// per-pid accumulators readable while no longer accumulating new samples,
     /// exactly the `call_count` pause contract. `false` clears the accumulator;
     /// `restart` zeroes it.
-    ///
-    /// OTP: `pause` clears `ERTS_BPF_TIME_TRACE_ACTIVE` but keeps
-    /// `ERTS_BPF_TIME_TRACE`, so the count list survives.
-    pub call_time_paused: HashSet<MfaKey>,
-    /// Per-MFA, per-pid call-time accumulators.
     ///
     /// `call_times[mfa][pid] = (count, time_us)`: the per-pid call count and
     /// the (exclusive) microseconds spent inside that MFA. Read back by
@@ -303,7 +370,7 @@ pub struct TraceRegistry {
     /// type, OTP 27+).
     ///
     /// Set by `trace_pattern(MFA, MatchSpec, [call_memory])`. The `call_memory`
-    /// analogue of [`Self::call_time_enabled`]: OTP accounts the per-call heap
+    /// analogue of [`Self::call_time_patterns`]: OTP accounts the per-call heap
     /// words allocated, broken out per pid, alongside the hit count
     /// (`trace_info(MFA, call_memory)` -> `[{Pid, Count, Words}]`).
     ///
@@ -316,17 +383,10 @@ pub struct TraceRegistry {
     /// OTP: `ERTS_BPF_MEM_TRACE | ERTS_BPF_MEM_TRACE_ACTIVE` set by
     /// `erts_set_memory_trace_bif`; the per-function `BpDataTime`-shaped
     /// accumulator holds `{count, allocated}`. `tprof`'s `enable_pattern`
-    /// installs `[call_memory]` on the `{'_','_','_'}` wildcard.
-    pub call_memory_enabled: HashSet<MfaKey>,
-    /// MFAs whose call-memory breakpoint is installed but *paused*.
-    ///
-    /// `tprof` pauses the wildcard pattern (`trace:function(Session,
-    /// {'_','_','_'}, pause, [call_memory])`) after the profiled run and *then*
-    /// reads each MFA back with `trace_info(MFA, call_memory)`, so a paused
-    /// breakpoint must keep its per-pid counts readable while no longer
-    /// accumulating. Mirrors the `call_count` / `call_time` pause contract.
-    /// `false` clears the counts; `restart` zeroes them.
-    pub call_memory_paused: HashSet<MfaKey>,
+    /// installs `[call_memory]` on the `{'_','_','_'}` wildcard. Paused and
+    /// disabled entries have the same override semantics as
+    /// [`Self::call_count_patterns`].
+    pub call_memory_patterns: HashMap<MfaKey, ProfilePatternState>,
     /// Per-MFA, per-pid call-memory accumulators (hit count + allocated words).
     ///
     /// `call_memories[mfa][pid] = CallMemoryAcc { count, words }`. Read back by
@@ -365,21 +425,6 @@ pub struct TraceRegistry {
     /// OTP analog: the `ErtsTracerRef` linked-list on `ErtsPTabElementCommon`,
     /// which chains one ref per session for each traced process.
     pub tracees: HashMap<ErlPid, (u32, ErlPid)>,
-    /// MFAs whose call-trace pattern was installed with the `local` scope
-    /// (`trace_pattern(MFA, MS, [local])`), as opposed to the default `global`
-    /// scope. Tracks only the scope of an *active* pattern in [`Self::patterns`];
-    /// a key here is also present in `patterns` with a non-`Disable` value.
-    ///
-    /// `trace_info({M,F,A}, traced)` reports `local` when the covering pattern
-    /// key is in this set, `global` when it is in `patterns` but NOT here, and
-    /// `false` when no active pattern covers the MFA. OTP distinguishes the two
-    /// because only a `local` pattern arms the per-call `return_to` breakpoint;
-    /// a `global` pattern traces the exported entry only.
-    ///
-    /// OTP analog: the `BeamInstr` breakpoint distinguishes
-    /// `ERTS_BPF_GLOBAL_TRACE` from `ERTS_BPF_LOCAL_TRACE`; DREAM records the
-    /// scope registry-side rather than embedding it in the code layout.
-    pub local_patterns: HashSet<MfaKey>,
 }
 
 impl TraceRegistry {
@@ -391,7 +436,7 @@ impl TraceRegistry {
         // The overwhelmingly common state is a session with no patterns at
         // all. Answering it from the map's length costs nothing, where
         // building the owned key first allocates two `String`s per query.
-        if self.patterns.is_empty() {
+        if self.patterns.is_empty() && self.local_patterns.is_empty() {
             return false;
         }
         let key = MfaKey {
@@ -399,10 +444,13 @@ impl TraceRegistry {
             function: function.to_string(),
             arity,
         };
-        match self.patterns.get(&key) {
-            Some(MatchSpecValue::Enable) | Some(MatchSpecValue::MatchSpec(_)) => true,
-            Some(MatchSpecValue::Disable) | None => false,
+        for surface in [&self.local_patterns, &self.patterns] {
+            match surface.get(&key) {
+                Some(MatchSpecValue::Enable) | Some(MatchSpecValue::MatchSpec(_)) => return true,
+                Some(MatchSpecValue::Disable) | None => {}
+            }
         }
+        false
     }
 }
 
@@ -591,10 +639,7 @@ impl SessionMap {
     /// pattern table holds a non-`Disable` entry for the exact key.
     pub fn custom_sessions_with_pattern(&self, mfa: &MfaKey) -> Vec<(String, u64)> {
         self.custom_sessions_where(|_, reg| {
-            matches!(
-                reg.patterns.get(mfa),
-                Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
-            )
+            reg.is_call_traced(&mfa.module, &mfa.function, mfa.arity)
         })
     }
 }

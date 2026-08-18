@@ -208,6 +208,24 @@ resident borrow escape. The table is still the sole storage implementation in
 this packet, so the later boxed-resident switch changes the owner behind the
 same operation surface rather than selecting between backends.
 
+Runtime assembly installs `dreamvm-ets`'s trace-match-spec validator on the
+primary process table and copies the same function capability into every
+sibling table. This is composition across the existing layer boundary, not a
+second compiler. A process-aware trace BIF can therefore validate before
+publication without exposing scheduler or ETS ownership through `ResidentOps`.
+The BIF derives Call, Send, or Receive from the raw trace subject in OTP order
+and carries that target unchanged, then uses a typed MFA, event, or on-load
+subject for publication. The compiler therefore applies OTP's target-specific
+form permissions without an internal string sentinel becoming publication
+authority.
+
+Assembly also installs the trace code barrier on the primary table and copies
+it to siblings: the VM's code-load epoch bump, which a successful
+`trace_pattern` publication invokes. OTP schedules a code barrier for every
+breakpoint mutation; DREAM's equivalent is failing the JIT's per-site epoch
+guards so native code compiled before the mutation deopts and the interpreter
+honors the updated registry.
+
 At that switch, `dreamvm-process` retains concrete `ResidentOps<'scope>` and
 its private operation table. This crate calls its safe, doc-hidden
 higher-ranked callback constructor with stack-borrowed semantic callbacks

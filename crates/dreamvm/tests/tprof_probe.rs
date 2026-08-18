@@ -54,10 +54,10 @@
 //!
 //! Fix: maintain a separate per-MFA global counter table (outside the
 //! process-gated path) that is incremented unconditionally at the call site
-//! whenever `call_count_enabled` contains the MFA for any session.  This
-//! mirrors OTP's code-pointer counter model.  The interpreter's fast-path
+//! whenever a session's most-specific covering call-count pattern is active.
+//! This mirrors OTP's code-pointer counter model.  The interpreter's fast-path
 //! can check `SESSIONS_WITH_PATTERNS` (already a global atomic) and walk the
-//! session call_count_enabled sets without touching the PCB flags.
+//! session call-count pattern maps without touching the PCB flags.
 //!
 //! ## Green-state contract (when both gaps are fixed)
 //!

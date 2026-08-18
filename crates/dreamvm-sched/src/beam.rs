@@ -1289,6 +1289,7 @@ impl Scheduler {
         // through this Scheduler's view rather than a process-wide static
         // (the prior shape leaked exports across Scheduler instances).
         table.set_export_lookup(Arc::clone(&export_registry) as _);
+        table.set_trace_match_spec_validator(dreamvm_ets::validate_trace_match_spec);
         // OTP ordinary `receive` tracing fires when a message becomes visible
         // in the receiver's mailbox. The process table owns that visibility
         // point; trace term construction and routing remain in bif-erlang.
@@ -1400,6 +1401,16 @@ impl Scheduler {
             #[cfg(feature = "term-heap-kernel-migration")]
             term_domain_owner,
         ));
+        // OTP's trace_pattern takes effect through a code barrier, so already-
+        // running code observes a new pattern at its next call. Install the
+        // VM's code-generation bump as the post-publication barrier: the
+        // trace-pattern BIFs invoke it so native regions compiled before the
+        // mutation deopt at their next guarded external-call site instead of
+        // skipping the interpreter's call-profile and call-trace hooks.
+        kernel.table.set_trace_code_barrier({
+            let epoch = Arc::clone(&env.code_load_epoch);
+            Arc::new(move || epoch.bump())
+        });
         let slot_context_cache = SlotContextCache::new(&env);
         let native_resource_domain = env
             .code_server
@@ -1539,6 +1550,12 @@ impl Scheduler {
         table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.kernel.table.export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
+        }
+        if let Some(validator) = self.kernel.table.trace_match_spec_validator() {
+            table.set_trace_match_spec_validator(validator);
+        }
+        if let Some(barrier) = self.kernel.table.trace_code_barrier() {
+            table.set_trace_code_barrier(barrier);
         }
         table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
         // Join the primary's node-global registered-name registry. BEAM's

@@ -499,10 +499,12 @@ fn maybe_emit_call_trace(
     let eval_ms = |ms_term: &Term, args_list: &Term| -> CallTraceDecision {
         let compiled = match dreamvm_ets::compile_trace_match_spec(ms_term) {
             Ok(c) => c,
-            // A malformed stored spec should never reach here (trace_pattern/3
-            // validates at store time), but degrade to "emit unchanged" rather
-            // than crash the scheduler thread.
-            Err(_) => return CallTraceDecision::emit(),
+            // `trace_pattern/3,4` validates before publishing this immutable
+            // source. A later compiler failure is therefore an internal
+            // inconsistency. Suppress the event rather than silently widening
+            // tracing, which would turn invalid source into an unconditional
+            // trace emission.
+            Err(_) => return CallTraceDecision::suppress(),
         };
         let res = compiled.run_trace(args_list, &env);
         // Resolve each `{enable_trace, _}` / `{disable_trace, _}` action's flag

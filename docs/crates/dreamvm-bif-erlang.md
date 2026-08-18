@@ -564,11 +564,59 @@ Subsystem behavior should remain in its lower owner when one exists:
 - files and ports are owned by `dreamvm-bif-file` and `dreamvm-port`;
 - exact native-boundary selector and event vocabulary comes from the optional
   lower-layer `dreamvm-native-code` observer;
-- trace data structures and match specifications come from `dreamvm-trace`;
+- trace registry data comes from `dreamvm-trace`, while match-spec compilation
+  and evaluation come from `dreamvm-ets`;
 - host async and accounting services come from `dreamvm-resources`.
 
 `dreamvm-bif-erlang` adapts those services to BEAM-visible BIF contracts. It
 should not fork their identity or lifecycle types.
+
+Every public and internal `trace_pattern` entry point obtains the installed
+trace-dialect validator through `ResidentOps`. As in OTP, it validates options
+first and selects Call, Send, or Receive from the raw subject before validating
+that subject's MFA shape. Only the exact atoms `send` and `receive` select the
+event dialects; tuples containing module atoms named `$event$` or `$on_load$`
+remain ordinary MFA subjects. A typed subject then controls publication, so
+those legal module names cannot collide with an event or on-load slot. MFA
+wildcards must form a suffix: `{M,F,'_'}`, `{M,'_','_'}`, and
+`{'_','_','_'}` are valid, while a concrete slot after `_` is `badarg`. The
+arity slot accepts any small integer; values outside loaded-function arities
+match nothing and leave trace state unchanged.
+Nonempty source is compiled before subject validation and before any MFA,
+event, or on-load pattern can mutate the trace registry. Malformed or
+target-forbidden source raises `badarg`; DREAM's native-stack compilation bound
+raises `system_limit` and leaves the prior pattern unchanged. After successful
+compilation, a nonempty source paired only with `call_count`, `call_time`, or
+`call_memory` raises `badarg` with the OTP `call_count` cause before subject
+validation. The `true` and `[]` short forms remain legal for profile-only
+flags. Adding `local` or `meta` selects the corresponding ordinary-call or
+distinct meta match-pattern surface alongside the requested profile
+breakpoint; set, pause, restart, and clear operations publish both selected
+records atomically. A meta record never activates the ordinary call surface.
+Global and local ordinary patterns are also independent surfaces. Global
+`false` preserves a local pattern, while local, meta, and profile `false`
+operations preserve a global pattern. Activating any breakpoint surface
+clears the selected functions' global pattern, and activating a global
+pattern clears their local, meta, and profile breakpoints.
+Profile state follows OTP's per-function wildcard coverage. Clearing or
+pausing one concrete MFA under a broader active profile wildcard affects only
+that MFA; sibling functions remain active. This applies independently to
+`call_count`, `call_time`, and `call_memory`.
+`pause` and `restart` follow OTP's shared per-function breakpoint. On a
+function with no local, meta, or profile breakpoint in the session, they
+install nothing and only report the match count. On a function that already
+carries any of those classes, a `pause` or `restart` of an absent profile
+class materializes it as an ACTIVE zeroed breakpoint, exactly as
+`set_function_break` falls through to fresh initialization with the class's
+always-active install flags. Within one call the ordinary surfaces publish
+before the profile classes, so `pause` with `[local, call_count]` on a fresh
+function installs the local pattern and then an active counter. Wildcard
+`pause` and `restart` apply this rule per covered function.
+A successful `trace_pattern` publication also runs the runtime-installed code
+barrier so native code compiled before the mutation re-validates at its next
+guarded external call, mirroring OTP's scheduled breakpoint code barrier.
+Meta-breakpoint execution and read-back remain a separate limitation; this
+contract does not claim that the stored meta source is executed yet.
 
 ## Current limitations
 
@@ -582,6 +630,14 @@ should not fork their identity or lifecycle types.
 - Several observability values describe DREAM's runtime rather than copying
   C BEAM's internal byte counts. Their public shapes and state transitions must
   match even when implementation-specific numeric values differ.
+- Nonempty send and receive event match specs are validated, stored, and
+  returned by `trace_info`, but event emission currently consults only the
+  slot's on/off state. Applying the retained match spec to each message remains
+  an execution gap.
+- Meta options validate and retain their match source and tracer in a distinct
+  meta record, so they cannot emit through or report as an ordinary call
+  pattern. DREAM does not yet execute that meta record or return its tracer and
+  match source through `trace_info`.
 - The default regex backend cannot execute the PCRE2-only constructs named
   above; builds that need those constructs enable `c-pcre2`.
 
