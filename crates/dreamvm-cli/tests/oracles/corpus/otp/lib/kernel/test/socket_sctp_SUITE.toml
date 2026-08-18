@@ -29,48 +29,12 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 351
+budget_secs = 285
 
 [[suite]]
 name = "socket_sctp_SUITE.erl"
 
 [suite.otp]
-"b_open_and_close_ipv4" = "ok"
-"b_open_and_close_ipv6" = "ok"
-"b_open_and_info_ipv4" = "ok"
-"b_open_and_info_ipv6" = "ok"
-"b_open_bind_and_close_ipv4" = "ok"
-"b_open_bind_and_close_ipv6" = "ok"
-"b_open_connect_and_close_ipv4" = "ok"
-"b_open_connect_and_close_ipv6" = "ok"
-"b_open_listen_and_close_ipv4" = "ok"
-"b_open_listen_and_close_ipv6" = "ok"
-"b_simple_open_and_close_ipv4" = "ok"
-"b_simple_open_and_close_ipv6" = "ok"
-"b_stream" = "ok"
-"end_per_group" = "ok"
-"end_per_suite" = "ok"
-"init_per_group" = "ok"
-"init_per_suite" = "ok"
-"m_buffers" = "ok"
-"m_min_data_exchange_ipv4" = "ok"
-"m_min_data_exchange_ipv6" = "ok"
-"m_multihoming_ipv4" = "ok"
-"m_multihoming_ipv4_and_ipv6" = "ok"
-"m_multihoming_ipv6" = "ok"
-"m_peeloff_ipv4" = "ok"
-"m_peeloff_ipv6" = "ok"
-"m_recv_close" = "ok"
-"m_stream_min_data_exchange_ipv4" = "ok"
-"m_stream_min_data_exchange_ipv6" = "ok"
-"m_unihoming_ipv6" = "ok"
-"o_default_sri_ipv4" = "ok"
-"t_exchange_mt_ipv4" = "ok"
-"t_exchange_mt_ipv6" = "ok"
-"t_exchange_st_ipv4" = "ok"
-"t_exchange_st_ipv6" = "ok"
-
-[suite.dream]
 "b_open_and_close_ipv4" = "skipped"
 "b_open_and_close_ipv6" = "skipped"
 "b_open_and_info_ipv4" = "skipped"
@@ -104,39 +68,49 @@ name = "socket_sctp_SUITE.erl"
 "t_exchange_st_ipv4" = "skipped"
 "t_exchange_st_ipv6" = "skipped"
 
+[suite.dream]
+"b_open_and_close_ipv4" = "failed"
+"b_open_and_close_ipv6" = "skipped"
+"b_open_and_info_ipv4" = "ok"
+"b_open_and_info_ipv6" = "skipped"
+"b_open_bind_and_close_ipv4" = "ok"
+"b_open_bind_and_close_ipv6" = "skipped"
+"b_open_connect_and_close_ipv4" = "failed"
+"b_open_connect_and_close_ipv6" = "skipped"
+"b_open_listen_and_close_ipv4" = "ok"
+"b_open_listen_and_close_ipv6" = "skipped"
+"b_simple_open_and_close_ipv4" = "ok"
+"b_simple_open_and_close_ipv6" = "skipped"
+"b_stream" = "failed"
+"end_per_group" = "ok"
+"end_per_suite" = "ok"
+"init_per_group" = "ok"
+"init_per_suite" = "ok"
+"m_buffers" = "failed"
+"m_min_data_exchange_ipv4" = "failed"
+"m_min_data_exchange_ipv6" = "skipped"
+"m_multihoming_ipv4" = "skipped"
+"m_multihoming_ipv4_and_ipv6" = "skipped"
+"m_multihoming_ipv6" = "skipped"
+"m_peeloff_ipv4" = "skipped"
+"m_peeloff_ipv6" = "skipped"
+"m_recv_close" = "failed"
+"m_stream_min_data_exchange_ipv4" = "failed"
+"m_stream_min_data_exchange_ipv6" = "skipped"
+"m_unihoming_ipv6" = "skipped"
+"o_default_sri_ipv4" = "failed"
+"t_exchange_mt_ipv4" = "skipped"
+"t_exchange_mt_ipv6" = "skipped"
+"t_exchange_st_ipv4" = "failed"
+"t_exchange_st_ipv6" = "skipped"
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
 
 [[suite.divergence]]
 case = "b_open_and_close_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "b_open_and_close_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -161,34 +135,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "b_open_and_info_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "b_open_and_info_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "ok"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -213,34 +161,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "b_open_bind_and_close_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "b_open_bind_and_close_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "ok"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -265,34 +187,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "b_open_connect_and_close_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "b_open_connect_and_close_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -317,34 +213,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "b_open_listen_and_close_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "b_open_listen_and_close_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "ok"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -369,34 +239,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "b_simple_open_and_close_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "b_simple_open_and_close_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "ok"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -421,8 +265,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "b_stream"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -447,8 +291,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "end_per_group"
-otp = "ok"
-dream = "absent"
+otp = "absent"
+dream = "ok"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -473,8 +317,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "end_per_suite"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "ok"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -499,8 +343,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "init_per_group"
-otp = "ok"
-dream = "absent"
+otp = "absent"
+dream = "ok"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -525,8 +369,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "init_per_suite"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "ok"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -551,8 +395,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "m_buffers"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -577,164 +421,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "m_min_data_exchange_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "m_min_data_exchange_ipv6"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "m_multihoming_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "m_multihoming_ipv4_and_ipv6"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "m_multihoming_ipv6"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "m_peeloff_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "m_peeloff_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -759,8 +447,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "m_recv_close"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -785,60 +473,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "m_stream_min_data_exchange_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "m_stream_min_data_exchange_ipv6"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "m_unihoming_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -863,60 +499,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "o_default_sri_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "t_exchange_mt_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "t_exchange_mt_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -941,34 +525,8 @@ classify once a run finishes.
 
 [[suite.divergence]]
 case = "t_exchange_st_ipv4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Not a parity finding as recorded, and stale in a second way. These verdicts
-were recorded as `skipped` by a run whose `socket:info()` gate declined; that
-gate is fixed, and today's run gets past it and produces REAL verdicts for the
-first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
-`b_open_listen_and_close_ipv4/6` all pass) before ending with
-`driver wedged after the run queue drained`, so most of this file records
-cases that were never reached rather than cases that were skipped.
-
-VERIFY, with one real finding already visible and worth carrying forward:
-`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
-`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
-so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
-accepts it. That is an ADDRESS in its own right and does not need this suite
-to complete.
-
-The rest waits on the same boot-driver defect that truncates
-`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
-classify once a run finishes.
-"""
-
-[[suite.divergence]]
-case = "t_exchange_st_ipv6"
-otp = "ok"
-dream = "skipped"
+otp = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts

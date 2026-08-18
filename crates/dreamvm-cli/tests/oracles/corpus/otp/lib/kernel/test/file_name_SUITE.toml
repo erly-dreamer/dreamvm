@@ -44,6 +44,8 @@ name = "file_name_SUITE.erl"
 "very_icky" = "ok"
 
 [suite.dream]
+"end_per_suite" = "ok"
+"home_dir" = "ok"
 "icky" = "ok"
 "init_per_suite" = "ok"
 "normal" = "ok"
@@ -52,24 +54,6 @@ name = "file_name_SUITE.erl"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "end_per_suite"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "home_dir"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
 
 [[suite.divergence]]
 case = "normalize"

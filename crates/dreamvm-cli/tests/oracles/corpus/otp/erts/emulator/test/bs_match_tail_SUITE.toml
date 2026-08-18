@@ -43,70 +43,9 @@ name = "bs_match_tail_SUITE.erl"
 "zero_tail" = "ok"
 
 [suite.dream]
-"error_in_suite" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "aligned"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "end_per_suite"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "error_in_suite"
-otp = "absent"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "huge_tail"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "init_per_suite"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "unaligned"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "zero_tail"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+"aligned" = "ok"
+"end_per_suite" = "ok"
+"huge_tail" = "ok"
+"init_per_suite" = "ok"
+"unaligned" = "ok"
+"zero_tail" = "ok"

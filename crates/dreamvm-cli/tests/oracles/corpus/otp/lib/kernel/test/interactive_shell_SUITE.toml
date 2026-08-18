@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 999
+budget_secs = 1184
 
 [[suite]]
 name = "interactive_shell_SUITE.erl"
@@ -39,8 +39,8 @@ name = "interactive_shell_SUITE.erl"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "exit_initial" = "ok"
-"external_editor" = "ok"
-"external_editor_unicode" = "ok"
+"external_editor" = "skipped"
+"external_editor_unicode" = "skipped"
 "external_editor_visual" = "ok"
 "get_columns_and_rows" = "ok"
 "get_columns_and_rows_escript" = "skipped"
@@ -57,13 +57,27 @@ name = "interactive_shell_SUITE.erl"
 "remsh_expand_compatibility_later_version" = "skipped"
 "remsh_longnames" = "ok"
 "remsh_no_epmd" = "ok"
-"shell_clear" = "skipped"
-"shell_combining_unicode" = "skipped"
-"shell_delete" = "skipped"
+"shell_clear" = "ok"
+"shell_clear #2" = "skipped"
+"shell_clear #3" = "ok"
+"shell_clear #4" = "skipped"
+"shell_combining_unicode" = "ok"
+"shell_combining_unicode #2" = "skipped"
+"shell_delete" = "ok"
+"shell_delete #2" = "skipped"
+"shell_delete #3" = "ok"
+"shell_delete #4" = "skipped"
 "shell_escape_sequence_end_of_prompt_followed_by_unicode" = "ok"
-"shell_expand_location_above" = "skipped"
-"shell_expand_location_below" = "skipped"
-"shell_format" = "skipped"
+"shell_expand_location_above" = "ok"
+"shell_expand_location_above #2" = "skipped"
+"shell_expand_location_above #3" = "ok"
+"shell_expand_location_above #4" = "skipped"
+"shell_expand_location_below" = "ok"
+"shell_expand_location_below #2" = "skipped"
+"shell_expand_location_below #3" = "ok"
+"shell_expand_location_below #4" = "skipped"
+"shell_format" = "ok"
+"shell_format #2" = "skipped"
 "shell_full_queue" = "skipped"
 "shell_get_password" = "ok"
 "shell_help" = "ok"
@@ -76,25 +90,62 @@ name = "interactive_shell_SUITE.erl"
 "shell_history_repair_corrupt" = "ok"
 "shell_history_resize" = "ok"
 "shell_history_toggle" = "ok"
-"shell_huge_input" = "skipped"
+"shell_huge_input" = "ok"
+"shell_huge_input #2" = "skipped"
+"shell_huge_input #3" = "ok"
+"shell_huge_input #4" = "skipped"
 "shell_ignore_pager_commands" = "ok"
-"shell_insert" = "skipped"
+"shell_ignore_pager_commands #2" = "ok"
+"shell_insert" = "ok"
+"shell_insert #2" = "skipped"
+"shell_insert #3" = "ok"
+"shell_insert #4" = "skipped"
 "shell_invalid_ansi" = "ok"
 "shell_invalid_unicode" = "failed"
-"shell_multiline_navigation" = "skipped"
-"shell_multiline_prompt" = "skipped"
-"shell_multiline_prompt_ssh" = "skipped"
-"shell_navigation" = "skipped"
+"shell_multiline_navigation" = "failed"
+"shell_multiline_navigation #2" = "skipped"
+"shell_multiline_navigation #3" = "ok"
+"shell_multiline_navigation #4" = "skipped"
+"shell_multiline_prompt" = "ok"
+"shell_multiline_prompt #2" = "skipped"
+"shell_multiline_prompt_ssh" = "ok"
+"shell_multiline_prompt_ssh #2" = "skipped"
+"shell_navigation" = "ok"
+"shell_navigation #2" = "skipped"
+"shell_navigation #3" = "ok"
+"shell_navigation #4" = "skipped"
 "shell_output_automatic_newline_ansi_escape_sequence" = "ok"
-"shell_receive_standard_out" = "skipped"
-"shell_search" = "skipped"
-"shell_small_window_multiline_navigation" = "skipped"
-"shell_standard_error_nlcr" = "skipped"
+"shell_receive_standard_out" = "ok"
+"shell_receive_standard_out #2" = "skipped"
+"shell_receive_standard_out #3" = "ok"
+"shell_receive_standard_out #4" = "skipped"
+"shell_search" = "ok"
+"shell_search #2" = "skipped"
+"shell_search #3" = "ok"
+"shell_search #4" = "skipped"
+"shell_small_window_multiline_navigation" = "ok"
+"shell_small_window_multiline_navigation #2" = "skipped"
+"shell_small_window_multiline_navigation #3" = "ok"
+"shell_small_window_multiline_navigation #4" = "skipped"
+"shell_standard_error_nlcr" = "ok"
+"shell_standard_error_nlcr #2" = "skipped"
 "shell_support_ansi_input" = "skipped"
+"shell_support_ansi_input #2" = "skipped"
+"shell_support_ansi_input #3" = "skipped"
+"shell_support_ansi_input #4" = "skipped"
 "shell_suspend" = "ok"
-"shell_transpose" = "skipped"
-"shell_update_window" = "skipped"
-"shell_xnfix" = "skipped"
+"shell_transpose" = "ok"
+"shell_transpose #2" = "skipped"
+"shell_transpose #3" = "ok"
+"shell_transpose #4" = "skipped"
+"shell_update_window" = "failed"
+"shell_update_window #2" = "skipped"
+"shell_update_window #3" = "failed"
+"shell_update_window #4" = "skipped"
+"shell_xnfix" = "ok"
+"shell_xnfix #2" = "skipped"
+"shell_xnfix #3" = "ok"
+"shell_xnfix #4" = "skipped"
 "stop_during_init" = "ok"
 "test_invalid_keymap" = "ok"
 "test_valid_keymap" = "ok"
@@ -102,15 +153,15 @@ name = "interactive_shell_SUITE.erl"
 
 [suite.dream]
 "ctrl_keys" = "failed"
-"end_per_group" = "skipped"
+"end_per_group" = "ok"
 "end_per_suite" = "ok"
 "exit_initial" = "failed"
 "external_editor" = "skipped"
 "external_editor_unicode" = "skipped"
-"external_editor_visual" = "skipped"
+"external_editor_visual" = "failed"
 "get_columns_and_rows" = "failed"
 "get_columns_and_rows_escript" = "skipped"
-"init_per_group" = "failed"
+"init_per_group" = "skipped"
 "init_per_suite" = "ok"
 "job_control_local" = "skipped"
 "job_control_remote" = "skipped"
@@ -123,16 +174,30 @@ name = "interactive_shell_SUITE.erl"
 "remsh_expand_compatibility_later_version" = "skipped"
 "remsh_longnames" = "skipped"
 "remsh_no_epmd" = "skipped"
-"shell_clear" = "skipped"
-"shell_combining_unicode" = "skipped"
-"shell_delete" = "skipped"
-"shell_escape_sequence_end_of_prompt_followed_by_unicode" = "skipped"
-"shell_expand_location_above" = "skipped"
-"shell_expand_location_below" = "skipped"
-"shell_format" = "skipped"
+"shell_clear" = "failed"
+"shell_clear #2" = "skipped"
+"shell_clear #3" = "failed"
+"shell_clear #4" = "skipped"
+"shell_combining_unicode" = "failed"
+"shell_combining_unicode #2" = "skipped"
+"shell_delete" = "failed"
+"shell_delete #2" = "skipped"
+"shell_delete #3" = "failed"
+"shell_delete #4" = "skipped"
+"shell_escape_sequence_end_of_prompt_followed_by_unicode" = "failed"
+"shell_expand_location_above" = "failed"
+"shell_expand_location_above #2" = "skipped"
+"shell_expand_location_above #3" = "failed"
+"shell_expand_location_above #4" = "skipped"
+"shell_expand_location_below" = "failed"
+"shell_expand_location_below #2" = "skipped"
+"shell_expand_location_below #3" = "failed"
+"shell_expand_location_below #4" = "skipped"
+"shell_format" = "failed"
+"shell_format #2" = "skipped"
 "shell_full_queue" = "skipped"
 "shell_get_password" = "failed"
-"shell_help" = "skipped"
+"shell_help" = "failed"
 "shell_history" = "skipped"
 "shell_history_corrupt" = "skipped"
 "shell_history_custom" = "skipped"
@@ -142,28 +207,65 @@ name = "interactive_shell_SUITE.erl"
 "shell_history_repair_corrupt" = "skipped"
 "shell_history_resize" = "skipped"
 "shell_history_toggle" = "skipped"
-"shell_huge_input" = "skipped"
-"shell_ignore_pager_commands" = "skipped"
-"shell_insert" = "skipped"
+"shell_huge_input" = "failed"
+"shell_huge_input #2" = "skipped"
+"shell_huge_input #3" = "failed"
+"shell_huge_input #4" = "skipped"
+"shell_ignore_pager_commands" = "failed"
+"shell_ignore_pager_commands #2" = "failed"
+"shell_insert" = "failed"
+"shell_insert #2" = "skipped"
+"shell_insert #3" = "failed"
+"shell_insert #4" = "skipped"
 "shell_invalid_ansi" = "failed"
-"shell_invalid_unicode" = "skipped"
-"shell_multiline_navigation" = "skipped"
-"shell_multiline_prompt" = "skipped"
-"shell_multiline_prompt_ssh" = "skipped"
-"shell_navigation" = "skipped"
-"shell_output_automatic_newline_ansi_escape_sequence" = "skipped"
-"shell_receive_standard_out" = "skipped"
-"shell_search" = "skipped"
-"shell_small_window_multiline_navigation" = "skipped"
-"shell_standard_error_nlcr" = "skipped"
-"shell_support_ansi_input" = "skipped"
-"shell_suspend" = "skipped"
-"shell_transpose" = "skipped"
-"shell_update_window" = "skipped"
-"shell_xnfix" = "skipped"
+"shell_invalid_unicode" = "failed"
+"shell_multiline_navigation" = "failed"
+"shell_multiline_navigation #2" = "skipped"
+"shell_multiline_navigation #3" = "failed"
+"shell_multiline_navigation #4" = "skipped"
+"shell_multiline_prompt" = "failed"
+"shell_multiline_prompt #2" = "skipped"
+"shell_multiline_prompt_ssh" = "failed"
+"shell_multiline_prompt_ssh #2" = "skipped"
+"shell_navigation" = "failed"
+"shell_navigation #2" = "skipped"
+"shell_navigation #3" = "failed"
+"shell_navigation #4" = "skipped"
+"shell_output_automatic_newline_ansi_escape_sequence" = "failed"
+"shell_receive_standard_out" = "failed"
+"shell_receive_standard_out #2" = "skipped"
+"shell_receive_standard_out #3" = "failed"
+"shell_receive_standard_out #4" = "skipped"
+"shell_search" = "failed"
+"shell_search #2" = "skipped"
+"shell_search #3" = "failed"
+"shell_search #4" = "skipped"
+"shell_small_window_multiline_navigation" = "failed"
+"shell_small_window_multiline_navigation #2" = "skipped"
+"shell_small_window_multiline_navigation #3" = "failed"
+"shell_small_window_multiline_navigation #4" = "skipped"
+"shell_standard_error_nlcr" = "ok"
+"shell_standard_error_nlcr #2" = "skipped"
+"shell_support_ansi_input" = "failed"
+"shell_support_ansi_input #2" = "skipped"
+"shell_support_ansi_input #3" = "failed"
+"shell_support_ansi_input #4" = "skipped"
+"shell_suspend" = "failed"
+"shell_transpose" = "failed"
+"shell_transpose #2" = "skipped"
+"shell_transpose #3" = "failed"
+"shell_transpose #4" = "skipped"
+"shell_update_window" = "failed"
+"shell_update_window #2" = "skipped"
+"shell_update_window #3" = "failed"
+"shell_update_window #4" = "skipped"
+"shell_xnfix" = "failed"
+"shell_xnfix #2" = "skipped"
+"shell_xnfix #3" = "failed"
+"shell_xnfix #4" = "skipped"
 "stop_during_init" = "ok"
-"test_invalid_keymap" = "skipped"
-"test_valid_keymap" = "skipped"
+"test_invalid_keymap" = "failed"
+"test_valid_keymap" = "failed"
 "wrap" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
@@ -194,29 +296,6 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 """
 
 [[suite.divergence]]
-case = "end_per_group"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-The suite decides DREAM has the OLD shell and skips the group. The gate is
-`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
-`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
-`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
-and `init_per_group` for `remsh` and `shell_history` returns
-`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
-gate under its other message, `"No new shell found"`.
-
-So these rows say nothing about remote shells, shell history or job control.
-They are the same pty timeout the five `failed` rows in this suite record,
-seen from the group gate instead of from a case body.
-
-ADDRESS, and it should be re-measured rather than re-classified once the pty
-shell answers: whether DREAM passes remsh and shell history is currently
-unknown in both directions, because no case in these groups has ever run.
-"""
-
-[[suite.divergence]]
 case = "exit_initial"
 otp = "ok"
 dream = "failed"
@@ -241,73 +320,9 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 """
 
 [[suite.divergence]]
-case = "external_editor"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
-DEEP list where OTP accepts any `io_lib:chars()`, which failed
-`init_per_group` for the tmux groups and auto-skipped every case inside them.
-`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`) and DREAM answered:
-
-    bad argument
-      in function  os:cmd/1
-         called as os:cmd(["tmux ","-V"])
-         *** argument 1: not a list of characters
-
-Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
-raised here, while flat `os:cmd("echo hi")` worked on both.
-
-`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
-since landed on main and flattens the argument as `io_lib:chars()` requires,
-so the reason these cases were skipped is gone.
-
-VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
-gate that stopped the tmux groups starting is closed. What is NOT known is
-anything about the cases themselves, because none of them has ever run under
-DREAM in either direction. A re-record of this suite is what turns them into
-evidence.
-"""
-
-[[suite.divergence]]
-case = "external_editor_unicode"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
-DEEP list where OTP accepts any `io_lib:chars()`, which failed
-`init_per_group` for the tmux groups and auto-skipped every case inside them.
-`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`) and DREAM answered:
-
-    bad argument
-      in function  os:cmd/1
-         called as os:cmd(["tmux ","-V"])
-         *** argument 1: not a list of characters
-
-Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
-raised here, while flat `os:cmd("echo hi")` worked on both.
-
-`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
-since landed on main and flattens the argument as `io_lib:chars()` requires,
-so the reason these cases were skipped is gone.
-
-VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
-gate that stopped the tmux groups starting is closed. What is NOT known is
-anything about the cases themselves, because none of them has ever run under
-DREAM in either direction. A re-record of this suite is what turns them into
-evidence.
-"""
-
-[[suite.divergence]]
 case = "external_editor_visual"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -322,7 +337,8 @@ DEEP list where OTP accepts any `io_lib:chars()`, which failed
          *** argument 1: not a list of characters
 
 Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
 raised here, while flat `os:cmd("echo hi")` worked on both.
 
 `fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
@@ -358,38 +374,6 @@ come from. One mechanism, two visible shapes.
 ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
 node without error, so this is not a boot failure, and the three non-pty cases
 in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
-"""
-
-[[suite.divergence]]
-case = "init_per_group"
-otp = "skipped"
-dream = "failed"
-classification = "VERIFY"
-note = """
-FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
-DEEP list where OTP accepts any `io_lib:chars()`, which failed
-`init_per_group` for the tmux groups and auto-skipped every case inside them.
-`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`) and DREAM answered:
-
-    bad argument
-      in function  os:cmd/1
-         called as os:cmd(["tmux ","-V"])
-         *** argument 1: not a list of characters
-
-Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
-raised here, while flat `os:cmd("echo hi")` worked on both.
-
-`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
-since landed on main and flattens the argument as `io_lib:chars()` requires,
-so the reason these cases were skipped is gone.
-
-VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
-gate that stopped the tmux groups starting is closed. What is NOT known is
-anything about the cases themselves, because none of them has ever run under
-DREAM in either direction. A re-record of this suite is what turns them into
-evidence.
 """
 
 [[suite.divergence]]
@@ -577,9 +561,54 @@ unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
+case = "shell_clear"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_clear #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_combining_unicode"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_delete"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_delete #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "shell_escape_sequence_end_of_prompt_followed_by_unicode"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -594,7 +623,8 @@ DEEP list where OTP accepts any `io_lib:chars()`, which failed
          *** argument 1: not a list of characters
 
 Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
 raised here, while flat `os:cmd("echo hi")` worked on both.
 
 `fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
@@ -606,6 +636,51 @@ gate that stopped the tmux groups starting is closed. What is NOT known is
 anything about the cases themselves, because none of them has ever run under
 DREAM in either direction. A re-record of this suite is what turns them into
 evidence.
+"""
+
+[[suite.divergence]]
+case = "shell_expand_location_above"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_expand_location_above #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_expand_location_below"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_expand_location_below #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_format"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
@@ -635,7 +710,7 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 [[suite.divergence]]
 case = "shell_help"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -650,7 +725,8 @@ DEEP list where OTP accepts any `io_lib:chars()`, which failed
          *** argument 1: not a list of characters
 
 Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
 raised here, while flat `os:cmd("echo hi")` worked on both.
 
 `fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
@@ -872,9 +948,27 @@ unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
+case = "shell_huge_input"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_huge_input #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "shell_ignore_pager_commands"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -889,7 +983,8 @@ DEEP list where OTP accepts any `io_lib:chars()`, which failed
          *** argument 1: not a list of characters
 
 Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
 raised here, while flat `os:cmd("echo hi")` worked on both.
 
 `fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
@@ -901,6 +996,33 @@ gate that stopped the tmux groups starting is closed. What is NOT known is
 anything about the cases themselves, because none of them has ever run under
 DREAM in either direction. A re-record of this suite is what turns them into
 evidence.
+"""
+
+[[suite.divergence]]
+case = "shell_ignore_pager_commands #2"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_insert"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_insert #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
@@ -928,41 +1050,54 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 """
 
 [[suite.divergence]]
-case = "shell_invalid_unicode"
-otp = "failed"
-dream = "skipped"
-classification = "VERIFY"
+case = "shell_multiline_navigation #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
 note = """
-FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
-DEEP list where OTP accepts any `io_lib:chars()`, which failed
-`init_per_group` for the tmux groups and auto-skipped every case inside them.
-`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`) and DREAM answered:
 
-    bad argument
-      in function  os:cmd/1
-         called as os:cmd(["tmux ","-V"])
-         *** argument 1: not a list of characters
+"""
 
-Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
-raised here, while flat `os:cmd("echo hi")` worked on both.
+[[suite.divergence]]
+case = "shell_multiline_prompt"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
 
-`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
-since landed on main and flattens the argument as `io_lib:chars()` requires,
-so the reason these cases were skipped is gone.
+"""
 
-VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
-gate that stopped the tmux groups starting is closed. What is NOT known is
-anything about the cases themselves, because none of them has ever run under
-DREAM in either direction. A re-record of this suite is what turns them into
-evidence.
+[[suite.divergence]]
+case = "shell_multiline_prompt_ssh"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_navigation"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_navigation #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "shell_output_automatic_newline_ansi_escape_sequence"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -977,7 +1112,8 @@ DEEP list where OTP accepts any `io_lib:chars()`, which failed
          *** argument 1: not a list of characters
 
 Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
 raised here, while flat `os:cmd("echo hi")` worked on both.
 
 `fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
@@ -989,12 +1125,84 @@ gate that stopped the tmux groups starting is closed. What is NOT known is
 anything about the cases themselves, because none of them has ever run under
 DREAM in either direction. A re-record of this suite is what turns them into
 evidence.
+"""
+
+[[suite.divergence]]
+case = "shell_receive_standard_out"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_receive_standard_out #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_search"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_search #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_small_window_multiline_navigation"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_small_window_multiline_navigation #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_support_ansi_input"
+otp = "skipped"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_support_ansi_input #3"
+otp = "skipped"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "shell_suspend"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -1009,7 +1217,8 @@ DEEP list where OTP accepts any `io_lib:chars()`, which failed
          *** argument 1: not a list of characters
 
 Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
 raised here, while flat `os:cmd("echo hi")` worked on both.
 
 `fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
@@ -1024,9 +1233,45 @@ evidence.
 """
 
 [[suite.divergence]]
+case = "shell_transpose"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_transpose #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_xnfix"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_xnfix #3"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "test_invalid_keymap"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -1041,7 +1286,8 @@ DEEP list where OTP accepts any `io_lib:chars()`, which failed
          *** argument 1: not a list of characters
 
 Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
 raised here, while flat `os:cmd("echo hi")` worked on both.
 
 `fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
@@ -1058,7 +1304,7 @@ evidence.
 [[suite.divergence]]
 case = "test_valid_keymap"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -1073,7 +1319,8 @@ DEEP list where OTP accepts any `io_lib:chars()`, which failed
          *** argument 1: not a list of characters
 
 Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
 raised here, while flat `os:cmd("echo hi")` worked on both.
 
 `fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has

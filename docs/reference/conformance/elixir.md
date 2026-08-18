@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-191 suites, 8480 cases. **8480 actually compared**, of which 8386 agree with C BEAM. 152 suites are fully compared and fully agreeing.
+191 suites, 8490 cases. **8490 actually compared**, of which 8395 agree with C BEAM. 153 suites are fully compared and fully agreeing.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -142,7 +142,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `uri_test.exs` | `lib/elixir/test/elixir/uri_test.exs` | 100 | 100 | 100 | 0 | 0 |
 | `version_test.exs` | `lib/elixir/test/elixir/version_test.exs` | 42 | 42 | 42 | 0 | 0 |
 | `assertions_test.exs` | `lib/ex_unit/test/ex_unit/assertions_test.exs` | 102 | 102 | 102 | 0 | 0 |
-| `callbacks_test.exs` | `lib/ex_unit/test/ex_unit/callbacks_test.exs` | 16 | 16 | 13 | 3 | 0 |
+| `callbacks_test.exs` | `lib/ex_unit/test/ex_unit/callbacks_test.exs` | 19 | 19 | 19 | 0 | 0 |
 | `capture_io_test.exs` | `lib/ex_unit/test/ex_unit/capture_io_test.exs` | 28 | 28 | 28 | 0 | 0 |
 | `capture_log_test.exs` | `lib/ex_unit/test/ex_unit/capture_log_test.exs` | 11 | 11 | 11 | 0 | 0 |
 | `case_template_test.exs` | `lib/ex_unit/test/ex_unit/case_template_test.exs` | 5 | 5 | 5 | 0 | 0 |
@@ -206,7 +206,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `profile.fprof_test.exs` | `lib/mix/test/mix/tasks/profile.fprof_test.exs` | 9 | 9 | 4 | 5 | 0 |
 | `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 15 | 13 | 2 | 0 |
 | `release.init_test.exs` | `lib/mix/test/mix/tasks/release.init_test.exs` | 3 | 3 | 3 | 0 | 0 |
-| `release_test.exs` | `lib/mix/test/mix/tasks/release_test.exs` | 14 | 14 | 0 | 14 | 0 |
+| `release_test.exs` | `lib/mix/test/mix/tasks/release_test.exs` | 21 | 21 | 3 | 18 | 0 |
 | `run_test.exs` | `lib/mix/test/mix/tasks/run_test.exs` | 8 | 8 | 8 | 0 | 0 |
 | `source_test.exs` | `lib/mix/test/mix/tasks/source_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `test_test.exs` | `lib/mix/test/mix/tasks/test_test.exs` | 40 | 40 | 40 | 0 | 0 |
@@ -530,14 +530,6 @@ rather than about port support.
 - **`test Kernel.Typespec errors repeated optional callback`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 - **`test Kernel.Typespec errors spec for undefined function`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 - **`test Kernel.Typespec errors unknown optional callback`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
-### `callbacks_test.exs`
-
-`lib/ex_unit/test/ex_unit/callbacks_test.exs`
-
-- **`test doesn't choke on dead supervisor`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test ok`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test raises an error when overriding a reserved callback key in setup`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 
 ### `case_test.exs`
 
@@ -1373,42 +1365,6 @@ Silent, and a performance cliff rather than a wrong answer: unconsolidated
 protocol dispatch still works, it just takes the slow path, so a release ships
 slower than intended with nothing reporting it.
 - **`test tar with default options`** — ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
-disk:
-
-    ** (File.CopyError) could not copy recursively from
-    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
-        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
-
-ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
-register already carries: DREAM re-derives the root from the live code path,
-loading one application out of the in-binary OTP archive rewrites it to the
-virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
-all, so `File.cp_r!/3` cannot read from it.
-
-Recorded across every case here that assembles a release with ERTS, because
-they share one cause and one fix. That fix has two parts the register already
-separates: pin the root for the VM's lifetime, and decide what an
-embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
-cannot serve `include_erts`.
-- **`test tar without ERTS and custom path`** — ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
-disk:
-
-    ** (File.CopyError) could not copy recursively from
-    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
-        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
-
-ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
-register already carries: DREAM re-derives the root from the live code path,
-loading one application out of the in-binary OTP archive rewrites it to the
-virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
-all, so `File.cp_r!/3` cannot read from it.
-
-Recorded across every case here that assembles a release with ERTS, because
-they share one cause and one fix. That fix has two parts the register already
-separates: pin the root for the VM's lifetime, and decide what an
-embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
-cannot serve `include_erts`.
-- **`test tar without ERTS when a previous build included ERTS`** — ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from

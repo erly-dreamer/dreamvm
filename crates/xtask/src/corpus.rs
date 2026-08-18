@@ -3191,6 +3191,20 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
             ids.len(),
         ));
     }
+    // A baseline recorded as COMPLETE whose two engines did not reach the same
+    // cases. See [`engine_case_asymmetry`] for why that is evidence rather
+    // than a curiosity.
+    let mut asymmetric: Vec<String> = Vec::new();
+    for suite in &baselined {
+        let path = suite.baseline_path(&root);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(report) = engine_case_asymmetry(&text, suite)? {
+            asymmetric.push(report);
+        }
+    }
+
     // A baseline whose suite is no longer in the corpus is the other direction:
     // the version moved under us.
     let all_candidates: BTreeSet<&SuiteId> = candidates.values().flatten().collect();
@@ -3217,6 +3231,14 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
                 .join(", ")
         );
     }
+    if !asymmetric.is_empty() {
+        eprintln!(
+            "  {} baseline(s) claim a finished run whose two engines did not reach the same \
+             cases:\n{}",
+            asymmetric.len(),
+            asymmetric.join("\n")
+        );
+    }
     if check && (missing_total > 0 || !orphaned.is_empty()) {
         return Err(format!(
             "{missing_total} corpus suite(s) have no baseline and {} baseline(s) name a suite the \
@@ -3225,7 +3247,111 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
             orphaned.len()
         ));
     }
+    if check && !asymmetric.is_empty() {
+        return Err(format!(
+            "{} baseline(s) are recorded as COMPLETE but their two engines did not reach the \
+             same cases. One of them stopped short, and the file does not say so, which is \
+             exactly the claim the completeness gates exist to stop being made silently. \
+             Re-record each with `cargo xtask corpus regen <suite>`: a run that truly did not \
+             finish records an `[incomplete]` table, and a suite whose engines genuinely \
+             disagree about which cases exist is a structural judgement that belongs in \
+             `suite_classification` with its reason.",
+            asymmetric.len()
+        ));
+    }
     Ok(())
+}
+
+/// A COMPLETE baseline whose two engines did not reach the same TEST CASES,
+/// rendered for a terminal; `None` when the record is symmetric or already
+/// honest about not having finished.
+///
+/// The two engines run the same `.beam` through the same runner, so which test
+/// cases each reaches is a property of the suite rather than of the engine.
+/// When those sets differ inside a record that claims to have finished, one of
+/// the runs stopped short and nothing in the file says so. That is the claim
+/// the completeness gates refuse at record time, caught here for the records
+/// written before those gates existed and for the ExUnit corpora the gates
+/// cannot reach: `ets_SUITE` recorded 166 oracle cases against 2 of DREAM's
+/// and `global_SUITE` 44 against 1, and both read on the status page as
+/// ordinary small suites, because the per-suite case count is DREAM's alone.
+///
+/// Common Test's own fixtures are excluded from the comparison, and that
+/// exclusion is load-bearing rather than tidiness. A suite whose
+/// `init_per_suite` is SKIPPED under one engine is auto-skipped whole, and
+/// Common Test then never enters a group, so it writes no `init_per_group` or
+/// `end_per_group` at all -- while the other engine, which got in, writes
+/// both. `net_SUITE` does exactly that: eleven test cases on each side, every
+/// one of DREAM's skipped behind a skipped `init_per_suite`, and two fixture
+/// keys the oracle has that DREAM does not. That run finished. Counting
+/// fixtures would call it truncated, which is the false positive that would
+/// make this check unusable. How often the framework entered a group is
+/// bookkeeping; which cases each engine reached is the measurement.
+///
+/// A record carrying `[incomplete]` is skipped because it already says so. A
+/// record carrying `suite_classification` is skipped because a structural
+/// judgement, with the reason that field requires, has already taken the whole
+/// suite out of per-case review.
+fn engine_case_asymmetry(text: &str, suite: &SuiteId) -> Result<Option<String>, String> {
+    if incomplete_record(text).is_some() || suite_classification(text).is_some() {
+        return Ok(None);
+    }
+    let parsed: toml::Value =
+        toml::from_str(text).map_err(|e| format!("{}: parsing: {e}", suite.qualified()))?;
+    let Some(entry) = parsed
+        .get("suite")
+        .and_then(toml::Value::as_array)
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(suite.name()))
+        })
+    else {
+        return Ok(None);
+    };
+    let cases = |key: &str| -> BTreeSet<String> {
+        entry
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .map(|table| {
+                table
+                    .keys()
+                    .filter(|case| !is_ct_fixture(case))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (otp, dream) = (cases("otp"), cases("dream"));
+    if otp == dream {
+        return Ok(None);
+    }
+    let render = |missing: Vec<&String>| -> String {
+        let shown: Vec<&str> = missing.iter().take(4).map(|case| case.as_str()).collect();
+        match missing.len() {
+            0 => String::new(),
+            n if n > shown.len() => format!("{} (and {} more)", shown.join(", "), n - shown.len()),
+            _ => shown.join(", "),
+        }
+    };
+    let only_otp: Vec<&String> = otp.difference(&dream).collect();
+    let only_dream: Vec<&String> = dream.difference(&otp).collect();
+    let mut line = format!(
+        "    {}: {} oracle test case(s), {} DREAM test case(s)",
+        suite.qualified(),
+        otp.len(),
+        dream.len()
+    );
+    if !only_otp.is_empty() {
+        line.push_str(&format!(
+            "\n      only the oracle ran: {}",
+            render(only_otp)
+        ));
+    }
+    if !only_dream.is_empty() {
+        line.push_str(&format!("\n      only DREAM ran: {}", render(only_dream)));
+    }
+    Ok(Some(line))
 }
 
 /// `cargo xtask corpus-regen-all [--jobs N] [--only PATTERN] [--rerecord]` --
@@ -3518,9 +3644,9 @@ mod tests {
 
     use super::{
         Abort, AbortReason, BaselineProvenance, Engine, SuiteId, SuiteStatus, Verdict,
-        driver_verdict, included_headers, incomplete_record, parse_suite_log_text,
-        qualified_modules, render_baseline, render_status, suite_status, toml_multiline,
-        unfinished_tail,
+        driver_verdict, engine_case_asymmetry, included_headers, incomplete_record,
+        parse_suite_log_text, qualified_modules, render_baseline, render_status, suite_status,
+        toml_multiline, unfinished_tail,
     };
 
     fn provenance() -> BaselineProvenance {
@@ -3984,6 +4110,98 @@ mod tests {
         // A case that runs once is untouched, which is what keeps this change
         // off every baseline whose suite has no repeats.
         assert_eq!(verdicts.get("only_alpha"), Some(&Verdict::Ok));
+    }
+
+    /// A complete record whose two engines reached different TEST CASES is one
+    /// of them having stopped short without saying so, and the check has to see
+    /// it. The shape is `ets_SUITE`'s: the oracle ran the suite and DREAM
+    /// recorded a two-entry prefix.
+    #[test]
+    fn a_complete_record_whose_engines_reached_different_cases_is_reported() {
+        let suite = SuiteId::new("otp", "lib/stdlib/test/ets_SUITE.erl");
+        let otp = verdicts(&[
+            ("init_per_suite", Verdict::Ok),
+            ("bad_table", Verdict::Ok),
+            ("baddelete", Verdict::Ok),
+        ]);
+        let dream = verdicts(&[("init_per_suite", Verdict::Ok)]);
+        let rendered = render_baseline(
+            &suite,
+            &provenance(),
+            &otp,
+            &dream,
+            Duration::from_secs(300),
+            &[],
+            None,
+        );
+
+        let report = engine_case_asymmetry(&rendered, &suite)
+            .expect("a well-formed baseline parses")
+            .expect("the two engines did not reach the same cases");
+        assert!(report.contains("bad_table"), "{report}");
+    }
+
+    /// The false positive that would make the check unusable, and the reason it
+    /// counts test cases rather than every key.
+    ///
+    /// This is `net_SUITE` reduced: DREAM's `init_per_suite` is SKIPPED, so
+    /// Common Test auto-skips the suite whole and never enters a group, and so
+    /// writes no `init_per_group` at all -- while the oracle, which got in,
+    /// writes one. Both engines reached the same test cases and both runs
+    /// FINISHED. Counting Common Test's own fixtures would call that
+    /// truncated.
+    #[test]
+    fn a_group_the_oracle_alone_entered_is_not_a_truncated_run() {
+        let suite = SuiteId::new("otp", "lib/kernel/test/net_SUITE.erl");
+        let otp = verdicts(&[
+            ("init_per_suite", Verdict::Ok),
+            ("init_per_group", Verdict::Ok),
+            ("end_per_group", Verdict::Ok),
+            ("api_b_gethostname", Verdict::Ok),
+        ]);
+        let dream = verdicts(&[
+            ("init_per_suite", Verdict::Skipped),
+            ("api_b_gethostname", Verdict::Skipped),
+        ]);
+        let rendered = render_baseline(
+            &suite,
+            &provenance(),
+            &otp,
+            &dream,
+            Duration::from_secs(300),
+            &[],
+            None,
+        );
+
+        assert_eq!(
+            engine_case_asymmetry(&rendered, &suite).expect("parses"),
+            None,
+            "a suite skipped at init_per_suite enters no group, and that is not truncation"
+        );
+    }
+
+    /// A record that already says it did not finish is not asked again. The
+    /// `[incomplete]` table is the honest answer, and re-reporting it would
+    /// make the check fire on every partial record in the corpus.
+    #[test]
+    fn a_partial_record_is_not_reported_as_asymmetric() {
+        let suite = SuiteId::new("otp", "lib/stdlib/test/ets_SUITE.erl");
+        let otp = verdicts(&[("a", Verdict::Ok), ("b", Verdict::Ok)]);
+        let dream = verdicts(&[("a", Verdict::Ok)]);
+        let rendered = render_baseline(
+            &suite,
+            &provenance(),
+            &otp,
+            &dream,
+            Duration::from_secs(300),
+            &[Abort::new(Engine::Dream, AbortReason::Truncated, "stopped")],
+            None,
+        );
+
+        assert_eq!(
+            engine_case_asymmetry(&rendered, &suite).expect("parses"),
+            None
+        );
     }
 
     /// A log with nothing in it is unfinished, not finished. The `find` that

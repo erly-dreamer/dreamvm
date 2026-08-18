@@ -49,6 +49,7 @@ name = "digraph_SUITE.erl"
 "otp_8066" = "ok"
 "path" = "ok"
 "vertex_names" = "ok"
+"vertex_names #2" = "ok"
 "vertices" = "ok"
 
 [suite.dream]
@@ -66,4 +67,5 @@ name = "digraph_SUITE.erl"
 "otp_8066" = "ok"
 "path" = "ok"
 "vertex_names" = "ok"
+"vertex_names #2" = "ok"
 "vertices" = "ok"

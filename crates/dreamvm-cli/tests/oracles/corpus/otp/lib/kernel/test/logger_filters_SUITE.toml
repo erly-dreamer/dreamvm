@@ -44,49 +44,8 @@ name = "logger_filters_SUITE.erl"
 
 [suite.dream]
 "domain" = "ok"
+"end_per_suite" = "ok"
 "init_per_suite" = "ok"
 "level" = "ok"
 "progress" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "end_per_suite"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM stops mid-suite: `dream = "absent"` means the case never ran. The suite
-log shows `remote_gl` STARTED and never ended, so `end_per_suite` never ran
-either, which is why an `ok` case and a `failed` case are both recorded absent.
-The three cases before it (`domain`, `level`, `progress`) all pass.
-
-`remote_gl` sets a log event's group leader to a process on another node, so it
-is the first case in this suite that needs a peer. That places it with the peer
-rows elsewhere in this batch rather than with `logger`'s filters, none of which
-disagree.
-
-ADDRESS, and the wedge is the part to fix first: a case that hangs takes the
-rest of the suite with it, so nothing after `remote_gl` has ever been measured.
-"""
-
-[[suite.divergence]]
-case = "remote_gl"
-otp = "failed"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM stops mid-suite: `dream = "absent"` means the case never ran. The suite
-log shows `remote_gl` STARTED and never ended, so `end_per_suite` never ran
-either, which is why an `ok` case and a `failed` case are both recorded absent.
-The three cases before it (`domain`, `level`, `progress`) all pass.
-
-`remote_gl` sets a log event's group leader to a process on another node, so it
-is the first case in this suite that needs a peer. That places it with the peer
-rows elsewhere in this batch rather than with `logger`'s filters, none of which
-disagree.
-
-ADDRESS, and the wedge is the part to fix first: a case that hangs takes the
-rest of the suite with it, so nothing after `remote_gl` has ever been measured.
-"""
+"remote_gl" = "failed"
