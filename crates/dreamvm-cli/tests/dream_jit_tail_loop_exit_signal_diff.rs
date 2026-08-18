@@ -28,7 +28,7 @@
 //!     `request_system_task` reply is produced by the target's own drain and
 //!     `erlang:garbage_collect/2` waits in a `receive` with no `after`.
 //!
-//! `unsafe-jit` is default-on for the shipped binary (ADR 0024), so this is the
+//! `unsafe-jit` is default-on for the default-feature binary (ADR 0024), so this is the
 //! default execution path for any hot loop the JIT admits, and an unkillable
 //! busy loop is a BEAM-compat break rather than a performance question.
 //!
