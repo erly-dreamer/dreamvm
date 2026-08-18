@@ -24,6 +24,22 @@ under-hold collection. One recorded divergence remains: OTP pauses a
 suspended process's receive timer, while DREAM lets the absolute deadline
 elapse (see the parity register).
 
+Signals queued behind a fatal exit are no longer lost when the target is
+parked on an asynchronous operation. A process blocked in a socket read, a
+file operation, or any other trapping call used to have its whole signal
+queue discarded while the scheduler searched it for the exit, so a `link/1`
+or `monitor/2` request that arrived in that window was answered to nobody:
+the observer waited on a `DOWN` that could never arrive, and a supervisor
+built on that `DOWN` parked forever. The queue is now folded exactly as it is
+for any other process, so a request that reached the target reports the
+target's real exit reason, one that arrived after it reports `noproc`, and a
+pending `unlink/1` still gets its acknowledgement. In the same path an
+abnormal port exit (`badsig`) is now fatal to a parked non-trapping owner
+instead of being dropped, which had left the owner alive with its parked
+operation silently abandoned and running the code after the blocking call. A
+real-BEAM differential locks the port-exit behaviour against pinned OTP
+29.0.5.
+
 Unix `os:cmd/1,2` no longer blocks a scheduler thread while a command runs.
 The caller traps while a cancellable worker owns the shell and one merged
 stdout/stderr pipe, so other processes keep running, and a background child

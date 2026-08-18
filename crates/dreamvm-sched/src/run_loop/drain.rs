@@ -178,6 +178,22 @@ fn node_name_atom(node: &NodeName) -> Atom {
         .expect("a validated node name always fits in a BEAM atom")
 }
 
+/// How an off-slot signal fold for a parked resident ended.
+///
+/// See [`Scheduler::fold_parked_signals`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParkedFoldOutcome {
+    /// Every queued signal was folded and the resident is still parked. The
+    /// caller owns whatever it was going to do next.
+    Drained,
+    /// A bounded deferred-message build slice ran and published its own
+    /// continuation turn. Signals remain queued behind the placeholder.
+    Yielded,
+    /// A fatal signal terminated the resident through the auxiliary teardown
+    /// path. It is no longer in the table.
+    Terminated,
+}
+
 impl Scheduler {
     /// Enforce queue backstops for fiber process homes before their poller can
     /// consume a delivery. Fibers do not pass through the ordinary bytecode
@@ -520,51 +536,8 @@ impl Scheduler {
             return;
         }
 
-        let mut secondary_wakeups = Vec::new();
-        let scheduler_id = self.scheduler_id().get();
-        let result = {
-            let mut residents = ResidentOps::bind(&mut self.kernel.table, None);
-            let result = dreamvm_interp::service_parked_process_signals(
-                &mut residents,
-                &self.env.atom_table,
-                &mut secondary_wakeups,
-                scheduler_id,
-                pid,
-            );
-            // `accept_system_task` arms the same one-shot that makes an
-            // in-slot target yield to its scheduler boundary. This target is
-            // already off-slot and the work is served below, so consume the
-            // global one-shot before another resident can inherit it.
-            let _ = residents.take_pending_self_system_task();
-            residents.queue_wakeups(secondary_wakeups);
-            result
-        };
-
-        match result {
-            Ok(()) => {}
-            Err(InterpError::Exception(exception)) => {
-                debug_assert_eq!(exception.class, ExceptionClass::Exit);
-                let reason = OffHeapTerm::detach(&exception.value).into_term();
-                self.terminate_process_immediately(pid, ExitReason::from_exit_term(reason));
-                return;
-            }
-            Err(InterpError::DeferredMessageBuildYielded { reductions }) => {
-                self.charge_parked_system_reductions(pid, reductions);
-                ResidentOps::bind(&mut self.kernel.table, None).queue_wakeup(pid.clone());
-                return;
-            }
-            Err(other) => {
-                // Framework invariant, not a reachable bytecode state: the
-                // parked fold never enters the dispatch loop, so the only error
-                // channels `drain_signals_inner` has are the exit-exception and
-                // deferred-build-yield arms handled above. `Yielded`,
-                // `WaitingForMessage`, `Trapped`, and the other control states
-                // are produced exclusively by instruction dispatch, which this
-                // service never invokes. Reaching this arm means the signal
-                // fold itself changed shape; fail fast per
-                // `docs/stewardship/resilience.md`.
-                panic!("parked signal service returned interpreter control state: {other}")
-            }
+        if !matches!(self.fold_parked_signals(pid), ParkedFoldOutcome::Drained) {
+            return;
         }
 
         if !self
@@ -577,6 +550,75 @@ impl Scheduler {
         }
         self.serve_suspended_system_gc(pid, &resident_pid);
         self.serve_suspended_system_code_checks(pid, &resident_pid);
+    }
+
+    /// Fold every signal queued for the off-slot resident `pid` through the
+    /// interpreter's own reduction-boundary signal fold.
+    ///
+    /// One fold serves both ways a resident can be parked -- held by an
+    /// explicit `suspend`, or waiting on an asynchronous operation -- so a
+    /// signal means the same thing in both. Every variant keeps its arrival
+    /// slot and its documented conversion: trappable exits and monitor DOWNs
+    /// become mailbox messages, relationship operations apply to the resident,
+    /// and the first fatal exit or port exit surfaces as an uncatchable exit
+    /// exception rather than terminating the process inside the fold. The
+    /// caller terminates, which keeps the complete auxiliary teardown (owned
+    /// ports, ETS tables, resource owners, exit trace) that an off-slot death
+    /// needs.
+    ///
+    /// The fold never enters the dispatch loop: no bytecode runs between a
+    /// fatal signal and the death.
+    ///
+    /// OTP: `erl_proc_sig_queue.c::erts_proc_sig_handle_incoming` folds each
+    /// signal it reaches and stops at the one that starts the exit;
+    /// `erts_proc_sig_handle_exit` then drains what is left.
+    fn fold_parked_signals(&mut self, pid: &DreamPid) -> ParkedFoldOutcome {
+        let mut secondary_wakeups = Vec::new();
+        let scheduler_id = self.scheduler_id().get();
+        let result = {
+            let mut residents = ResidentOps::bind(&mut self.kernel.table, None);
+            let result = dreamvm_interp::service_parked_process_signals(
+                &mut residents,
+                &self.env.atom_table,
+                &mut secondary_wakeups,
+                scheduler_id,
+                pid,
+            );
+            // `accept_system_task` arms the same one-shot that makes an in-slot
+            // target yield to its scheduler boundary. This target is already
+            // off-slot and its work is served by the caller, so consume the
+            // global one-shot before another resident can inherit it.
+            let _ = residents.take_pending_self_system_task();
+            residents.queue_wakeups(secondary_wakeups);
+            result
+        };
+
+        match result {
+            Ok(()) => ParkedFoldOutcome::Drained,
+            Err(InterpError::Exception(exception)) => {
+                debug_assert_eq!(exception.class, ExceptionClass::Exit);
+                let reason = OffHeapTerm::detach(&exception.value).into_term();
+                self.terminate_process_immediately(pid, ExitReason::from_exit_term(reason));
+                ParkedFoldOutcome::Terminated
+            }
+            Err(InterpError::DeferredMessageBuildYielded { reductions }) => {
+                self.charge_parked_system_reductions(pid, reductions);
+                ResidentOps::bind(&mut self.kernel.table, None).queue_wakeup(pid.clone());
+                ParkedFoldOutcome::Yielded
+            }
+            Err(other) => {
+                // Framework invariant, not a reachable bytecode state: the
+                // parked fold has no dispatch loop, so the only error channels
+                // `drain_signals_inner` has are the exit-exception and
+                // deferred-build-yield arms handled above. `Yielded`,
+                // `WaitingForMessage`, `Trapped`, and the other control states
+                // are produced exclusively by instruction dispatch, which this
+                // service never invokes. Reaching this arm means the signal
+                // fold itself changed shape; fail fast per
+                // `docs/stewardship/resilience.md`.
+                panic!("parked signal service returned interpreter control state: {other}")
+            }
+        }
     }
 
     fn charge_parked_system_reductions(&mut self, pid: &DreamPid, reductions: u32) {
@@ -7881,49 +7923,40 @@ impl Scheduler {
                 proc.mailbox_await = None;
                 proc.trap_wants_mailbox = false;
             }
-            // Apply the fatal exit HERE, from the signal itself, so no bytecode
-            // can execute between the signal and the death. Non-fatal signals
-            // queued ahead of it are consumed in order (they are inert for a
-            // dying process: a `normal` exit to a non-trapping owner, a monitor
-            // bookkeeping op); the FIRST fatal one terminates.
-            let trap_exit = self
-                .kernel
-                .table
-                .get(pid)
-                .map(|p| p.flags.trap_exit)
-                .unwrap_or(false);
-            while let Some(signal) = self.kernel.table.get_mut(pid).and_then(|p| p.next_signal()) {
-                if let dreamvm_process::Signal::Exit {
-                    reason,
-                    link_exit,
-                    normal_kills,
-                    ..
-                } = signal
-                {
-                    let fatal = match &reason {
-                        dreamvm_process::ExitReason::Normal => normal_kills && !trap_exit,
-                        dreamvm_process::ExitReason::Abnormal(_) => !trap_exit,
-                        dreamvm_process::ExitReason::Kill => !link_exit || !trap_exit,
-                    };
-                    if fatal {
-                        // `kill` becomes the observable reason `killed` for
-                        // links/monitors, exactly as OTP does.
-                        let applied = match reason {
-                            dreamvm_process::ExitReason::Kill => {
-                                dreamvm_process::ExitReason::Abnormal(Term::atom(
-                                    erly_symbols::Atom::from_utf8(b"killed").expect("static atom"),
-                                ))
-                            }
-                            other => other,
-                        };
-                        tracing::trace!(
-                            target: "dreamvm_sched::trap_resume",
-                            "fatal_exit_killed_trap_parked_process_without_resuming",
-                        );
-                        self.terminate_process_immediately(pid, applied);
-                        return;
-                    }
+            // Apply the queued signals HERE, from the signals themselves, so no
+            // bytecode can execute between the fatal one and the death. The
+            // arrival-ordered PREFIX ahead of it is applied, not discarded:
+            // OTP's `erts_proc_sig_handle_incoming` folds every signal it
+            // reaches normally and only hands the REMAINDER to
+            // `erts_proc_sig_handle_exit`. A queued `Monitor` or `Link` in that
+            // prefix therefore becomes a real relationship whose observer sees
+            // the dying process's own reason, and one behind the fatal signal
+            // is answered `noproc` by
+            // `ProcessTable::clean_up_exit_relationship_signals`. Popping the
+            // prefix here and inspecting only `Signal::Exit` destroyed both
+            // halves: the observer was never answered at all, and a queued
+            // `PortExit` -- fatal to a non-trapping owner per
+            // `erl_proc_sig_queue.c::handle_exit_signal` -- was dropped
+            // entirely, leaving the process alive with its parked op abandoned.
+            //
+            // This is the same fold `Self::service_suspended_process_signals`
+            // runs for a suspended resident, so a signal means the same thing
+            // whether its owner is parked under `suspend` or parked on I/O.
+            match self.fold_parked_signals(pid) {
+                ParkedFoldOutcome::Terminated => {
+                    tracing::trace!(
+                        target: "dreamvm_sched::trap_resume",
+                        "fatal_exit_killed_trap_parked_process_without_resuming",
+                    );
+                    return;
                 }
+                // A bounded deferred-message slice ran and published its own
+                // continuation turn. The fatal signal is still queued behind
+                // the placeholder, so re-entering this path is what advances
+                // it; resuming would run the continuation this arm exists to
+                // prevent.
+                ParkedFoldOutcome::Yielded => return,
+                ParkedFoldOutcome::Drained => {}
             }
             // Unreachable in practice (`has_pending_fatal_exit` just said one is
             // queued), but if the queue changed under us, fall through to the

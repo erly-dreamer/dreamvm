@@ -890,7 +890,9 @@ is:
   ordinary signal fold (`service_parked_process_signals`) without entering the
   dispatch loop. Trappable exits and monitor DOWNs convert into mailbox
   messages at their arrival slots; relationship signals (link, unlink,
-  monitor, demonitor, group leader) apply as usual.
+  monitor, demonitor, group leader) apply as usual. The same fold serves a
+  trap-parked resident interrupted by a fatal exit, so what a signal means
+  never depends on which kind of park its owner is in.
 - An untrappable exit terminates the resident immediately through the same
   auxiliary teardown path other off-slot deaths use. No bytecode runs between
   the signal and the death.
@@ -1151,6 +1153,25 @@ An asynchronous BIF returns a trap future instead of calling
 exception into the saved interpreter state, and re-enqueues the process. Exit
 cleanup cancels and reaps a pending trap. Trap candidates are indexed; do not
 replace that with a full process-table scan.
+
+A queued exit that the parked process would observe interrupts its trap. Fatal
+exits and direct `exit/2` requests interrupt; a trapped linked exit stays
+ordered behind the in-flight operation. A fatal interrupt folds the process's
+queued signals through the same parked signal service a suspended resident uses
+rather than consuming them in search of an exit. The arrival-ordered prefix
+ahead of the fatal signal applies normally, so a link or monitor request that
+reached the process becomes a real relationship whose peer is told the
+process's own exit reason; whatever remains behind the fatal signal is answered
+by the table's exit cleanup with `noproc` and the correlated unlink
+acknowledgement. A port exit takes the same receiver-owned `trap_exit` decision
+as a process exit, so an abnormal one is fatal to a parked non-trapping owner
+and never leaves it alive with its operation quietly abandoned. Nothing queued
+is discarded, and no bytecode runs between the fatal signal and the death.
+
+OTP authority: `erl_proc_sig_queue.c` `erts_proc_sig_handle_incoming` folds
+every signal it reaches and stops at the one that starts the exit;
+`erts_proc_sig_handle_exit` then drains the remainder, answering a queued
+monitor or link with `noproc` and acknowledging a queued unlink.
 
 Ready results carry an explicit ownership disposition. The default path deep
 copies the complete value into the resuming process, which remains mandatory
