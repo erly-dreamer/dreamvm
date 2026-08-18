@@ -26,13 +26,6 @@ term-address-tournament = []
 # Constructors remain on the legacy representation until the atomic V1a
 # vertical crosses them.
 term-heap-kernel-migration = []
-# Default-off A/B harness for the large-map storage kernel decision (ADR 0051
-# tournament shape): one `instructions:u` comparison of get/insert/update/
-# iterate between the previous `imbl::HashMap` storage and the in-tree
-# `otp_hamt` kernel. Private to this crate, no runtime consumer, deleted once
-# the decision is recorded.
-map-kernel-ab = []
-
 # Internal witness selected by every native entry that still consumes the
 # owning `Term` word ABI. The term crate is Cargo's feature-unification
 # convergence point, so it rejects this witness when the temporary migration
@@ -69,10 +62,6 @@ stats_alloc = "0.1"
 # `Term::copy_into` -- the cross-boundary deep copy a message send pays into the
 # receiver's arena -- across representative message shapes. Run under
 # `--features unsafe-arena` to instrument the shipped copying-collector path.
-[[example]]
-name = "map_kernel_ab"
-required-features = ["map-kernel-ab"]
-
 [[bench]]
 name = "term_copy"
 harness = false

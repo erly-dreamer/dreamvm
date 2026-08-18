@@ -461,8 +461,9 @@ impl<K, V> OtpHamtMap<K, V> {
     /// Borrowing point lookup.
     ///
     /// Identical routing to [`Self::get`], but the result borrows the retained
-    /// leaf instead of cloning its `Arc`. The production `Term` map uses this
-    /// on the hot read path, where the caller only reads through the borrow.
+    /// leaf instead of cloning its `Arc`. Retained for the map owner a later
+    /// cutover puts on this kernel: a `Term` read path only reads through the
+    /// borrow and must not pay a refcount pair for it.
     pub(crate) fn get_ref<S>(
         &self,
         hash: MapKeyHash64,

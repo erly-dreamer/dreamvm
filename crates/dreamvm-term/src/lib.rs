@@ -156,9 +156,6 @@ mod legacy_family_bridge;
 #[cfg(feature = "legacy-owning-term-abi")]
 mod legacy_owning_term_abi;
 mod magic;
-#[cfg(feature = "map-kernel-ab")]
-#[doc(hidden)]
-pub mod map_kernel_ab;
 pub mod match_context;
 mod native_resource;
 #[allow(unsafe_code)]
@@ -173,11 +170,6 @@ mod storage_observation;
 #[allow(unsafe_code)]
 mod tagged;
 mod term;
-// Tournament-only: the production large-map owner has not switched to this
-// adapter. See docs/perf/experiments/large-map-storage-kernel.md.
-#[cfg(feature = "map-kernel-ab")]
-#[allow(dead_code)]
-mod term_hamt;
 mod transfer;
 mod vm_identity;
 

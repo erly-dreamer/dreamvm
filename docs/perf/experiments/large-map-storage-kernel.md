@@ -1,11 +1,13 @@
 # Large-map storage kernel A/B
 
-Status: measured, decision open; the `otp_hamt` kernel is 3x to 7x more
-`instructions:u` than `imbl::HashMap` on every large-map mutation and on
-iteration, so the L3 enumeration-order fix cannot ride on a straight kernel
-migration as designed
+Status: REJECTED. The `otp_hamt` kernel costs 3x to 7x more `instructions:u`
+than `imbl::HashMap` on every large-map mutation and on iteration, so
+production `HamtMapStorage` keeps `imbl` and the L3 enumeration-order fix took
+the fallback instead. Two of the three causes are design properties of the
+kernel rather than tuning gaps. The harness has been deleted per ADR 0051;
+this packet and Git history are the evidence.
 
-## The named unresolved decision
+## The decision this tournament closed
 
 Whether production `HamtMapStorage` can move off `imbl::HashMap` onto a
 `Term`-keyed adapter over the in-tree `otp_hamt` kernel. That migration was
@@ -80,26 +82,37 @@ Points 1 and 2 are design properties, not tuning gaps. Closing them means
 either a non-transactional fast path beside the transactional one, or accepting
 the cost.
 
+## What was done instead
+
+L3 took the cheaper fallback the design call had also named: keep `imbl`,
+replace its `RandomState` with a fixed deterministic hasher, and build the
+enumeration in `imbl` trie order instead of sorting. That closes the defect
+now, deletes an `O(n log n)` sort per enumeration rather than adding cost, and
+gives up only one thing: an extra observable order flip when the HAMT train
+later converges production maps onto a kernel. Pre-1.0, with enumeration order
+unspecified in OTP and the corpus baselines cheap to re-record, that is a small
+price against a 3x-to-7x mutation regression.
+
+The migration's other stated benefit, giving the C1-selected kernel its first
+production consumer, is not available at this price and was not bought.
+
 ## What this does not settle
 
-The L3 defect is unaffected by this result and remains open. Ascending-term
-enumeration order makes `ets_SUITE:make_lm_with_dollar/3` non-terminating,
-because the helper doubles its map until the atom key `'$1'` sits between
-integer keys and a sorted order never puts it there. The bounded ratchet in
-`crates/dreamvm-term/tests/large_map_iteration_distribution.rs` reproduces that
-deterministically and is `#[ignore]`d until the order changes.
+Points 1 and 2 above are the open question for the C1 HAMT train, and they
+are not L3's to answer. Closing them means either a second non-transactional
+fast path beside the transactional one, or accepting the cost. Do not let the
+train assume `otp_hamt` is drop-in production map storage: it is currently a
+transactional heap-copy kernel that happens to also be a map.
 
-The design call also named a cheaper fallback: keep `imbl`, replace its
-`RandomState` with a fixed deterministic hasher, and build the snapshot in
-`imbl` trie order instead of sorting. That was deliberately not taken here. It
-fixes L3 at S size but leaves a third order in play and forces a second
-observable order change when the HAMT train later converges production maps
-onto the kernel. That trade is the open decision this packet exists to inform.
+`otp_hamt::get_ref`, the borrowing point lookup the adapter needed, is retained
+for that cutover. Everything else the tournament added is deleted, as ADR 0051
+requires once a decision is recorded: the `map-kernel-ab` feature,
+`term_hamt.rs`, `map_kernel_ab.rs`, and the example.
 
 ## Reproducing
 
-The harness is private to `dreamvm-term` behind the default-off
-`map-kernel-ab` feature and has no runtime consumer.
+The harness is gone. It was private to `dreamvm-term` behind the default-off
+`map-kernel-ab` feature, had no runtime consumer, and ran as
 
 ```bash
 cargo build --release -p dreamvm-term --features map-kernel-ab \
@@ -107,3 +120,6 @@ cargo build --release -p dreamvm-term --features map-kernel-ab \
 perf stat -e instructions:u \
   target/release/examples/map_kernel_ab <imbl|otp> <op> <size> <rounds>
 ```
+
+Recover it from the commit that deleted it if the question is reopened; the
+numbers above are the record in the meantime.
