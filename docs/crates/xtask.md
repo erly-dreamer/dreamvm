@@ -292,6 +292,41 @@ Reporting + lifecycle:
   includes only public global registrations, so loader-only helpers cannot
   hide a public compatibility gap. A developer-facing report (plain stdout),
   not a gate.
+The conformance corpus tier. These run upstream projects' own test suites,
+unmodified, on both engines, and compare them per case:
+
+- `upstream-corpus <refresh|path NAME>`: fetch a pinned upstream corpus by
+  commit, or print where one is cached. Tags derive from `[canonical]` in
+  `otp-matrix.toml`, so a toolchain bump is one edit and a stale corpus tag is
+  a check failure rather than a silent mismatch.
+- `corpus <run|regen> SUITE`: run one upstream suite under both engines and
+  compare per-case verdicts against its committed baseline, or re-record that
+  baseline. `run` refuses to compare against a partial record.
+- `corpus-run-all` / `corpus-regen-all`: the same, across the whole corpus,
+  `--jobs` at a time. `corpus-regen-all --rerecord` re-records suites that
+  already have a baseline, which is what a toolchain bump needs.
+- `corpus-status [CORPUS|--check]`: regenerate the per-corpus status pages
+  under `docs/reference/conformance/` from the baselines. `--check` is in the
+  integrity tier, so a stale page is a gate failure.
+- `corpus-coverage [--check]`: every suite in the corpus has a committed
+  baseline.
+- `check-corpus-classification`: no recorded divergence is still
+  `UNCLASSIFIED`. Deliberately outside both `gate` and `preflight`: it is
+  expected-red until the recorded backlog is classified.
+
+A recorded run has to prove it FINISHED, because a truncated one is otherwise
+indistinguishable from a small clean suite: it holds a genuine prefix of the
+cases, all agreeing, with nothing saying the rest never ran. Two independent
+gates decide it, and either one failing records the run as a `truncated`
+abort. The first is the driver's own classification of what `ct:run_test/1`
+returned, decided in Erlang where the shape can be matched exactly. The second,
+and the stronger, is the position of Common Test's `=elapsed_time` trailer at
+the end of `suite.log`. Position rather than presence: Common Test prints that
+trailer for the tester while it is unwinding from a crash, so a file that
+merely CONTAINS one may still be a log that died on its feet. Both
+are Common Test gates and so cover the OTP corpus only; ExUnit writes no
+equivalent trailer and the Elixir and Phoenix corpora are not covered by them.
+
 - `prune-worktrees`: remove stale `.claude/worktrees/agent-*`
   worktrees and their `/tmp/dream-wt-*` build caches. Strategies:
   `merged` (default; zero unmerged commits), `ttl` (`--ttl-days N`),
@@ -369,6 +404,13 @@ Reporting + lifecycle:
   source, OTP-version, or compile-pipeline change. `verify-fixtures-deep`
   byte-compares canonical recompilation when a release or fixture change needs
   the stronger check.
+- A corpus baseline never claims a run finished without evidence. A Common
+  Test run is recorded as complete only when the driver reports a finished
+  tally AND `suite.log` ends on the `=elapsed_time` trailer; anything else is
+  a `truncated` abort, and the partial-record path takes it out of agreement
+  and divergence counting. Focused unit tests over real captured logs pin the
+  finished case, the stops-mid-case case, the trailer-then-crash case that
+  makes position rather than presence the test, and the empty log.
 - `prune-worktrees` never deletes the worktree it runs from.
 - `capture-native-code` refuses a populated output directory, non-Entry roots,
   missing or multiply observed records, and any mismatch in either the shared

@@ -21,6 +21,23 @@
 //! classification drawn from the parity register's own taxonomy, and an
 //! `ADDRESS` entry that survives a toolchain bump is a review trigger. Without
 //! that discipline the baseline quietly becomes the place parity bugs retire.
+//!
+//! ## A run has to prove it finished
+//!
+//! A truncated run records a genuine PREFIX of the suite: every case it reached
+//! really did produce the verdict written down, and every case it never reached
+//! is simply absent. Nothing about that file says so, so it reads as a small,
+//! fully-agreeing suite -- and a regression that makes a run stop early reads as
+//! an improvement. Completeness is therefore asked rather than assumed, by two
+//! independent gates: the driver's own classification of what `ct:run_test/1`
+//! returned, and the position of Common Test's `=elapsed_time` trailer in
+//! `suite.log`. Either one failing records the run as an abort.
+//!
+//! Both gates are COMMON TEST gates, so they cover the OTP corpus and not the
+//! ExUnit-driven Elixir and Phoenix ones: ExUnit writes no equivalent trailer,
+//! and its completeness has to be decided from its own runner. The gap is real
+//! and named rather than papered over -- see the ExUnit paths below, which
+//! surface an emptied run only where `mix test` reports it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -255,6 +272,17 @@ enum AbortReason {
     OutOfMemory,
     /// The run ended on its own, with a non-zero status.
     Exit,
+    /// The run ended on its own, reporting success, having stopped before it
+    /// reached the end of the suite.
+    ///
+    /// The one abort nothing else can catch, and the only one that used to be
+    /// recorded as a clean baseline: the process exits zero, the log holds a
+    /// genuine PREFIX of the suite's cases, every one of them agrees with the
+    /// oracle, and the file claims the suite passed. A regression that makes a
+    /// run stop early therefore read as an IMPROVEMENT -- fewer divergences,
+    /// fewer cases, no marker -- which is the failure mode that matters most to
+    /// anyone using corpus numbers as evidence that a change broke nothing.
+    Truncated,
     /// The harness could not drive the run to a verdict at all.
     Harness,
 }
@@ -265,6 +293,7 @@ impl AbortReason {
             Self::Timeout => "timeout",
             Self::OutOfMemory => "out-of-memory",
             Self::Exit => "exit",
+            Self::Truncated => "truncated",
             Self::Harness => "harness-error",
         }
     }
@@ -726,21 +755,83 @@ fn run_suite(
                 String::from_utf8_lossy(&output.stderr)
             ),
         )),
-        Ok(_) => None,
+        // GATE A -- the driver's own verdict on whether `ct:run_test/1`
+        // returned a finished run. A zero exit says only that the escript
+        // called `halt(0)`, which it does unconditionally.
+        Ok(output) => driver_verdict(&output.stdout).map(|reported| {
+            Abort::new(
+                engine,
+                AbortReason::Truncated,
+                format!(
+                    "exited 0, but Common Test did not report a finished run: {reported}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            )
+        }),
     };
 
     // Read the log whatever happened. Common Test appends `=case` / `=result`
     // pairs as the suite runs, so the log of a killed run is exactly the prefix
     // that did complete -- which is the whole reason an abort can still be
     // recorded honestly instead of thrown away.
-    match parse_suite_log(&work.join("logs")) {
-        Ok(verdicts) => Ok((verdicts, aborted)),
+    let log = match parse_suite_log(&work.join("logs")) {
+        Ok(log) => log,
         // A run that finished and produced no log at all is the harness being
         // broken, not the suite saying something, so it stays an error.
-        Err(error) if aborted.is_none() => Err(error),
-        Err(_) => Ok((BTreeMap::new(), aborted)),
-    }
+        Err(error) if aborted.is_none() => return Err(error),
+        Err(_) => return Ok((BTreeMap::new(), aborted)),
+    };
+    let CtRunLog {
+        verdicts,
+        unfinished_tail,
+    } = log;
+    // GATE B -- the log's own trailer, and the stronger of the two, because
+    // `ct:run_test/1` can return a perfectly ordinary `{Ok,Failed,{US,AS}}`
+    // tuple for a run whose controller died under it. Only consulted when
+    // nothing else already found an abort, so a timeout stays a timeout rather
+    // than being relabelled by the log it left behind.
+    let aborted = aborted.or_else(|| {
+        unfinished_tail.map(|tail| {
+            Abort::new(
+                engine,
+                AbortReason::Truncated,
+                format!(
+                    "Common Test's suite.log does not end on its `=elapsed_time` trailer, so \
+                     the run stopped before the suite did; {} case(s) recovered. The log's \
+                     last lines:\n{tail}",
+                    verdicts.len()
+                ),
+            )
+        })
+    });
+    Ok((verdicts, aborted))
 }
+
+/// The `ct_result|` line the driver prints, when it says the run did NOT
+/// finish; `None` when the driver reported a finished run.
+///
+/// The driver classifies its own return value in Erlang, so this reads back a
+/// decision rather than re-deciding it: see [`DRIVER`].
+///
+/// A missing line is itself a report. The driver prints it unconditionally
+/// between `ct:run_test/1` returning and `halt(0)`, so an exit-zero run with no
+/// such line stopped the emulator before Common Test was done -- which several
+/// upstream suites can do to themselves through `init:stop/0`.
+fn driver_verdict(stdout: &[u8]) -> Option<String> {
+    let stdout = String::from_utf8_lossy(stdout);
+    let Some(line) = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(DRIVER_SENTINEL))
+    else {
+        return Some(format!("the driver never printed `{DRIVER_SENTINEL}`"));
+    };
+    line.strip_prefix("incomplete|")
+        .map(|term| format!("`ct:run_test/1` returned {term}, which is not a finished run's tally"))
+}
+
+/// The prefix the driver prints its classification behind.
+const DRIVER_SENTINEL: &str = "ct_result|";
 
 /// Cookie shared by the corpus origin and any peer it starts.
 ///
@@ -943,12 +1034,22 @@ fn property_tool_ebin(root: &Path, erlc: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// What one Common Test run's own `suite.log` said.
+struct CtRunLog {
+    /// One verdict per case the run reached.
+    verdicts: BTreeMap<String, Verdict>,
+    /// `None` when the log ends on Common Test's `=elapsed_time` trailer,
+    /// meaning the run reached the end of the suite. Otherwise the log's last
+    /// lines -- which are both the finding and the evidence for it.
+    unfinished_tail: Option<String>,
+}
+
 /// Read per-case verdicts out of CT's own `suite.log`.
 ///
 /// CT writes `=case` / `=result` pairs in order; the log is the authority for
 /// what actually ran, which matters because a case can disappear (never
 /// started) rather than fail.
-fn parse_suite_log(logdir: &Path) -> Result<BTreeMap<String, Verdict>, String> {
+fn parse_suite_log(logdir: &Path) -> Result<CtRunLog, String> {
     let log =
         find_suite_log(logdir).ok_or_else(|| format!("no suite.log under {}", logdir.display()))?;
     let text =
@@ -973,7 +1074,45 @@ fn parse_suite_log(logdir: &Path) -> Result<BTreeMap<String, Verdict>, String> {
     if verdicts.is_empty() {
         return Err(format!("{} recorded no test cases", log.display()));
     }
-    Ok(verdicts)
+    Ok(CtRunLog {
+        verdicts,
+        unfinished_tail: unfinished_tail(&text),
+    })
+}
+
+/// Common Test's end-of-run trailer, and the last thing a finished run writes
+/// to its `suite.log`.
+///
+/// `test_server_ctrl:init_tester/10` prints it once `ts_tc/3` returns
+/// (`lib/common_test/src/test_server_ctrl.erl`), after `run_test_cases/3` has
+/// printed `=finished`, `=failed`, `=successful` and the two skip tallies.
+/// Nothing follows it on a run that got that far.
+const CT_TRAILER: &str = "=elapsed_time";
+
+/// How much of an unfinished log to carry into the baseline as evidence.
+const CT_TAIL_LINES: usize = 12;
+
+/// The log's last lines when it did NOT finish, and `None` when it did.
+///
+/// POSITION, not presence, and that distinction is the whole gate. The very
+/// same `print(major, "=elapsed_time ~w", ...)` runs while the tester is
+/// UNWINDING from a crash -- it sits before the `case Result of {'EXIT',...}`
+/// arm that reports the crash, so a log that died on its feet carries a
+/// trailer with a stacktrace printed after it. Searching the file for the
+/// string would call that run finished, which is exactly backwards.
+///
+/// An empty log is unfinished, not finished: a run that wrote nothing did not
+/// reach the end of anything.
+fn unfinished_tail(text: &str) -> Option<String> {
+    let finished = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.starts_with(CT_TRAILER));
+    (!finished).then(|| {
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(CT_TAIL_LINES)..].join("\n")
+    })
 }
 
 fn find_suite_log(dir: &Path) -> Option<PathBuf> {
@@ -1925,8 +2064,28 @@ main([Dir, Suite, LogDir, NodeName, Cookie, PropertyTool]) ->
     start_distribution(NodeName, Cookie),
     R = ct:run_test([{suite, filename:join(Dir, Suite)},
                      {logdir, LogDir}, {auto_compile, false}]),
-    io:format("ct_result|~p~n", [R]),
+    io:format("ct_result|~s|~0p~n", [completeness(R), R]),
     halt(0).
+
+%% Did ct:run_test/1 return a run that FINISHED?
+%%
+%% Decided here, in Erlang, rather than by re-reading the `~p` rendering on the
+%% Rust side: the documented success shape is `{Ok, Failed, {UserSkipped,
+%% AutoSkipped}}` and everything else -- `{error, Reason}`, a bare `killed`
+%% when Common Test's own controller is taken out from under the run, a
+%% TestRunnerPid -- is a run that did not. Pattern matching answers that
+%% exactly; a substring test on formatted output guesses at it.
+%%
+%% The raw term is printed either way, because "what did it say instead" is the
+%% first thing a person reading a partial record wants to know. `~0p` rather
+%% than `~p`: a crash term carries a stacktrace, and pretty-printing wraps it
+%% across lines where only the first one still starts with the sentinel.
+completeness({Ok, Failed, {UserSkipped, AutoSkipped}})
+  when is_integer(Ok), is_integer(Failed),
+       is_integer(UserSkipped), is_integer(AutoSkipped) ->
+    "complete";
+completeness(_Other) ->
+    "incomplete".
 
 add_property_tool("-") ->
     %% This suite does not call ct_property_test, so no tool is needed.
@@ -3299,8 +3458,8 @@ mod tests {
 
     use super::{
         Abort, AbortReason, BaselineProvenance, Engine, SuiteId, SuiteStatus, Verdict,
-        included_headers, incomplete_record, qualified_modules, render_baseline, render_status,
-        suite_status, toml_multiline,
+        driver_verdict, included_headers, incomplete_record, qualified_modules, render_baseline,
+        render_status, suite_status, toml_multiline, unfinished_tail,
     };
 
     fn provenance() -> BaselineProvenance {
@@ -3626,6 +3785,122 @@ mod tests {
         let source =
             "-include(\"shell_test_lib.hrl\").\n-include_lib(\"common_test/include/ct.hrl\").\n";
         assert_eq!(included_headers(source), vec!["shell_test_lib.hrl"]);
+    }
+
+    /// A finished run's `suite.log` ends on Common Test's trailer, and that is
+    /// the only thing that makes it finished.
+    ///
+    /// The text is a verbatim tail from a real `ct:run_test/1` against the
+    /// pinned OTP: five cases across two groups, one of them skipped.
+    #[test]
+    fn a_log_that_ends_on_the_trailer_is_a_finished_run() {
+        let finished = "\
+=case          probe_SUITE:end_per_suite
+=result        ok
+=elapsed       0.000000s
+=group_time    0.355s
+=== TEST COMPLETE, 4 ok, 0 failed, 1 skipped of 5 test cases
+
+=finished      2026-08-18 22:07:32
+=failed        0
+=successful    4
+=user_skipped  1
+=auto_skipped  0
+=elapsed_time  451678
+";
+        assert_eq!(unfinished_tail(finished), None);
+    }
+
+    /// The run this whole gate exists for: Common Test's controller was killed
+    /// from inside a case, the driver still called `halt(0)`, and the log
+    /// simply stops in the middle of the case that killed it. Before the gate,
+    /// this was recorded as a complete, clean two-case baseline.
+    ///
+    /// Verbatim from a real run against the pinned OTP.
+    #[test]
+    fn a_log_that_stops_mid_case_is_not_a_finished_run() {
+        let truncated = "\
+=case          crash_SUITE:first
+=logfile       crash_suite.first.html
+=started       2026-08-18 22:09:13
+=ended         2026-08-18 22:09:13
+=result        ok
+=elapsed       0.000000s
+=case          crash_SUITE:boom
+=logfile       crash_suite.boom.html
+=started       2026-08-18 22:09:13
+";
+        let tail = unfinished_tail(truncated).expect("a log that stops mid-case is unfinished");
+        // The evidence travels with the finding, so a reader of the partial
+        // record can see where it stopped without going back to the run.
+        assert!(tail.contains("crash_SUITE:boom"), "{tail}");
+    }
+
+    /// POSITION, not presence, and this is the case that decides between them.
+    ///
+    /// `test_server_ctrl:init_tester/10` prints `=elapsed_time` as soon as
+    /// `ts_tc/3` returns, BEFORE the `case Result of {'EXIT',Reason} ->
+    /// report_severe_error(Reason), print(1, "EXIT, reason ~tp", [Reason])`
+    /// arm that reports the crash -- and level 1 is at or under the major log's
+    /// default threshold of 19, so the report lands in `suite.log` after the
+    /// trailer. A gate that searched the file for `=elapsed_time` would call
+    /// this run finished, which is precisely backwards.
+    ///
+    /// The tail is verbatim from the `pg_SUITE` run that first exposed this:
+    /// Common Test's controller died adding a float to the atom `died` while
+    /// accounting a case's elapsed time, and the recorded baseline claimed a
+    /// clean run of the third of the suite that had finished by then.
+    #[test]
+    fn a_trailer_followed_by_a_crash_report_is_not_a_finished_run() {
+        let crashed = "\
+=case          pg_SUITE:single
+=result        ok
+=elapsed_time  1353380
+=== EXIT, reason {badarith,
+  [{erlang,'+',[1.514905,died],[]},
+   {test_server_ctrl,handle_io_and_exits,6,[]}]}
+";
+        // Stated as an assertion rather than left to prose, so nobody
+        // simplifies the gate back into the weaker check it started as.
+        assert!(
+            crashed.contains(super::CT_TRAILER),
+            "searching the file for the trailer would call this run finished"
+        );
+        assert!(
+            unfinished_tail(crashed).is_some(),
+            "a trailer with a crash printed after it is not the end of a suite"
+        );
+    }
+
+    /// A log with nothing in it is unfinished, not finished. The `find` that
+    /// looks for the last non-blank line returns nothing here, and defaulting
+    /// that to "finished" would make an empty log the safest-looking one in the
+    /// corpus.
+    #[test]
+    fn an_empty_log_is_not_a_finished_run() {
+        assert!(unfinished_tail("").is_some());
+        assert!(unfinished_tail("\n\n   \n").is_some());
+    }
+
+    /// Gate A reads the driver's own classification back. A finished run says
+    /// so and carries its tally; anything else is reported with the term
+    /// Common Test actually returned, because "what did it say instead" is the
+    /// first question a partial record has to answer.
+    #[test]
+    fn the_driver_reports_whether_common_test_finished() {
+        assert_eq!(driver_verdict(b"ct_result|complete|{4,0,{1,0}}\n"), None);
+
+        // Verbatim from a real run whose controller was killed under it:
+        // `ct:run_test/1` returned a bare atom and the escript still exited 0.
+        let killed = driver_verdict(b"ct_util_server got EXIT\nct_result|incomplete|killed\n")
+            .expect("a run Common Test did not finish");
+        assert!(killed.contains("killed"), "{killed}");
+
+        // No sentinel at all: the emulator stopped before `ct:run_test/1`
+        // returned, which an upstream suite can do to itself with `init:stop/0`.
+        let silent = driver_verdict(b"Testing foo_SUITE: Starting test, 3 test cases\n")
+            .expect("a driver that never reported");
+        assert!(silent.contains("ct_result|"), "{silent}");
     }
 
     #[test]
