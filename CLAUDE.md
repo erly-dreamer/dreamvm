@@ -307,7 +307,7 @@ one serialized `just preflight` after the integrated switch and deletion
 series. This changes sweep frequency for that arc, not the requirement that
 every commit remain functional and preflight-capable.
 
-`just preflight` delegates to `cargo xtask preflight`, which runs 37 stages
+`just preflight` delegates to `cargo xtask preflight`, which runs 42 stages
 after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is
 the authoritative list; the groups are:
 
@@ -324,12 +324,15 @@ worked examples     supervised counter, Erlang interop, native extension,
                     ported NIF differential, Gleam interop
 JIT                 unsafe-jit clippy, unsafe-jit test, sieve
                     stack-overflow regression (release, unsafe-jit)
-integrity           check-layers, check-version-stamps,
+integrity           corpus-status, check-ecosystem-anchors,
+                    check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,
                     check-runtime-shims,
-                    check-process-exit-callers, check-compat-matrix,
+                    check-process-exit-callers, check-toolchain-resolution,
+                    check-compat-matrix,
                     check-doc-links, check-doc-style, surface-inventory,
-                    check-fixture-provenance, check-trace-oracle
+                    check-fixture-provenance, check-trace-oracle,
+                    corpus-coverage
 Unix-only           pinned launcher compatibility differential, interactive
                     IEx Ctrl+C differential (both ignored tests,
                     single-threaded; skipped with a notice off Unix)
@@ -338,6 +341,12 @@ Unix-only           pinned launcher compatibility differential, interactive
 The worked-example stages each assemble a real executable, so preflight is
 much longer than `just gate`. When something fails, run that one stage
 directly rather than re-running the sweep.
+
+`check-corpus-classification` is deliberately outside both `gate` and
+`preflight`: it is expected-red until the recorded corpus divergence backlog is
+classified. It lives in the `integrity` justfile tier alongside
+`corpus-coverage --check`, and `just check-corpus-classification` runs it
+directly.
 
 The prerequisite stage checks the `mise.toml`-pinned Erlang, Elixir, Gleam,
 and cargo-nextest installs, Hex and rebar3, all packages pinned by CLI fixture

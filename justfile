@@ -89,6 +89,12 @@ integrity: integrity-core
     # stopped gating everything it exists for. Last-within-integrity is not
     # last-within-gate.
     cargo xtask corpus-coverage --check
+    # Also expected-red, and for the same reason: a re-record stamps
+    # `UNCLASSIFIED` on every new divergence, which is the honest default, and
+    # the recorded backlog is not classified yet. Reads only the committed
+    # baselines -- no corpus checkout, no toolchain, no network -- so it costs
+    # seconds whenever somebody wants the current count.
+    cargo xtask check-corpus-classification
 
 # Every integrity invariant that is expected to PASS today. `gate` depends on
 # this rather than on `integrity` so the expected-red coverage stage cannot
@@ -98,12 +104,6 @@ integrity-core: _guard-cargo-target
     cargo xtask check-version-stamps
     cargo xtask check-ecosystem-anchors
     cargo xtask corpus-status --check
-    # Reads only the committed baselines: no corpus checkout, no toolchain, no
-    # network, so it belongs with the fast invariants rather than with the
-    # corpus tier itself. A re-record stamps `UNCLASSIFIED` on every new
-    # divergence, which is the honest default; this is what makes somebody
-    # read it, so the baselines cannot become where parity bugs retire.
-    cargo xtask check-corpus-classification
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
     cargo xtask check-runtime-shims
@@ -209,6 +209,11 @@ plt-check: _guard-cargo-target
 # Layer rule only.
 check-layers: _guard-cargo-target
     cargo xtask check-layers
+
+# Corpus classification only. Expected-red today, so `gate` and `preflight`
+# leave it out; run it directly to see what is still UNCLASSIFIED.
+check-corpus-classification: _guard-cargo-target
+    cargo xtask check-corpus-classification
 
 # Temporary term-kernel build-authority and safe object-emission matrix.
 term-heap-kernel-matrix: _guard-cargo-target
