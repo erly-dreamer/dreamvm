@@ -131,6 +131,23 @@ reject_line \
     "${scratch}/scheduler-migration-features" \
     'dreamvm-term feature "legacy-owning-term-abi"'
 
+# The CONSUMING crates stay named test by test, unlike `dreamvm-term` above,
+# and the reason is that they are not green under this composition yet:
+#
+#   dreamvm-sched   tests/fiber_effects.rs
+#                   fiber_remote_lifecycle_effects_use_distribution_queues
+#                   fiber_treats_its_embedded_wire_pid_as_local
+#                   both fail at `NodeIdentityReservation::exact(...)`
+#                   (`.expect("reserve wire identity")`, fiber_effects.rs:89)
+#   dreamvm-process src/resident_ops.rs
+#                   resident_ops::tests::
+#                     callback_backend_matches_table_addressing_and_semantics
+#                   the KEY/PID read and write counters do not match
+#
+# Those are the migration composition's own gaps, not this script's, so this
+# stage does not adopt them: a check that is expected-red gates nothing. Widen
+# a crate to an unfiltered `cargo test` here the moment its gap closes -- that
+# is what stops the list drifting again.
 cargo test -p dreamvm-jit-cranelift --no-default-features \
     --features term-heap-kernel-migration --lib \
     compiler::tests::production_static_emission_seam_returns_one_exact_product \
@@ -143,18 +160,18 @@ cargo test -p dreamvm-process --no-default-features \
     --features term-heap-kernel-migration --lib \
     process::tests::process_hot_record_stays_compact -- --exact
 
-# Exercise the proof modules behind the migration feature. A feature-only
-# `cargo check` does not compile their unit, property, or trybuild tests.
+# Everything the migration feature turns on in the crate that owns it. A
+# feature-only `cargo check` compiles none of the unit, property, or trybuild
+# tests behind it.
+#
+# The WHOLE crate rather than a list of targets, because the list was the
+# defect: it named five, and `b5_resource_owner_source_guard` and
+# `b5_magic_ref_owner_source_guard` were both added behind this feature after
+# it was written and never joined it. A guard nothing runs is not a guard. The
+# unfiltered run is also cheaper than the enumeration it replaces -- one build,
+# one invocation.
 cargo test -p dreamvm-term --no-default-features \
-    --features term-heap-kernel-migration --lib execution_word
-cargo test -p dreamvm-term --no-default-features \
-    --features term-heap-kernel-migration --test execution_word_ui
-cargo test -p dreamvm-term --no-default-features \
-    --features term-heap-kernel-migration --test root_scan_identity_ui
-cargo test -p dreamvm-term --no-default-features \
-    --features term-heap-kernel-migration --test fragment_lifecycle_ui
-cargo test -p dreamvm-term --no-default-features \
-    --features term-heap-kernel-migration --test persistent_root_ui
+    --features term-heap-kernel-migration
 cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration --lib \
     root_inventory::tests::owner_bound

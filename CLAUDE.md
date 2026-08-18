@@ -307,7 +307,7 @@ one serialized `just preflight` after the integrated switch and deletion
 series. This changes sweep frequency for that arc, not the requirement that
 every commit remain functional and preflight-capable.
 
-`just preflight` delegates to `cargo xtask preflight`, which runs 42 stages
+`just preflight` delegates to `cargo xtask preflight`, which runs 44 stages
 after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is
 the authoritative list; the groups are:
 
@@ -324,6 +324,9 @@ worked examples     supervised counter, Erlang interop, native extension,
                     ported NIF differential, Gleam interop
 JIT                 unsafe-jit clippy, unsafe-jit test, sieve
                     stack-overflow regression (release, unsafe-jit)
+default-off matrix  term-heap kernel migration matrix (the
+                    `term-heap-kernel-migration` composition, which every
+                    other stage compiles without)
 integrity           corpus-status, check-ecosystem-anchors,
                     check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,

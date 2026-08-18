@@ -28,7 +28,8 @@
 #                     check-bif-duplicates, check-shim-callers,
 #                     check-runtime-shims,
 #                     check-compat-matrix, surface inventory, fixture and trace
-#                     checks, external Rust consumers, and native SDK lints).
+#                     checks, external Rust consumers, and native SDK lints),
+#                     plus the default-off term-heap kernel migration matrix.
 #                     Run before push
 #                     or when in doubt. Delegates to
 #                     `cargo xtask preflight`.
@@ -41,6 +42,8 @@
 # `just acceptance-test <binary> [filter]` -- run one acceptance test binary
 #                     against freshly built runtime and Phoenix artifacts.
 # `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
+# `just term-heap-kernel-matrix` -- the default-off term-kernel migration
+#                     composition, which no other recipe compiles.
 # `just supervised-counter` -- assemble and test the Elixir supervision example.
 # `just native-extension` -- assemble and run the BIF/resource/config example.
 # `just ported-nif` -- compare a Rustler NIF with its DREAM-native port.
@@ -216,6 +219,14 @@ check-corpus-classification: _guard-cargo-target
     cargo xtask check-corpus-classification
 
 # Temporary term-kernel build-authority and safe object-emission matrix.
+#
+# Part of `preflight`, not of `gate`. `term-heap-kernel-migration` is
+# default-off and refuses to coexist with the shipped `unsafe-arena` heap
+# authority, so every other recipe here compiles the workspace without it and
+# the feature-gated code across six crates rots unnoticed -- which it did. The
+# composition is its own feature unification: about 2m45s cold, ~11s warm,
+# which is preflight-sized rather than gate-sized. Run it directly when
+# touching anything behind the feature.
 term-heap-kernel-matrix: _guard-cargo-target
     bash scripts/check-term-heap-kernel-matrix.sh
 

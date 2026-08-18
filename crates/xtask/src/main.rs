@@ -1071,6 +1071,30 @@ fn cmd_preflight() -> Result<(), String> {
     for (label, args, rustflags) in stages {
         run_preflight_stage(label, args, *rustflags)?;
     }
+    // The term-kernel migration composition, for the same reason the two
+    // `unsafe-jit` stages above exist: `term-heap-kernel-migration` is
+    // default-off, so every stage before this one compiles the workspace
+    // WITHOUT it and the `#[cfg(feature = "term-heap-kernel-migration")]` code
+    // in dreamvm-term, -gc, -process, -interp, -sched and -jit-cranelift can
+    // rot unnoticed. It already had: a source guard in dreamvm-term went red
+    // and stayed red, because nothing on the required path ran it.
+    //
+    // A plain `--features term-heap-kernel-migration` on the workspace or on
+    // dreamvm-cli cannot express it -- the feature refuses to coexist with the
+    // default `unsafe-arena` heap authority or with generated-native entry's
+    // owning-`Term` ABI, and dreamvm-cli enables both by default. The script
+    // owns the `--no-default-features` plumbing that combination needs, plus
+    // the feature-tree assertions and the two compositions that must FAIL to
+    // compile, which no cargo invocation can assert on its own.
+    //
+    // Not in `just gate`: cold, the composition is its own feature unification
+    // and costs about 2m45s, against a gate measured in seconds. Warm it is
+    // ~11s, which is what it costs here, preflight having built none of it.
+    run_external_preflight_stage(
+        "term-heap kernel migration matrix",
+        "bash",
+        &["scripts/check-term-heap-kernel-matrix.sh"],
+    )?;
     report_tier(
         "build, test, and assembly",
         "does it compile, pass, and assemble?",
