@@ -324,6 +324,39 @@ field, or steady-state probe. The later inspection lease replaces the
 call-scoped implementation without changing the output format or recovering
 raw storage.
 
+That diagnostic reports the execution OWNER rather than only whether the task
+pool holds a task. A Rust host and a native fiber never own an interpreter task,
+so answering the task-pool question alone described every such process as a BEAM
+process whose module had gone missing, which is a defect report for the
+normal shape.
+`kind` is one of `task`, `native`, `fiber`, or `placeholder`, and a process
+without a task falls back to its initial call, which for a native host names the
+host type. It also reports the two pending-work classes the folded mailbox count
+cannot see: queued signals and messages still in the cross-scheduler staging
+buffer. Both are omitted when zero, so a bare `mbox=0` states that nothing is
+pending rather than that nothing was measured.
+
+The drive loop's drain-point wedge names the waiter it gave up on. Its `Drained`
+arm is a chain of "could something still wake this node?" tests, and reporting
+only the process snapshot left the reader to re-derive which of those tests
+expired.
+
+A pending timer deadline is a scheduled wake, not a stall, and is not charged
+against the drained-queue liveness budget; a `receive ... after infinity` leaves
+no deadline and still reaches the quiescent wedge.
+
+Two of those tests are capability latches rather than evidence of in-flight
+work: host ingress (`external_ingress_active` is set once and never cleared
+while a native driver stays installed) and the cross-scheduler outbox (a static
+multi-scheduler capability). Both answer yes permanently on a booted node, and
+both are still tested ahead of the trap, port, and timer branches, so a wedge
+there is attributed to a latch that knows nothing about the real waiter and a
+`receive ... after T` on a booted node is polled at the latch's interval instead
+of slept to its deadline. Reordering the arm so concrete waiters come first is
+the fix; a first attempt measured a large regression and new hangs in the
+`dreamvm-cli` socket differentials, so the ordering is unchanged here and the
+reordering is queued with that measurement.
+
 The live break-menu process-list contribution also requires exclusive
 `&mut Scheduler` ownership. It binds `ResidentOps` once, preserves the existing
 two-pass PID and `ProcessSnapshot` capture, ends resident authority, and then

@@ -308,7 +308,7 @@ fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
             "the terminal diagnostic must retain {expected}"
         );
     }
-    assert!(snapshot.contains("(\"<gone>\".to_string(), 0, Vec::new())"));
+    assert!(snapshot.contains("(\"<gone>\".to_string(), 0, Vec::new(), None)"));
     let raw_snapshot_access = snapshot.replace(
         "ResidentOps::bind(&mut self.kernel.table, None)",
         "ResidentOps::bind(<resident-store>, None)",

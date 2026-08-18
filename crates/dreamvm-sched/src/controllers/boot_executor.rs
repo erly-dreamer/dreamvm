@@ -162,8 +162,19 @@ pub enum BootExecError {
     },
 
     /// The run queue drained while the boot driver was still alive.
-    #[error("boot script: driver wedged after the run queue drained\n{snapshot}")]
+    ///
+    /// `waiter` names what the drive loop was still allowing to wake the node
+    /// when it gave up. Without it every drain-point wedge -- a genuinely
+    /// quiescent node, an unfinished host callback, a trap that never
+    /// completed -- produced the same anonymous report, and the reader had to
+    /// re-derive the difference from the process snapshot.
+    #[error(
+        "boot script: driver wedged after the run queue drained, waiting on {}\n{snapshot}",
+        waiter.describe()
+    )]
     DriverWedged {
+        /// What the drive loop was waiting on at the drain point.
+        waiter: BootWaiter,
         /// Snapshot of live processes at the drain point.
         snapshot: String,
     },
@@ -419,7 +430,9 @@ impl<'a> BootExecutor<'a> {
                 // line.
                 Err(BootExecError::NodeTerminated(OwnedTerm::from_raw(&reason)))
             }
-            DriveOutcome::Wedged(snapshot) => Err(BootExecError::DriverWedged { snapshot }),
+            DriveOutcome::Wedged { waiter, snapshot } => {
+                Err(BootExecError::DriverWedged { waiter, snapshot })
+            }
             DriveOutcome::BudgetExceeded => Err(BootExecError::ApplyWedged {
                 module: BOOT_DRIVER_MODULE.to_string(),
                 function: BOOT_DRIVER_FUNCTION.to_string(),
@@ -706,7 +719,62 @@ fn proper_list(items: Vec<Term>) -> Term {
 // Drive loop
 // ---------------------------------------------------------------------------
 
+/// What the boot drive loop was still waiting on when it stopped making
+/// progress.
+///
+/// The drive loop's `Drained` arm is a chain of "could something still wake
+/// this node?" tests, and every one of them used to give up with the same
+/// `Wedged(snapshot)`. That is a false report by omission: the snapshot shows
+/// the node's processes but never says which of the loop's own waiters the
+/// budget expired against, so a host-ingress capability latch and a genuinely
+/// unwakeable receive read identically.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootWaiter {
+    /// A module-miss autoload was still resolving off-thread.
+    Autoload,
+    /// The caller's on-drain hook was still reporting progress.
+    IdleHook,
+    /// A hosted Rust service could still queue a reply through host ingress.
+    ///
+    /// This is a CAPABILITY latch (`external_ingress_active` is set once and
+    /// never cleared, and a native driver stays installed), not evidence that a
+    /// host is mid-reply. It is tested ahead of the trap, port, and timer
+    /// branches, so on a booted node it answers for waiters it knows nothing
+    /// about; see the queued reordering note in this module's tests.
+    HostedIngress,
+    /// A sibling scheduler could still route a signal to this one.
+    SiblingScheduler,
+    /// A process was parked `TrapWaiting` on an async-I/O BIF.
+    TrapCompletion,
+    /// A port was open and could still deliver data, eof, or an exit status.
+    OpenPort,
+    /// A waiting process held an unconsumed message and was repeatedly woken
+    /// without consuming it.
+    StuckWaiter,
+    /// Nothing could wake the target: no autoload, trap, port, timer, sibling,
+    /// or host ingress remained.
+    Quiescent,
+}
+
+impl BootWaiter {
+    /// Short human-readable name for the diagnostic line.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Autoload => "an in-flight module autoload",
+            Self::IdleHook => "the caller's on-drain hook",
+            Self::HostedIngress => "a hosted Rust service's ingress reply",
+            Self::SiblingScheduler => "a sibling scheduler",
+            Self::TrapCompletion => "an async-I/O trap completion",
+            Self::OpenPort => "an open port",
+            Self::StuckWaiter => "a waiting process that never consumed its message",
+            Self::Quiescent => "nothing (the node was quiescent)",
+        }
+    }
+}
+
 /// Outcome of [`drive_until_exit`].
+#[derive(Debug)]
 enum DriveOutcome {
     /// Target process exited normally. Carries the X[0] return value.
     Returned(Term),
@@ -726,10 +794,15 @@ enum DriveOutcome {
     /// supplies a flattened `to_string(...)` charlist. Surfaced as a typed
     /// outcome so the caller can reproduce OTP's exit code and terminal line.
     NodeDown(Term),
-    /// Scheduler drained with the target still alive (nothing else can wake it).
-    /// Carries a rendered snapshot of every live process at the drain point
-    /// (`pid status module ip` per line) for the wedge diagnostic.
-    Wedged(String),
+    /// Scheduler drained with the target still alive. Carries the waiter the
+    /// loop gave up on and a rendered snapshot of every live process at the
+    /// drain point for the wedge diagnostic.
+    Wedged {
+        /// What the loop was still allowing to wake the node.
+        waiter: BootWaiter,
+        /// Snapshot of live processes at the drain point.
+        snapshot: String,
+    },
     /// Slot budget exhausted; the target did not reach a terminal state.
     BudgetExceeded,
     /// `erlang:halt/0,1,2` (or `init:stop/0,1`) was called during the script.
@@ -750,6 +823,17 @@ fn park_idle(wait_ms: u64) -> u64 {
     let start = std::time::Instant::now();
     std::thread::park_timeout(std::time::Duration::from_millis(wait_ms));
     (start.elapsed().as_millis() as u64).clamp(1, wait_ms.max(1))
+}
+
+/// Build the terminal wedge outcome, naming the waiter the loop gave up on.
+///
+/// Rendering the snapshot is the expensive half and is identical everywhere;
+/// the waiter is the half that differs per branch and used to be dropped.
+fn wedged(scheduler: &mut Scheduler, waiter: BootWaiter) -> DriveOutcome {
+    DriveOutcome::Wedged {
+        waiter,
+        snapshot: Scheduler::render_process_snapshot(scheduler),
+    }
 }
 
 /// Park the boot-eval driver on the scheduler's own wake set for up to
@@ -867,7 +951,7 @@ fn drive_until_exit(
                 // is pending work, not a wedged boot driver.
                 if scheduler.has_active_autoload() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
+                        return wedged(scheduler, BootWaiter::Autoload);
                     }
                     retry_sleep_ms_total += park_idle(1);
                     continue;
@@ -880,7 +964,7 @@ fn drive_until_exit(
                     && hook(scheduler)
                 {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
+                        return wedged(scheduler, BootWaiter::IdleHook);
                     }
                     retry_sleep_ms_total += park_idle(1);
                     continue;
@@ -894,7 +978,7 @@ fn drive_until_exit(
                 // detection take over.
                 if scheduler.hosted_ingress_may_complete() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
+                        return wedged(scheduler, BootWaiter::HostedIngress);
                     }
                     scheduler.park_for_io_public(1);
                     retry_sleep_ms_total += 1;
@@ -950,16 +1034,12 @@ fn drive_until_exit(
                 if has_trap_waiting {
                     if sibling_may_compute {
                         if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
-                            return DriveOutcome::Wedged(Scheduler::render_process_snapshot(
-                                scheduler,
-                            ));
+                            return wedged(scheduler, BootWaiter::SiblingScheduler);
                         }
                         mscheduler_wait_ms_total += 1;
                     } else {
                         if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                            return DriveOutcome::Wedged(Scheduler::render_process_snapshot(
-                                scheduler,
-                            ));
+                            return wedged(scheduler, BootWaiter::TrapCompletion);
                         }
                         retry_sleep_ms_total += 1;
                     }
@@ -990,7 +1070,7 @@ fn drive_until_exit(
                 }
                 if sibling_may_compute {
                     if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
-                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
+                        return wedged(scheduler, BootWaiter::SiblingScheduler);
                     }
                     // The thing this branch waits for is produced by ANOTHER
                     // THREAD: a sibling scheduler routes a delivery signal
@@ -1019,7 +1099,7 @@ fn drive_until_exit(
                 // `rebar_utils:sh/2`, and Common Test's `test_server`.
                 if !scheduler.port_table_mut().is_empty() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
+                        return wedged(scheduler, BootWaiter::OpenPort);
                     }
                     retry_sleep_ms_total += park_idle(1);
                     continue;
@@ -1032,16 +1112,22 @@ fn drive_until_exit(
                 // `park_until_next_timer()` on `Drained` before surfacing the
                 // idle result. `park_until_next_timer` is private to `Scheduler`;
                 // replicate the essential logic (sleep + loop) inline here.
+                //
+                // The nap is NOT charged against `retry_sleep_budget_ms`. That
+                // budget is documented as how long the loop may sit on a drained
+                // queue "without the node moving", and a pending deadline is
+                // precisely the node scheduled to move: `expire_timers` fires it
+                // and its owner runs. Charging it made every boot-eval that slept
+                // longer than the budget report a wedge --
+                // `erl -noshell -eval 'timer:sleep(35000)'` was a false wedge
+                // where OTP simply sleeps. A `receive ... after infinity` leaves
+                // no deadline at all and still falls through to the quiescent
+                // wedge below, so nothing here removes the unwakeable-receive
+                // report.
                 if let Some(deadline) = scheduler.process_table_mut().next_timer_deadline() {
                     let now = dreamvm_timer::now_ms();
                     if deadline > now {
-                        if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                            return DriveOutcome::Wedged(Scheduler::render_process_snapshot(
-                                scheduler,
-                            ));
-                        }
-                        let remaining = retry_sleep_budget_ms - retry_sleep_ms_total;
-                        let mut wait_ms = (deadline - now).min(60_000).min(remaining);
+                        let mut wait_ms = (deadline - now).min(60_000);
                         // Socket-delivery liveness: a `{tcp,..}`/`{ssl,..}` payload
                         // can land in `socket_delivery_registry` between this drain
                         // and the timer deadline. `run_one` re-drains the registry
@@ -1057,7 +1143,7 @@ fn drive_until_exit(
                         if scheduler.socket_delivery_registry().registration_count() > 0 {
                             wait_ms = wait_ms.min(SOCKET_POLL_INTERVAL_MS);
                         }
-                        retry_sleep_ms_total += park_idle(wait_ms);
+                        park_idle(wait_ms);
                     }
                     continue;
                 }
@@ -1082,7 +1168,7 @@ fn drive_until_exit(
                     .collect();
                 if !stuck_waiters.is_empty() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
+                        return wedged(scheduler, BootWaiter::StuckWaiter);
                     }
                     for pid in stuck_waiters {
                         scheduler.process_table_mut().pending_wakeups.push(pid);
@@ -1095,7 +1181,7 @@ fn drive_until_exit(
                     retry_sleep_ms_total += 1;
                     continue;
                 }
-                return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
+                return wedged(scheduler, BootWaiter::Quiescent);
             }
             // Yielded / Waiting / other process's Exited|Exception -- keep
             // driving.
@@ -1743,9 +1829,9 @@ mod tests {
                 }
                 other => panic!("expected {{ok, <<\"woke_up\">>}}, got {other:?}"),
             },
-            DriveOutcome::Wedged(snapshot) => panic!(
+            DriveOutcome::Wedged { waiter, snapshot } => panic!(
                 "socket delivery stranded behind the far `receive ... after` deadline \
-                 and the drive wedged with snapshot:\n{snapshot}"
+                 and the drive wedged on {waiter:?} with snapshot:\n{snapshot}"
             ),
             DriveOutcome::Abnormal(_)
             | DriveOutcome::Crashed(_)
@@ -1830,9 +1916,10 @@ mod tests {
                 Some("done"),
                 "the napping target must run to completion"
             ),
-            DriveOutcome::Wedged(snapshot) => panic!(
+            DriveOutcome::Wedged { waiter, snapshot } => panic!(
                 "a program that naps twelve times is not wedged; the idle budget \
-                 accumulated across naps instead of restarting on progress:\n{snapshot}"
+                 accumulated across naps instead of restarting on progress \
+                 (waiter: {waiter:?}):\n{snapshot}"
             ),
             DriveOutcome::Abnormal(_)
             | DriveOutcome::Crashed(_)
@@ -1944,9 +2031,9 @@ mod tests {
                 }
                 other => panic!("expected {{ok, woke}}, got {other:?}"),
             },
-            DriveOutcome::Wedged(snapshot) => panic!(
-                "a Waiting process with a pending mailbox message wedged the boot:\n\
-                 {snapshot}"
+            DriveOutcome::Wedged { waiter, snapshot } => panic!(
+                "a Waiting process with a pending mailbox message wedged the boot \
+                 on {waiter:?}:\n{snapshot}"
             ),
             DriveOutcome::Abnormal(_)
             | DriveOutcome::Crashed(_)
@@ -2026,9 +2113,9 @@ mod tests {
                 "boot driver exhausted the {PARK_BUDGET}-slot budget instead of \
                  parking on the pending timer"
             ),
-            DriveOutcome::Wedged(snapshot) => panic!(
-                "boot driver wedged on the pending timer instead of parking on \
-                 the deadline:\n{snapshot}"
+            DriveOutcome::Wedged { waiter, snapshot } => panic!(
+                "boot driver wedged on {waiter:?} instead of parking on the \
+                 pending timer deadline:\n{snapshot}"
             ),
             DriveOutcome::Abnormal(_)
             | DriveOutcome::Crashed(_)
@@ -2109,11 +2196,11 @@ mod tests {
 
         match outcome {
             Ok(()) => {}
-            Err(BootExecError::DriverWedged { snapshot }) => {
+            Err(BootExecError::DriverWedged { waiter, snapshot }) => {
                 panic!(
-                    "spawn-port owner wedged: the run queue drained while the owner was \
-                     parked on the port receive and the reader thread never delivered:\n\
-                     {snapshot}"
+                    "spawn-port owner wedged on {waiter:?}: the run queue drained while \
+                     the owner was parked on the port receive and the reader thread \
+                     never delivered:\n{snapshot}"
                 );
             }
             Err(BootExecError::ApplyWedged { .. }) => {
@@ -2296,5 +2383,191 @@ mod tests {
                 .any(|p| p.to_string_lossy().contains("$ROOT")),
             "un-expanded $ROOT path must not appear on the code path"
         );
+    }
+
+    /// Latch this scheduler into the state every real daemon and escript boot
+    /// reaches: a native driver installed and an off-VM ingress sender handed
+    /// out. `Scheduler::hosted_ingress_may_complete` is then permanently true.
+    ///
+    /// Both halves are one-way. `install_file_device_service` is how
+    /// `dreamvm-host-runtime`'s file host attaches, and `host_op_sender` sets
+    /// `external_ingress_active` and never clears it. So this is a capability
+    /// latch -- "a host COULD still reply" -- not evidence that one is replying.
+    fn latch_hosted_ingress(sched: &mut Scheduler) {
+        struct QuietDevice;
+        impl crate::FileDeviceServiceDriver for QuietDevice {
+            fn type_name(&self) -> &'static str {
+                "quiet_device"
+            }
+            fn drive(&mut self, _context: &mut crate::FileDeviceServiceContext<'_>) -> u32 {
+                0
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+        sched.install_file_device_service(Box::new(QuietDevice));
+        let _ingress = sched.host_op_sender();
+        assert!(
+            sched.hosted_ingress_may_complete(),
+            "the probe must reach the state a booted node is in"
+        );
+    }
+
+    /// A pending `receive ... after T` deadline is a SCHEDULED WAKE, not a
+    /// stall, and must not be charged against the liveness budget.
+    ///
+    /// `RETRY_SLEEP_BUDGET_MS` documents itself as "how long the drive loop may
+    /// sit on a DRAINED run queue, WITHOUT THE NODE MOVING". A pending timer is
+    /// the node about to move: `expire_timers` fires it and the owner runs. The
+    /// deadline branch nonetheless charged its own nap to that budget, so any
+    /// boot-eval that slept longer than the budget was reported wedged --
+    /// `erl -noshell -eval 'timer:sleep(35000)'` is a false wedge, where OTP
+    /// simply sleeps.
+    ///
+    /// The latched half is DELIBERATELY absent. `hosted_ingress_may_complete`
+    /// is tested ahead of this branch, so on a booted node the ingress latch
+    /// answers first and the sleep is still reported as a wedge. That
+    /// misattribution is real and is queued rather than fixed here: reordering
+    /// the arm so concrete waiters precede the capability latches measured a
+    /// 2.3x regression and new hangs in the `dreamvm-cli` socket differentials
+    /// (84-91 s and 25/25 green on this branch's base, 190-246 s with two 180 s
+    /// timeouts with the reorder, three isolated runs each), and the cause of
+    /// that regression is not yet understood.
+    #[test]
+    fn a_pending_receive_after_deadline_is_not_charged_against_the_liveness_budget() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("timer-budget");
+
+        // The sleep outlasts the liveness budget handed to `drive_until_exit`
+        // below, which is the whole point: the budget bounds STALLS, and this
+        // is not one.
+        compile(
+            &erlc,
+            &dir,
+            "boot_timer_budget",
+            "-module(boot_timer_budget).\n\
+             -export([go/0]).\n\
+             go() -> receive never -> never after 300 -> slept end.\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module = load_beam(&mut sched, &dir, "boot_timer_budget");
+        sched.register_module(Arc::new(module.clone()));
+        let go_idx = sched.atom_table().intern("go").expect("intern go");
+        let target = sched.spawn(
+            module,
+            EntryPoint {
+                function: go_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // A budget far below the 300 ms sleep. Reaching the timer must not
+        // depend on how generous this is.
+        const TIGHT_LIVENESS_BUDGET_MS: u64 = 50;
+        match drive_until_exit(
+            &mut sched,
+            &target,
+            DEFAULT_APPLY_SLOT_BUDGET,
+            TIGHT_LIVENESS_BUDGET_MS,
+            None,
+            None,
+        ) {
+            DriveOutcome::Returned(value) => assert_eq!(
+                atom_str(&value),
+                Some("slept"),
+                "the receive must time out normally"
+            ),
+            DriveOutcome::Wedged { waiter, snapshot } => panic!(
+                "a scheduled timer wake was reported as a wedge on {waiter:?}:\n{snapshot}"
+            ),
+            other => panic!("expected a normal timeout, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wedge report must name the waiter the drive loop gave up on.
+    ///
+    /// Ten branches returned a bare `Wedged(snapshot)`, so a genuinely
+    /// quiescent node and a node still holding a live host-ingress capability
+    /// produced byte-identical reports. Those two need different follow-up: the
+    /// first says nothing can wake the target, the second says a host callback
+    /// was still allowed to and never did.
+    #[test]
+    fn a_wedge_report_names_the_waiter_the_drive_loop_gave_up_on() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("wedge-waiter");
+
+        // No timer, no port, no trap: the target can only be woken by a send
+        // that never comes.
+        compile(
+            &erlc,
+            &dir,
+            "boot_wedge_waiter",
+            "-module(boot_wedge_waiter).\n\
+             -export([go/0]).\n\
+             go() -> receive never -> never end.\n",
+        );
+
+        let mut waiters = Vec::new();
+        for latch_ingress in [false, true] {
+            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+            if latch_ingress {
+                latch_hosted_ingress(&mut sched);
+            }
+            let module = load_beam(&mut sched, &dir, "boot_wedge_waiter");
+            sched.register_module(Arc::new(module.clone()));
+            let go_idx = sched.atom_table().intern("go").expect("intern go");
+            let target = sched.spawn(
+                module,
+                EntryPoint {
+                    function: go_idx,
+                    args: vec![],
+                },
+                SpawnOpts::default(),
+            );
+
+            const TIGHT_LIVENESS_BUDGET_MS: u64 = 25;
+            match drive_until_exit(
+                &mut sched,
+                &target,
+                DEFAULT_APPLY_SLOT_BUDGET,
+                TIGHT_LIVENESS_BUDGET_MS,
+                None,
+                None,
+            ) {
+                DriveOutcome::Wedged { waiter, .. } => waiters.push(waiter),
+                other => panic!("an unwakeable receive must wedge, got {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            waiters,
+            vec![BootWaiter::Quiescent, BootWaiter::HostedIngress],
+            "each wedge must name its own waiter rather than sharing one \
+             anonymous report"
+        );
+
+        // The waiter must survive into the error a caller actually reads.
+        let rendered = BootExecError::DriverWedged {
+            waiter: BootWaiter::HostedIngress,
+            snapshot: "live processes:\n".to_string(),
+        }
+        .to_string();
+        assert!(
+            rendered.contains(BootWaiter::HostedIngress.describe()),
+            "the surfaced boot error must carry the waiter, got: {rendered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

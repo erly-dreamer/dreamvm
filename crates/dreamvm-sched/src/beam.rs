@@ -47,7 +47,9 @@ pub use controllers::application::{
     AppCallback, AppKeys, AppKeysLoadError, MaxLimit, kernel_app_keys_from_code_path,
     load_app_keys_from_bytes, pack_app_descriptor_etf, pack_app_descriptor_term,
 };
-pub use controllers::boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
+pub use controllers::boot_executor::{
+    BootExecError, BootExecutor, BootWaiter, DEFAULT_APPLY_SLOT_BUDGET,
+};
 pub use crashdump::CrashDumpHandle;
 pub use dreamvm_node_substrate::{
     BreakInfoKind, ProcessKillEntry, SubstrateQuery, query_break_info, query_kill_process,
@@ -1062,6 +1064,39 @@ impl SchedulerRuntimeLimits {
             distributed_spawn_cleanup_limit,
         }
     }
+}
+
+/// Which subsystem owns one resident's execution.
+///
+/// The wedge renderer needs this because "the task pool holds no task for this
+/// pid" means opposite things per owner: for a BEAM process it is a real
+/// anomaly worth reporting, and for a Rust host or a native fiber it is the
+/// normal shape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExecutionOwner {
+    /// An interpreter task, present or (anomalously) absent.
+    Beam,
+    /// An opaque `DriveRustProcess` attachment.
+    NativeHost,
+    /// A `dreamvm_fiber` coroutine held in the kernel's fiber registry.
+    Fiber,
+}
+
+/// Owned per-process facts for one wedge-report line.
+///
+/// Captured while the resident bind holds the table and rendered after it is
+/// released, so the diagnostic never joins raw resident and execution
+/// authority.
+struct ProcessSnapshotRow {
+    listed_pid: dreamvm_term::Pid,
+    resident_pid: Option<dreamvm_term::Pid>,
+    name: Option<String>,
+    status: String,
+    mailbox_len: usize,
+    messages: Vec<Term>,
+    initial_call: Option<(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32)>,
+    pending_signals: usize,
+    staged_messages: usize,
 }
 
 impl Scheduler {
@@ -2533,6 +2568,25 @@ impl Scheduler {
     /// which read as "stuck runnable process" but is the placeholder's
     /// permanent state.
     ///
+    /// `kind` names the EXECUTION OWNER, not just "does the task pool hold a
+    /// task": `native` for a Rust host, `fiber` for a native coroutine,
+    /// `placeholder` for the internal helper, `task` for a BEAM process. Only
+    /// the last of those is supposed to own an interpreter task, so
+    /// `kind=task module=<no-task>` now means a genuine anomaly instead of
+    /// being how every non-BEAM process rendered. A process with no task falls
+    /// back to its initial call, which for a native host is
+    /// `dreamvm_native:<type>/0` and therefore says WHICH host is parked.
+    ///
+    /// `mbox` counts FOLDED messages only, so two classes of pending work are
+    /// reported alongside it and would otherwise be invisible: `sigs` for
+    /// queued signals (`InboxEntry::Signal`, which `Inbox::message_len`
+    /// excludes and `Inbox::peek_all` skips) and `staged` for messages still in
+    /// the cross-scheduler staging buffer. Both are omitted when zero, so a
+    /// bare `mbox=0` is an honest "nothing pending" rather than an unmeasured
+    /// one -- a wedge report that says a process has nothing to do while it
+    /// holds an unprocessed exit signal sends the reader after the wrong
+    /// waiter.
+    ///
     /// The caller must hold the stopped scheduler exclusively. Resident facts
     /// become owned values before task-pool rendering begins, so the live
     /// diagnostic never joins raw resident and execution authority.
@@ -2546,6 +2600,13 @@ impl Scheduler {
     pub fn render_process_snapshot(&mut self) -> String {
         use std::fmt::Write;
         let mut out = String::from("live processes:\n");
+        // Execution-owner facts, captured before the resident bind takes the
+        // table's mutable borrow. A process whose owner is a Rust host or a
+        // native fiber has no BEAM task by construction; without these sets the
+        // renderer's only question is "is there a task?" and every such process
+        // is reported as a BEAM process whose module went missing.
+        let native_host_pids = self.kernel.rust_host_pids();
+        let fiber_pids = self.kernel.fiber_pids();
         let mut snapshots = {
             let residents = ResidentOps::bind(&mut self.kernel.table, None);
             residents
@@ -2558,34 +2619,72 @@ impl Scheduler {
                         .as_ref()
                         .and_then(|pid| residents.name_of_pid(pid))
                         .map(|name| name.atom().as_str().to_owned());
-                    let (status, mailbox_len, messages) = info.map_or_else(
-                        || ("<gone>".to_string(), 0, Vec::new()),
+                    // `resident_info` reports the FOLDED mailbox only:
+                    // `Inbox::message_len` excludes `InboxEntry::Signal` and
+                    // `Inbox::peek_all` skips them, and neither sees the
+                    // cross-scheduler staging buffer. The summary carries both,
+                    // so a wedge on a process holding pending work never
+                    // renders as an idle process with an empty mailbox.
+                    let summary = residents.process_summary(&listed_pid);
+                    let pending_signals = summary
+                        .as_ref()
+                        .map_or(0, |summary| summary.pending_signal_count);
+                    let pending_messages = summary
+                        .as_ref()
+                        .map_or(0, |summary| summary.pending_message_count);
+                    let (status, mailbox_len, messages, initial_call) = info.map_or_else(
+                        || ("<gone>".to_string(), 0, Vec::new(), None),
                         |snapshot| {
                             (
                                 format!("{:?}", snapshot.status),
                                 snapshot.message_queue_len,
                                 snapshot.messages,
+                                snapshot.initial_call,
                             )
                         },
                     );
-                    (
+                    ProcessSnapshotRow {
                         listed_pid,
                         resident_pid,
                         name,
                         status,
                         mailbox_len,
                         messages,
-                    )
+                        initial_call,
+                        pending_signals,
+                        staged_messages: pending_messages.saturating_sub(mailbox_len),
+                    }
                 })
                 .collect::<Vec<_>>()
         };
         // Deterministic order so a wedge reproduction reads the same way
         // across runs.
-        snapshots.sort_by_key(|(pid, ..)| pid.id());
+        snapshots.sort_by_key(|row| row.listed_pid.id());
         let runtime_helper_pid = self.runtime_helper_pid.clone();
-        for (pid, resident_pid, name, status_str, mailbox_len, messages) in snapshots {
+        for ProcessSnapshotRow {
+            listed_pid: pid,
+            resident_pid,
+            name,
+            status: status_str,
+            mailbox_len,
+            messages,
+            initial_call,
+            pending_signals,
+            staged_messages,
+        } in snapshots
+        {
+            let owner = resident_pid.as_ref().map_or(ExecutionOwner::Beam, |pid| {
+                if native_host_pids.contains(pid) {
+                    ExecutionOwner::NativeHost
+                } else if fiber_pids.contains(pid) {
+                    ExecutionOwner::Fiber
+                } else {
+                    ExecutionOwner::Beam
+                }
+            });
             let (module_name, ip, kind) = match resident_pid
                 .as_ref()
+                .filter(|_| owner == ExecutionOwner::Beam)
                 .and_then(|pid| self.pool.get_task(pid))
             {
                 Some(task) => {
@@ -2618,22 +2717,56 @@ impl Scheduler {
                     (m, task.interp.ip, "task")
                 }
                 None => {
-                    if pid == runtime_helper_pid {
-                        ("<internal-placeholder>".to_string(), 0, "placeholder")
-                    } else {
-                        ("<no-task>".to_string(), 0, "task")
+                    // No BEAM task. That is a DEFECT only for a process whose
+                    // execution owner is supposed to be the interpreter; for a
+                    // Rust host, a native fiber, and the scheduler's own
+                    // placeholder it is the normal shape, and reporting it as
+                    // `kind=task module=<no-task>` invented a missing module
+                    // that was never there. Name the real owner, and fall back
+                    // to the initial call -- for a native host that is
+                    // `dreamvm_native:<type>/0`, which says WHICH host.
+                    let label = initial_call.as_ref().map_or_else(
+                        || "<no-task>".to_string(),
+                        |(module, function, arity)| {
+                            format!(
+                                "{}:{}/{arity}",
+                                module.atom().as_str(),
+                                function.atom().as_str()
+                            )
+                        },
+                    );
+                    match owner {
+                        ExecutionOwner::NativeHost => (label, 0, "native"),
+                        ExecutionOwner::Fiber => (label, 0, "fiber"),
+                        ExecutionOwner::Beam if pid == runtime_helper_pid => {
+                            ("<internal-placeholder>".to_string(), 0, "placeholder")
+                        }
+                        ExecutionOwner::Beam => (label, 0, "task"),
                     }
                 }
+            };
+            // `mbox` counts FOLDED messages. Two other classes of pending work
+            // are invisible to it, and a wedge report that omits them tells the
+            // reader this process has nothing to do when it does: queued
+            // signals (`InboxEntry::Signal`, which `message_len` excludes and
+            // `peek_all` skips) and messages still in the cross-scheduler
+            // staging buffer. Both are elided when zero, so their absence is
+            // the honest "nothing pending" rather than "not measured".
+            let pending = match (pending_signals, staged_messages) {
+                (0, 0) => String::new(),
+                (sigs, 0) => format!(" sigs={sigs}"),
+                (0, staged) => format!(" staged={staged}"),
+                (sigs, staged) => format!(" sigs={sigs} staged={staged}"),
             };
             let _ = match name {
                 Some(n) => writeln!(
                     out,
-                    "  pid={pid_id} name={n} kind={kind} status={status_str} module={module_name} ip={ip} mbox={mailbox_len}",
+                    "  pid={pid_id} name={n} kind={kind} status={status_str} module={module_name} ip={ip} mbox={mailbox_len}{pending}",
                     pid_id = pid.id()
                 ),
                 None => writeln!(
                     out,
-                    "  pid={pid_id} kind={kind} status={status_str} module={module_name} ip={ip} mbox={mailbox_len}",
+                    "  pid={pid_id} kind={kind} status={status_str} module={module_name} ip={ip} mbox={mailbox_len}{pending}",
                     pid_id = pid.id()
                 ),
             };
@@ -2644,6 +2777,7 @@ impl Scheduler {
             // rest of the snapshot.
             if let Some(callers) = resident_pid
                 .as_ref()
+                .filter(|_| owner == ExecutionOwner::Beam)
                 .and_then(|pid| self.pool.get_task(pid))
                 .map(Self::render_caller_frames)
                 && !callers.is_empty()
@@ -5378,6 +5512,95 @@ mod tests {
             taskless.id(),
         );
         assert_eq!(Scheduler::render_process_snapshot(&mut scheduler), expected);
+    }
+
+    /// A wedge report must not describe a native (Rust-hosted) process as a
+    /// BEAM task with no code.
+    ///
+    /// The renderer's only execution-owner question used to be "does the task
+    /// pool hold a task for this pid?". A native host never has one, so every
+    /// Rust-hosted process rendered `kind=task module=<no-task>` -- which reads
+    /// as a BEAM process whose module went missing, i.e. as a VM bug, rather
+    /// than as a process whose execution owner is a Rust host that the report
+    /// simply is not describing.
+    #[test]
+    fn wedge_snapshot_names_a_native_host_rather_than_calling_it_a_codeless_task() {
+        use dreamvm_rust_process::RustProcess;
+
+        struct Idle;
+        impl RustProcess for Idle {
+            fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+                Vec::new()
+            }
+        }
+
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let host = scheduler
+            .admit_root_rust_host(
+                Idle,
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "wedge_probe_host"),
+            )
+            .expect("test process capacity");
+
+        let snapshot = Scheduler::render_process_snapshot(&mut scheduler);
+        let line = snapshot
+            .lines()
+            .find(|line| line.contains(&format!("pid={}", host.id())))
+            .unwrap_or_else(|| panic!("the native host must appear in the snapshot:\n{snapshot}"));
+
+        assert!(
+            line.contains("kind=native"),
+            "a Rust-hosted process must be reported as native, got: {line}"
+        );
+        assert!(
+            !line.contains("<no-task>"),
+            "a native host has no BEAM task by construction; reporting the \
+             absence as a missing module is a false defect report: {line}"
+        );
+        assert!(
+            line.contains("wedge_probe_host"),
+            "the report must name the native host type so the reader knows \
+             which host to look at: {line}"
+        );
+    }
+
+    /// A wedge report must not describe a process that holds a queued signal as
+    /// having nothing to do.
+    ///
+    /// `mbox` counts folded MESSAGES only: `Inbox::message_len` excludes
+    /// `InboxEntry::Signal`, and `Inbox::peek_all` skips them. A process parked
+    /// with an unprocessed link/monitor/exit signal therefore rendered exactly
+    /// like an idle process with an empty mailbox, which sends the reader
+    /// looking for the wrong waiter.
+    #[test]
+    fn wedge_snapshot_reports_a_queued_signal_instead_of_an_empty_mailbox() {
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let parked = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let linker = scheduler.process_table_mut().spawn(SpawnOpts::default());
+
+        scheduler
+            .process_table_mut()
+            .get_mut(&parked)
+            .expect("freshly spawned resident")
+            .push_signal(dreamvm_process::Signal::Link {
+                from: linker.clone(),
+            });
+
+        let snapshot = Scheduler::render_process_snapshot(&mut scheduler);
+        let line = snapshot
+            .lines()
+            .find(|line| line.contains(&format!("pid={} ", parked.id())))
+            .unwrap_or_else(|| panic!("the parked process must appear:\n{snapshot}"));
+
+        assert!(
+            line.contains("mbox=0"),
+            "a signal is not a message, so the message count stays 0: {line}"
+        );
+        assert!(
+            line.contains("sigs=1"),
+            "a queued signal is pending work and must be reported, otherwise \
+             the wedge report claims this process has nothing to do: {line}"
+        );
     }
 
     /// `SpawnOpts` with `ProcessPriority::High`.

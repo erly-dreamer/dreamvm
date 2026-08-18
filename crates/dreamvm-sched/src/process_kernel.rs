@@ -1728,6 +1728,19 @@ impl ProcessKernel {
             .collect()
     }
 
+    /// The exact resident PIDs whose execution owner is a native fiber.
+    ///
+    /// The fiber twin of [`Self::rust_host_pids`], and owned for the same
+    /// reason: a diagnostic that needs to know a process's execution owner must
+    /// ask this authority for owned values rather than scanning raw resident
+    /// storage for the per-process flag.
+    pub(crate) fn fiber_pids(&self) -> Vec<DreamPid> {
+        self.fibers
+            .keys()
+            .filter_map(|pid| self.table.get(pid).map(|process| process.pid.clone()))
+            .collect()
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn pending_work_limited_rust_host_pids(&self) -> Vec<DreamPid> {
         self.table

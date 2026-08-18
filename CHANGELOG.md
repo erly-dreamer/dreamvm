@@ -32,6 +32,21 @@ stranding 64 of that suite's cases. Enumeration now follows the map's hash
 trie, and the trie's `BuildHasher` is fixed rather than randomly seeded per
 process, so the order is hash-distributed and still reproducible from run to
 run.
+A boot-eval expression that sleeps longer than the drive loop's liveness budget
+no longer reports a spurious wedge. `erl -noshell -eval 'timer:sleep(35000)'`
+was called wedged after 30 seconds because a pending `receive ... after`
+deadline was charged against a budget documented as bounding how long the loop
+may sit on a drained run queue *without the node moving*, and a pending
+deadline is precisely the node scheduled to move. A `receive ... after infinity`
+leaves no deadline and is still reported.
+
+Wedge diagnostics now name what the node was waiting on instead of printing an
+anonymous process list, and the process list reports the execution owner rather
+than the presence of an interpreter task. A Rust-hosted process is described as
+a native host with its host type instead of as a BEAM process with a missing
+module, and queued signals and cross-scheduler staged messages are reported
+alongside the folded mailbox count. A process holding an unprocessed exit
+signal no longer renders as one with an empty mailbox and nothing to do.
 
 `erlang:purge_module/1` over live old code no longer aborts the VM. A hard
 purge reaches its kill phase only while some process still holds a live frame
