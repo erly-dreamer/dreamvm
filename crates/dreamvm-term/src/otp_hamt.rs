@@ -311,6 +311,12 @@ pub(crate) struct OtpHamtPointReport {
     pub(crate) route_depth: usize,
 }
 
+/// Completed borrowing point lookup and its physical route report.
+pub(crate) struct OtpHamtBorrowedLookup<'a, K, V> {
+    pub(crate) entry: Option<&'a Entry<K, V>>,
+    pub(crate) report: OtpHamtPointReport,
+}
+
 /// Completed point lookup and its physical route report.
 pub(crate) struct OtpHamtLookup<K, V> {
     pub(crate) entry: Option<Arc<Entry<K, V>>>,
@@ -441,6 +447,87 @@ impl<K, V> OtpHamtMap<K, V> {
     {
         let mut control = BulkPrepareControl::fail_reserve(reserve_ordinal);
         Self::build_preplanned_with_control(rows, semantics, workspace, &mut control)
+    }
+
+    /// Borrowing point lookup.
+    ///
+    /// Identical routing to [`Self::get`], but the result borrows the retained
+    /// leaf instead of cloning its `Arc`. The production `Term` map uses this
+    /// on the hot read path, where the caller only reads through the borrow.
+    pub(crate) fn get_ref<S>(
+        &self,
+        hash: MapKeyHash64,
+        key: &K,
+        semantics: &S,
+        workspace: &mut S::Workspace,
+    ) -> Result<OtpHamtBorrowedLookup<'_, K, V>, OtpHamtError<S::Error>>
+    where
+        S: KeySemantics<K>,
+    {
+        let Some(head) = self.root.as_deref() else {
+            return Ok(OtpHamtBorrowedLookup {
+                entry: None,
+                report: OtpHamtPointReport { route_depth: 0 },
+            });
+        };
+        let mut depth = 0;
+        let mut route_depth = 1;
+        let mut child = head_child(head, hash, depth)?;
+        loop {
+            let Some(current) = child else {
+                return Ok(OtpHamtBorrowedLookup {
+                    entry: None,
+                    report: OtpHamtPointReport { route_depth },
+                });
+            };
+            match current {
+                Child::Entry(entry) => {
+                    let found = entry.hash == hash
+                        && semantics
+                            .strict_eq(entry.key(), key, workspace)
+                            .map_err(OtpHamtError::Semantic)?;
+                    return Ok(OtpHamtBorrowedLookup {
+                        entry: found.then_some(&**entry),
+                        report: OtpHamtPointReport { route_depth },
+                    });
+                }
+                Child::Collision(collision) => {
+                    if collision.hash != hash {
+                        return Ok(OtpHamtBorrowedLookup {
+                            entry: None,
+                            report: OtpHamtPointReport { route_depth },
+                        });
+                    }
+                    for entry in &collision.entries {
+                        if semantics
+                            .strict_eq(entry.key(), key, workspace)
+                            .map_err(OtpHamtError::Semantic)?
+                        {
+                            return Ok(OtpHamtBorrowedLookup {
+                                entry: Some(&**entry),
+                                report: OtpHamtPointReport { route_depth },
+                            });
+                        }
+                    }
+                    return Ok(OtpHamtBorrowedLookup {
+                        entry: None,
+                        report: OtpHamtPointReport { route_depth },
+                    });
+                }
+                Child::Node(node) => {
+                    depth = depth
+                        .checked_add(1)
+                        .ok_or(OtpHamtError::Invariant("route depth overflow"))?;
+                    if depth >= LEVELS {
+                        return Err(OtpHamtError::Invariant(
+                            "bitmap node exceeds the 64-bit route",
+                        ));
+                    }
+                    route_depth = depth + 1;
+                    child = bitmap_child(node, hash, depth)?;
+                }
+            }
+        }
     }
 
     pub(crate) fn get<S>(

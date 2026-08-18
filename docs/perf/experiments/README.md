@@ -42,6 +42,7 @@ standing are in [`../README.md`](../README.md) and
 - [JIT net-win: the blocker to defaulting `unsafe-jit` ON](jit-net-win.md)
 - [General/mutual recursion in the JIT: the deopt-side-table (design)](jit-recursion-deopt.md)
 - [JIT S3: inter-function inlining (the dispatch-win keystone)](jit-s3-inter-function-inlining.md)
+- [Large-map storage kernel A/B](large-map-storage-kernel.md)
 - [JIT S3b: loops + recursion region formation](jit-s3b.md)
 - [JIT tail-call cycles (mutual / cyclic TAIL recursion): native lowering](jit-tailcall-cycles.md)
 - [Type-specializing JIT experiment](jit-tier2.md)
