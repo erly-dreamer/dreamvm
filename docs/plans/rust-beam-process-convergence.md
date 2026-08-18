@@ -231,20 +231,61 @@ control by semantics and do not collapse them into one speed ranking.
 This package can proceed while C1 through C4 implementation continues because
 it changes no execution authority.
 
-- [ ] Add pinned-OTP fixtures for native pid versus BEAM `self()`, Rust-to-BEAM
+Each item has two halves that must stay together: a pinned-OTP fixture stating
+the CONTRACT, and a DREAM-side test recording CURRENT behaviour with the
+selected endpoint named in its doc comment. A DREAM-side test that asserted the
+endpoint would be red for the wrong reason and would hide the mismatch instead
+of pinning it.
+
+- [x] Add pinned-OTP fixtures for native pid versus BEAM `self()`, Rust-to-BEAM
   and BEAM-to-Rust mailbox visibility, dictionary retention, and exception
   identity.
 - [ ] Add received local and external fun fixtures for applying pid, captured
   creator, arity, reload, soft purge, hard purge, missing code, distribution,
   and stacktrace.
-- [ ] Add one application-shaped mixed Rust loop and one yielding or receiving
+  - Landed: applying pid and higher-order provenance (a fun created in another
+    process runs as the receiver), captured creator including OTP 27+'s
+    normalisation to the local init process, arity and `badarity`, reload,
+    soft purge refusal and `check_process_code/2`, hard purge terminals,
+    missing code, and the two stale-fun edges (`badfun` when another
+    generation is current, `undef` when none is). Stacktrace shape is covered
+    by the exception fixture.
+  - Remaining: DISTRIBUTION and cross-VM rejection. Both need a two-node
+    harness (a fun sent over distribution, invoked on the peer, and a fun from
+    a foreign VM refused), which the in-process and single-CLI differentials
+    used here cannot express. Model it on the existing distributed CLI
+    differentials; the fixture module `convergence_fun_gen` already carries
+    two committed generations and needs no change.
+- [x] Add one application-shaped mixed Rust loop and one yielding or receiving
   target. Keep source and committed `.beam` provenance together.
-- [ ] Define counter reset, readiness, terminal snapshot, aggregation, and
-  saturation rules before adding production counters.
-- [ ] Add current isolated-helper, served-process, pure-BEAM, and pure-Rust
+- [x] Define counter reset, readiness, terminal snapshot, aggregation, and
+  saturation rules before adding production counters. See
+  [convergence counter rules](../design/process/convergence-counter-rules.md).
+  No production counter is added by this package.
+- [x] Add current isolated-helper, served-process, pure-BEAM, and pure-Rust
   controls with semantic labels.
-- [ ] Record the cross-home public compile shapes as unresolved fixtures. Do
+- [x] Record the cross-home public compile shapes as unresolved fixtures. Do
   not bless placeholder method names as API.
+
+#### R1 artifacts
+
+| Artifact | Location |
+| --- | --- |
+| Pinned-OTP contract fixtures | `crates/dreamvm-test-fixtures/sources/convergence_*.erl` |
+| Contract differential | `crates/dreamvm/tests/convergence_semantics_diff.rs` |
+| Code-lifetime differential | `crates/dreamvm-cli/tests/dream_fun_generation_lifecycle_diff.rs` |
+| DREAM current behaviour, controls, mixed loop | `crates/dreamvm-host-runtime/tests/convergence_current_behaviour.rs` |
+| Cross-home compile shapes | `crates/dreamvm-host-runtime/tests/convergence_cross_home_shapes.rs` |
+| Counter rules | `docs/design/process/convergence-counter-rules.md` |
+
+Four divergences from pinned OTP surfaced while freezing these fixtures. All
+four are recorded in the parity register and none was fixed by this package: a
+dormant local fun re-resolving against the latest generation, `code:purge/1`
+aborting the VM when a process lingers in the purged generation,
+`erlang:fun_info(Fun, pid)` reporting a dead `<0.0.0>` rather than the live
+init process, and `erlang:apply/3`'s `badarg` omitting OTP's
+`{erlang, apply, [M, F, A]}` stacktrace frame. The first two are R5's problem
+directly; the register rows carry the measurement and the closing conditions.
 
 ### R2: converge mailbox and process-local authority under C3
 
@@ -406,21 +447,26 @@ reason.
 
 ## Semantic evidence matrix
 
+Status values are: `Missing` (no evidence), `Contract pinned` (the pinned-OTP
+fixture exists and DREAM's current behaviour is recorded against it), and
+`Passing` (DREAM meets the contract). `Contract pinned` is the R1 outcome; only
+an implementation package moves a row to `Passing`.
+
 | Evidence | Independent authority | Required observation | Status |
 | --- | --- | --- | --- |
-| Applying identity | Pinned OTP and real `.beam` fixture | Rust pid equals imported `self()` | Missing |
-| Mailbox Rust to BEAM | Pinned OTP ordering | Message sent to `P` is received by child without requeue | Missing |
-| Mailbox BEAM to Rust | Pinned OTP ordering | Child self-send remains next eligible Rust receive | Missing |
-| Selective receive and priority | Pinned OTP differential | Save position, markers, signals, and priority survive mode switches | Missing |
-| Dictionary and flags | Pinned OTP differential | state persists and native caches cannot become stale | Missing |
+| Applying identity | Pinned OTP and real `.beam` fixture | Rust pid equals imported `self()` | Contract pinned. `convergence_apply_identity` proves it for pure BEAM including a fun received from another process; `fiber_eval_target_reports_the_transient_helpers_pid_not_the_fibers` records that a native apply currently reports a transient helper's pid |
+| Mailbox Rust to BEAM | Pinned OTP ordering | Message sent to `P` is received by child without requeue | Contract pinned. `convergence_apply_mailbox` pins visibility, FIFO and `message_queue_len`; `fiber_eval_target_sees_a_separate_mailbox_in_both_directions` records that a queued message stays in the native queue and the applied target sees an empty one |
+| Mailbox BEAM to Rust | Pinned OTP ordering | Child self-send remains next eligible Rust receive | Contract pinned. Same fixture pins the self-send; the same test records that it never reaches the native process |
+| Selective receive and priority | Pinned OTP differential | Save position, markers, signals, and priority survive mode switches | Contract pinned for receive. Save position across an apply, FIFO across the boundary, and an apply inside a receive body are pinned. PRIORITY messages and signal conversion are not covered and stay open |
+| Dictionary and flags | Pinned OTP differential | state persists and native caches cannot become stale | Contract pinned. `convergence_apply_pdict` pins read-through, retention, `erase`, `get_keys`, `process_info(dictionary)` and `trap_exit` across the boundary; `fiber_eval_does_not_retain_process_dictionary_across_applies` records that a native apply retains nothing |
 | Links, monitors, aliases, timers | Pinned OTP differential | effects and failures retain `P` identity | Missing |
-| Observability | Trace and `process_info` oracle | one queue, status, current function, stack, dictionary, and memory | Missing |
-| Exception and panic | Independent interpreter plus OTP | caught and uncaught edges, one lifecycle terminal | Missing |
+| Observability | Trace and `process_info` oracle | one queue, status, current function, stack, dictionary, and memory | Partial. One-queue `message_queue_len` and `process_info(dictionary)` are pinned; status, current function, stack, memory and the trace oracle are missing |
+| Exception and panic | Independent interpreter plus OTP | caught and uncaught edges, one lifecycle terminal | Contract pinned. `convergence_apply_exception` pins class, reason, `catch` shape, structural apply failures, `raise/3`, and the decisive `caller_frame_present` observation, with one registered `apply/3` frame divergence; `fiber_eval_forwards_a_raise_as_a_value_without_unwinding_the_fiber` records that a native apply forwards a raise as a value instead |
 | Cancellation | Fault injection and Loom | no active orphan child and no double parent resume | Missing |
-| Local fun | OTP reload and purge oracle | exact callable generation and universal execution lease at call, generated-only native binding, stale after purge, applying pid | Missing |
-| External fun | OTP reload oracle | latest exported callable generation and execution lease at call, generated-only native binding | Missing |
-| Nested re-entry | Independent interpreter plus OTP | parent and child survive GC, yield, migration, raise, takeover | Missing |
-| Supervision and registry | OTP application fixtures | caller, ancestry, group leader, restart, registry callback parity | Missing |
+| Local fun | OTP reload and purge oracle | exact callable generation and universal execution lease at call, generated-only native binding, stale after purge, applying pid | Contract pinned. `convergence_fun_identity` and `convergence_fun_lifecycle` pin identity, creator normalisation, arity, reload, purge terminals and both stale-fun edges. DREAM re-resolves a dormant local fun against the latest generation and aborts on a hard purge with a lingering process; both are registered parity rows |
+| External fun | OTP reload oracle | latest exported callable generation and execution lease at call, generated-only native binding | Contract pinned and already matching: latest-generation resolution, `undef` on missing code, and creation against an unloaded module all agree with pinned OTP |
+| Nested re-entry | Independent interpreter plus OTP | parent and child survive GC, yield, migration, raise, takeover | Missing. The yielding, collecting and receiving targets exist in `convergence_mixed_target`; nesting BEAM to Rust to BEAM needs a native re-entry path first |
+| Supervision and registry | OTP application fixtures | caller, ancestry, group leader, restart, registry callback parity | Missing. `convergence_apply_identity` pins group-leader stability across a pure-BEAM apply, which is one row of it |
 | Pure-BEAM compatibility | Pinned OTP differential | no behavior changes for ordinary BEAM inputs | Continuous |
 
 ## Performance evidence matrix
@@ -447,7 +493,10 @@ result without counter conservation cannot select an authority change.
 Counters are feature-gated, saturating, and load-agnostic. Saturation is sticky
 and makes every dependent equation and packet explicitly inconclusive.
 Ordinary production builds show that disabled observation adds no material
-common-path work.
+common-path work. The reset, readiness, terminal-snapshot, aggregation and
+saturation rules these counters must obey are normative in
+[convergence counter rules](../design/process/convergence-counter-rules.md) and
+were declared before any counter was added.
 
 Minimum counters:
 
@@ -566,8 +615,10 @@ DX work after activation.
 | Critical | TaskBridge can hide forwarded messages from BEAM receive and standard `message_queue_len` | R2 one-mailbox fixture and inspection differential | Open |
 | Critical | Dropped callback reply is not a same-process cancellation terminal | R3 fault and cancellation matrix | Open |
 | Critical | Parked Rust roots cannot be inferred from arbitrary future, thread, or fiber stacks | Slice 5b and C1 root types plus the C5 parent verifier | Open |
+| Critical | `code:purge/1` aborts the VM when a process lingers in the purged generation | R1 pinned the OTP contract (lingerer killed, dormant holders survive) and recorded DREAM's abort; parity register carries the measurement | Open, blocks R5's stale-fun terminals |
 | High | Resident kind alone does not encode active BEAM with parked Rust parent | R2 representation and invalid-state proof | Open |
 | High | Native process calls and registry callbacks can lose caller identity through `Node` | R6 process-call and registry matrix | Open |
+| High | A dormant local fun re-resolves against the latest loaded generation instead of the one that created it | R1 pinned the OTP contract and locked the divergence; R5's exact callable-generation lease is the fix | Open, blocks R5 |
 | High | P3 cannot activate a native hook and can double compile or map if wired early | P3 request bounds, 5b interpreter-only proof, and later ADR 0050 service admission | Open |
 | Medium | Process dictionary and current-function truth are split by active engine | R2 state inventory and observability matrix | Open |
 | Medium | Native context caches can become stale after BEAM mutation | R2 generation or cache deletion proof | Open |
