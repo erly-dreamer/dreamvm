@@ -283,8 +283,9 @@ silent wrong behaviour ahead of loudly-missing capability, and stays clear of th
 structural work above. The [parity register](../reference/otp-parity-gaps.md) is
 the scoreboard: a gap closes when a differential against pinned OTP proves it.
 
-Fifty-five ADDRESS rows are open and the VERIFY section is empty. Each open row
-carries a stated blocker rather than a deferral. Two debugger substrates - the
+The register carries fifty-five ADDRESS rows and its VERIFY section is empty.
+Seven of those rows sit in this arc's path, and each of the seven carries a
+stated blocker rather than a deferral. Two debugger substrates - the
 suspend-point register snapshot and a frame view over DREAM's separate call and
 Y stacks - wait on the register-storage and call-convention decisions above.
 `gen_sctp`'s address-bearing options wait on encoding kernel structures whose
