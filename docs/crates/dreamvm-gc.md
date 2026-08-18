@@ -85,9 +85,9 @@ segment bound, object start, and shape. The three clocks are separate, nonzero,
 and nonwrapping. In 5b exclusive owner or collection authority installs the
 complete payload while unreachable and assigns or advances its slot generation
 before a qualified reference exists. The reference carries no receipt or
-ownership. `RegionAttachment`, `TermPublicationGuard`, attachment occupancy,
-`AttachmentGeneration`, and attachment-specific ownership remain unselected
-5c concerns. Direct projection never enters cold descriptor or later
+ownership. `RegionAttachment`, publication guards, attachment occupancy, attachment
+generations, and attachment-specific ownership remain unselected 5c concerns
+with no implementation. Direct projection never enters cold descriptor or later
 attachment state.
 
 The safe backend and every later arena backend implement that identical

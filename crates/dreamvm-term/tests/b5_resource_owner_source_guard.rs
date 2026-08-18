@@ -70,8 +70,13 @@ fn b5_resource_owner_stays_private_feature_only_and_unconsumed() {
         1,
         "one joined Fragment Resource locus prepares the B5 descriptor"
     );
+    let resource_write_arm = production
+        .split("ResidentDescriptorInput::Resource(record) => {")
+        .nth(1)
+        .and_then(|suffix| suffix.split("\n        }").next())
+        .expect("one resident Resource raw-write arm");
     assert_eq!(
-        production
+        resource_write_arm
             .matches("let record = record.into_inner();")
             .count(),
         1,

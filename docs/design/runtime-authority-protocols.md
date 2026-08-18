@@ -157,9 +157,9 @@ descriptor payload while its slot is unreachable, assigns or advances the
 nonwrapping `DescriptorSlotGeneration`, and only then permits a qualified
 reference. Projection revalidates the owner generation, scope epoch, slot
 generation, payload kind, bounds, exact object start, and shape. A reference
-owns no receipt. `RegionAttachment`, `TermPublicationGuard`, attachment
-occupancy, `AttachmentGeneration`, and attachment-specific owner state remain
-5c concerns. If 5c selects attachment, it may extend the same neutral slot-
+owns no receipt. `RegionAttachment`, publication guards, attachment occupancy,
+attachment generations, and attachment-specific owner state remain 5c concerns
+with no implementation. If 5c selects attachment, it may extend the same neutral slot-
 generation law only after fresh trace, quiescence, cleanup, retirement, reuse,
 and density evidence.
 
@@ -172,11 +172,11 @@ is absent from ordinary projection. A selected 5c attachment may add its own
 cold observations.
 
 The first three C1 slices freeze contracts, compact tuple and cons backing,
-root identity, and VM domain state without minting `AttachedUnique`. Completed
-Slice 4's private guarded append-only installation and receipt are historical
-5c candidate evidence, not 5b authority. Its projection and immediate scan
-remain useful proof, but Slice 4 adds no process-heap embedding, production
-constructor, mailbox integration, retirement, reuse, or sharing policy. Both
+root identity, and VM domain state, and mint no attachment capability.
+Slice 4's private guarded append-only installation, receipt, projection, and
+immediate scan are deleted; repository history retains them. They never
+supplied process-heap embedding, a production constructor, mailbox
+integration, retirement, reuse, or a sharing policy. Both
 Slice 5a proof
 packets now supply the typed full-scan seal and its non-authoritative,
 owner-bound shallow word adapter. Slice 5b atomically replaces all legacy heap
@@ -247,11 +247,9 @@ This is a narrow runtime-boundary claim, not a claim that Rust forbids every
 ## Fragment and manifest lifecycle
 
 A fragment owns one flat, self-contained term graph plus a manifest of external
-payload leases. The private kernel currently has two distinct transfer
-transactions. Historical 5c evidence consumes the public `InTransit` state into
-an attachment candidate. The inactive 5b precursor instead consumes a private
-heap-copy transit into a complete replacement B5 allocation and never borrows
-attachment authority. Slice 5b uses build, seal, heap-copy transfer and
+payload leases. The private kernel has one transfer transaction: the inactive 5b precursor
+consumes a private heap-copy transit into a complete replacement B5 allocation
+and never borrows attachment authority. Slice 5b uses build, seal, heap-copy transfer and
 installation, share, and retirement states only:
 
 ```text
@@ -302,8 +300,8 @@ Only `SealedUnique` can transfer without shared ownership. Sharing makes the
 fragment immutable. Slice 5b copies every resident destination into its heap,
 so no attached state, publication guard, generation, or receipt exists.
 
-Slice 5c may select `AttachedUnique`, `AttachedShared`, and integration only
-after fresh current-main evidence. A selected attachment must extend the
+Slice 5c may select attached-unique, attached-shared, and integration states
+only after fresh current-main evidence; none of them exist today. A selected attachment must extend the
 neutral `DescriptorSlotGeneration` qualification and atomically publish the
 complete occupancy before minting a handle. If a subterm then escapes a
 mailbox entry, the selected policy must retain or integrate it without losing
@@ -340,13 +338,9 @@ validated local manifest. Private proof builders can populate it only with
 joined binary owner entries; ordinary admitted graphs keep it empty. Its
 consuming owner reaches `Building` and `SealedUnique`; a nonempty binary
 manifest may then enter only `SharedImmutable` or the private heap-copy
-transit. The historical empty-manifest branch reaches `InTransit` and
-`UniqueAttachmentCandidate`. The final state
-is pre-install evidence, not `AttachedUnique`: it reserves no production
-`RegionSetOwner` slot and grants no projection. Slice 4's focused append-only
-installation and private `AttachedUnique` mint are historical 5c candidate
-evidence. They do not supply a 5b `RegionAttachment`, publication guard,
-attachment generation, or receipt.
+transit. The historical empty-manifest attachment branch and Slice 4's focused
+append-only installation are deleted. They never supplied a 5b
+`RegionAttachment`, publication guard, attachment generation, or receipt.
 
 The collector follow-on consumes that same shadow protocol for a nested
 multi-root call fragment. It does not define parallel builder, attachment,

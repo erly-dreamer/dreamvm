@@ -396,8 +396,18 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     assert!(persistent_map.contains(
         "PersistentMapTermFamily::MagicRef => {\n            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)"
     ));
-    assert!(lifecycle.contains("NonEmptyManifestUnsupported"));
-    assert!(lifecycle.contains("transition_for_fragment_attachment"));
+    for deleted_attachment in [
+        "transition_for_fragment_attachment",
+        "into_transit(",
+        "UniqueAttachmentCandidate",
+        "InTransitUniqueFragment",
+    ] {
+        assert!(
+            !lifecycle.contains(deleted_attachment),
+            "the Fragment lifecycle must not regrow the deleted 5c attachment path \
+             ({deleted_attachment})"
+        );
+    }
     assert!(lifecycle.contains("arm_contained_binary_owner_drop_fault"));
     assert!(lifecycle.contains("core::mem::forget(payload)"));
     for forbidden in ["ProcessHeap", "OffHeapTerm", "MatchContext"] {

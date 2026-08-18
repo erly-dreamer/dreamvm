@@ -1,8 +1,0 @@
-error: lifetime may not live long enough
- --> tests/ui/term_domain/publication_guard_cannot_outlive_lease.rs:6:5
-  |
-4 |     guard: TermPublicationGuard<'_, 'target>,
-  |     ----- has type `dreamvm_term::TermPublicationGuard<'1, '_>`
-5 | ) -> TermPublicationGuard<'static, 'target> {
-6 |     guard
-  |     ^^^^^ returning this value requires that `'1` must outlive `'static`

@@ -1,7 +1,0 @@
-error: lifetime may not live long enough
- --> tests/ui/region_set/attached_projection_cannot_escape.rs:4:5
-  |
-3 | fn escape<'owner>(projection: AttachedProjection<'owner>) -> AttachedProjection<'static> {
-  |           ------ lifetime `'owner` defined here
-4 |     projection
-  |     ^^^^^^^^^^ returning this value requires that `'owner` must outlive `'static`

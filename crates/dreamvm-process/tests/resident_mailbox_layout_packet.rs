@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use dreamvm_process::{InboxEntry, MsgToken, Signal, StagedEntry};
-use dreamvm_term::{AttachedUnique, ExecutionWord, LocalFragmentManifest, RootId};
+use dreamvm_term::{ExecutionWord, LocalFragmentManifest, RootId};
 
 const TEN_THOUSAND: usize = 10_000;
 const ONE_HUNDRED_THOUSAND: usize = 100_000;
@@ -332,15 +332,13 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
     assert_eq!(align_of::<LocalFragmentManifest>(), 8);
     assert_eq!(size_of::<RootId>(), 24);
     assert_eq!(align_of::<RootId>(), 8);
-    assert_eq!(size_of::<AttachedUnique>(), 56);
-    assert_eq!(align_of::<AttachedUnique>(), 8);
     assert_eq!(size_of::<ArcBackingLowerBound<DirectResidentValue>>(), 32);
     assert_eq!(align_of::<ArcBackingLowerBound<DirectResidentValue>>(), 8);
 
     println!(
         "resident-mailbox-layout-v1 control_entry={} staged_entry={} token={} \
          execution_word={} attached_root={} direct_value={} manifest={} \
-         existing_root_id={} existing_attached_unique={} arc_backing_lower_bound={}",
+         existing_root_id={} arc_backing_lower_bound={}",
         size_of::<InboxEntry>(),
         size_of::<StagedEntry>(),
         size_of::<MsgToken>(),
@@ -349,7 +347,6 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
         size_of::<DirectResidentValue>(),
         size_of::<LocalFragmentManifest>(),
         size_of::<RootId>(),
-        size_of::<AttachedUnique>(),
         size_of::<ArcBackingLowerBound<DirectResidentValue>>(),
     );
     for layout in layouts {

@@ -453,11 +453,10 @@ semantic VM identity, lookup path, or equality surface.
 
 The current C1 proof precursor adds one `TermDomainState` to this same
 `Environment`. It owns open, closing, and terminal state, nonwrapping
-generation coordination, proof-only publication guard accounting, and
-terminal-state coordination. Every scheduler holds one non-cloneable
-term-domain lease. Its cold `TermPublicationGuard` values are historical 5c
-candidate evidence, not production 5b authority. The selected 5b contract
-retains the state and leases without a publication guard or guard accounting.
+generation coordination, and terminal-state coordination. Every scheduler
+holds one non-cloneable term-domain lease. The selected 5b contract retains
+the state and leases without a publication guard or guard accounting; the
+historical Slice-4 guard is deleted.
 `TermDomainState` never owns, discovers, or projects process RegionSets. Each
 `RegionSetOwner` remains inside the scheduler-owned resident's `ProcessHeap`.
 

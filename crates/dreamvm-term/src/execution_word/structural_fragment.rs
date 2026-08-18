@@ -37,7 +37,6 @@ const START_KINDS_PER_BYTE: usize = 4;
 const START_KIND_MASK: u8 = 0b11;
 const COMPACT_SEGMENT_LIMIT: usize = 512;
 const COMPACT_SEGMENT_WORDS: u64 = 1_u64 << 24;
-const COMPACT_COORDINATE_MAX: u64 = (1_u64 << 33) - 1;
 
 /// Shape carried by one packed Fragment root location.
 #[doc(hidden)]
@@ -1232,8 +1231,6 @@ impl ResolvedFragmentRoot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FragmentProjectionRejection {
     CoordinateOutsideBacking,
-    NotObjectStart,
-    ShapeMismatch,
     MalformedObject,
     NotTermContainer,
     NotBoxedNumeric,
@@ -1285,59 +1282,6 @@ impl FragmentBackingV1 {
             return None;
         }
         Some(ResolvedFragmentRoot { location, shape })
-    }
-
-    pub(super) fn resolve_packed_coordinate(
-        &self,
-        packed_coordinate: u64,
-        expected_shape: FragmentRootShape,
-    ) -> Result<ResolvedFragmentRoot, FragmentProjectionRejection> {
-        if packed_coordinate > COMPACT_COORDINATE_MAX {
-            return Err(FragmentProjectionRejection::CoordinateOutsideBacking);
-        }
-        let segment_index = usize::try_from(packed_coordinate >> 24)
-            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-        let local_word_offset = packed_coordinate & (COMPACT_SEGMENT_WORDS - 1);
-        let segment = self
-            .segments
-            .get(segment_index)
-            .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
-        let expected_segment = u32::try_from(
-            segment_index
-                .checked_add(1)
-                .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?,
-        )
-        .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-        if segment._id.get() != expected_segment
-            || local_word_offset >= segment._extent.get()
-            || local_word_offset >= u64::try_from(segment.words.len()).unwrap_or(u64::MAX)
-        {
-            return Err(FragmentProjectionRejection::CoordinateOutsideBacking);
-        }
-        let offset = usize::try_from(local_word_offset)
-            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-        let indexed_shape = match segment.start_index.kind(segment.words.len(), offset) {
-            PackedFragmentStartKind::None | PackedFragmentStartKind::Reserved => {
-                return Err(FragmentProjectionRejection::NotObjectStart);
-            }
-            PackedFragmentStartKind::Boxed => FragmentRootShape::Boxed,
-            PackedFragmentStartKind::Cons => FragmentRootShape::Cons,
-        };
-        if indexed_shape != expected_shape {
-            return Err(FragmentProjectionRejection::ShapeMismatch);
-        }
-        let offset = WordOffset::new(local_word_offset)
-            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-        let shape = segment
-            .exact_start_shape(offset)
-            .filter(|shape| expected_shape.matches(*shape))
-            .ok_or(FragmentProjectionRejection::MalformedObject)?;
-        let segment = SegmentId::new(expected_segment)
-            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-        Ok(ResolvedFragmentRoot {
-            location: FragmentRootLocation::new(expected_shape, segment, offset),
-            shape,
-        })
     }
 
     pub(super) fn resolve_reference(
@@ -3609,11 +3553,6 @@ mod tests {
         assert_immutable_backing::<FragmentBackingV1>();
         assert_eq!(COMPACT_SEGMENT_LIMIT, 512);
         assert_eq!(COMPACT_SEGMENT_WORDS, 1_u64 << 24);
-        assert_eq!(COMPACT_COORDINATE_MAX, (1_u64 << 33) - 1);
-        assert_eq!(
-            511_u64 << 24 | (COMPACT_SEGMENT_WORDS - 1),
-            COMPACT_COORDINATE_MAX
-        );
 
         let proof = super::super::execution_word_proof();
         let words = vec![

@@ -472,13 +472,9 @@ identity and starting loci without embedding the owner in `ProcessHeap` or
 converting a process holder. Those physical changes remain atomic in 5b; no
 same-pid process convergence or mailbox schema change is pulled into 5a.
 
-The historical attachment proof is an internal focused append-only Slice 4,
-not a 5b prerequisite. Its cold `TermPublicationGuard` spans admission and
-selects a fresh nonzero proof generation while the slot is closed. It
-atomically publishes that generation, owner kind, bounds, backing, manifest,
-and one move-only `RootGroup`, then mints the private proof handle. Earlier
-slices cannot mint `AttachedUnique`. The focused slice has no inbox or public
-constructor, retirement, or reuse. The
+The historical Slice-4 attachment proof was never a 5b prerequisite and is
+deleted; repository history retains it. No inbox, public constructor,
+retirement, or reuse path exists for attachment. The
 [resident-mailbox layout packet](../perf/experiments/term-resident-mailbox-layout.md)
 is historical 5c evidence for a direct 16-byte candidate with 8-byte
 alignment. Its proof-only attached locator is one external `ExecutionWord`

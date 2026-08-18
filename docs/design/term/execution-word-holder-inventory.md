@@ -77,11 +77,11 @@ literal owners own detached storage. A deferred family survives only in an
 owner-level descriptor.
 
 Current migration state stops before that physical join. Completed Slice 4
-contains the private term-only owner core, its publication marker, two stable
-prototype direct spaces, lazy cold directory, guarded append-only attachment,
-borrowed projection, and immediate tuple-and-cons scan. It can mint only a
-private move-only nonowning `AttachedUnique` after publishing one complete
-sole-owner Fragment payload. Both Slice 5a packets are also complete: the
+contains the private term-only owner core and its publication marker. The
+Slice-4 attachment carrier is deleted, along with its prototype direct spaces,
+lazy cold directory, guarded append-only attachment, borrowed projection, and
+immediate tuple-and-cons scan. Repository history retains it. Both Slice
+5a packets are complete: the
 representation-neutral category seal has exact ranges and retained typed
 zeros, while its owner-bound adapter shallow-validates `ExecutionWord` roots
 through one weak-only scan stamp and a non-escaping higher-ranked authority.
@@ -155,8 +155,8 @@ descriptor payload while its slot is unreachable, assigns or advances that
 slot's `DescriptorSlotGeneration`, and only then permits a reference to it.
 Projection revalidates all three clocks plus payload kind, bounds, exact object
 start, and shape. A reference owns no receipt. `RegionAttachment`, attachment
-occupancy, `AttachmentGeneration`, `TermPublicationGuard`, and attachment-
-specific ownership remain 5c concerns. Slice 5c may extend the neutral slot
+occupancy, attachment generations, publication guards, and attachment-specific
+ownership remain 5c concerns with no implementation. Slice 5c may extend the neutral slot
 generation only after selecting its attachment schema from fresh evidence.
 
 `TermDomainState` coordinates owner and scope generations and terminal state.
@@ -338,25 +338,23 @@ spills, and side exits can carry any family.
 ## C1 RegionSet review slices
 
 1. `Contracts and layout proof` changes only contracts, reproducible layout
-   assertions, and compact arithmetic. It does not mint `AttachedUnique`.
+   assertions, and compact arithmetic. It mints no attachment capability.
 2. `Fragment backing and root identity` introduces
    `FragmentBackingV1`, retained exact-start metadata on
    `SealedFragmentSegment`, and opaque `RootId` values inside one move-only
-   `RootGroup`. A group cannot cross backing or split retirement. It does not
-   mint `AttachedUnique`.
+   `RootGroup`. A group cannot cross backing or split retirement. It mints no
+   attachment capability.
 3. `VM domain and publication ownership` adds `Environment` term-domain state
-   and scheduler term leases. Its proof-only `TermPublicationGuard` is
-   historical 5c candidate evidence, not part of the 5b descriptor law. It
-   does not mint `AttachedUnique`.
-4. `Term-only guarded append-only attachment, projection, and read scan` is
-   complete proof-only historical evidence for 5c. One private move-only owner
-   joins its publication marker, two stable prototype direct spaces, and a
-   lazy cold directory. Its guarded transaction and receipt do not select 5b
-   attachment occupancy, a 5b receipt, or a production guard. The
-   allocation-free immediate tuple-and-cons scan remains valid evidence. The
-   packet has no process-heap embedding, mailbox or public constructor, typed
-   full scan, retirement, reuse, or sharing policy. Physical `ProcessHeap`
-   replacement stays in 5b with no sidecar.
+   and scheduler term leases. Its proof-only publication guard was 5c
+   candidate evidence, never part of the 5b descriptor law, and is deleted.
+4. `Term-only guarded append-only attachment, projection, and read scan` was
+   completed as proof-only 5c evidence and is now deleted; repository history
+   retains it. One private move-only owner joined its publication marker, two
+   stable prototype direct spaces, and a lazy cold directory, and its guarded
+   transaction and receipt selected no 5b attachment occupancy, receipt, or
+   production guard. It never carried process-heap embedding, a mailbox or
+   public constructor, a typed full scan, retirement, reuse, or a sharing
+   policy. Physical `ProcessHeap` replacement stays in 5b with no sidecar.
 5. `Production scan and reuse convergence` has three review steps. Both Slice
    5a packets are complete: the representation-neutral category seal and its
    exclusive owner-bound `ExecutionWord` adapter. Slice 5b performs the atomic
@@ -401,9 +399,8 @@ train must convert:
    term.
 5. The complete `fragment-v1` build, seal, unique and explicit shared
    ownership, transfer, heap-copy installation, cancellation, exactly-once
-   manifest release, and retirement path for all durable holders. Slice 4's
-   `AttachedUnique` remains an internal focused proof; no runtime or public 5b
-   path mints or uses `AttachedFragment`. The versioned state machine and
+   manifest release, and retirement path for all durable holders. No runtime
+   or public 5b path mints or uses `AttachedFragment`. The versioned state machine and
    manifest tests already freeze final `SharedImmutable` owner release for the
    tuple-and-cons precursor. Extend that terminal to the remaining admitted
    families and durable holders before C2 tunes policy.

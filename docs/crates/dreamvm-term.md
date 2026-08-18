@@ -333,7 +333,7 @@ populate that manifest with frozen binary-owner carriers; every other admitted
 family keeps it exactly empty. The join proves a complete binary-locus
 bijection before registration. A manifest from another protocol domain is
 retired and rejected before registration.
-`Building`, `SealedUnique`, and `InTransit` are move-only states. A consuming
+`Building` and `SealedUnique` are move-only states. A consuming
 `SealedUnique` owner may also cross one irreversible publication boundary into
 a `SharedImmutableFragment` with ordinary safe `Arc` ownership. That owner has
 no transfer, attachment, mutation, or raw projection operation. Its final drop
@@ -453,62 +453,12 @@ the empty manifest gains no definition or external lease. Persistent-map roots
 still reject NativeRecord until their representation-neutral equality, hash,
 routing, and recursive value semantic kernel closes.
 
-The following destination transaction is private Slice 4 evidence for a
-possible 5c design only. It selects no 5b slot, clock, guard, receipt, or
-attachment schema. Destination admission consumes `InTransit` after checking
-source VM, Fragment generation, manifest generation, and the intended and
-observed destination VM, owner generation, and scope epoch. Success yields
-`UniqueAttachmentCandidate`. The candidate reserves no production
-`RegionSetOwner` slot, exposes no storage or root projection, and grants no
-integration authority. The proof transaction consumes it under
-`TermPublicationGuard`, publishes a complete Fragment payload, then mints its
-private nonowning `AttachedUnique` capability. These proof names do not replace
-5b's neutral `DescriptorSlotGeneration` or authorize attachment occupancy. The
-focused contract lives in the
-[unique Fragment lifecycle packet](../perf/experiments/term-fragment-unique-lifecycle.md).
-
-Slice 4 completes that private term-only attachment proof. Its 4a
-prerequisite joins the marker from slice 3, two completed stable boxed
-direct-space prototypes, and one lazy cold attachment directory. Each direct
-space validates range, alignment, exact start, and boxed-or-cons shape through
-a replaceable O(1) index prototype. Candidate validation touches neither the
-cold directory nor a lock, atomic, reference count, counter, allocation, or
-observer. Empty direct spaces and the empty cold directory request no backing
-allocation. Cold page capacity is an explicit nonzero prototype input with no
-default, and the attachment-slot and per-slot attachment-generation cursors
-are separate checked clocks that refuse exhaustion rather than wrapping.
-
-The completed 4b path consumes one candidate into a boxed
-`AttachedUniquePayload`. That payload solely owns the sealed Fragment backing,
-attached manifest, complete root group, and Fragment identity. The occupied
-slot retains both the current generation and the next per-slot generation.
-Every fallible preparation step precedes publication. A failed attempt retires
-the candidate once without changing the slot cursor or generation clock. A
-successful attempt publishes one complete occupied state before committing
-those cursors or returning its capability.
-
-Private attached projection revalidates the target receipt, slot, attachment
-generation, Fragment identity, packed bounds, exact object start, and shape.
-Its immediate tuple-and-cons field scan is allocation-free and nonrecursive.
-Nested Fragment-local references borrow the same backing directly, without
-RegionSet reentry, a global lookup, a weak upgrade, a lock, an atomic, or a
-counter update. This shallow scan is focused Slice 4 evidence, not the typed
-full semantic scan assigned to 5a.
-
-The capability and projection types are doc-hidden opaque proof surfaces. The
-capability is move-only, thread-bound, and nonowning. The projection cannot
-escape its owner borrow. There is no independent or production owner
-constructor. The completed Slice 5a proof seam can lend one empty owner only
-inside a higher-ranked callback, then expose a weak-only scan identity and
-shallow exact-locus validation. It grants no projection, mutation, trace,
-completion, or ownership authority. The seam has no runtime consumer and does
-not change `ProcessHeap`, the mailbox, retirement, reuse, or sharing.
-`ProcessHeap` receives the owner only in the atomic 5b replacement; it never
-carries a temporary optional or parallel RegionSet sidecar. The
-Fragment path is universal BEAM-semantic storage and adds no language-specific
-queue or ownership distinction, preserving the one-PID, one-ordered-mailbox
-model for later runtime integration.
-
+Slice 5c may still select an attachment schema later, but it must do so from
+fresh evidence. The historical Slice-4 attachment transaction is deleted,
+along with its destination admission, pre-install candidate, publication
+guard, cold attachment directory, and attached capability and projection.
+Repository history retains it. Nothing in this crate now reserves an owner
+slot, mints an attachment receipt, or exposes an attached projection.
 The historical expanded physical-placement tournament selected nothing.
 Boxing the 128-byte semantic prototype exceeds the empty-byte bound; lazily
 boxing its components exceeds placement allocations and path depth. A safe
@@ -527,9 +477,8 @@ allocation is the exact 32-byte B5 header, whose real publication marker now
 drives the scheduler's higher-ranked root admission. Direct admission validates
 an exact indexed B5 object start, and cold admission validates the complete
 qualified descriptor locus and payload. Term-domain, allocation, and fixed
-empty-layout failures remain distinct and occur before the callback. The older
-128-byte Slice-4 attachment carrier is private historical 5c evidence and
-cannot enter B5 admission or collection.
+empty-layout failures remain distinct and occur before the callback. The older 128-byte Slice-4 attachment carrier is deleted; repository history
+retains it, and no attachment carrier can enter B5 admission or collection.
 
 The selected owner closes checked fresh-owner layout
 and one-allocation construction, exact initialized-prefix rollback,
@@ -897,11 +846,7 @@ lease, owner, scope, and terminal coordination without a publication guard.
 The environment-backed VM-wide shutdown authority idempotently and
 nonblockingly seals new lease, owner, scope, and descriptor-slot admission.
 Worker-local drain does not seal the domain. The final lease closes and
-terminalizes the domain exactly once. The private owner core retains that
-target marker, two direct spaces, and an empty cold directory with zero
-requested backing as one `Send + !Sync` lifetime. Its guarded
-append-only transaction and `AttachedUnique` mint are proof-only historical
-evidence for 5c, not 5b authority. Both 5a packets are now present in the
+terminalizes the domain exactly once.  Both 5a packets are now present in the
 migration vertical. The representation-neutral category seal performs one
 exact mutable enumeration, retains typed zero proofs, and gives the current
 `Term`-only collector adapter the same completed allocation. The owner-bound
@@ -920,15 +865,6 @@ escape the callback or cross a thread. Production holders and
 `LegacyRootsetAdapter` remain `Term`; `ProcessHeap` embedding and holder
 conversion remain the atomic 5b boundary.
 
-The proof-only `TermPublicationGuard` borrows both a scheduler lease and a
-private exclusive publication-target witness and remains `!Send + !Sync`.
-Admission validates the exact marker-owned domain, owner generation, and scope
-epoch against a target-owned claim. Only a lease can mint the private marker;
-only exclusive mutable access to that marker can advance its scope epoch or
-derive the live witness. Guard telemetry loss, including control-lock poison,
-does not change those authority checks or unwind a completed publication. This
-is 5c candidate evidence. It does not replace 5b's
-`DescriptorSlotGeneration`, authorize attachment occupancy, or add a receipt.
 The marker is now a private field of the term-only owner core. Its weak domain
 stamp and the shared cold lock are coordination metadata, not process lookup
 or process storage.
@@ -1354,17 +1290,12 @@ contains its audited tagged-pointer kernel.
   inert `Send + Sync` storage with observation but no word or root projection.
   The tuple and cons
   [unique-owner precursor](../perf/experiments/term-fragment-unique-lifecycle.md)
-  then consumes that proof into VM-bound `Building`, `SealedUnique`, and
-  `InTransit` owners plus a pre-install `UniqueAttachmentCandidate`. A second
-  consuming branch publishes `SealedUnique` as `SharedImmutableFragment` and
-  can mint a complete batch of exact owner-plus-`RootId` capabilities. The
-  same feature's completed Slice 4 owner joins its publication marker, two
-  stable direct spaces, and a lazy cold directory in one private owner. Its
-  guarded append-only transaction publishes a sole-owner Fragment payload,
-  then mints a move-only nonowning capability. Its borrowed projection and
-  immediate tuple-and-cons scan remain private and thread-bound. `ProcessHeap`
-  receives the owner only through the atomic 5b replacement, never through an
-  optional or parallel sidecar.
+  then consumes that proof into VM-bound `Building` and `SealedUnique` owners.
+  A second consuming branch publishes `SealedUnique` as
+  `SharedImmutableFragment` and can mint a complete batch of exact
+  owner-plus-`RootId` capabilities. `ProcessHeap` receives the selected B5
+  owner only through the atomic 5b replacement, never through an optional or
+  parallel sidecar.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.

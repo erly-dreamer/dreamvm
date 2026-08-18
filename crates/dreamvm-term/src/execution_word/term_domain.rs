@@ -30,20 +30,6 @@ pub enum TermPublicationPhase {
     Terminal,
 }
 
-/// Whether cold publication-guard accounting can support exact claims.
-///
-/// `Inconclusive` is sticky. Functional publication authority does not depend
-/// on telemetry precision, so impossible accounting state or mutex poison
-/// never unwinds a completed publication.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TermGuardAccountingPrecision {
-    /// Every admitted and released guard transition remains exactly counted.
-    Exact,
-    /// An underflow, overflow, corrupt state, or poisoned lock was observed.
-    Inconclusive,
-}
-
 /// Why a scheduler term lease could not be admitted.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,43 +89,6 @@ impl fmt::Display for TermDomainClockRejection {
 
 impl std::error::Error for TermDomainClockRejection {}
 
-/// Why a cold publication guard could not be admitted.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TermPublicationGuardRejection {
-    /// Explicit close has stopped new publication.
-    Closing,
-    /// The final scheduler lease already terminalized the domain.
-    Terminal,
-    /// The VM identity terminalized before its term domain.
-    VmIdentityTerminal,
-    /// The exclusive target witness belongs to another term domain.
-    DomainMismatch,
-    /// The witnessed owner generation is not the admitted generation.
-    OwnerGenerationMismatch,
-    /// The witnessed scope epoch is not the admitted epoch.
-    ScopeEpochMismatch,
-    /// Exact guard accounting cannot represent another live guard.
-    AccountingExhausted,
-}
-
-impl fmt::Display for TermPublicationGuardRejection {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::Closing => "term publication is closing",
-            Self::Terminal => "term publication is terminal",
-            Self::VmIdentityTerminal => "the VM identity domain is terminal",
-            Self::DomainMismatch => "publication target belongs to another term domain",
-            Self::OwnerGenerationMismatch => "publication target owner generation is stale",
-            Self::ScopeEpochMismatch => "publication target scope epoch is stale",
-            Self::AccountingExhausted => "term publication guard accounting is exhausted",
-        };
-        formatter.write_str(message)
-    }
-}
-
-impl std::error::Error for TermPublicationGuardRejection {}
-
 /// Nonzero identity of one private `RegionSetOwner` lifetime.
 ///
 /// This clock is distinct from [`TermScopeEpoch`] and from every attachment
@@ -177,8 +126,7 @@ impl TermScopeEpoch {
 ///
 /// A snapshot is mutually consistent because all fields share one cold
 /// control lock. Therefore `leases_acquired = leases_released + active_leases`
-/// always holds. Guard conservation is exact only while
-/// [`TermDomainLifecycleSnapshot::has_exact_guard_accounting`] returns true.
+/// always holds.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TermDomainLifecycleSnapshot {
@@ -190,16 +138,6 @@ pub struct TermDomainLifecycleSnapshot {
     pub leases_released: u64,
     /// Scheduler leases currently retaining term storage.
     pub active_leases: u64,
-    /// Cold publication guards admitted during this domain lifetime.
-    pub guards_admitted: u64,
-    /// Cold publication guards released during this domain lifetime.
-    pub guards_released: u64,
-    /// Cold publication guards currently spanning publication.
-    pub active_guards: u64,
-    /// Guard admissions rejected before publication.
-    pub guard_rejections: u64,
-    /// Sticky precision state for all guard telemetry fields.
-    pub guard_accounting_precision: TermGuardAccountingPrecision,
     /// RegionSet-owner generations issued by the distinct owner clock.
     pub region_owner_generations_issued: u64,
     /// Term-scope epochs issued by the distinct scope clock.
@@ -208,26 +146,6 @@ pub struct TermDomainLifecycleSnapshot {
     pub close_transitions: u64,
     /// Exactly-once final terminal transitions. This is at most one.
     pub terminalizations: u64,
-}
-
-impl TermDomainLifecycleSnapshot {
-    /// Whether the guard counters support an exact conservation claim.
-    ///
-    /// Raw guard counters remain best-effort observations after this returns
-    /// false and must not be used to assert conservation.
-    #[must_use]
-    pub const fn has_exact_guard_accounting(self) -> bool {
-        if !matches!(
-            self.guard_accounting_precision,
-            TermGuardAccountingPrecision::Exact
-        ) {
-            return false;
-        }
-        match self.guards_released.checked_add(self.active_guards) {
-            Some(observed) => observed == self.guards_admitted,
-            None => false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -263,13 +181,8 @@ impl NonwrappingClock {
 struct TermDomainControl {
     phase: TermPublicationPhase,
     active_leases: u64,
-    active_guards: u64,
     leases_acquired: u64,
     leases_released: u64,
-    guards_admitted: u64,
-    guards_released: u64,
-    guard_rejections: u64,
-    guard_accounting_precision: TermGuardAccountingPrecision,
     region_owner_generations_issued: u64,
     term_scope_epochs_issued: u64,
     close_transitions: u64,
@@ -283,13 +196,8 @@ impl TermDomainControl {
         Self {
             phase: TermPublicationPhase::Open,
             active_leases: 1,
-            active_guards: 0,
             leases_acquired: 1,
             leases_released: 0,
-            guards_admitted: 0,
-            guards_released: 0,
-            guard_rejections: 0,
-            guard_accounting_precision: TermGuardAccountingPrecision::Exact,
             region_owner_generations_issued: 0,
             term_scope_epochs_issued: 0,
             close_transitions: 0,
@@ -305,54 +213,10 @@ impl TermDomainControl {
             leases_acquired: self.leases_acquired,
             leases_released: self.leases_released,
             active_leases: self.active_leases,
-            guards_admitted: self.guards_admitted,
-            guards_released: self.guards_released,
-            active_guards: self.active_guards,
-            guard_rejections: self.guard_rejections,
-            guard_accounting_precision: self.guard_accounting_precision,
             region_owner_generations_issued: self.region_owner_generations_issued,
             term_scope_epochs_issued: self.term_scope_epochs_issued,
             close_transitions: self.close_transitions,
             terminalizations: self.terminalizations,
-        }
-    }
-
-    fn mark_guard_accounting_inconclusive(&mut self) {
-        self.guard_accounting_precision = TermGuardAccountingPrecision::Inconclusive;
-    }
-
-    fn reject_guard(
-        &mut self,
-        rejection: TermPublicationGuardRejection,
-    ) -> TermPublicationGuardRejection {
-        if let Some(rejections) = self.guard_rejections.checked_add(1) {
-            self.guard_rejections = rejections;
-        } else {
-            self.mark_guard_accounting_inconclusive();
-        }
-        rejection
-    }
-
-    fn release_guard(&mut self) {
-        let active_guards = self.active_guards.checked_sub(1);
-        let guards_released = self.guards_released.checked_add(1);
-        match (active_guards, guards_released) {
-            (Some(active_guards), Some(guards_released)) => {
-                self.active_guards = active_guards;
-                self.guards_released = guards_released;
-            }
-            (active_guards, guards_released) => {
-                self.mark_guard_accounting_inconclusive();
-                if let Some(active_guards) = active_guards {
-                    self.active_guards = active_guards;
-                }
-                if let Some(guards_released) = guards_released {
-                    self.guards_released = guards_released;
-                }
-            }
-        }
-        if self.guards_released.checked_add(self.active_guards) != Some(self.guards_admitted) {
-            self.mark_guard_accounting_inconclusive();
         }
     }
 
@@ -374,10 +238,6 @@ impl TermDomainControl {
             self.active_leases, 0,
             "term domain can terminalize only after its final scheduler lease"
         );
-        if self.active_guards != 0 {
-            self.active_guards = 0;
-            self.mark_guard_accounting_inconclusive();
-        }
         self.begin_close();
         self.phase = TermPublicationPhase::Terminal;
         self.terminalizations = self
@@ -396,13 +256,7 @@ impl TermDomainState {
     fn lock_control(&self) -> std::sync::MutexGuard<'_, TermDomainControl> {
         match self.control.lock() {
             Ok(control) => control,
-            Err(poisoned) => {
-                // An unwind crossed a locked transition. Even coherent values
-                // can no longer support an exact accounting claim.
-                let mut control = poisoned.into_inner();
-                control.mark_guard_accounting_inconclusive();
-                control
-            }
+            Err(poisoned) => poisoned.into_inner(),
         }
     }
 
@@ -620,59 +474,6 @@ impl SchedulerTermLease {
             _not_sync: PhantomData,
         })
     }
-
-    #[allow(
-        dead_code,
-        reason = "the guarded consumer remains private and outside production storage"
-    )]
-    pub(super) fn admit_publication<'lease, 'target>(
-        &'lease self,
-        target: &'target mut ExclusivePublicationTargetWitness<'_>,
-        claim: &PublicationTargetClaim,
-    ) -> Result<TermPublicationGuard<'lease, 'target>, TermPublicationGuardRejection> {
-        let mut control = self.state.lock_control();
-        match control.phase {
-            TermPublicationPhase::Open => {}
-            TermPublicationPhase::Closing => {
-                return Err(control.reject_guard(TermPublicationGuardRejection::Closing));
-            }
-            TermPublicationPhase::Terminal => {
-                return Err(control.reject_guard(TermPublicationGuardRejection::Terminal));
-            }
-        }
-        if !self.state.vm.accepts_fragment_publication() {
-            return Err(control.reject_guard(TermPublicationGuardRejection::VmIdentityTerminal));
-        }
-        let own_domain = Arc::downgrade(&self.state);
-        if !Weak::ptr_eq(&own_domain, &target.domain) {
-            return Err(control.reject_guard(TermPublicationGuardRejection::DomainMismatch));
-        }
-        if !Weak::ptr_eq(&claim.domain, &target.domain) {
-            return Err(control.reject_guard(TermPublicationGuardRejection::DomainMismatch));
-        }
-        if target.generation != claim.generation {
-            return Err(
-                control.reject_guard(TermPublicationGuardRejection::OwnerGenerationMismatch)
-            );
-        }
-        if target.epoch != claim.epoch {
-            return Err(control.reject_guard(TermPublicationGuardRejection::ScopeEpochMismatch));
-        }
-        let Some(active_guards) = control.active_guards.checked_add(1) else {
-            return Err(control.reject_guard(TermPublicationGuardRejection::AccountingExhausted));
-        };
-        let Some(guards_admitted) = control.guards_admitted.checked_add(1) else {
-            return Err(control.reject_guard(TermPublicationGuardRejection::AccountingExhausted));
-        };
-        control.active_guards = active_guards;
-        control.guards_admitted = guards_admitted;
-        drop(control);
-        Ok(TermPublicationGuard {
-            lease: self,
-            _target: PhantomData,
-            _thread_bound: PhantomData,
-        })
-    }
 }
 
 impl Drop for SchedulerTermLease {
@@ -695,100 +496,6 @@ impl Drop for SchedulerTermLease {
 impl fmt::Debug for SchedulerTermLease {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("SchedulerTermLease(..)")
-    }
-}
-
-/// Cold guard spanning exact target admission through future slot publication.
-///
-/// The guard borrows both one scheduler lease and one exclusive publication
-/// target witness. Its private `Rc` marker makes it `!Send + !Sync`, and the
-/// two lifetimes prevent either authority from retiring first. Dropping the
-/// guard performs exact release accounting in normal state and never unwinds
-/// on impossible telemetry state or mutex poison; precision instead becomes
-/// sticky inconclusive. Closing never waits: this borrow itself prevents
-/// final-lease retirement until the guard leaves. This slice grants no
-/// operation by itself. The private RegionSet transaction consumes it as
-/// admission evidence before publishing storage and minting authority.
-#[doc(hidden)]
-#[must_use = "dropping the publication guard ends its admitted interval"]
-pub struct TermPublicationGuard<'lease, 'target> {
-    lease: &'lease SchedulerTermLease,
-    _target: PhantomData<&'target mut ()>,
-    _thread_bound: PhantomData<Rc<()>>,
-}
-
-impl Drop for TermPublicationGuard<'_, '_> {
-    fn drop(&mut self) {
-        let mut control = self.lease.state.lock_control();
-        control.release_guard();
-    }
-}
-
-#[cfg(test)]
-impl TermPublicationGuard<'_, '_> {
-    pub(super) fn corrupt_release_accounting_for_test(&self) {
-        let mut control = self.lease.state.lock_control();
-        control.active_guards = 0;
-        control.guards_released = u64::MAX;
-    }
-
-    pub(super) fn poison_control_for_test(&self) {
-        let state = &self.lease.state;
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _control = state.lock_control();
-            panic!("injected term-domain control poison");
-        }));
-    }
-}
-
-impl fmt::Debug for TermPublicationGuard<'_, '_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("TermPublicationGuard(..)")
-    }
-}
-
-/// Non-authoritative publication identity captured before guarded admission.
-///
-/// Only a target-owned marker can create this value. It has no constructor
-/// accepting caller-provided identity fields.
-#[allow(
-    dead_code,
-    reason = "slice 3 proves target-owned claims before a guarded candidate consumer exists"
-)]
-#[derive(Clone)]
-pub(super) struct PublicationTargetClaim {
-    vm: VmIdentityDomain,
-    domain: Weak<TermDomainState>,
-    generation: RegionOwnerGeneration,
-    epoch: TermScopeEpoch,
-}
-
-impl PublicationTargetClaim {
-    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
-        self.vm.same_vm(vm)
-    }
-
-    pub(super) fn same_target(&self, other: &Self) -> bool {
-        self.vm.same_vm(&other.vm)
-            && Weak::ptr_eq(&self.domain, &other.domain)
-            && self.generation == other.generation
-            && self.epoch == other.epoch
-    }
-
-    pub(super) const fn generation(&self) -> RegionOwnerGeneration {
-        self.generation
-    }
-
-    pub(super) const fn epoch(&self) -> TermScopeEpoch {
-        self.epoch
-    }
-
-    pub(super) fn nonowning_receipt(&self) -> PublicationTargetReceipt {
-        PublicationTargetReceipt {
-            domain: self.domain.clone(),
-            generation: self.generation,
-            epoch: self.epoch,
-        }
     }
 }
 
@@ -1008,22 +715,6 @@ impl PublicationTargetMarker {
             .is_some_and(|state| state.vm.same_vm(vm))
     }
 
-    pub(super) fn claim(
-        &self,
-        lease: &SchedulerTermLease,
-    ) -> Result<PublicationTargetClaim, TermDomainClockRejection> {
-        let own_domain = Arc::downgrade(&lease.state);
-        if !Weak::ptr_eq(&self.domain, &own_domain) {
-            return Err(TermDomainClockRejection::DomainMismatch);
-        }
-        Ok(PublicationTargetClaim {
-            vm: lease.state.vm.clone(),
-            domain: self.domain.clone(),
-            generation: self.generation,
-            epoch: self.epoch,
-        })
-    }
-
     pub(super) fn root_scan_stamp(
         &self,
         lease: &SchedulerTermLease,
@@ -1069,29 +760,6 @@ impl PublicationTargetMarker {
         Ok(self.epoch)
     }
 
-    pub(super) fn witness<'target>(
-        &'target mut self,
-        lease: &SchedulerTermLease,
-    ) -> Result<ExclusivePublicationTargetWitness<'target>, TermDomainClockRejection> {
-        let own_domain = Arc::downgrade(&lease.state);
-        if !Weak::ptr_eq(&self.domain, &own_domain) {
-            return Err(TermDomainClockRejection::DomainMismatch);
-        }
-        Ok(ExclusivePublicationTargetWitness {
-            domain: self.domain.clone(),
-            generation: self.generation,
-            epoch: self.epoch,
-            _exclusive: PhantomData,
-            _thread_bound: PhantomData,
-        })
-    }
-
-    pub(super) fn matches_receipt(&self, receipt: &PublicationTargetReceipt) -> bool {
-        Weak::ptr_eq(&self.domain, &receipt.domain)
-            && self.generation == receipt.generation
-            && self.epoch == receipt.epoch
-    }
-
     pub(super) fn same_domain(&self, stamp: &PublicationTargetReceipt) -> bool {
         Weak::ptr_eq(&self.domain, &stamp.domain)
     }
@@ -1105,38 +773,10 @@ impl PublicationTargetMarker {
     }
 }
 
-/// Exclusive, thread-bound identity view of a private publication target.
-#[allow(
-    dead_code,
-    reason = "slice 3 validates the witness before a guarded installation consumer exists"
-)]
-pub(super) struct ExclusivePublicationTargetWitness<'target> {
-    domain: Weak<TermDomainState>,
-    generation: RegionOwnerGeneration,
-    epoch: TermScopeEpoch,
-    _exclusive: PhantomData<&'target mut PublicationTargetMarker>,
-    _thread_bound: PhantomData<Rc<()>>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::VmIdentityRuntimeOwner;
-
-    fn domain() -> (VmIdentityRuntimeOwner, TermDomainOwner, SchedulerTermLease) {
-        let vm = VmIdentityDomain::new();
-        let runtime_owner = VmIdentityRuntimeOwner::new(vm);
-        let (owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
-        (runtime_owner, owner, lease)
-    }
-
-    fn target_guard<'lease, 'target>(
-        lease: &'lease SchedulerTermLease,
-        witness: &'target mut ExclusivePublicationTargetWitness<'_>,
-        claim: &PublicationTargetClaim,
-    ) -> TermPublicationGuard<'lease, 'target> {
-        lease.admit_publication(witness, claim).unwrap()
-    }
 
     #[test]
     fn domain_owner_is_shareable_and_scheduler_lease_is_movable() {
@@ -1145,108 +785,6 @@ mod tests {
 
         assert_send_sync::<TermDomainOwner>();
         assert_send::<SchedulerTermLease>();
-    }
-
-    #[test]
-    fn lease_and_guard_accounting_is_exact() {
-        let (_runtime_owner, owner, first) = domain();
-        let second = owner.acquire_scheduler_lease().unwrap();
-        let mut marker = first.mint_publication_target_marker().unwrap();
-        let claim = marker.claim(&first).unwrap();
-        let mut witness = marker.witness(&first).unwrap();
-
-        let guard = target_guard(&first, &mut witness, &claim);
-        let live = first.lifecycle_snapshot();
-        assert_eq!(live.leases_acquired, 2);
-        assert_eq!(live.leases_released, 0);
-        assert_eq!(live.active_leases, 2);
-        assert_eq!(live.guards_admitted, 1);
-        assert_eq!(live.guards_released, 0);
-        assert_eq!(live.active_guards, 1);
-        assert_eq!(
-            live.guard_accounting_precision,
-            TermGuardAccountingPrecision::Exact
-        );
-        assert!(live.has_exact_guard_accounting());
-
-        drop(guard);
-        drop(second);
-        let drained = first.lifecycle_snapshot();
-        assert_eq!(
-            drained.leases_acquired,
-            drained.leases_released + drained.active_leases
-        );
-        assert_eq!(
-            drained.guards_admitted,
-            drained.guards_released + drained.active_guards
-        );
-        assert_eq!(drained.active_leases, 1);
-        assert_eq!(drained.active_guards, 0);
-        assert!(drained.has_exact_guard_accounting());
-
-        owner.begin_close();
-        drop(first);
-        let terminal = owner.lifecycle_snapshot();
-        assert_eq!(terminal.phase, TermPublicationPhase::Terminal);
-        assert_eq!(terminal.leases_acquired, terminal.leases_released);
-        assert_eq!(terminal.guards_admitted, terminal.guards_released);
-        assert!(terminal.has_exact_guard_accounting());
-        assert_eq!(terminal.terminalizations, 1);
-    }
-
-    #[test]
-    fn close_seal_rejects_new_target_guard_and_scheduler_admission() {
-        let (_runtime_owner, owner, lease) = domain();
-        let mut marker = lease.mint_publication_target_marker().unwrap();
-        let claim = marker.claim(&lease).unwrap();
-        owner.begin_close();
-
-        assert_eq!(
-            owner.acquire_scheduler_lease().unwrap_err(),
-            SchedulerTermLeaseRejection::Closing
-        );
-        assert_eq!(
-            lease.mint_publication_target_marker().err(),
-            Some(TermDomainClockRejection::Closing)
-        );
-        assert_eq!(
-            marker.advance_scope_epoch(&lease).unwrap_err(),
-            TermDomainClockRejection::Closing
-        );
-        let mut witness = marker.witness(&lease).unwrap();
-        assert_eq!(
-            lease.admit_publication(&mut witness, &claim).unwrap_err(),
-            TermPublicationGuardRejection::Closing
-        );
-        assert_eq!(owner.lifecycle_snapshot().guard_rejections, 1);
-    }
-
-    #[test]
-    fn begin_close_is_nonblocking_while_an_admitted_guard_borrows_the_final_lease() {
-        let (_runtime_owner, owner, lease) = domain();
-        let mut marker = lease.mint_publication_target_marker().unwrap();
-        let claim = marker.claim(&lease).unwrap();
-        let mut witness = marker.witness(&lease).unwrap();
-        let guard = target_guard(&lease, &mut witness, &claim);
-
-        owner.begin_close();
-        assert_eq!(
-            lease.lifecycle_snapshot().phase,
-            TermPublicationPhase::Closing
-        );
-        assert_eq!(lease.lifecycle_snapshot().active_guards, 1);
-
-        drop(guard);
-        assert_eq!(owner.lifecycle_snapshot().active_guards, 0);
-        assert_eq!(
-            owner.lifecycle_snapshot().phase,
-            TermPublicationPhase::Closing
-        );
-        drop(lease);
-        assert_eq!(
-            owner.lifecycle_snapshot().phase,
-            TermPublicationPhase::Terminal
-        );
     }
 
     #[test]
@@ -1297,9 +835,8 @@ mod tests {
         let (owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
         lease.set_unissued_clock_starts(NonZeroU64::MAX, NonZeroU64::MAX);
         let mut marker = lease.mint_publication_target_marker().unwrap();
-        let claim = marker.claim(&lease).unwrap();
-        assert_eq!(claim.generation.get(), NonZeroU64::MAX);
-        assert_eq!(claim.epoch.get(), NonZeroU64::MAX);
+        assert_eq!(marker.generation().get(), NonZeroU64::MAX);
+        assert_eq!(marker.epoch().get(), NonZeroU64::MAX);
         assert_eq!(
             marker.advance_scope_epoch(&lease).unwrap_err(),
             TermDomainClockRejection::TermScopeEpochExhausted
@@ -1311,48 +848,6 @@ mod tests {
         let snapshot = owner.lifecycle_snapshot();
         assert_eq!(snapshot.region_owner_generations_issued, 1);
         assert_eq!(snapshot.term_scope_epochs_issued, 1);
-    }
-
-    #[test]
-    fn marker_owned_witness_rejects_stale_identity_and_cross_domain_use() {
-        let (_first_runtime, _first_owner, first) = domain();
-        let mut first_marker = first.mint_publication_target_marker().unwrap();
-        let stale_scope = first_marker.claim(&first).unwrap();
-        first_marker.advance_scope_epoch(&first).unwrap();
-        let live_claim = first_marker.claim(&first).unwrap();
-        let mut live_witness = first_marker.witness(&first).unwrap();
-        assert_eq!(
-            first
-                .admit_publication(&mut live_witness, &stale_scope)
-                .unwrap_err(),
-            TermPublicationGuardRejection::ScopeEpochMismatch
-        );
-
-        let second_local_marker = first.mint_publication_target_marker().unwrap();
-        let other_generation = second_local_marker.claim(&first).unwrap();
-        assert_eq!(
-            first
-                .admit_publication(&mut live_witness, &other_generation)
-                .unwrap_err(),
-            TermPublicationGuardRejection::OwnerGenerationMismatch
-        );
-
-        let (_second_runtime, _second_owner, second) = domain();
-        let mut foreign_marker = second.mint_publication_target_marker().unwrap();
-        assert!(matches!(
-            foreign_marker.witness(&first),
-            Err(TermDomainClockRejection::DomainMismatch)
-        ));
-        let foreign_claim = foreign_marker.claim(&second).unwrap();
-        assert_eq!(
-            first
-                .admit_publication(&mut live_witness, &foreign_claim)
-                .unwrap_err(),
-            TermPublicationGuardRejection::DomainMismatch
-        );
-
-        let guard = target_guard(&first, &mut live_witness, &live_claim);
-        drop(guard);
     }
 
     #[test]

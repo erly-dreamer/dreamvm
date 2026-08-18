@@ -33,12 +33,11 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 pub use fragment_lifecycle::{
-    FragmentAttachmentDestinationClaim, FragmentBuildRejection, FragmentLifecycleSnapshot,
-    FragmentOwnerGeneration, FragmentShareRejection, FragmentVmDomain, FragmentVmOwner,
-    InTransitUniqueFragment, LocalFragmentBuilding, LocalFragmentManifest, RootGroup, RootId,
-    SealedUniqueFragment, SharedFragmentRoot, SharedFragmentRootGroup, SharedImmutableFragment,
-    SharedRootPublicationRejection, UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection,
-    UniqueFragmentIdentity, UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
+    FragmentBuildRejection, FragmentLifecycleSnapshot, FragmentOwnerGeneration,
+    FragmentShareRejection, FragmentVmDomain, FragmentVmOwner, LocalFragmentBuilding,
+    LocalFragmentManifest, RootGroup, RootId, SealedUniqueFragment, SharedFragmentRoot,
+    SharedFragmentRootGroup, SharedImmutableFragment, SharedRootPublicationRejection,
+    UniqueFragmentIdentity, UniqueFragmentTransferRejection,
 };
 pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
@@ -50,10 +49,8 @@ pub use persistent_map::{
     PortableImmediateRejection,
 };
 pub use region_set::{
-    AttachedProjection, AttachedUnique, RegionRootLocus, RegionRootScanIdentity,
-    RegionRootValidationRejection, RegionSetOwner, RegionSetOwnerBuildRejection,
-    RegionSetPlacementCandidate, RegionSetPlacementCandidateReport,
-    RegionSetPlacementSemanticStatus,
+    RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection, RegionSetOwner,
+    RegionSetOwnerBuildRejection,
 };
 pub use structural_fragment::{
     FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign,
@@ -65,9 +62,8 @@ pub use structural_fragment::{
 };
 pub use term_domain::{
     RegionOwnerGeneration, SchedulerTermLease, SchedulerTermLeaseRejection,
-    TermDomainClockRejection, TermDomainLifecycleSnapshot, TermDomainOwner,
-    TermGuardAccountingPrecision, TermPublicationGuard, TermPublicationGuardRejection,
-    TermPublicationPhase, TermScopeEpoch,
+    TermDomainClockRejection, TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase,
+    TermScopeEpoch,
 };
 
 const TAG_BITS: u32 = 3;

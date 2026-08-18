@@ -48,7 +48,7 @@ full-reachability collection transaction over its admitted universe, but has
 no installer or process-heap embedding. The concrete eight-byte B5 allocation
 owner is now the sole `RegionSetOwner` used by that transaction and by the
 scheduler's higher-ranked shallow root admission. The older Slice-4 attachment
-carrier is private historical 5c evidence only. Fresh unrestricted graph
+carrier is deleted; repository history retains it. Fresh unrestricted graph
 admission, the production RegionSet join, remaining concrete owner descriptors,
 and the safe-backend joins named in this document remain unimplemented gates.
 
@@ -454,8 +454,8 @@ weakening root typing, complete reachability, acyclicity, exact object coverage,
 or O(1) validation. The lifecycle consumes the proof into
 `FragmentBackingV1`, retains full checked `SegmentId` plus `WordOffset`
 identity, and revalidates each root against that retained index without copying
-or swizzling payload words. The old 512-segment and `2^24`-word stride survives
-only as a fallible view for the historical 5c attachment proof.
+or swizzling payload words. The old 512-segment and `2^24`-word stride is deleted with the attachment
+proof it served.
 
 `StructuralFragmentSealSuccess` owns the proof and report only at the return
 boundary. Splitting it leaves no report, work counter, or temporary allocation
@@ -470,8 +470,10 @@ domain before ordinal lookup, then rechecks the exact start and shape. It
 borrows the ID and performs no weak upgrade, allocation, lock, registry lookup,
 atomic operation, or counter update. A stale ID retains neither domain state
 nor backing, and the ID alone grants no storage or projection authority. VM
-term-domain publication and private guarded RegionSet attachment are now
-implemented through Slice 4. Production and mailbox attachment remain closed.
+term-domain publication is implemented. RegionSet attachment, production
+attachment, and mailbox attachment are all closed: the Slice-4 guarded
+attachment transaction is deleted, and 5c must reopen the question from fresh
+evidence.
 
 The same local Fragment lifecycle now implements the one-way
 `SealedUnique` to `SharedImmutable` publication prerequisite with ordinary safe
@@ -505,7 +507,7 @@ Remaining graph families, production transfer consumers, the exhaustive
 `RootInventory` join, and durable holders stay open. The same cohort also
 admits selected finite-float and canonical-bignum roots through the private
 persistent-map semantic adapter. The historical public `InTransit` attachment
-transaction remains 5c-only evidence.
+transaction is deleted.
 
 Structural failure accounting records consumed candidate storage and temporary
 state. It owns no lease and therefore records no manifest release or
@@ -944,9 +946,9 @@ before interpreting an offset. The reference is nonowning and contains no
 receipt. Storage, roots, and manifest authority are never published or retired
 through parallel tables.
 
-`RegionAttachment`, `TermPublicationGuard`, attachment occupancy,
-`AttachmentGeneration`, attached receipts, and attachment-specific ownership
-are historical Slice 4 evidence for a possible 5c schema, not 5b authority.
+`RegionAttachment`, publication guards, attachment occupancy, attachment
+generations, attached receipts, and attachment-specific ownership have no
+implementation. The Slice-4 candidates that explored them are deleted.
 Slice 5c must remeasure current main and select its schema before extending the
 neutral `DescriptorSlotGeneration` law to attachment occupancy. Direct process
 projection enters neither cold descriptor nor future attachment state.
@@ -1019,12 +1021,11 @@ process-local slot. Slice 5b copies into heap storage.
 correctness identity. Its dense directory and each retained
 `SealedFragmentSegment` support exact root and edge resolution without a
 512-segment or `2^24`-word Fragment bound. The two-bit start index remains the
-compact O(1) correctness baseline. The old packed coordinate covers segment
-indices `0..=511` with local offsets `0..=2^24 - 1`, but survives only as a
-fallible historical 5c attachment view. A canonical Fragment root outside that
-envelope still shares and retires normally. Only the attachment transition
-rejects it. Sparse, paged, and hybrid alternatives remain private later
-measurements for full and tiny segments.
+compact O(1) correctness baseline. The old packed coordinate, which covered segment indices `0..=511` with local
+offsets `0..=2^24 - 1`, is deleted with the attachment view it served. Every
+canonical Fragment root shares and retires normally regardless of extent.
+Sparse, paged, and hybrid alternatives remain private later measurements for
+full and tiny segments.
 
 Every initialized local object is reachable from the exported-root union. A
 Fragment may preserve arbitrary DAG sharing, including descendants shared
@@ -1039,13 +1040,13 @@ is explicitly shared as `SharedImmutable`; heap-copy installation consumes the
 transit owner; and cancellation, failure, final drop, or completed copy reaches
 terminal `Retired` exactly once. No 5b state is attached or integrated.
 Failure cannot roll back to an earlier state and release the same manifest
-twice. The public `InTransit` state below belongs only to historical 5c
-attachment evidence.
+twice.
 
 `AttachedUnique`, `AttachedShared`, `Integrated`, publication guards, attached
-receipts, and the policies for retention, adoption, and integration are
-historical 5c candidates. Slice 5c must rerun current-main layout and retention
-evidence before selecting any of them. A selected attachment would extend the
+receipts, and the policies for retention, adoption, and integration are 5c
+questions with no implementation. The Slice-4 candidates that once explored
+them are deleted; repository history retains them. Slice 5c must rerun
+current-main layout and retention evidence before selecting any of them. A selected attachment would extend the
 neutral `DescriptorSlotGeneration` law and publish complete occupancy before
 minting a handle; it cannot invent a parallel attachment clock in 5b.
 
@@ -1081,7 +1082,7 @@ consuming partition preserves
 
 One manifest lineage survives every owner state. Retiring `Building` drains
 only the entries acquired before construction failed. Retiring
-`SealedUnique` or `InTransit` releases every entry not already transferred. A
+`SealedUnique` releases every entry not already transferred. A
 non-final shared drop changes only shared-owner authority; the final
 `SharedImmutable` owner releases the manifest exactly once. A later 5c attached
 shared state must preserve that same terminal if selected.
@@ -1422,25 +1423,24 @@ prepared, but it cannot claim authority before its predecessors land.
 
 1. `Contracts and layout proof` records current layouts, replacement
    arithmetic, compact coordinate bounds, and semantic ownership. It adds no
-   production authority and cannot mint `AttachedUnique`.
+   production authority and mints no attachment capability.
 2. `Fragment backing and root identity` introduces
    `FragmentBackingV1`, production `SealedFragmentSegment` with a
    retained O(1) exact-start and shape index, and opaque `RootId` within one
    move-only `RootGroup`. The entire group uses one backing and one retirement
-   unit. This slice still cannot mint `AttachedUnique`.
+   unit. This slice mints no attachment capability either.
 3. `VM domain and publication ownership` introduces `TermDomainState` in
-   `Environment` and non-cloneable scheduler term leases. Its cold
-   `TermPublicationGuard` is proof-only historical 5c candidate evidence, not
-   part of 5b. This slice still cannot mint `AttachedUnique`.
+   `Environment` and non-cloneable scheduler term leases. Its cold publication
+   guard was 5c candidate evidence and is deleted; 5b keeps lease, owner,
+   scope, and terminal coordination without one.
 4. `Term-only owner core, append-only attach, projection, and read scan`
-   contains one private move-only owner with fixed prototype process spaces and
-   lazy paged cold slots. Its guarded transaction, occupied state, receipt, and
-   `AttachedUnique` mint are proof-only historical inputs to a future 5c
-   selection. They do not define a 5b slot, clock, guard, or reference.
-   Borrowed projection and allocation-free immediate tuple-and-cons scan
-   revalidate every identity and locus boundary. It includes no process-heap
-   embedding, mailbox or public constructor, typed full scan, retirement,
-   reuse, or sharing policy. Atomic `ProcessHeap` replacement stays in 5b.
+   built one private move-only owner with fixed prototype process spaces and
+   lazy paged cold slots, plus a guarded attachment transaction, occupied
+   state, receipt, and attached capability. None of it defined a 5b slot,
+   clock, guard, or reference, and all of it is now deleted; repository
+   history retains the evidence. The selected coallocated B5 owner in
+   `region_set/storage.rs` supersedes it. Atomic `ProcessHeap` replacement
+   stays in 5b.
 5. `Production scan and reuse convergence` is split again at review. Slice 5a
    first installs the representation-neutral category seal, then binds it to
    owner-qualified `ExecutionWord` slots. Both packets are complete. Slice 5b
@@ -1578,15 +1578,11 @@ VM identity, a VM-wide nonwrapping owner generation, and a real validated
 external manifest, then implements consuming `Building` and `SealedUnique`
 ownership. A nonempty manifest containing Binary and/or Resource entries may
 enter shared ownership or the
-private heap-copy transit. The historical empty-manifest branch enters
-`InTransit`; destination admission validates the source, Fragment, manifest,
-and intended destination fields and produces `UniqueAttachmentCandidate`.
-That candidate is explicitly pre-install: it
-reserves no `RegionSetOwner` slot, grants no projection, and is not
-`AttachedUnique`. Slice 4's guarded occupied state and private handle are
-historical 5c candidate evidence. They do not define 5b
+private heap-copy transit. The historical empty-manifest attachment branch,
+its destination admission, its pre-install candidate, and Slice 4's guarded
+occupied state and private handle are deleted. They never defined 5b
 `DescriptorSlotGeneration`, attachment occupancy, publication authority, or a
-receipt. The public attachment item remains unselected until fresh current-main
+receipt, and the attachment item remains unselected until fresh current-main
 evidence closes 5c.
 
 The feature-gated
@@ -1620,11 +1616,9 @@ only `PersistentRoot` handles or stable positions. No descriptor may use
 iteration may not retain an O(n) snapshot.
 
 Complete the Fragment authority from the slices 2 through 4 precursors in that
-same holder conversion: `Building`, `SealedUnique`, `InTransit`, explicit
-shared ownership where required, heap-copy installation, cancellation,
-manifest release, and retirement. Slice 4's `AttachedUnique` remains an internal
-focused proof; no runtime or public 5b path can mint or use
-`AttachedFragment`. The versioned state machine and manifest tests also prove
+same holder conversion: `Building`, `SealedUnique`, explicit shared ownership
+where required, heap-copy installation, cancellation, manifest release, and
+retirement. No runtime or public 5b path can mint or use `AttachedFragment`. The versioned state machine and manifest tests also prove
 that the final `SharedImmutable` capability releases the backing manifest
 exactly once. Every literal, public and host call, process message,
 cross-scheduler and cross-thread handoff, cross-VM transfer, and durable
@@ -2277,19 +2271,14 @@ work.
   NativeRecord, and private Binary/BitBinary, Resource, and MagicRef storage
   through `Building` and `SealedUnique`. A nonempty manifest containing Binary,
   Resource, and/or MagicRef entries may enter `SharedImmutableFragment` or the
-  private heap-copy transit. Only the historical empty-manifest branch enters
-  `InTransit` and a destination-admitted `UniqueAttachmentCandidate`.
-  The lifecycle supplies VM-wide owner generation uniqueness,
+  private heap-copy transit. The lifecycle supplies VM-wide owner generation
+  uniqueness,
   an exact validated manifest, canonical backing and root identity, consuming
   terminals, registry-free lifecycle and retained-byte accounting,
   transactional shared-root publication, and final-owner shared retirement.
-  Slice 4 now consumes the unique candidate, revalidates owner generation and
-  scope epoch, publishes one complete sole-owner Fragment slot, and then mints
-  private `AttachedUnique`. Full `SegmentId` plus `WordOffset` identity governs
-  that family-neutral backing carrier, but its projection remains tuple/cons
-  only. It grants no identity projection or materialization authority and does
-  not expose NativeRecord metadata or value fields. It does not govern shared
-  ownership; the smaller packed coordinate is only a fallible 5c view.
+  Full `SegmentId` plus `WordOffset` identity governs that family-neutral
+  backing carrier. It grants no identity projection or materialization
+  authority and does not expose NativeRecord metadata or value fields.
   Selected finite-float and canonical-bignum roots and descendants now project
   through the private allocation-free `PersistentRoot` semantic adapter while
   retaining that same Fragment cohort.

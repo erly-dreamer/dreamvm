@@ -1,5 +1,0 @@
-error[E0599]: no function or associated item named `new` found for struct `dreamvm_term::AttachedUnique` in the current scope
- --> tests/ui/region_set/attached_unique_no_direct_construction.rs:4:29
-  |
-4 |     let _ = AttachedUnique::new();
-  |                             ^^^ function or associated item not found in `dreamvm_term::AttachedUnique`

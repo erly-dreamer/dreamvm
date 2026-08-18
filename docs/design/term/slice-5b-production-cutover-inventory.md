@@ -19,6 +19,16 @@ integration, chunking, and placement only. Any conflicting candidate,
 rejection, attachment-arm, C2 holder deferral, or later-selection row below is
 superseded by ADR 0049.
 
+What this inventory forbids is a *surviving* end state: a generic conversion
+authority, a sidecar, a mixed-holder process, or an attached mailbox arm that
+outlives the cut. It does not forbid the bounded temporary shims ADR 0048
+already authorizes during the train: one-way, state-free adapters carrying the
+exact `// TEMP_RUNTIME_SHIM(<domain>/<kebab-id>)` marker with a pre-registered
+row in `docs/plans/runtime-shim-ledger.toml` naming a concrete `delete_when`,
+never inside the heap, root, mailbox, or publication core, and with the ledger
+empty at the checkpoint gate. A lane that needs a shim inside that core
+escalates instead.
+
 ## Outcome
 
 C1 Slice 5b is not currently safe to land as a production cutover. The old
@@ -53,7 +63,7 @@ complete holder closure below are functional in one coherent train.
 | `dreamvm_gc::ProcessHeap` in `crates/dreamvm-gc/src/heap.rs` | Safe `young: Vec<Term>` and `old: Vec<Term>`, collection policy words, feature-gated `Box<HeapRegions>`, and the zero-sized migration witness | The collection policy plus exactly one thin handle to one `RegionSetOwner`. The vectors, `HeapRegions`, and witness disappear. No optional owner exists. |
 | `dreamvm_gc::Rootset` in `crates/dreamvm-gc/src/rootset.rs` | `Vec<Option<&mut Term>>` reused from the category seal | A one-shot mutable `ExecutionWord` view consumed directly by the collector. No owning root list or copied slot-reference list survives. |
 | `dreamvm_sched::root_inventory::LegacyRootsetAdapter` | The sole production `Term` consumer of `VerifiedRootCategorySeal` | Deleted. The existing owner-bound V1 adapter becomes the only category-major root scan. |
-| `dreamvm_term::execution_word::RegionSetOwner` | Private 128-byte prototype containing `PublicationTargetMarker`, two `DirectProcessSpace` values, and `ColdAttachmentDirectory`; constructible only through proof callbacks | A production constructor and selected placement with owner generation, scope epoch, and nonwrapping `DescriptorSlotGeneration`. Every cold descriptor payload and reference is qualified by those clocks. The proof callback remains test-only and its attachment names do not enter 5b. |
+| `dreamvm_term::execution_word::RegionSetOwner` | Private coallocated B5 owner behind one eight-byte handle, constructible only through proof callbacks | A production constructor and selected placement with owner generation, scope epoch, and nonwrapping `DescriptorSlotGeneration`. Every cold descriptor payload and reference is qualified by those clocks. The proof callback remains test-only and its attachment names do not enter 5b. |
 | External manifests | No process-production parallel manifest table exists. `ExternalAttachmentTable` is a lower proof nucleus; Slice 4 co-locates the Fragment backing, manifest, root group, and identity in one private slot payload. | Every occupied 5b descriptor slot contains one complete qualified payload and any exact owner or manifest required by that payload. No parallel storage and manifest vectors, `RegionAttachment`, attachment occupancy, publication guard, or attached receipt enters 5b. |
 
 The safe collector must allocate, project, trace, rewrite, and copy-install the

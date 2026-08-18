@@ -44,7 +44,7 @@ compatibility backend. Comparison and rollback use repository history.
 | Boundary | Selected architecture | Current production status | Core closure |
 | --- | --- | --- | --- |
 | Execution term | One private 64-bit `ExecutionWord` that is `Copy`, has no drop glue, and never owns a graph. Running and stopped VM storage moves only this word. Public Rust uses natural `OwnedTerm` values and call-scoped borrowed handles. | The private proof word and header freeze the encoding, but production `Term` still has owning clone and drop behavior. | Make the private word authoritative in every X, Y, stack, root, heap, fragment, message, scheduler-bank, activation-spill, exit, and stopped-continuation slot. |
-| Term ownership | One coallocated B5 `RegionSetOwner` inside each `ProcessHeap`, plus literal owners, Fragments, and exact external manifests, owns storage. The owner has fixed direct spaces, lazy cold slots, and owner descriptors. A deferred family may use a family-specific owner-level descriptor, but its owner never enters execution-word storage. Slice 5b is heap-only; Fragment attachment is a later optional 5c schema opening. | The root inventory, one-way family bridge, C1 contract and layout packet, private term-only Slice 4 owner, append-only attachment proof, projection, immediate scan, and both Slice 5a root-adapter packets are real precursors. The safe tournament rejects every conforming safe physical composition. ADR 0049 now selects B5 as the sole physical representation and supersedes ADR 0046. The rejected B4 evidence code and tournament scaffolding are deleted. The current production core is still not embedded in `ProcessHeap`; production mailboxes remain unchanged, and `AttachedUnique` minting remains private proof machinery. | Close B5's audited durable-owner lifecycle and evidence, then perform one atomic Slice 5b cut across every running, stopped, public, detached, literal, metadata, and durable subsystem holder. It deletes generic `OffHeapTerm` and owning-`Term` conversion authority while using heap-copy-only ingress. Zero-copy attachment remains closed until a continuation packet proves and opens 5c atomically. |
+| Term ownership | One coallocated B5 `RegionSetOwner` inside each `ProcessHeap`, plus literal owners, Fragments, and exact external manifests, owns storage. The owner has fixed direct spaces, lazy cold slots, and owner descriptors. A deferred family may use a family-specific owner-level descriptor, but its owner never enters execution-word storage. Slice 5b is heap-only; Fragment attachment is a later optional 5c schema opening. | The root inventory, one-way family bridge, C1 contract and layout packet, private term-only Slice 4 owner and both Slice 5a root-adapter packets are real precursors; the Slice-4 append-only attachment proof, projection, and immediate scan are deleted 5c evidence. The safe tournament rejects every conforming safe physical composition. ADR 0049 now selects B5 as the sole physical representation and supersedes ADR 0046. The rejected B4 evidence code and tournament scaffolding are deleted. The current production core is still not embedded in `ProcessHeap`; production mailboxes remain unchanged, and no attachment-capability machinery survives. | Close B5's audited durable-owner lifecycle and evidence, then perform one atomic Slice 5b cut across every running, stopped, public, detached, literal, metadata, and durable subsystem holder. It deletes generic `OffHeapTerm` and owning-`Term` conversion authority while using heap-copy-only ingress. Zero-copy attachment remains closed until a continuation packet proves and opens 5c atomically. |
 | Heap and roots | One compacting generational process heap contract, one typed `RootInventory`, and one safe production backend share identical words, roots, manifests, and behavior. A feature-gated unsafe algorithm may compete later without changing those authorities. | `RootInventory` is production authority. Collector, density, and safe-backend packets remain partial inputs to production migration. | Replace the old cons slab and stable-box ledger, prove minor, major, and full movement with the safe backend, pass the hard density gate, and delete the incompatible old arena. Unsafe backend and default-policy work belongs to continuation. |
 | Detached ownership | One canonical exact `Fragment` authority owns a self-contained graph, root offsets, typed external leases, and its exact external manifest. Heap copy is mandatory in 5b; attachment retention may open only after the independent 5c proof. Public owned Rust terms are explicit boundary values, not VM carriers. | `OffHeapTerm` remains the current generic detached owner across runtime subsystems. Fragment evidence is inactive. | Slice 5b replaces every reachable generic detached boundary and proves exact build, seal, transfer, copy, retirement, and manifest release. Continuation may optimize sharing, integration, adoption, chunking, and placement over that closed authority, but cannot retain a generic owner or conversion seam. |
 | Process authority | ADR 0043 selects one joined generation-stamped admission transaction, stable `ArrivalCell`, one-mutex `ArrivalIngress` cohort, scheduler-local indexed arena of boxed residents, whole-store-borrowing non-cloneable `RunLease`, per-sender-target ordering, and consuming owner-granted transfer. ADR 0045 selects one logical execution matrix with lazy out-of-line BEAM state. ADRs 0048 and 0051 require direct, production-first authority cuts. | The complete process-layer PID-directory lifecycle is production: one VM-shared `PidDirectory` joins nonwrapping fresh-PID allocation, `+P`, generation-stamped reserved, pending, active, moving, closing, dead, reuse, and exhaustion state, a once-installed producer, exact route pins, and weak-tombstone reclamation. Production staged delivery consumes one exact route and the receiver reclassifies its typed wake. Rust hosts now have one concrete scheduler-local attachment store keyed by VM-validated PID coordinate, directory generation, and attachment generation; it owns their pending gate, activation, drive, close, and teardown while fibers remain separate. Historical safe external evidence selects the one-mutex accepted and observed frontier and rejects a packed wake word, but production still uses `InboxProducer` and has no `ArrivalIngress`. Split-record movement is deleted; every resident stays on its admission home and `MigrationOverride` records static non-base placement only. Resident flight, final ingress and wake ownership, queue authority, and transfer remain open. | First direct-cut the stable slot-id arena, membership union, boxed body, remaining attachments, scoped `ResidentOps`, and `RunLease` while retaining `InboxProducer` and local-only residency. Then add consuming owner-granted movement and directly replace that producer and routed prompt with the selected `ArrivalIngress`. Across the cuts prove full generation validation, real mailbox fold and OTP signal behavior, growth density, wake and park, movement, transfer, and terminal close. |
@@ -200,19 +200,19 @@ RegionSet convergence uses these review boundaries:
   the three nonwrapping 5b clocks, compact tuple and cons arithmetic,
   root-group and publication semantics, current default and
   `unsafe-arena` layouts, and lazy, 48-byte inline, and 64-byte inline
-  replacement arithmetic. It changes no production path and cannot mint
-  `AttachedUnique`. The reproducible packet is
+  replacement arithmetic. It changes no production path and mints no
+  attachment capability. The reproducible packet is
   [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md).
 - [x] Slice 2, `Fragment backing and root identity`, implements
   `FragmentBackingV1`, a retained O(1) exact-start and shape index in
   `SealedFragmentSegment`, and opaque `RootId` values within one move-only
-  `RootGroup`. It cannot mint `AttachedUnique`. Structural seal normalizes
+  `RootGroup`. It mints no attachment capability. Structural seal normalizes
   dense one-based segment IDs, retains a two-bit start-kind index, and returns
   its 592-byte report outside the proof and lifecycle. The lifecycle consumes
   the proof into full checked `SegmentId` plus `WordOffset` backing without
-  copying or swizzling payload words. The 512-segment, `2^24`-word stride is
-  only a fallible historical 5c attachment view, not Fragment correctness
-  identity. The lifecycle mints the complete nonempty group
+  copying or swizzling payload words. The 512-segment, `2^24`-word stride was
+  only a fallible view for the deleted attachment proof, never Fragment
+  correctness identity. The lifecycle mints the complete nonempty group
   after the VM-wide Fragment generation and before registration. Owned root
   IDs bind a weak protocol-domain stamp, that generation, and a nonzero
   ordinal. Private resolution rejects cross-domain and cross-generation IDs
@@ -224,50 +224,37 @@ RegionSet convergence uses these review boundaries:
 - [x] Slice 3, `VM domain and publication ownership`, implements
   the VM runtime-owner group's one-shot `TermDomainState` claim in
   `Environment`, one non-cloneable term lease per scheduler, and cold
-  `TermPublicationGuard` proof. The guard is historical 5c candidate evidence,
-  not part of 5b. Closing nonblockingly seals new admission. In 5b each
+  publication-guard proof. That guard was 5c candidate evidence and is now
+  deleted. Closing nonblockingly seals new admission. In 5b each
   scheduler drains `ProcessHeap`, embedded `RegionSetOwner`, and local term
   stores before releasing its lease. If 5c selects a publication guard, that
   guard borrows and drains under the same lease. The final lease terminalizes
   the term domain exactly once before identity terminalization.
   `TermDomainState` never owns, discovers, or projects a process RegionSet.
-  This slice cannot mint `AttachedUnique`.
+  This slice mints no attachment capability.
 - [x] Slice 4, `Term-only guarded append-only attachment, projection, and read
-  scan`, joins one private move-only owner, its publication marker, two stable
-  prototype direct spaces, and a lazy cold directory. Its guarded transaction
-  performs all fallible preparation before publication, consumes one
-  `UniqueAttachmentCandidate` into a boxed sole-owner Fragment payload,
-  publishes one complete occupied state, then commits the slot cursor and
-  mints a move-only nonowning `AttachedUnique`. Rejection retires the candidate
-  once without changing slot or generation clocks. Postpublication guard
-  release cannot unwind; detected telemetry corruption or control-lock poison
-  becomes sticky inconclusive without changing authority. Borrowed projection
-  revalidates target, slot, attachment generation, Fragment identity, packed
-  bounds, exact start, and shape. Its allocation-free immediate tuple-and-cons
-  scan follows local references through the same backing and supports
-  nonrecursive traversal. It has no mailbox or public constructor, typed full
-  scan, retirement, reuse, or sharing policy. Physical `ProcessHeap` embedding
-  stays in the atomic 5b replacement, with no optional or parallel sidecar.
-  The current 128-byte owner is a semantic prototype, not a placement
-  candidate: inline it makes `Process` 864 bytes, while one placement box or a
-  split direct/cold model requests 872 bytes in total. The inhabited proof
-  records a 24-byte slot state, 128-byte payload, 56-byte capability, and
-  40-byte borrowed projection. Its two-slot-page one-root fixture requests 265
-  cold bytes across a 16-byte directory backing, 48-byte page, 128-byte
-  payload, and 73-byte Fragment backing. The physical total has seven live
-  allocations, including the Fragment backing's four allocations exactly
-  once. Its lifecycle snapshot is an overlapping equality check, not an
-  additive row. Empty owners request no backing.
-  Checked 10K and 100K prototype density is linear at 1,280,000 and 12,800,000
-  inline bytes with zero empty backing. The selected B5 implementation must keep
-  exactly one thin eight-byte inline handle, request at most 40 out-of-line
-  bytes subject to a fresh current-main empty-process density comparison,
-  allocate no empty direct or cold backing, use at most one placement
-  allocation, bound direct and cold depth at two and three, and perform zero
-  direct-path `Arc` operations. A 40-byte compact fixed-backing core passes
-  those numeric limits but remains rejected because it cannot grow to arbitrary
-  BEAM objects. The independent resident-mailbox layout packet is complete
-  historical evidence and selects no current schema or owner placement.
+  scan`, is complete as historical evidence and now deleted. It joined one
+  private move-only owner, its publication marker, two stable prototype direct
+  spaces, and a lazy cold directory, and proved a guarded append-only
+  attachment transaction, a borrowed projection, and an allocation-free
+  immediate tuple-and-cons scan. It never embedded in `ProcessHeap` and never
+  supplied a 5b slot, clock, guard, or reference. ADR 0049 selects coallocated
+  B5 instead, Slice 5b is heap-only with no dormant attachment arm, and 5c
+  remains closed until a continuation packet reopens it from fresh
+  current-main evidence. The source is removed under the same doctrine that
+  deleted rejected B4; repository history retains the measurements, which the
+  [RegionSet layout packet](../perf/experiments/term-region-set-layout.md) and
+  the
+  [placement-candidate packet](../perf/experiments/term-region-set-placement-candidates.md)
+  also record. Physical `ProcessHeap` embedding stays in the atomic 5b
+  replacement, with no optional or parallel sidecar. The selected B5
+  implementation must keep exactly one thin eight-byte inline handle, request
+  at most 40 out-of-line bytes subject to a fresh current-main empty-process
+  density comparison, allocate no empty direct or cold backing, use at most one
+  placement allocation, bound direct and cold depth at two and three, and
+  perform zero direct-path `Arc` operations. The independent resident-mailbox
+  layout packet is complete historical evidence and selects no current schema
+  or owner placement.
 - [x] ADR 0049 adjudicates the completed storage comparison and selects B5.
   Repository history retains the comparison; the rejected implementation,
   feature, selector, reports, sessions, and tournament-only tests are deleted.

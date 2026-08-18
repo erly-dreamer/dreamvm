@@ -121,8 +121,8 @@ fn b5_magic_ref_owner_stays_private_and_narrowly_consumed() {
     );
     assert!(!planner.contains("magic_reference"));
     assert!(
-        lifecycle
-            .contains("return Err(UniqueFragmentTransferRejection::NonEmptyManifestUnsupported);")
+        !lifecycle.contains("into_transit("),
+        "the MagicRef manifest has no attachment transfer path to guard"
     );
     assert!(persistent.contains(
         "PersistentMapTermFamily::MagicRef => {\n            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)"

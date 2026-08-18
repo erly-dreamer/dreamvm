@@ -202,13 +202,6 @@ pub enum ManifestAuthorityLocation {
     Attached,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ManifestAttachmentTransitionRejection {
-    AlreadyAttached,
-    NonEmptyManifest,
-}
-
 /// Why a manifest domain could not mint a new authority generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManifestDomainError {
@@ -939,18 +932,6 @@ impl<L> ExternalManifest<L> {
     #[must_use]
     pub const fn location(&self) -> &ManifestAuthorityLocation {
         &self.location
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn transition_standalone_to_attached(
-        &mut self,
-    ) -> Result<(), ManifestAttachmentTransitionRejection> {
-        if self.location != ManifestAuthorityLocation::Standalone {
-            return Err(ManifestAttachmentTransitionRejection::AlreadyAttached);
-        }
-        self.location = ManifestAuthorityLocation::Attached;
-        self.batch.domain.record_transition(self.len());
-        Ok(())
     }
 
     /// Number of concrete carriers owned by this authority.

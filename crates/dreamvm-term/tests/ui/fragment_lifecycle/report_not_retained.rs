@@ -1,8 +1,7 @@
-use dreamvm_term::{SealedUniqueFragment, UniqueAttachmentCandidate};
+use dreamvm_term::SealedUniqueFragment;
 
-fn inspect(sealed: &SealedUniqueFragment, candidate: &UniqueAttachmentCandidate) {
+fn inspect(sealed: &SealedUniqueFragment) {
     let _ = sealed.structural_report();
-    let _ = candidate.structural_report();
 }
 
 fn main() {}
