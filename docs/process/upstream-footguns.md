@@ -9,6 +9,33 @@ even when upstream behavior is intentional or cannot change yet.
 Keep this list selective. Add behavior that would plausibly mislead another
 implementer, and include the audit question, mechanism, mitigation, and test.
 
+## ETS match-spec compaction
+
+### A global source rewrite can leave a large HAMT under its old hash
+
+- **Audit:** does a match-spec implementation treat numbered variables as
+  syntax only where they bind, or reproduce OTP's conditional rewrite of the
+  complete copied source term?
+- **What bit us:** OTP 29.0.5 enters `match_compact` only when a recognized
+  numbered variable in a match head has a final signed-wrapped index of at
+  least 25. Once triggered, it builds one sorted dense mapping and recursively
+  rewrites matching variable atoms across every clause's head, guards, and
+  body. The rewrite reaches `{const, T}` payloads and map keys and values even
+  though those locations do not bind a variable. OTP performs the rewrite in
+  place. In a sufficiently large HAMT, OTP can retain the pre-rewrite hash
+  after `select_replace` rewrites a key.
+- **Mitigation:** do not approximate this with a binding-only AST remap, and do
+  not copy the stale-hash result as an ordinary parity target. Keep DREAM's
+  compaction difference explicit until a bounded source-wide transformation
+  can reproduce the grammar, trigger, aliases, and recursive rewrite while
+  preserving DREAM's map invariants.
+- **Authority:** OTP 29.0.5 `erts/emulator/beam/erl_db_util.c`, especially
+  `db_is_variable`, `DMC_DEFAULT_SIZE`, `db_match_compile`, and the single
+  `match_compact` implementation. A decisive probe uses head
+  `'$2147483647'` and body `{const, '$4294967296'}`: compaction rewrites the
+  body atom to `'$0'`. The large-HAMT observation is mechanism evidence, not a
+  precise result contract or a DREAM target.
+
 ## Modern socket counters
 
 ### AF_LOCAL descriptors appear under `num_dinet6` in OTP 29.0.1
