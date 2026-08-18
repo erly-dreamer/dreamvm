@@ -75,7 +75,8 @@ impl MailboxTargetState {
         self as usize
     }
 
-    pub(crate) fn from_process(process: &Process) -> Self {
+    #[doc(hidden)]
+    pub fn from_process(process: &Process) -> Self {
         match &process.status {
             ProcessStatus::Created => Self::Created,
             ProcessStatus::Runnable => Self::Runnable,

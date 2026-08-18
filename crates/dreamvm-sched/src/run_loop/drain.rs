@@ -7523,15 +7523,16 @@ impl Scheduler {
             && !cancelled_before_flush
             && NodeName::parse(server.node().as_str()).is_ok()
         {
+            let watcher = self
+                .kernel
+                .table
+                .resident_pid(caller)
+                .expect("fiber caller is resident");
             self.kernel
                 .table
                 .pending_dist_demonitors
                 .push(PendingDistDemonitor {
-                    watcher: self
-                        .kernel
-                        .table
-                        .resident_pid(caller)
-                        .expect("fiber caller is resident"),
+                    watcher,
                     target: match server {
                         FiberCallTarget::Pid(pid) => DistMonitorTarget::Pid(pid.clone()),
                         FiberCallTarget::RemoteName { name, node } => DistMonitorTarget::Name {

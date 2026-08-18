@@ -84,6 +84,17 @@ pub struct NameRegistry {
 }
 
 impl NameRegistry {
+    /// Register one process target while the caller retains the registry write
+    /// lock used to serialize its liveness observation with exact-PID exit.
+    ///
+    /// This narrow layer-crossing operation exposes no generic registry target
+    /// and cannot register ports. The scheduler's scoped resident backend uses
+    /// it only after observing the concrete process under the same lock.
+    #[doc(hidden)]
+    pub fn register_process(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
+        self.register(name, RegisteredId::Pid(pid))
+    }
+
     /// Compile-time ownership contract for registered-name storage.
     pub(crate) fn assert_gc_field_contract(&self) {
         let Self {
@@ -169,5 +180,21 @@ impl NameRegistry {
     /// OTP: `registered_0`.
     pub fn names(&self) -> Vec<AtomIndex> {
         self.name_to_id.keys().cloned().collect()
+    }
+
+    /// Snapshot the process-only reverse index under one registry read lock.
+    ///
+    /// The pairs are returned as a `Vec` rather than a map: `Pid` carries the
+    /// VM identity domain, which has interior mutability and is therefore not
+    /// a sound hash key. Callers that want an index build one over their own
+    /// packed local key.
+    pub(crate) fn process_names(&self) -> Vec<(Pid, AtomIndex)> {
+        self.id_to_name
+            .iter()
+            .filter_map(|(id, name)| match id {
+                RegisteredId::Pid(pid) => Some((pid.clone(), name.clone())),
+                RegisteredId::Port(_) => None,
+            })
+            .collect()
     }
 }

@@ -29,11 +29,12 @@ use dreamvm_term::{
 
 use crate::{
     AliasMonitorMode, DistMonitorTarget, DistSpawnCleanupState, DistSpawnReplyState, ExitDelivery,
-    ExitReason, FastSend, GcInfoSnapshot, MailboxAwaitResolution, MonitorNodesOpts, MonitorRef,
-    MsgToken, NameRegError, OutgoingMonitorTarget, PendingDistDemonitor, PendingDistExit,
-    PendingDistLink, PendingDistMonitor, PendingDistSpawnRequest, PendingDistUnlink,
-    PortMonitorOut, PreparedNifSend, Process, ProcessPriority, ProcessStatus, RegName, SendError,
-    SeqTraceToken, Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
+    ExitReason, FastSend, GcInfoSnapshot, MailboxAwaitResolution, MailboxAwaitState,
+    MonitorNodesOpts, MonitorRef, MsgToken, NameRegError, OutgoingMonitorTarget,
+    PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistMonitor,
+    PendingDistRelationshipNoproc, PendingDistSpawnRequest, PendingDistUnlink, PortMonitorOut,
+    PreparedNifSend, Process, ProcessPriority, ProcessStatus, RegName, SendError, SeqTraceToken,
+    Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use crate::{LocalPidKey, ProcessTable};
 
@@ -234,12 +235,14 @@ declare_resident_semantic_callbacks! {
         fn cancel_queued_dist_spawn_request(requester: &Pid, request_ref: &DreamRef) -> bool;
         fn clear_all_seq_trace_tokens() -> ();
         fn ingest(pid: &Pid) -> ();
+        fn seal_ingress_and_ingest(pid: &Pid) -> bool;
         fn ingest_and_has_signals(pid: &Pid, current_key: Option<&LocalPidKey>) -> bool;
         fn sweep_self_mailbox(
             pid: &Pid,
             decide: &mut dyn FnMut(&Term) -> SweepAction<Pid>
         ) -> (usize, usize);
         fn push_pending_introspect(pid: &Pid, request: crate::PendingIntrospect) -> bool;
+        fn publish_pending_trap(pid: &Pid) -> bool;
         fn insert_monitor_tag(monitor_ref: DreamRef, tag: OffHeapTerm) -> ();
         fn take_monitor_tag(monitor_ref: &DreamRef) -> Option<OffHeapTerm>;
         fn remove_monitor_tag(monitor_ref: &DreamRef) -> ();
@@ -268,6 +271,7 @@ declare_resident_semantic_callbacks! {
         fn queue_dist_link(pending: PendingDistLink) -> ();
         fn queue_dist_unlink(pending: PendingDistUnlink) -> ();
         fn queue_dist_exit(pending: PendingDistExit) -> ();
+        fn queue_dist_relationship_noproc(pending: PendingDistRelationshipNoproc) -> ();
         fn access_local_timer(timer_ref: &DreamRef, now: u64, cancel: bool) -> Option<u64>;
         fn start_timer(
             now: u64,
@@ -971,7 +975,7 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn queue_dist_spawn_request(&mut self, request: PendingDistSpawnRequest) {
-        self.pending_dist_spawn_requests.push(request);
+        crate::ProcessState::queue_dist_spawn_request(self, request);
     }
 
     fn cancel_queued_dist_spawn_request(
@@ -979,10 +983,7 @@ impl ResidentSemanticBackend for ProcessTable {
         requester: &Pid,
         request_ref: &DreamRef,
     ) -> bool {
-        let before = self.pending_dist_spawn_requests.len();
-        self.pending_dist_spawn_requests
-            .retain(|request| request.request_ref != *request_ref || request.from != *requester);
-        self.pending_dist_spawn_requests.len() != before
+        crate::ProcessState::cancel_queued_dist_spawn_request(self, requester, request_ref)
     }
 
     fn clear_all_seq_trace_tokens(&mut self) {
@@ -991,6 +992,10 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn ingest(&mut self, pid: &Pid) {
         ProcessTable::ingest(self, pid);
+    }
+
+    fn seal_ingress_and_ingest(&mut self, pid: &Pid) -> bool {
+        ProcessTable::close_inbox_and_ingest(self, pid)
     }
 
     fn ingest_and_has_signals(&mut self, pid: &Pid, current_key: Option<&LocalPidKey>) -> bool {
@@ -1011,6 +1016,14 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn push_pending_introspect(&mut self, pid: &Pid, request: crate::PendingIntrospect) -> bool {
         ProcessTable::push_pending_introspect(self, pid, request)
+    }
+
+    fn publish_pending_trap(&mut self, pid: &Pid) -> bool {
+        if ProcessTable::get(self, pid).is_none() {
+            return false;
+        }
+        ProcessTable::publish_pending_trap(self, pid);
+        true
     }
 
     fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
@@ -1098,23 +1111,27 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn queue_dist_monitor(&mut self, pending: PendingDistMonitor) {
-        self.pending_dist_monitors.push(pending);
+        crate::ProcessState::queue_dist_monitor(self, pending);
     }
 
     fn queue_dist_demonitor(&mut self, pending: PendingDistDemonitor) {
-        self.pending_dist_demonitors.push(pending);
+        crate::ProcessState::queue_dist_demonitor(self, pending);
     }
 
     fn queue_dist_link(&mut self, pending: PendingDistLink) {
-        self.pending_dist_links.push(pending);
+        crate::ProcessState::queue_dist_link(self, pending);
     }
 
     fn queue_dist_unlink(&mut self, pending: PendingDistUnlink) {
-        self.pending_dist_unlinks.push(pending);
+        crate::ProcessState::queue_dist_unlink(self, pending);
     }
 
     fn queue_dist_exit(&mut self, pending: PendingDistExit) {
-        self.pending_dist_exits.push(pending);
+        crate::ProcessState::queue_dist_exit(self, pending);
+    }
+
+    fn queue_dist_relationship_noproc(&mut self, pending: PendingDistRelationshipNoproc) {
+        crate::ProcessState::queue_dist_relationship_noproc(self, pending);
     }
 
     fn access_local_timer(&mut self, timer_ref: &DreamRef, now: u64, cancel: bool) -> Option<u64> {
@@ -1557,6 +1574,25 @@ impl<'a> ResidentOps<'a> {
         self.backend.is_alive_observed(pid)
     }
 
+    /// Whether `pid` is the exact resident currently completing exit.
+    #[must_use]
+    pub fn is_exiting(&self, pid: &Pid) -> bool {
+        self.read_process(pid, |process| {
+            process.is_some_and(|process| matches!(process.status, ProcessStatus::Exiting(_)))
+        })
+    }
+
+    /// Mark an exact live resident as exiting before its terminal owner runs.
+    pub fn transition_to_exiting(&mut self, pid: &Pid, reason: crate::ExitStatusReason) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.transition_to_exiting(reason);
+            true
+        })
+    }
+
     /// Return the registered atom associated with a pid.
     #[must_use]
     pub fn registered_name(&self, pid: &Pid) -> Option<erly_symbols::Atom> {
@@ -1830,6 +1866,20 @@ impl<'a> ResidentOps<'a> {
             .demonitor_without_pid(observer, monitor_ref, flush)
     }
 
+    /// Cancel one typed outgoing monitor target.
+    pub fn demonitor_target(
+        &mut self,
+        observer: &Pid,
+        target: &OutgoingMonitorTarget,
+        monitor_ref: &MonitorRef,
+        flush: bool,
+    ) -> bool {
+        match target.process_pid() {
+            Some(target) => self.demonitor(observer, target, monitor_ref, flush),
+            None => self.demonitor_without_pid(observer, monitor_ref, flush),
+        }
+    }
+
     /// Remove a matching DOWN from an observer's mailbox and signal queue.
     pub fn flush_down(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
         self.backend.flush_down(observer, monitor_ref);
@@ -1957,6 +2007,16 @@ impl<'a> ResidentOps<'a> {
     /// Fold staged arrivals into a resident inbox.
     pub fn ingest(&mut self, pid: &Pid) {
         self.backend.ingest(pid);
+    }
+
+    /// Seal one exact resident's ingress and fold every entry admitted first.
+    ///
+    /// This is the first mutation in the process exit semantic. A successful
+    /// result means no later sender can publish relationship or message work
+    /// behind the exit snapshot.
+    #[doc(hidden)]
+    pub fn seal_exit_ingress(&mut self, pid: &Pid) -> bool {
+        self.backend.seal_ingress_and_ingest(pid)
     }
 
     /// Fold staged arrivals and report whether the resident has signals.
@@ -2361,6 +2421,89 @@ impl<'a> ResidentOps<'a> {
     /// Resolve one process-owned native mailbox await.
     pub fn resolve_mailbox_await(&mut self, pid: &Pid) -> Option<MailboxAwaitResolution> {
         self.write_process(pid, |process| process?.resolve_mailbox_await())
+    }
+
+    /// Install one scheduler-owned native mailbox await on an exact resident.
+    ///
+    /// The scheduler prepares the optional detached timer-wheel entry in the
+    /// same resident operation scope, then publishes this process-owned scan
+    /// state before the fiber parks.
+    pub fn install_mailbox_await(
+        &mut self,
+        pid: &Pid,
+        spec: dreamvm_error::MailboxAwait,
+        timeout_ref: Option<DreamRef>,
+    ) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.mailbox_await = Some(Box::new(MailboxAwaitState {
+                spec,
+                watermark: 0,
+                removals_snapshot: process.inbox.removals(),
+                timed_out: false,
+                timeout_ref,
+            }));
+            true
+        })
+    }
+
+    /// Apply one exact receive-after expiry and publish its wake obligation.
+    pub fn fire_receive_timeout(&mut self, pid: &Pid, timer_ref: &DreamRef) -> bool {
+        let wake = self.write_process(pid, |process| {
+            let process = process?;
+            if process.receive_timer.as_ref() != Some(timer_ref) {
+                return None;
+            }
+            process.receive_timer = None;
+            process.receive_timed_out = process.receive_timeout_ip.take();
+            if process.wake_eligible() {
+                process.status = ProcessStatus::Runnable;
+            }
+            Some(process.pid.clone())
+        });
+        let Some(wake) = wake else {
+            return false;
+        };
+        self.backend.queue_wakeups(&mut std::iter::once(wake));
+        true
+    }
+
+    /// Apply one exact native mailbox-await expiry and publish its wake.
+    pub fn fire_await_timeout(&mut self, pid: &Pid, timer_ref: &DreamRef) -> bool {
+        let wake = self.write_process(pid, |process| {
+            let process = process?;
+            let state = process.mailbox_await.as_mut()?;
+            if state.timeout_ref.as_ref() != Some(timer_ref) {
+                return None;
+            }
+            state.timed_out = true;
+            if process.wake_eligible() {
+                process.status = ProcessStatus::Runnable;
+            }
+            Some(process.pid.clone())
+        });
+        let Some(wake) = wake else {
+            return false;
+        };
+        self.backend.queue_wakeups(&mut std::iter::once(wake));
+        true
+    }
+
+    /// Republish one exact native-fiber trap after its deadline expires.
+    pub fn fire_fiber_wake(&mut self, pid: &Pid, timer_ref: &DreamRef) -> bool {
+        let accepted = self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            if process.fiber_wake_timer() != Some(timer_ref) {
+                return false;
+            }
+            process.take_fiber_wake_timer();
+            process.flags.is_fiber && process.pending_trap.is_some()
+        });
+        accepted && self.backend.publish_pending_trap(pid)
     }
 
     /// Remove one still-parked native mailbox await after interruption.
@@ -3547,6 +3690,17 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
+    /// Arm one exact native kernel classifier bit on a resident.
+    pub fn arm_kernel_mask(&mut self, pid: &Pid, mask: dreamvm_bif_traits::KernelMask) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.flags.arm_kernel(mask);
+            true
+        })
+    }
+
     /// Replace the error-handler module and return its prior override.
     pub fn set_error_handler(&mut self, pid: &Pid, module: AtomIndex) -> Option<Option<AtomIndex>> {
         self.write_process(pid, |process| {
@@ -3712,6 +3866,7 @@ impl<'a> ResidentOps<'a> {
             };
             let rare = process.rare_mut();
             rare.links.remove(peer);
+            rare.priority_links.remove(peer);
             rare.links_unlinking.remove(peer);
             true
         })
@@ -3766,6 +3921,11 @@ impl<'a> ResidentOps<'a> {
     /// Record a remote distribution exit request.
     pub fn queue_dist_exit(&mut self, pending: PendingDistExit) {
         self.backend.queue_dist_exit(pending);
+    }
+
+    /// Record one accepted inbound distribution relationship which lost exit.
+    pub fn queue_dist_relationship_noproc(&mut self, pending: PendingDistRelationshipNoproc) {
+        self.backend.queue_dist_relationship_noproc(pending);
     }
 
     /// Route a link request to a sibling-owned target.
@@ -3902,6 +4062,12 @@ impl<'a> ResidentOps<'a> {
             })
     }
 
+    /// Release every suspend held by one exiting sibling on `target`.
+    pub fn route_sibling_release_suspend(&self, target: Pid, suspender: Pid) -> bool {
+        self.backend
+            .route_cross_sched(CrossSchedSignal::ReleaseSuspend { target, suspender })
+    }
+
     /// Record that one process may hold a suspend on a sibling resident.
     pub fn record_sibling_suspend(&mut self, owner: &Pid, target: Pid) -> bool {
         self.write_process(owner, |process| {
@@ -4013,6 +4179,125 @@ impl<'a> ResidentOps<'a> {
             self.backend.arm_pending_self_signal_drain();
         }
         delivered
+    }
+
+    /// Enqueue one link-propagated exit and publish its wake obligation.
+    pub fn enqueue_link_exit_signal(
+        &mut self,
+        target: &Pid,
+        from: Pid,
+        reason: crate::ExitReason,
+        trace_token: Option<crate::SeqTraceToken>,
+    ) -> bool {
+        let Some(wake) = self.write_process(target, |process| {
+            let process = process?;
+            process.push_signal(crate::Signal::Exit {
+                from,
+                reason,
+                link_exit: true,
+                normal_kills: false,
+                trace_token,
+                priority: false,
+            });
+            let wake = process.wake_eligible();
+            if wake {
+                process.status = ProcessStatus::Runnable;
+            }
+            Some(
+                (wake || process.status == ProcessStatus::TrapWaiting).then(|| process.pid.clone()),
+            )
+        }) else {
+            return false;
+        };
+        if let Some(wake) = wake {
+            self.backend.queue_wakeups(&mut std::iter::once(wake));
+        }
+        true
+    }
+
+    /// Enqueue one monitor DOWN and publish its exact wake obligation.
+    pub fn enqueue_monitor_down(
+        &mut self,
+        target: &Pid,
+        monitor_ref: DreamRef,
+        object: crate::MonitorObject,
+        reason: Term,
+    ) -> bool {
+        let Some(wake) = self.write_process(target, |process| {
+            let process = process?;
+            process.settle_io_reply_on_down(&monitor_ref);
+            process.push_signal(crate::Signal::Down {
+                ref_id: monitor_ref,
+                object,
+                reason,
+            });
+            let wake = process.wake_eligible();
+            if wake {
+                process.status = ProcessStatus::Runnable;
+            }
+            Some(
+                (wake || process.status == ProcessStatus::TrapWaiting).then(|| process.pid.clone()),
+            )
+        }) else {
+            return false;
+        };
+        if let Some(wake) = wake {
+            self.backend.queue_wakeups(&mut std::iter::once(wake));
+        }
+        true
+    }
+
+    /// Route one monitor DOWN to a sibling-owned observer.
+    pub fn route_sibling_monitor_down(
+        &mut self,
+        target: Pid,
+        monitor_ref: DreamRef,
+        watched: Pid,
+        reason: OffHeapTerm,
+    ) -> bool {
+        self.backend
+            .route_cross_sched(CrossSchedSignal::MonitorDown {
+                target,
+                mref: monitor_ref,
+                watched,
+                reason,
+            })
+    }
+
+    /// Fully release an exiting resident's suspend hold on one local target.
+    pub fn release_suspend_of(&mut self, suspender: &Pid, target: &Pid) -> bool {
+        let Some(wake) = self.write_process(target, |process| {
+            let process = process?;
+            let Some(rare) = process.rare_opt_mut() else {
+                return Some(None);
+            };
+            if rare.suspenders.remove(suspender).is_none() {
+                return Some(None);
+            }
+            let wake = !process.has_suspend_hold() && process.status == ProcessStatus::Suspended;
+            if wake {
+                process.status = ProcessStatus::Runnable;
+            }
+            Some(wake.then(|| process.pid.clone()))
+        }) else {
+            return false;
+        };
+        if let Some(wake) = wake {
+            self.backend.queue_wakeups(&mut std::iter::once(wake));
+        }
+        true
+    }
+
+    /// Drop one dead target from a surviving suspender's origin half.
+    pub fn remove_suspending_target(&mut self, suspender: &Pid, target: &Pid) {
+        self.write_process(suspender, |process| {
+            if let Some(process) = process
+                && let Some(rare) = process.rare_opt_mut()
+            {
+                rare.suspending.remove(target);
+                rare.suspending_remote.remove(target);
+            }
+        });
     }
 
     /// Return the owned target of one outgoing monitor.
@@ -4182,6 +4467,15 @@ impl<'a> ResidentOps<'a> {
         id: u64,
     ) -> Option<dreamvm_error::DeferredMessageBuildStep> {
         self.write_process(pid, |process| process?.resume_deferred_message_builder(id))
+    }
+
+    /// Charge reductions built by one taskless deferred-message slice.
+    pub fn charge_reductions(&mut self, pid: &Pid, reductions: u32) {
+        self.write_process(pid, |process| {
+            if let Some(process) = process {
+                process.reductions = process.reductions.saturating_add(u64::from(reductions));
+            }
+        });
     }
 
     /// Restore a deferred-message signal to its original arrival slot.

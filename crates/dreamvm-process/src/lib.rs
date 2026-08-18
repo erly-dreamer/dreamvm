@@ -171,9 +171,16 @@ pub use dist_spawn_cleanup_limit::{
 // the scheduler's fiber effect arms) should not require a `dreamvm-bif-traits`
 // edge on every consumer.
 pub use dreamvm_bif_traits::KernelMask;
-pub use inbox::{Inbox, InboxEntry, StagedEntry, StagedMsgToken, StagedSignal, TakeMatching};
+#[doc(hidden)]
+pub use inbox::InboxProducer;
+pub use inbox::{
+    Inbox, InboxEntry, PrepareExitError, PreparedExitSignals, StagedEntry, StagedMsgToken,
+    StagedSignal, TakeMatching,
+};
 #[doc(hidden)]
 pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
+#[doc(hidden)]
+pub use inbox_directory::InboxDirectory;
 #[doc(hidden)]
 pub use live_set::DirectoryGeneration;
 #[doc(hidden)]
@@ -189,8 +196,8 @@ pub use pending_work_limits::{
 #[doc(hidden)]
 pub use pid_directory::{
     ExactRouteKey, FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory,
-    PidMigrationError, PidReserveError, PidRouteUpdateError, ResolvedPidRoute,
-    ResolvedPidRouteSourcePhase, ResolvedPidRouteState,
+    PidMigrationError, PidReserveError, PidRouteUpdateError, PreparedRuntimeInitialRoute,
+    ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteSourcePhase, ResolvedPidRouteState,
 };
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
@@ -204,15 +211,16 @@ pub use process::{
     MonitorNodesOpts, MsgToken, NodeTypeOpt, OutgoingMonitorTarget, PendingApplyFun,
     PendingIntrospect, PendingPurgeCompletion, PendingPurgeScan, PendingSystemCodeCheck,
     PendingSystemGc, PortMonitorOut, Process, ProcessFlags, ProcessPriority, ProcessStatus,
-    PurgeReturnShape, SeqTraceToken, SpawnDefaults, SpawnDefaultsStore, SpawnIntent, SpawnOpts,
-    TrapFuture, clear_scheduler_bindings, record_scheduler_binding, scheduler_bind_type_atom_name,
-    scheduler_bind_type_is_set, scheduler_bindings, set_scheduler_bind_type, set_time_warp_mode,
-    set_trace_control_word, time_warp_mode_atom_name, trace_control_word,
+    PurgeReturnShape, ResidentMessageAdmission, SeqTraceToken, SpawnDefaults, SpawnDefaultsStore,
+    SpawnIntent, SpawnOpts, TrapFuture, clear_scheduler_bindings, record_scheduler_binding,
+    scheduler_bind_type_atom_name, scheduler_bind_type_is_set, scheduler_bindings,
+    set_scheduler_bind_type, set_time_warp_mode, set_trace_control_word, time_warp_mode_atom_name,
+    trace_control_word,
 };
 #[doc(hidden)]
 pub use process::{
     DetachedProcessRootAuthority, OpaqueCaptureMigrationRequiresCompileProof,
-    OpaqueProcessRootAuthority, ProcessGcRootParts, ProcessRareState,
+    OpaqueProcessRootAuthority, PreparedSpawnParent, ProcessGcRootParts, ProcessRareState,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
@@ -248,10 +256,11 @@ pub use table::{
     PendingDistRelationshipNoproc, PendingDistSend, PendingDistSpawnLink, PendingDistSpawnMonitor,
     PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
     PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
-    ProcessTable, RegName, SendError, SpawnLimitError,
+    ProcessState, ProcessTable, RegName, SendError, SpawnLimitError,
 };
 #[doc(hidden)]
 pub use table::{
     OutboundDistributionRootAuthority, ProcessTableRootAuthorities, ReservedProcess,
-    TableDetachedRootAuthority,
+    ResidentStateClose, RuntimeAdmissionMismatch, RuntimePidPublication, RuntimeResidentCandidate,
+    RuntimeResidentPhase, TableDetachedRootAuthority,
 };

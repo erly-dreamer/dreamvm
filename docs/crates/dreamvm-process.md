@@ -35,6 +35,65 @@ currently resident on that scheduler, by value, and mutates them through its
 own `&mut` access. It is a scheduler shard, not a node-wide concurrent process
 map.
 
+### Resident-independent state is a separate owner
+
+`ProcessTable` is two owners in one aggregate, and the boundary between them is
+a contract rather than a convention.
+
+`ProcessState` owns everything a scheduler needs that does not depend on which
+processes are resident: the shared `PidDirectory`, VM identity domain, atom
+table, spawn and pending-work defaults, OS-signal ingress, distribution-port
+suspends, every outbound `pending_dist_*` queue, distributed-spawn cleanup, the
+alias and registered-name registries, the timer wheel, the export lookup, the
+trace match-spec validator and code barrier, the native spawner, this
+scheduler's fixed `resident_home`, the cross-scheduler outbox, the routed
+inbox directory, and the receive-trace hook. Its fields are private and no
+method on it can visit, seat, close, or publish a resident. It can therefore be
+owned beside a concrete resident store instead of beside a `LocalPidMap`.
+
+`ProcessTable` owns the resident half: the `LocalPidMap` of `Process` records,
+the pending-work-limited index, the scheduler-local seat authority, the
+pending-wakeup and fiber-apply-cancel buffers, the pending-work index, the
+monitor DOWN-tag map, and the three one-shot self-service flags. It holds one
+`ProcessState` and `Deref`s to it, so every existing state-only call site keeps
+working unchanged.
+
+The split is structural only. `ProcessTable` remains the production owner and
+the semantic backend behind `ResidentOps`; nothing chooses between two
+authorities, and no behavior depends on which half a field now lives in.
+
+### Move-only tokens for the resident boundary
+
+The types that carry a process across the process/scheduler layer boundary are
+move-only and prevalidated, so the fallible half always finishes before the
+visible half starts:
+
+- `RuntimeResidentCandidate` holds one still-private `Process` plus its exact
+  directory stamps. `into_process` releases the record only when paired with
+  the matching `RuntimePidPublication`, and answers `RuntimeAdmissionMismatch`
+  otherwise. `prepare_beam_child` preflights the parent mutation for a linked
+  child while both halves are still private.
+- `RuntimePidPublication` performs the final directory publication. It stays
+  armed when `try_publish` fails, so the caller can roll back concrete seats
+  before the token drops the private cell and restores `+P`.
+- `PreparedRuntimeInitialRoute` splits initial-route publication into
+  prevalidation and an infallible tail, so a resident can adopt its route epoch
+  before the directory route becomes visible. An interrupted publication that
+  already installed its producer retries only with that exact producer;
+  a different one answers `StaleProducer`.
+- `ResidentCloseClaim` is the exact PID-directory terminal authority for one
+  pid and generation. `ProcessState::claim_resident_close` acquires it under
+  the alias lock, then performs the infallible alias and registered-name
+  cleanup, and returns `ResidentStateClose` carrying the claim plus the
+  detached off-VM callers to notify after resident effects are folded.
+- `PreparedSpawnParent` and `AppliedSpawnParent` hold the parent's sequence-
+  trace advance and optional link reversibly: the applied form rolls back on
+  drop until `commit` runs, which is only after the child pid is live.
+- `Inbox::prepare_exit_and_close` reserves every exit-signal buffer and closes
+  ingress under one producer lock acquisition, returning the staged batch that
+  won admission plus an allocation-complete `PreparedExitSignals`. Filling it
+  afterwards cannot allocate, so exit cannot fail after ingress is sealed.
+
 A `Process` owns:
 
 - its canonical pid and lifecycle status;

@@ -1874,6 +1874,30 @@ pub enum MsgToken {
     Token(Box<SeqTraceToken>),
 }
 
+/// Result of admitting one exact message into a resident process.
+///
+/// The I/O reply arm reports the monitor cleanup which must run only after the
+/// process borrow has ended. This keeps nested resident operations and trace
+/// hooks outside the body visitor while retaining the one-destination reply
+/// rule.
+#[doc(hidden)]
+pub enum ResidentMessageAdmission {
+    /// The message entered the mailbox.
+    Mailbox {
+        /// Whether the receive trace hook must run after body restoration.
+        trace_receive: bool,
+    },
+    /// The message filled a pending I/O reply slot instead of the mailbox.
+    IoReply {
+        /// Exact seated observer identity.
+        observer: Pid,
+        /// One-shot monitor reference tied to the slot.
+        monitor_ref: DreamRef,
+        /// Target whose reverse monitor half must be retired, when local.
+        target: Option<OutgoingMonitorTarget>,
+    },
+}
+
 impl MsgToken {
     /// Compile-time ownership contract for the three-state inbox token.
     pub(crate) fn assert_gc_field_contract(&self) {
@@ -4270,7 +4294,211 @@ impl CodePin {
     }
 }
 
+/// Reversible parent-side state for one still-private child admission.
+#[doc(hidden)]
+#[must_use = "a prepared spawn parent must be applied or discarded"]
+pub struct PreparedSpawnParent {
+    parent: Pid,
+    child: Pid,
+    group_leader: Pid,
+    inherited_token: Option<SeqTraceToken>,
+    updated_parent_token: Option<SeqTraceToken>,
+    prior_token: Option<SeqTraceToken>,
+    prior_clock: i64,
+    prior_lastcnt: i64,
+    rare_was_absent: bool,
+    linked: bool,
+    link_existed: bool,
+}
+
+impl PreparedSpawnParent {
+    /// Configure the still-private child without changing its parent.
+    #[doc(hidden)]
+    pub fn configure_child(&self, child: &mut Process) {
+        assert_eq!(
+            child.pid, self.child,
+            "a prepared spawn configures its exact child"
+        );
+        child.parent = Some(self.parent.clone());
+        child.group_leader = Some(self.group_leader.clone());
+        if let Some(token) = self.inherited_token.clone() {
+            child.inherit_seq_trace_token(token);
+        }
+        if self.linked {
+            let inserted = child.rare_mut().links.insert(self.parent.clone());
+            assert!(inserted, "a fresh child has no prior parent link");
+        }
+    }
+
+    /// Apply the preflighted parent mutation under an automatic rollback guard.
+    #[doc(hidden)]
+    pub fn apply(self, parent: &mut Process) -> AppliedSpawnParent<'_> {
+        assert_eq!(
+            parent.pid, self.parent,
+            "a prepared spawn retains its exact parent"
+        );
+        if let Some(updated) = self.updated_parent_token.clone() {
+            let rare = parent.rare_mut();
+            rare.seq_trace_clock = updated.serial_curr;
+            rare.seq_trace_lastcnt = self.prior_lastcnt;
+            parent.flags.seq_trace_token = Some(updated);
+        }
+        if self.linked && !self.link_existed {
+            let inserted = parent.rare_mut().links.insert(self.child.clone());
+            assert!(inserted, "a fresh child has no prior parent backlink");
+        }
+        AppliedSpawnParent {
+            parent,
+            prepared: Some(self),
+        }
+    }
+
+    /// Undo the only preflight-visible change when later seat preparation
+    /// rejects the still-private child.
+    #[doc(hidden)]
+    pub fn discard(self, parent: &mut Process) {
+        assert_eq!(
+            parent.pid, self.parent,
+            "a prepared spawn retains its exact parent"
+        );
+        if self.rare_was_absent {
+            parent.rare = None;
+        }
+    }
+}
+
+/// Applied parent mutation that rolls back until child publication commits.
+#[doc(hidden)]
+#[must_use = "an applied spawn parent must commit with child publication"]
+pub struct AppliedSpawnParent<'parent> {
+    parent: &'parent mut Process,
+    prepared: Option<PreparedSpawnParent>,
+}
+
+impl AppliedSpawnParent<'_> {
+    /// Disarm rollback after the exact child PID becomes live.
+    #[doc(hidden)]
+    pub fn commit(mut self) {
+        self.prepared = None;
+    }
+}
+
+impl Drop for AppliedSpawnParent<'_> {
+    fn drop(&mut self) {
+        let Some(prepared) = self.prepared.take() else {
+            return;
+        };
+        if prepared.linked && !prepared.link_existed {
+            let removed = self.parent.rare_mut().links.remove(&prepared.child);
+            assert!(
+                removed,
+                "an armed spawn rollback retains its parent backlink"
+            );
+        }
+        self.parent.flags.seq_trace_token = prepared.prior_token;
+        if prepared.rare_was_absent {
+            self.parent.rare = None;
+        } else {
+            let rare = self
+                .parent
+                .rare
+                .as_deref_mut()
+                .expect("a preexisting rare parent state remains materialized");
+            rare.seq_trace_clock = prepared.prior_clock;
+            rare.seq_trace_lastcnt = prepared.prior_lastcnt;
+        }
+    }
+}
+
 impl Process {
+    /// Seal cross-scheduler ingress and take every entry admitted first.
+    #[doc(hidden)]
+    pub fn close_inbox_and_take_staged(&self) -> Vec<crate::StagedEntry> {
+        self.inbox.close_and_take_staged()
+    }
+
+    /// Atomically preflight exit-signal capture, close ingress, and take the
+    /// exact staged batch which won admission first.
+    #[doc(hidden)]
+    pub fn prepare_exit_ingress(
+        &mut self,
+    ) -> Result<
+        (Vec<crate::StagedEntry>, crate::inbox::PreparedExitSignals),
+        crate::inbox::PrepareExitError,
+    > {
+        self.inbox.prepare_exit_and_close()
+    }
+
+    /// Fill an allocation-complete exit-signal snapshot after staged work was
+    /// folded into the inner arrival queue.
+    #[doc(hidden)]
+    pub fn capture_exit_signals(
+        &self,
+        mut prepared: crate::inbox::PreparedExitSignals,
+    ) -> crate::inbox::PreparedExitSignals {
+        prepared.capture(&self.inbox);
+        prepared
+    }
+
+    /// Preflight the parent half of one private child admission.
+    ///
+    /// The returned token owns the exact semantic snapshot needed to apply
+    /// and, until committed, roll back the parent's sequence-trace advance and
+    /// optional link. Link capacity is retained here, before either process is
+    /// made visible. The child remains private while the scheduler prepares
+    /// its concrete resident seat.
+    #[doc(hidden)]
+    pub fn prepare_spawn_parent(
+        &mut self,
+        child: &Pid,
+        linked: bool,
+    ) -> Result<PreparedSpawnParent, std::collections::TryReserveError> {
+        let rare_was_absent = self.rare.is_none();
+        if linked && let Err(error) = self.rare_mut().links.try_reserve(1) {
+            if rare_was_absent {
+                self.rare = None;
+            }
+            return Err(error);
+        }
+
+        let prior_token = self.flags.seq_trace_token.clone();
+        if prior_token.is_some() && self.rare.is_none() {
+            let _ = self.rare_mut();
+        }
+        let (prior_clock, prior_lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
+            (rare.seq_trace_clock, rare.seq_trace_lastcnt)
+        });
+        let mut updated_parent_token = prior_token.clone();
+        if let Some(token) = updated_parent_token.as_mut() {
+            token.serial_curr = prior_clock.saturating_add(1);
+            token.serial_prev = prior_lastcnt;
+            token.sender = Some(self.pid.clone());
+        }
+        let mut inherited_token = updated_parent_token.clone();
+        if let Some(token) = inherited_token.as_mut() {
+            token.detach_label_off_heap();
+        }
+        let link_existed = self
+            .rare_opt()
+            .is_some_and(|rare| rare.links.contains(child));
+        Ok(PreparedSpawnParent {
+            parent: self.pid.clone(),
+            child: child.clone(),
+            group_leader: self
+                .group_leader
+                .clone()
+                .unwrap_or_else(|| self.pid.clone()),
+            inherited_token,
+            updated_parent_token,
+            prior_token,
+            prior_clock,
+            prior_lastcnt,
+            rare_was_absent,
+            linked,
+            link_existed,
+        })
+    }
+
     /// Split the process into its heap and the fields admitted to root
     /// inventory construction.
     ///
@@ -5230,6 +5458,52 @@ impl Process {
         let (msg, token) = self.copy_message_home(msg, token);
         self.inbox
             .push_priority_message_with_residency(msg, token, off_heap);
+    }
+
+    /// Admit one message while retaining the exact I/O-reply intercept and
+    /// receive-trace classification.
+    ///
+    /// Any monitor cleanup is returned as owned work so the caller can restore
+    /// the resident body before touching a peer. This prevents a nested
+    /// resident operation from reentering an active body visitor.
+    #[doc(hidden)]
+    pub fn admit_resident_message(
+        &mut self,
+        msg: &Term,
+        token: MsgToken,
+        priority: bool,
+    ) -> ResidentMessageAdmission {
+        if self
+            .rare_opt()
+            .is_some_and(|rare| !rare.io_reply_waiters.is_empty())
+            && let ReprView::Tuple(fields) = msg.view()
+            && fields.len() == 3
+            && matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "io_reply")
+            && let ReprView::Ref(reply_as) = fields[1].view()
+            && let Some(slot) = self
+                .rare_opt_mut()
+                .and_then(|rare| rare.io_reply_waiters.remove(reply_as))
+        {
+            let reply = dreamvm_term::OffHeapTerm::detach(&fields[2]);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(reply);
+            }
+            let target = self
+                .rare_opt()
+                .and_then(|rare| rare.monitors_out.get(reply_as).cloned());
+            return ResidentMessageAdmission::IoReply {
+                observer: self.pid.clone(),
+                monitor_ref: reply_as.clone(),
+                target,
+            };
+        }
+        let trace_receive = self.flags.trace_flags != 0;
+        if priority {
+            self.push_priority_msg_token_ref(msg, token);
+        } else {
+            self.push_msg_token_ref(msg, token);
+        }
+        ResidentMessageAdmission::Mailbox { trace_receive }
     }
 
     /// Whether a message delivered to this process right now is stored in an

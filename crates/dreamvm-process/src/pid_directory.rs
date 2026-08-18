@@ -18,10 +18,10 @@ use crate::live_set::LifecycleObservation;
 use crate::live_set::RouteMigrationAbandonment;
 use crate::live_set::{
     ClosingProcessPublication, DirectoryGeneration, PendingSpawnActivationError,
-    PreparedPendingSpawnActivation, PreparedProcessPublication, PreparedRouteMigrationActivation,
-    PreparedRouteMigrationRestoration, PublicationPhase, ResolvedRoute, ResolvedRoutePhase,
-    RouteEpoch, RouteMigrationError, RouteUpdateError, SharedLiveSet, StartedRouteMigration,
-    new_shared,
+    PreparedInitialRoute, PreparedPendingSpawnActivation, PreparedProcessPublication,
+    PreparedRouteMigrationActivation, PreparedRouteMigrationRestoration, PublicationPhase,
+    ResolvedRoute, ResolvedRoutePhase, RouteEpoch, RouteMigrationError, RouteUpdateError,
+    SharedLiveSet, StartedRouteMigration, new_shared,
 };
 use crate::pid_gen::{PidAllocationError, PidGenerator};
 use crate::process_limit::{ProcessAdmission, ProcessAdmissionReservation};
@@ -35,6 +35,21 @@ pub struct PidDirectory {
     live_set: SharedLiveSet,
     #[cfg(feature = "test-observability")]
     migration_counters: PidMigrationCounters,
+}
+
+/// Infallible final directory half of one scheduler-set route adoption.
+#[doc(hidden)]
+#[must_use = "an initial route remains absent until its resident adopts it"]
+pub struct PreparedRuntimeInitialRoute<'a> {
+    prepared: PreparedInitialRoute<'a>,
+}
+
+impl PreparedRuntimeInitialRoute<'_> {
+    /// Publish the directory route after the resident slot adopted its epoch.
+    #[doc(hidden)]
+    pub fn publish(self) {
+        self.prepared.publish();
+    }
 }
 
 impl PidDirectory {
@@ -174,16 +189,34 @@ impl PidDirectory {
         self.live_set.generation(pid)
     }
 
+    /// Prevalidate one exact already-live row for joined scheduler adoption.
+    #[doc(hidden)]
+    pub fn prepare_initial_route(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        home: usize,
+        producer: Arc<InboxProducer>,
+    ) -> Result<PreparedRuntimeInitialRoute<'_>, PidRouteUpdateError> {
+        self.live_set
+            .prepare_initial_route(pid, generation, home, producer)
+            .map(|prepared| PreparedRuntimeInitialRoute { prepared })
+            .map_err(Into::into)
+    }
+
     /// Fill the initial route of one already-live directory generation once.
     ///
-    /// This transition exists only for residents created before scheduler-set
-    /// assembly enables cross-scheduler routing. It cannot create liveness,
+    /// This is the single-step form of [`Self::prepare_initial_route`] for
+    /// assembly paths that seat no resident between prevalidation and
+    /// publication. It exists only for residents created before scheduler-set
+    /// assembly enables cross-scheduler routing, and it cannot create liveness,
     /// accept a stale generation, or overwrite an existing route.
     ///
     /// # Errors
     ///
     /// Returns [`PidRouteUpdateError`] when routing is disabled or the PID,
-    /// generation, lifecycle phase, or empty-route precondition does not match.
+    /// generation, lifecycle phase, producer, or empty-route precondition does
+    /// not match.
     #[doc(hidden)]
     pub fn seed_initial_route(
         &self,
@@ -192,9 +225,8 @@ impl PidDirectory {
         home: usize,
         producer: Arc<InboxProducer>,
     ) -> Result<(), PidRouteUpdateError> {
-        self.live_set
-            .seed_initial_route(pid, generation, home, producer)
-            .map_err(Into::into)
+        self.prepare_initial_route(pid, generation, home, producer)
+            .map(PreparedRuntimeInitialRoute::publish)
     }
 
     /// Resolve the complete route state of one exact live PID.
@@ -329,12 +361,56 @@ impl PidDirectory {
         )
     }
 
+    /// Publish one unrouted active row for a cross-crate lifecycle fixture.
+    ///
+    /// This observer-only constructor lets an owning-crate test exercise an
+    /// exact close token without manufacturing a second resident in a
+    /// [`ProcessTable`](crate::ProcessTable). Ordinary builds expose no such
+    /// direct publication surface.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn publish_observation_fixture(
+        self: &Arc<Self>,
+    ) -> Result<(Pid, DirectoryGeneration), PidReserveError> {
+        let mut reservation = self.reserve_fresh()?;
+        let pid = reservation.pid().clone();
+        let generation = reservation.prepare_publication(None, PublicationPhase::Active)?;
+        reservation.publish();
+        Ok((pid, generation))
+    }
+
     pub(crate) fn begin_close(self: &Arc<Self>, pid: &Pid) -> Option<ClosingPid> {
         self.begin_close_exact(pid, None, true)
     }
 
     pub(crate) fn begin_close_for_vm_halt(self: &Arc<Self>, pid: &Pid) -> Option<ClosingPid> {
         self.begin_close_exact(pid, None, false)
+    }
+
+    /// Claim terminal publication for one exact scheduler resident generation.
+    #[doc(hidden)]
+    pub fn claim_resident_close(
+        self: &Arc<Self>,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+    ) -> Option<ResidentCloseClaim> {
+        self.begin_close_exact(pid, Some(generation), true)
+            .map(|inner| ResidentCloseClaim { inner })
+    }
+
+    /// Claim terminal publication for one exact resident during VM halt.
+    ///
+    /// This differs from an ordinary close only in suppressing resource
+    /// notification from the directory transition. The scheduler still owns
+    /// payload destruction and publishes `Dead` through the returned token.
+    #[doc(hidden)]
+    pub fn claim_resident_close_for_vm_halt(
+        self: &Arc<Self>,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+    ) -> Option<ResidentCloseClaim> {
+        self.begin_close_exact(pid, Some(generation), false)
+            .map(|inner| ResidentCloseClaim { inner })
     }
 
     fn begin_close_exact(
@@ -384,6 +460,37 @@ impl PidDirectory {
 pub(crate) struct ClosingPid {
     owner: Arc<PidDirectory>,
     inner: Option<ClosingProcessPublication>,
+}
+
+/// Move-only exact PID-directory close authority for a scheduler resident.
+#[doc(hidden)]
+pub struct ResidentCloseClaim {
+    inner: ClosingPid,
+}
+
+impl ResidentCloseClaim {
+    /// Validate the directory object, PID coordinate, and generation retained
+    /// by this exact terminal authority.
+    #[doc(hidden)]
+    pub fn matches(
+        &self,
+        directory: &Arc<PidDirectory>,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+    ) -> bool {
+        Arc::ptr_eq(&self.inner.owner, directory)
+            && self
+                .inner
+                .inner
+                .as_ref()
+                .is_some_and(|claim| claim.matches(pid, generation))
+    }
+
+    /// Publish `Dead` and release the exact process-admission claim.
+    #[doc(hidden)]
+    pub fn finish(self) -> bool {
+        self.inner.finish()
+    }
 }
 
 impl ClosingPid {
@@ -1253,6 +1360,8 @@ pub enum PidRouteUpdateError {
     RouteAlreadyPresent,
     /// The supplied directory generation no longer names the live record.
     StaleGeneration,
+    /// A retry supplied a producer other than the one already installed.
+    StaleProducer,
     /// Cross-scheduler routes have not been enabled for this VM.
     RoutesDisabled,
     /// A scheduler home cannot be represented by the checked u16 topology.
@@ -1311,6 +1420,7 @@ impl std::fmt::Display for PidRouteUpdateError {
             Self::NotLive => "the pid has no live directory generation",
             Self::RouteAlreadyPresent => "the live pid already has a route",
             Self::StaleGeneration => "the supplied directory generation is stale",
+            Self::StaleProducer => "the route update supplied a stale inbox producer",
             Self::RoutesDisabled => "cross-scheduler routes are disabled",
             Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
             Self::CorruptState => "the packed route state is invalid",
@@ -1328,6 +1438,7 @@ impl From<RouteUpdateError> for PidRouteUpdateError {
             RouteUpdateError::NotLive => Self::NotLive,
             RouteUpdateError::RouteAlreadyPresent => Self::RouteAlreadyPresent,
             RouteUpdateError::StaleGeneration => Self::StaleGeneration,
+            RouteUpdateError::StaleProducer => Self::StaleProducer,
             RouteUpdateError::RoutesDisabled => Self::RoutesDisabled,
             RouteUpdateError::HomeOutOfRange => Self::HomeOutOfRange,
             RouteUpdateError::CorruptState => Self::CorruptState,
@@ -1354,6 +1465,10 @@ impl FreshPidReservation {
         Arc::ptr_eq(&self.owner, owner)
     }
 
+    pub(crate) fn directory_handle(&self) -> Arc<PidDirectory> {
+        Arc::clone(&self.owner)
+    }
+
     pub(crate) fn prepare_publication(
         &mut self,
         route: Option<(usize, Arc<InboxProducer>)>,
@@ -1376,19 +1491,34 @@ impl FreshPidReservation {
             .map(PreparedProcessPublication::generation)
     }
 
+    /// Attempt the prepared directory publication without consuming rollback
+    /// authority on failure.
+    ///
+    /// A false result leaves the private directory cell and `+P` reservation
+    /// armed. The caller can first roll back any concrete resident and
+    /// attachment seats, then let this reservation remove the private cell and
+    /// restore `+P`.
+    pub(crate) fn try_publish(&mut self) -> bool {
+        if self.admission.is_none() {
+            return false;
+        }
+        let Some(publication) = self.publication.as_mut() else {
+            return false;
+        };
+        if !publication.try_publish() {
+            return false;
+        }
+        let Some(admission) = self.admission.take() else {
+            return false;
+        };
+        admission.commit();
+        true
+    }
+
     /// Publish the prepared directory generation and transfer `+P` ownership
     /// to the live directory entry.
     pub(crate) fn publish(mut self) {
-        let mut publication = self
-            .publication
-            .take()
-            .expect("a process reservation is prepared before publication");
-        if publication.try_publish() {
-            self.admission
-                .take()
-                .expect("a process reservation owns +P until publication")
-                .commit();
-        }
+        let _ = self.try_publish();
     }
 }
 
@@ -2102,7 +2232,9 @@ mod tests {
             PidMigrationError::CorruptState
         );
         assert_eq!(
-            directory.seed_initial_route(&pid, generation, 1, Arc::clone(&producer)),
+            directory
+                .prepare_initial_route(&pid, generation, 1, Arc::clone(&producer))
+                .map(PreparedRuntimeInitialRoute::publish),
             Err(PidRouteUpdateError::CorruptState)
         );
         assert_eq!(
@@ -2560,27 +2692,34 @@ mod tests {
 
         let producer = crate::inbox::Inbox::new().producer();
         assert_eq!(
-            directory.seed_initial_route(
-                &first_pid,
-                first_generation,
-                usize::from(u16::MAX) + 1,
-                Arc::clone(&producer),
-            ),
+            directory
+                .prepare_initial_route(
+                    &first_pid,
+                    first_generation,
+                    usize::from(u16::MAX) + 1,
+                    Arc::clone(&producer),
+                )
+                .map(PreparedRuntimeInitialRoute::publish),
             Err(PidRouteUpdateError::HomeOutOfRange)
         );
         assert!(routes.get(&first_pid).is_none());
         assert_eq!(
-            directory.seed_initial_route(&first_pid, second_generation, 7, Arc::clone(&producer),),
+            directory
+                .prepare_initial_route(&first_pid, second_generation, 7, Arc::clone(&producer),)
+                .map(PreparedRuntimeInitialRoute::publish),
             Err(PidRouteUpdateError::StaleGeneration)
         );
         assert!(routes.get(&first_pid).is_none());
 
         directory
-            .seed_initial_route(&first_pid, first_generation, 2, Arc::clone(&producer))
-            .expect("the exact live generation accepts its initial route");
+            .prepare_initial_route(&first_pid, first_generation, 2, Arc::clone(&producer))
+            .expect("the exact live generation accepts its initial route")
+            .publish();
         let replacement = crate::inbox::Inbox::new().producer();
         assert_eq!(
-            directory.seed_initial_route(&first_pid, first_generation, 9, replacement),
+            directory
+                .prepare_initial_route(&first_pid, first_generation, 9, replacement)
+                .map(PreparedRuntimeInitialRoute::publish),
             Err(PidRouteUpdateError::RouteAlreadyPresent)
         );
         let (home, found) = routes.get(&first_pid).expect("initial route remains");
@@ -2600,7 +2739,9 @@ mod tests {
         let producer = crate::inbox::Inbox::new().producer();
 
         assert_eq!(
-            directory.seed_initial_route(&pid, generation, 0, Arc::clone(&producer)),
+            directory
+                .prepare_initial_route(&pid, generation, 0, Arc::clone(&producer))
+                .map(PreparedRuntimeInitialRoute::publish),
             Err(PidRouteUpdateError::NotLive)
         );
 
@@ -2608,7 +2749,9 @@ mod tests {
             .mint_pid(1, 0)
             .expect("foreign test PID");
         assert_eq!(
-            directory.seed_initial_route(&foreign, generation, 0, producer),
+            directory
+                .prepare_initial_route(&foreign, generation, 0, producer)
+                .map(PreparedRuntimeInitialRoute::publish),
             Err(PidRouteUpdateError::ForeignPid)
         );
     }

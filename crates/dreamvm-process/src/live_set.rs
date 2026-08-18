@@ -532,6 +532,11 @@ struct ProcessPublication {
     lifecycle_counters: LifecycleCounters,
     #[cfg(test)]
     fail_next_reservation: std::sync::atomic::AtomicBool,
+    /// One-shot fault after the initial-route producer is installed but before
+    /// the matching route state becomes visible. The retry test proves that
+    /// this otherwise unreachable interruption remains exact and recoverable.
+    #[cfg(test)]
+    fail_after_initial_route_producer: std::sync::atomic::AtomicBool,
     /// One-shot lock-order probe run after `Closing` publication and before
     /// producer sealing. Tests use this to re-enter the same PID shard while a
     /// prepared NIF send is retained; production carries no hook or layout
@@ -553,6 +558,8 @@ impl ProcessPublication {
             #[cfg(test)]
             fail_next_reservation: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            fail_after_initial_route_producer: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             before_producer_seal: std::sync::Mutex::new(None),
         }
     }
@@ -569,6 +576,8 @@ impl ProcessPublication {
             #[cfg(test)]
             fail_next_reservation,
             #[cfg(test)]
+            fail_after_initial_route_producer,
+            #[cfg(test)]
             before_producer_seal,
         } = self;
         let _: &VmIdentityDomain = domain;
@@ -580,6 +589,8 @@ impl ProcessPublication {
         let _: &LifecycleCounters = lifecycle_counters;
         #[cfg(test)]
         let _: &std::sync::atomic::AtomicBool = fail_next_reservation;
+        #[cfg(test)]
+        let _: &std::sync::atomic::AtomicBool = fail_after_initial_route_producer;
         #[cfg(test)]
         let _: &std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = before_producer_seal;
         let _: fn(&PublicationShard) = PublicationShard::assert_detached_root_contract;
@@ -1099,17 +1110,17 @@ impl ProcessPublication {
         RouteMigrationAbandonment::RestoredSource
     }
 
-    fn seed_initial_route(
+    fn prepare_initial_route(
         &self,
         pid: &Pid,
         generation: DirectoryGeneration,
         home: usize,
         producer: Arc<InboxProducer>,
-    ) -> Result<(), RouteUpdateError> {
+    ) -> Result<PreparedInitialRoute<'_>, RouteUpdateError> {
         let key = self.local_key(pid).ok_or(RouteUpdateError::ForeignPid)?;
         let home = checked_route_home(home)?;
         let guard = self.shards[shard_of_key(key)]
-            .read()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.routes_enabled.load(Ordering::Acquire) {
             return Err(RouteUpdateError::RoutesDisabled);
@@ -1118,16 +1129,22 @@ impl ProcessPublication {
             .entries
             .get(&key)
             .and_then(PublicationEntry::live)
+            .cloned()
             .ok_or(RouteUpdateError::NotLive)?;
         if cell.generation != generation {
             return Err(RouteUpdateError::StaleGeneration);
         }
-        let mut state = cell
+        let state = cell
             .state
-            .write()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An interrupted first attempt may have installed this exact producer
+        // before making the route visible. Decode the still-route-less state
+        // against its pre-install shape, then accept only the same producer as
+        // an idempotent retry. A different producer remains stale authority.
         let decoded = cell
             .decode(&state)
+            .or_else(|_| state.decode(false))
             .map_err(|_| RouteUpdateError::CorruptState)?;
         if !matches!(
             decoded.phase,
@@ -1138,10 +1155,19 @@ impl ProcessPublication {
         if decoded.home.is_some() {
             return Err(RouteUpdateError::RouteAlreadyPresent);
         }
-        cell.install_producer(producer)
-            .map_err(|_| RouteUpdateError::RouteAlreadyPresent)?;
-        state.install_route(home);
-        Ok(())
+        if let Some(existing) = cell.producer()
+            && !Arc::ptr_eq(existing, &producer)
+        {
+            return Err(RouteUpdateError::StaleProducer);
+        }
+        drop(state);
+        Ok(PreparedInitialRoute {
+            cell,
+            guard,
+            key,
+            home,
+            producer,
+        })
     }
 
     #[cfg(test)]
@@ -1295,6 +1321,10 @@ pub(crate) struct ClosingProcessPublication {
 }
 
 impl ClosingProcessPublication {
+    pub(crate) fn matches(&self, pid: &Pid, generation: DirectoryGeneration) -> bool {
+        self.owner.local_key(pid) == Some(self.key) && self.cell.generation == generation
+    }
+
     /// Publish cleanup completion and leave only a weak directory tombstone.
     ///
     /// The caller remains responsible for releasing `+P` exactly once before
@@ -1392,6 +1422,7 @@ pub(crate) enum RouteUpdateError {
     NotLive,
     RouteAlreadyPresent,
     StaleGeneration,
+    StaleProducer,
     RoutesDisabled,
     HomeOutOfRange,
     CorruptState,
@@ -1554,6 +1585,15 @@ pub(crate) struct PreparedProcessPublication {
     published: bool,
 }
 
+/// Capacity-free initial route publication pinned to one live directory row.
+pub(crate) struct PreparedInitialRoute<'a> {
+    cell: Arc<ArrivalCell>,
+    guard: RwLockWriteGuard<'a, PublicationShard>,
+    key: LocalLivePidKey,
+    home: u16,
+    producer: Arc<InboxProducer>,
+}
+
 /// An exact phase-preserving `Moving -> destination` transition.
 #[must_use = "a prepared migration remains Moving until published"]
 pub(crate) struct PreparedRouteMigrationActivation<'a> {
@@ -1583,6 +1623,46 @@ pub(crate) struct PreparedPendingSpawnActivation<'a> {
     cell: Arc<ArrivalCell>,
     guard: RwLockWriteGuard<'a, PublicationShard>,
     key: LocalLivePidKey,
+}
+
+impl PreparedInitialRoute<'_> {
+    pub(crate) fn publish(self) {
+        let current = self
+            .guard
+            .entries
+            .get(&self.key)
+            .and_then(PublicationEntry::live)
+            .expect("a prepared initial route remains present while locked");
+        assert!(Arc::ptr_eq(current, &self.cell));
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = state
+            .decode(false)
+            .expect("a prepared initial route remains structurally valid");
+        assert!(decoded.home.is_none());
+        if let Some(existing) = self.cell.producer() {
+            assert!(
+                Arc::ptr_eq(existing, &self.producer),
+                "a prepared initial route retains its exact producer"
+            );
+        } else {
+            self.cell
+                .install_producer(self.producer)
+                .expect("a prepared initial route exclusively installs its producer");
+        }
+        #[cfg(test)]
+        if self.cell.owner.upgrade().is_some_and(|owner| {
+            owner
+                .fail_after_initial_route_producer
+                .swap(false, Ordering::AcqRel)
+        }) {
+            panic!("injected initial-route interruption after producer install");
+        }
+        state.install_route(self.home);
+    }
 }
 
 impl PreparedRouteMigrationActivation<'_> {
@@ -1867,15 +1947,15 @@ impl LiveSet {
         self.publication.abandon_route_migration(pid, migration)
     }
 
-    pub(crate) fn seed_initial_route(
+    pub(crate) fn prepare_initial_route(
         &self,
         pid: &Pid,
         generation: DirectoryGeneration,
         home: usize,
         producer: Arc<InboxProducer>,
-    ) -> Result<(), RouteUpdateError> {
+    ) -> Result<PreparedInitialRoute<'_>, RouteUpdateError> {
         self.publication
-            .seed_initial_route(pid, generation, home, producer)
+            .prepare_initial_route(pid, generation, home, producer)
     }
 
     pub(crate) fn route_len(&self) -> usize {
@@ -2175,7 +2255,7 @@ impl LiveSet {
             .map(|cell| Arc::as_ptr(cell) as usize)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-observability"))]
     pub(crate) fn set_arrival_control_raw(&self, pid: &Pid, raw: u64) {
         let key = self
             .publication
@@ -2471,7 +2551,8 @@ mod tests {
             Err(RouteMigrationError::CorruptState)
         ));
         assert_eq!(
-            set.seed_initial_route(&target, generation, 1, Arc::clone(&producer)),
+            set.prepare_initial_route(&target, generation, 1, Arc::clone(&producer))
+                .map(PreparedInitialRoute::publish),
             Err(RouteUpdateError::CorruptState)
         );
         assert_eq!(
@@ -2649,6 +2730,47 @@ mod tests {
         assert_eq!(decoded.epoch, RouteEpoch::INITIAL);
         assert!(decoded.home.is_none());
         assert!(cell.producer().is_none());
+    }
+
+    #[test]
+    fn interrupted_initial_route_retries_only_with_the_exact_producer() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        let target = pid(&domain, 300, 0);
+        let prepared = set
+            .prepare_publication(&target, None, PublicationPhase::Active)
+            .expect("route-less publication preflights");
+        let generation = prepared.generation();
+        prepared.publish();
+        set.enable_routes();
+        let producer = crate::inbox::Inbox::new().producer();
+        let prepared = set
+            .prepare_initial_route(&target, generation, 2, Arc::clone(&producer))
+            .expect("the first initial route preflights");
+        set.publication
+            .fail_after_initial_route_producer
+            .store(true, Ordering::Release);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prepared.publish();
+        }));
+        assert!(panic.is_err());
+
+        let mismatched = crate::inbox::Inbox::new().producer();
+        assert!(matches!(
+            set.prepare_initial_route(&target, generation, 2, mismatched),
+            Err(RouteUpdateError::StaleProducer)
+        ));
+        set.prepare_initial_route(&target, generation, 2, Arc::clone(&producer))
+            .expect("the exact producer retries after interruption")
+            .publish();
+        let route = set
+            .resolve_route(&target)
+            .expect("the retry publishes the route");
+        assert!(matches!(
+            route.phase,
+            ResolvedRoutePhase::Active { home: 2 }
+        ));
+        assert!(Arc::ptr_eq(route.producer(), &producer));
     }
 
     #[test]

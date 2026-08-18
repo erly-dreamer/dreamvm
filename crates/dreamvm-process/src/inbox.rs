@@ -257,6 +257,57 @@ pub enum StagedEntry {
     Signal(Box<StagedSignal>),
 }
 
+/// Allocation-complete buffers for the accepted relationship and system-task
+/// signals which process exit must settle before retiring a resident.
+#[doc(hidden)]
+pub struct PreparedExitSignals {
+    pub(crate) relationships: Vec<Signal>,
+    pub(crate) system_tasks: Vec<Signal>,
+}
+
+/// Failure to reserve the exact accepted-signal exit snapshot.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum PrepareExitError {
+    /// The allocator rejected a representable capacity request.
+    Allocation(std::collections::TryReserveError),
+    /// The exact accepted-entry bound does not fit `usize`.
+    CapacityOverflow,
+}
+
+impl PreparedExitSignals {
+    /// Fill the preallocated buffers from the now-sealed inner signal queue.
+    pub(crate) fn capture(&mut self, inbox: &Inbox) {
+        self.relationships.extend(
+            inbox
+                .signal_iter()
+                .filter(|signal| {
+                    matches!(
+                        signal,
+                        Signal::Link { .. }
+                            | Signal::Unlink { .. }
+                            | Signal::UnlinkAck { .. }
+                            | Signal::Monitor { .. }
+                            | Signal::Demonitor { .. }
+                    )
+                })
+                .cloned(),
+        );
+        self.system_tasks.extend(
+            inbox
+                .signal_iter()
+                .filter(|signal| matches!(signal, Signal::SystemTask { .. }))
+                .cloned(),
+        );
+    }
+
+    /// Consume the captured process-exit signal cohorts.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (Vec<Signal>, Vec<Signal>) {
+        (self.relationships, self.system_tasks)
+    }
+}
+
 impl StagedEntry {
     fn assert_detached_root_contract(&self) {
         match self {
@@ -958,10 +1009,13 @@ impl InboxProducer {
         if self.closed.load(Ordering::Relaxed) {
             return None;
         }
-        self.nif_send_reservations.fetch_add(1, Ordering::Relaxed);
+        let reservations = self.nif_send_reservations.load(Ordering::Relaxed);
+        let next = reservations.checked_add(1)?;
+        self.nif_send_reservations.store(next, Ordering::Relaxed);
         Some(NifSendReservation {
             producer: Arc::clone(self),
             active: true,
+            trace_staged: AtomicBool::new(false),
         })
     }
 
@@ -1140,6 +1194,7 @@ impl InboxProducer {
 pub(crate) struct NifSendReservation {
     producer: Arc<InboxProducer>,
     active: bool,
+    trace_staged: AtomicBool,
 }
 
 impl NifSendReservation {
@@ -1151,6 +1206,10 @@ impl NifSendReservation {
     /// producer can use this door.
     pub(crate) fn stage_trace(&self, term: &Term) {
         debug_assert!(self.active);
+        assert!(
+            !self.trace_staged.swap(true, Ordering::Relaxed),
+            "one NIF-send reservation cannot publish two trace entries"
+        );
         let term = dreamvm_term::OffHeapTerm::detach(term);
         let producer = &self.producer;
         let mut guard = producer
@@ -1387,6 +1446,90 @@ impl Inbox {
         self.producer
             .get_or_init(InboxProducer::permanently_closed)
             .close_and_take_staged()
+    }
+
+    /// Reserve exact exit-signal buffers and close ingress under one producer
+    /// lock acquisition.
+    ///
+    /// No sender can publish between the capacity snapshot and the close. The
+    /// caller may therefore fold the returned staged batch and fill both
+    /// buffers without any later allocation.
+    pub(crate) fn prepare_exit_and_close(
+        &mut self,
+    ) -> Result<(Vec<StagedEntry>, PreparedExitSignals), PrepareExitError> {
+        let Some(producer) = self.producer.get().map(Arc::clone) else {
+            let mut relationships = Vec::new();
+            relationships
+                .try_reserve_exact(self.signal_count)
+                .map_err(PrepareExitError::Allocation)?;
+            let mut system_tasks = Vec::new();
+            system_tasks
+                .try_reserve_exact(self.signal_count)
+                .map_err(PrepareExitError::Allocation)?;
+            self.producer.get_or_init(InboxProducer::permanently_closed);
+            return Ok((
+                Vec::new(),
+                PreparedExitSignals {
+                    relationships,
+                    system_tasks,
+                },
+            ));
+        };
+        let mut staged = producer
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let admitted_nif_sends = producer.nif_send_reservations.load(Ordering::Relaxed);
+        let staged_signals = staged
+            .iter()
+            .filter(|entry| matches!(entry, StagedEntry::Signal(_)))
+            .count();
+        let reserved_nif_entries = admitted_nif_sends
+            .checked_mul(2)
+            .ok_or(PrepareExitError::CapacityOverflow)?;
+        staged
+            .try_reserve(reserved_nif_entries)
+            .map_err(PrepareExitError::Allocation)?;
+        let inner_entries = staged
+            .len()
+            .checked_add(reserved_nif_entries)
+            .ok_or(PrepareExitError::CapacityOverflow)?;
+        self.entries
+            .try_reserve(inner_entries)
+            .map_err(PrepareExitError::Allocation)?;
+        self.high_prio
+            .try_reserve(staged_signals)
+            .map_err(PrepareExitError::Allocation)?;
+        let signal_bound = self
+            .signal_count
+            .checked_add(staged_signals)
+            .ok_or(PrepareExitError::CapacityOverflow)?;
+        let mut relationships = Vec::new();
+        relationships
+            .try_reserve_exact(signal_bound)
+            .map_err(PrepareExitError::Allocation)?;
+        let mut system_tasks = Vec::new();
+        system_tasks
+            .try_reserve_exact(signal_bound)
+            .map_err(PrepareExitError::Allocation)?;
+
+        producer.closed.store(true, Ordering::Relaxed);
+        while producer.nif_send_reservations.load(Ordering::Relaxed) != 0 {
+            staged = producer
+                .nif_send_reservations_drained
+                .wait(staged)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        producer.staged_len.store(0, Ordering::Release);
+        producer.staged_messages.store(0, Ordering::Release);
+        producer.staged_signals.store(0, Ordering::Release);
+        Ok((
+            std::mem::take(&mut *staged),
+            PreparedExitSignals {
+                relationships,
+                system_tasks,
+            },
+        ))
     }
 
     /// Push a single already-taken staged entry into the inner arrival-ordered
@@ -3713,6 +3856,115 @@ mod tests {
         closed_rx.recv().unwrap();
         closer.join().unwrap();
         assert_eq!(producer.message_len(), 0);
+    }
+
+    #[test]
+    fn prepared_exit_closes_before_waiting_for_an_admitted_nif_send() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let reservation = producer.reserve_nif_send().expect("live admission");
+        let committer = {
+            let producer = Arc::clone(&producer);
+            std::thread::spawn(move || {
+                while !producer.closed.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                assert!(
+                    producer.reserve_nif_send().is_none(),
+                    "a new reservation cannot prolong an exit already waiting"
+                );
+                reservation.stage_trace(&int(1));
+                reservation.commit(&int(2), MsgToken::Undefined, false);
+            })
+        };
+
+        let (staged, _) = inbox
+            .prepare_exit_and_close()
+            .expect("exit buffers reserve");
+        committer.join().expect("reservation commit thread");
+        assert_eq!(staged.len(), 2, "both preaccepted NIF entries survive");
+        assert_eq!(producer.message_len(), 0);
+        assert!(producer.reserve_nif_send().is_none());
+    }
+
+    #[test]
+    fn nif_send_reservation_can_publish_only_one_trace_entry() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let reservation = producer.reserve_nif_send().expect("live admission");
+        reservation.stage_trace(&int(1));
+        let duplicate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reservation.stage_trace(&int(2));
+        }));
+        assert!(duplicate.is_err());
+        reservation.commit(&int(3), MsgToken::Undefined, false);
+        inbox.ingest();
+        assert_eq!(inbox.peek_all(), vec![int(1), int(3)]);
+    }
+
+    #[test]
+    fn pristine_exit_reserve_failure_does_not_install_a_closed_producer() {
+        let mut inbox = Inbox::new();
+        inbox.signal_count = usize::MAX;
+        assert!(inbox.prepare_exit_and_close().is_err());
+        assert!(
+            inbox.producer.get().is_none(),
+            "a failed preflight leaves lazy admission unpublished"
+        );
+
+        inbox.signal_count = 0;
+        let producer = inbox.producer();
+        assert!(producer.try_stage_message_token(int(1), MsgToken::Undefined, false,));
+        inbox.ingest();
+        assert_eq!(inbox.peek_all(), vec![int(1)]);
+    }
+
+    #[test]
+    fn exit_signal_capacity_combines_inner_and_staged_cohorts() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let pid = make_pid();
+        inbox.push_signal(Signal::Link { from: pid.clone() });
+        inbox.push_signal(Signal::SystemTask {
+            request_id: int(1),
+            requester: pid.clone(),
+            kind: SystemTaskKind::GarbageCollect {
+                mode: crate::GcRequest::Major,
+            },
+        });
+        producer.stage_signal(Signal::Link { from: pid.clone() });
+        producer.stage_signal(Signal::SystemTask {
+            request_id: int(2),
+            requester: pid,
+            kind: SystemTaskKind::GarbageCollect {
+                mode: crate::GcRequest::Minor,
+            },
+        });
+
+        let (staged, mut prepared) = inbox
+            .prepare_exit_and_close()
+            .expect("the combined signal bound reserves once");
+        for entry in staged {
+            inbox.fold_entry(entry);
+        }
+        prepared.capture(&inbox);
+        let (relationships, system_tasks) = prepared.into_parts();
+        assert_eq!(relationships.len(), 2);
+        assert_eq!(system_tasks.len(), 2);
+    }
+
+    #[test]
+    fn exit_signal_capacity_overflow_is_typed_before_closure() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        producer.stage_signal(Signal::Link { from: make_pid() });
+        inbox.signal_count = usize::MAX;
+        assert!(matches!(
+            inbox.prepare_exit_and_close(),
+            Err(PrepareExitError::CapacityOverflow)
+        ));
+        assert!(!producer.closed.load(Ordering::Acquire));
+        assert!(producer.try_stage_signal(Signal::Link { from: make_pid() }));
     }
 
     #[test]
