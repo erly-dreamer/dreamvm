@@ -1914,6 +1914,64 @@ static OTP_LOGGER_FILTERS_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_f
 static OTP_LOGGER_OLP_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_olp.beam");
 
 // ---------------------------------------------------------------------------
+// Rust/BEAM process convergence (ADR 0045) semantic fixtures.
+//
+// These pin the pinned-OTP MEANING of "the applied code runs as the applying
+// process" for the semantic evidence matrix in
+// docs/plans/rust-beam-process-convergence.md. They are pure BEAM on purpose:
+// they state the contract a converged native process must satisfy, and every
+// returned term is a relation or a count so a DREAM/OTP differential compares
+// semantics rather than pid and ref representation.
+// ---------------------------------------------------------------------------
+
+// Applying identity: an apply, a local fun, an external fun and a received fun
+// all run as the calling process; a spawn does not. Source:
+// sources/convergence_apply_identity.erl.
+static CONVERGENCE_APPLY_IDENTITY_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_apply_identity.beam");
+// One ordered mailbox across the apply boundary: visibility in both
+// directions, FIFO, message_queue_len, and selective-receive save position.
+// Source: sources/convergence_apply_mailbox.erl.
+static CONVERGENCE_APPLY_MAILBOX_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_apply_mailbox.beam");
+// One process-local state authority: dictionary reads, writes, erase and
+// process flags cross the apply boundary in both directions. Source:
+// sources/convergence_apply_pdict.erl.
+static CONVERGENCE_APPLY_PDICT_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_apply_pdict.beam");
+// One exception edge: class, reason and the CALLER's own stack frame after a
+// raise inside an applied target. Source:
+// sources/convergence_apply_exception.erl.
+static CONVERGENCE_APPLY_EXCEPTION_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_apply_exception.beam");
+// Fun identity and higher-order provenance, including OTP 27+'s creator-pid
+// normalisation to the local init process. Source:
+// sources/convergence_fun_identity.erl.
+static CONVERGENCE_FUN_IDENTITY_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_fun_identity.beam");
+// Reload, soft purge, hard purge, missing code and the two stale-fun edges.
+// Drives the two convergence_fun_gen generations below. Source:
+// sources/convergence_fun_lifecycle.erl.
+static CONVERGENCE_FUN_LIFECYCLE_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_fun_lifecycle.beam");
+// Generations 1 and 2 of the reload target. BOTH declare
+// -module(convergence_fun_gen) (the mismatched-module compile pattern), so
+// neither appears in list_fixtures: there is deliberately no
+// convergence_fun_gen.beam on any code path, which keeps the lifecycle
+// differential hermetic against autoload. Sources:
+// sources/convergence_fun_gen_v1.erl, sources/convergence_fun_gen_v2.erl.
+static CONVERGENCE_FUN_GEN_V1_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_fun_gen_v1.beam");
+static CONVERGENCE_FUN_GEN_V2_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_fun_gen_v2.beam");
+// The application-shaped mixed-loop target: yielding, collecting, receiving
+// and served-process entry points called both by the pure-BEAM differential
+// and by the Rust-side native loop. Source:
+// sources/convergence_mixed_target.erl.
+static CONVERGENCE_MIXED_TARGET_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_mixed_target.beam");
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -2435,6 +2493,15 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "otp/logger_backend" => OTP_LOGGER_BACKEND_BEAM,
         "otp/logger_filters" => OTP_LOGGER_FILTERS_BEAM,
         "otp/logger_olp" => OTP_LOGGER_OLP_BEAM,
+        "convergence_apply_identity" => CONVERGENCE_APPLY_IDENTITY_BEAM,
+        "convergence_apply_mailbox" => CONVERGENCE_APPLY_MAILBOX_BEAM,
+        "convergence_apply_pdict" => CONVERGENCE_APPLY_PDICT_BEAM,
+        "convergence_apply_exception" => CONVERGENCE_APPLY_EXCEPTION_BEAM,
+        "convergence_fun_identity" => CONVERGENCE_FUN_IDENTITY_BEAM,
+        "convergence_fun_lifecycle" => CONVERGENCE_FUN_LIFECYCLE_BEAM,
+        "convergence_fun_gen_v1" => CONVERGENCE_FUN_GEN_V1_BEAM,
+        "convergence_fun_gen_v2" => CONVERGENCE_FUN_GEN_V2_BEAM,
+        "convergence_mixed_target" => CONVERGENCE_MIXED_TARGET_BEAM,
         other => panic!(
             "unknown fixture: {other:?}; known fixtures: {known:?}",
             known = list_fixtures()
@@ -2581,6 +2648,18 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cons_ops_test",
         "context_reductions",
         "conv_bif_oracle",
+        "convergence_apply_exception",
+        "convergence_apply_identity",
+        "convergence_apply_mailbox",
+        "convergence_apply_pdict",
+        // convergence_fun_gen_v1 and convergence_fun_gen_v2 both declare
+        // -module(convergence_fun_gen) and are intentionally reachable only
+        // through fixture_bytes / fixture_path: the lifecycle differential
+        // installs both with code:load_binary/3 and must not find a
+        // convergence_fun_gen.beam to autoload.
+        "convergence_fun_identity",
+        "convergence_fun_lifecycle",
+        "convergence_mixed_target",
         "cover_compiled",
         "cprof_driver",
         "cross_module_ho_fun_callee",

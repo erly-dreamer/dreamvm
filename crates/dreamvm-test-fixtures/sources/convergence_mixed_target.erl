@@ -1,0 +1,162 @@
+%% The application-shaped mixed-loop target required by package R1 item 3 of
+%% docs/plans/rust-beam-process-convergence.md: "one application-shaped mixed
+%% Rust loop and one yielding or receiving target".
+%%
+%% This module is BOTH halves' BEAM side. `run/0` is a pure-BEAM differential
+%% that pins what the yielding, receiving and collecting targets must observe
+%% about their own identity; the individual exports are what the Rust side
+%% calls in a loop from a native process, so the same committed bytes back the
+%% pinned-OTP contract and the Rust-side evidence.
+%%
+%% The targets are deliberately not micro-benchmarks. `sum_to/1` allocates and
+%% collects, `work/1` runs long enough to be preempted, `recv_then_reply/1`
+%% suspends in a receive, and `echo_loop/0` is a long-lived served process
+%% used as the "real served-process call" control. ADR 0045 requires identity,
+%% dictionary and mailbox to survive every one of those transitions, so an
+%% apply that only ever runs a leaf function proves nothing.
+%%
+%% OTP 29.0.5 authority:
+%%   erts/emulator/beam/erl_bif_op.c   erlang:yield/0 -> a voluntary
+%%     reschedule of the CURRENT process; identity is unchanged.
+%%   erts/emulator/beam/erl_gc.c       erlang:garbage_collect/0 collects the
+%%     calling process; pids are not rewritten by a collection.
+-module(convergence_mixed_target).
+-export([
+    run/0,
+    work/1,
+    sum_to/1,
+    collect/1,
+    yield_then_self/0,
+    gc_then_self/0,
+    recv_then_reply/1,
+    echo_loop/0,
+    stamp/1
+]).
+
+run() ->
+    Self = self(),
+    {
+        %% Deterministic application-shaped results the Rust loop asserts on.
+        {work_0, work(0)},
+        {work_5, work(5)},
+        {sum_to_1000, sum_to(1000)},
+        {collect_8, collect(8)},
+
+        %% Identity survives a voluntary yield, a forced collection and a
+        %% receive. These are the three transitions a process-owned apply has
+        %% to keep the parent parked across.
+        {yield_preserves_identity, yield_then_self() =:= Self},
+        {gc_preserves_identity, gc_then_self() =:= Self},
+        {receive_preserves_identity, receive_probe() =:= Self},
+
+        %% A dictionary entry written before a yield/collection is still there
+        %% after it: retained process-local state, not a per-call scratch.
+        {state_survives_transitions, state_probe()},
+
+        %% The served-process control: a real gen-server-shaped call to a
+        %% SEPARATE long-lived process answers with that process's identity,
+        %% not the caller's. This is the semantic control R1 item 5 requires;
+        %% it must never collapse into the same-pid rows above.
+        {served_call_is_a_different_process, served_probe(Self)}
+    }.
+
+%% Application-shaped work: enough reductions to be preempted at least once
+%% under any realistic budget, with a result that depends on every iteration.
+work(Rounds) ->
+    work(Rounds, 0).
+
+work(0, Acc) ->
+    Acc;
+work(N, Acc) when N > 0 ->
+    work(N - 1, Acc + sum_to(1000)).
+
+sum_to(N) ->
+    sum_to(N, 0).
+
+sum_to(0, Acc) ->
+    Acc;
+sum_to(N, Acc) when N > 0 ->
+    sum_to(N - 1, Acc + N).
+
+%% Allocates a real list and folds it, so the target has live heap when a
+%% collection lands mid-apply.
+collect(N) ->
+    lists:sum([X * X || X <- lists:seq(1, N)]).
+
+yield_then_self() ->
+    true = erlang:yield(),
+    self().
+
+gc_then_self() ->
+    Live = lists:seq(1, 256),
+    _ = erlang:garbage_collect(),
+    256 = length(Live),
+    self().
+
+%% A receiving target: suspends until a message arrives, then answers the
+%% sender. Called from BEAM and from the Rust loop.
+recv_then_reply(Timeout) ->
+    receive
+        {ping, From, Ref} ->
+            From ! {pong, Ref, self()},
+            {replied, self()}
+    after Timeout ->
+        timeout
+    end.
+
+%% A long-lived served process. `stamp/1` is its client side.
+echo_loop() ->
+    receive
+        {stamp, From, Ref, Payload} ->
+            From ! {stamped, Ref, Payload, self()},
+            echo_loop();
+        {stop, From, Ref} ->
+            From ! {stopped, Ref}
+    end.
+
+stamp(Payload) ->
+    Pid = spawn(?MODULE, echo_loop, []),
+    Ref = make_ref(),
+    Pid ! {stamp, self(), Ref, Payload},
+    Result =
+        receive
+            {stamped, Ref, Echoed, Server} -> {Echoed, Server}
+        after 5000 ->
+            timeout
+        end,
+    StopRef = make_ref(),
+    Pid ! {stop, self(), StopRef},
+    receive
+        {stopped, StopRef} -> ok
+    after 5000 ->
+        ok
+    end,
+    Result.
+
+receive_probe() ->
+    self() ! {probe, 1},
+    receive
+        {probe, 1} -> self()
+    after 5000 ->
+        timeout
+    end.
+
+state_probe() ->
+    undefined = put(mixed_state, before_transitions),
+    _ = erlang:yield(),
+    A = get(mixed_state),
+    _ = erlang:garbage_collect(),
+    B = get(mixed_state),
+    self() ! {probe, 2},
+    receive
+        {probe, 2} -> ok
+    after 5000 ->
+        ok
+    end,
+    C = get(mixed_state),
+    _ = erase(mixed_state),
+    {A, B, C}.
+
+served_probe(Self) ->
+    {Payload, Server} = stamp(payload),
+    {Payload, Server =/= Self}.

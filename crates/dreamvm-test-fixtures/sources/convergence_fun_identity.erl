@@ -1,0 +1,135 @@
+%% Pinned-OTP reference for the "Local fun" and "External fun" identity halves
+%% of the semantic evidence matrix in
+%% docs/plans/rust-beam-process-convergence.md, and for the design's
+%% "Higher-order provenance" rule: a fun sent from Q to P executes as P, and
+%% its captured creator pid is ordinary data that grants no execution identity.
+%%
+%% The decisive OTP 29 fact this pins is the CREATOR normalisation. Since OTP
+%% 27, `erlang:fun_info(Fun, pid)` always reports the local `init` process
+%% regardless of which process or node created the fun:
+%%
+%%   erts/preloaded/src/erlang.erl:11716 (fun_info/1 doc)
+%%     "Starting in Erlang/OTP 27, Pid always points to the local init
+%%      process, regardless of which process or node the fun was originally
+%%      created on."
+%%
+%% Raw pids are not comparable across a DREAM/OTP differential, so the creator
+%% is reported through `process_info(Pid, registered_name)` and through
+%% relations against `self()` and `whereis(init)`.
+%%
+%% `uniq`, `new_uniq`, `index` and `new_index` ARE compared directly: both VMs
+%% read the same committed `.beam` FunT/Literal chunks, so a difference is a
+%% loader or fun-representation bug, not environmental noise.
+%%
+%% OTP 29.0.5 authority:
+%%   erts/preloaded/src/erlang.erl:11740          fun_info/1 key order
+%%   erts/emulator/beam/erl_bif_info.c fun_info_2 -- per-item values
+%%   erts/emulator/beam/erl_fun.c                 -- ErlFunEntry identity
+-module(convergence_fun_identity).
+-export([run/0, exported/1, make_local/1, make_received_fun/1]).
+
+run() ->
+    Captured = {captured, 7},
+    Local = make_local(Captured),
+    External = fun ?MODULE:exported/1,
+    Received = received_fun(),
+
+    {
+        {local_info, describe(Local)},
+        {external_info, describe(External)},
+        {received_info, describe(Received)},
+
+        %% Invocation results: a local fun closes over its environment, an
+        %% external fun does not, and a received fun still carries its
+        %% creator's captured VALUE while running as the receiver.
+        {local_call, Local(2)},
+        {external_call, External(2)},
+        {received_call, Received(2)},
+
+        %% Creator provenance. OTP 29 normalises the local-fun creator to the
+        %% node's init process, so neither a locally created fun nor one
+        %% received from a child reports its actual creator.
+        {local_creator, creator(Local)},
+        {received_creator, creator(Received)},
+        {creators_agree, creator(Local) =:= creator(Received)},
+
+        %% Arity and callability checks used by an apply admission path.
+        {fun_info_mfa_local, erlang:fun_info_mfa(Local)},
+        {fun_info_mfa_external, erlang:fun_info_mfa(External)},
+        {is_function_local, {erlang:is_function(Local), erlang:is_function(Local, 1),
+            erlang:is_function(Local, 2)}},
+        {is_function_external, {erlang:is_function(External), erlang:is_function(External, 1),
+            erlang:is_function(External, 2)}},
+
+        %% An external fun may name a module that is not loaded; creating it
+        %% succeeds and only the CALL fails.
+        {external_to_missing_module_creates, erlang:is_function(fun no_such_module_7c1e:f/0, 0)},
+        {external_to_missing_module_calls, call_result(fun no_such_module_7c1e:f/0, [])},
+
+        %% Arity mismatch is a badarity on both fun kinds.
+        {local_badarity, call_result(Local, [1, 2])},
+        {external_badarity, call_result(External, [1, 2])}
+    }.
+
+exported(N) ->
+    {external_result, N}.
+
+%% Build a local closure over `Captured`. Exported so a child process can
+%% build one with the identical code path.
+make_local(Captured) ->
+    fun(N) -> {local_result, Captured, N} end.
+
+make_received_fun(To) ->
+    To ! {received_fun, make_local({captured_in_child, 7})}.
+
+received_fun() ->
+    Parent = self(),
+    _ = spawn(?MODULE, make_received_fun, [Parent]),
+    receive
+        {received_fun, F} -> F
+    after 5000 ->
+        timeout
+    end.
+
+%% Full fun_info/1 with the key list sorted (OTP documents the tuple order as
+%% undefined). The creator pid is deliberately elided here and reported by
+%% creator/1 instead: one fact per row, so a creator divergence cannot mask
+%% the uniq/index/env/arity comparison that shares this list.
+describe(Fun) ->
+    Info = erlang:fun_info(Fun),
+    lists:sort([describe_item(Item) || Item <- Info]).
+
+describe_item({pid, _Pid}) ->
+    {pid, reported_by_the_creator_row};
+describe_item(Other) ->
+    Other.
+
+creator(Fun) ->
+    case erlang:fun_info(Fun, pid) of
+        {pid, Pid} ->
+            {describe_pid(Pid), {is_self, Pid =:= self()}, {is_init, Pid =:= whereis(init)}};
+        Other ->
+            {no_pid_item, Other}
+    end.
+
+describe_pid(Pid) when is_pid(Pid) ->
+    case erlang:process_info(Pid, registered_name) of
+        {registered_name, Name} -> {registered, Name};
+        [] -> unregistered;
+        undefined -> dead
+    end;
+describe_pid(Other) ->
+    {not_a_pid, Other}.
+
+call_result(Fun, Args) ->
+    try apply(Fun, Args) of
+        Value -> {value, Value}
+    catch
+        Class:Reason -> {Class, normalise_reason(Reason)}
+    end.
+
+normalise_reason({badarity, {Fun, Args}}) when is_function(Fun), is_list(Args) ->
+    {arity, FunArity} = erlang:fun_info(Fun, arity),
+    {badarity, {{fun_arity, FunArity}, {given, length(Args)}}};
+normalise_reason(Reason) ->
+    Reason.
