@@ -89,9 +89,9 @@ integer keys and a sorted order never puts it there. The bounded ratchet in
 `crates/dreamvm-term/tests/large_map_iteration_distribution.rs` reproduces that
 deterministically and is `#[ignore]`d until the order changes.
 
-The measured fallback named in the design call -- keep `imbl` and replace its
-`RandomState` with a fixed deterministic hasher, then build the snapshot in
-`imbl` trie order instead of sorting -- was deliberately not taken here. It
+The design call also named a cheaper fallback: keep `imbl`, replace its
+`RandomState` with a fixed deterministic hasher, and build the snapshot in
+`imbl` trie order instead of sorting. That was deliberately not taken here. It
 fixes L3 at S size but leaves a third order in play and forces a second
 observable order change when the HAMT train later converges production maps
 onto the kernel. That trade is the open decision this packet exists to inform.
