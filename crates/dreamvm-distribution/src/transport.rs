@@ -97,7 +97,19 @@ impl DistTransport {
         }
     }
 
-    /// Send a distribution control message over the transport.
+    /// Encode a frame and BLOCK until every byte reaches the socket.
+    ///
+    /// No production path uses this. A connection is shared node state: the node
+    /// coordinator drives every peer's outbound flush on the same task that
+    /// drives the scheduler, so awaiting a full socket here stops every BEAM
+    /// process on the node rather than the one that sent. Outbound frames go
+    /// through [`Self::enqueue`] plus [`Self::try_flush`] instead
+    /// (`PeerConnection::dispatch_with_backpressure` for messages,
+    /// `dispatch_control` for control signals), which is also what OTP does:
+    /// `erts_dsig_send` queues on the connection's output queue and never writes
+    /// the socket synchronously.
+    ///
+    /// Retained for tests that need a write to fail against a dead socket.
     ///
     /// # Errors
     ///

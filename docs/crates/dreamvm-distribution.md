@@ -223,6 +223,24 @@ the scheduler uses to suspend and resume sending processes. The low watermark
 matches OTP's half-limit behavior. Setting the limit to zero disables this
 backpressure, as it does in OTP.
 
+Every outbound frame reaches the wire through the accumulating producer: encode
+and queue it without flushing, count its wire bytes against the busy limit, then
+attempt one non-blocking partial flush and reconcile the counter to the
+transport's real pending bytes. A fast peer takes the whole frame in that flush
+and nothing accumulates; a peer that has stopped reading leaves bytes queued,
+crosses the busy watermark, and parks its senders. No path awaits a blocking
+socket write, because a connection is shared node state: the node coordinator
+drives every peer's outbound flush on the same task that drives the scheduler,
+so awaiting a full socket would stop every process on the node rather than the
+one that sent.
+
+Control signals participate in the same queue but park no sender. A link, exit,
+monitor, spawn request, or spawn reply has no live BEAM process to suspend, and
+OTP treats them the same way: `dsig_send_ctl` enqueues on the connection's
+output queue regardless of its busy flag and never returns a continuation. Their
+bytes still count toward the watermark, so control traffic contributes to the
+busy edge that parks ordinary senders exactly as `qsize` does in OTP.
+
 Plain and TLS transports report complete framed reads and writes through the
 VM's shared `IoAccounting`. Distribution traffic therefore contributes to the
 owning VM's `statistics(io)` values without relying on ambient thread-local

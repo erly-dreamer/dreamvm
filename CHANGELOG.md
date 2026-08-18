@@ -32,6 +32,18 @@ stranding 64 of that suite's cases. Enumeration now follows the map's hash
 trie, and the trie's `BuildHasher` is fixed rather than randomly seeded per
 process, so the order is hash-distributed and still reproducible from run to
 run.
+A distribution peer that connects and then stops reading can no longer stop the
+node. Ordinary messages already reached the wire through an accumulating
+producer that queues the frame, attempts one non-blocking flush, and parks the
+sending process behind the distribution-buffer busy limit. Every control signal
+(link, unlink, exit, monitor, demonitor, spawn request, spawn reply, and the
+noproc replies) instead awaited a blocking socket write, and so did an alias
+send. The node coordinator drives those flushes on the same task that drives the
+scheduler, so one stalled peer stopped every BEAM process on the node until its
+socket drained, which for a peer that never reads is never. All of them now use
+the accumulating producer, control signals parking no sender because they have
+none to park, which is what OTP does with them.
+
 A boot-eval expression that sleeps longer than the drive loop's liveness budget
 no longer reports a spurious wedge. `erl -noshell -eval 'timer:sleep(35000)'`
 was called wedged after 30 seconds because a pending `receive ... after`

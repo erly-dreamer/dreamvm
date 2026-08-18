@@ -1015,9 +1015,10 @@ impl PeerConnection {
                                 // finished by an immediate noproc reply.
                                 self.dist_monitors.remove(ref_);
                             }
-                            self.conn
-                                .send(select_exit_payload_variants(reply, exit_payload))
-                                .await?;
+                            self.dispatch_control(select_exit_payload_variants(
+                                reply,
+                                exit_payload,
+                            ))?;
                         }
                     } else {
                         // The event collector is the sole wire-ingress
@@ -1258,15 +1259,11 @@ impl PeerConnection {
                             // every other peer this cycle and drop the clean
                             // node-down. A non-transport error is a genuine bug and
                             // still propagates.
-                            if let Err(err) = self
-                                .conn
-                                .send(DistMessage::UnlinkIdAck {
-                                    id: *id,
-                                    from: to.clone(),
-                                    to: from.clone(),
-                                })
-                                .await
-                            {
+                            if let Err(err) = self.dispatch_control(DistMessage::UnlinkIdAck {
+                                id: *id,
+                                from: to.clone(),
+                                to: from.clone(),
+                            }) {
                                 match err {
                                     DistError::Connection(_) => {
                                         return Ok(PollOutcome {
@@ -1437,13 +1434,11 @@ impl PeerConnection {
         self.ensure_routable()?;
         let wire_watcher = recipient.wire_watcher();
         let wire_ref = ref_.to_erly();
-        self.conn
-            .send(DistMessage::MonitorP {
-                from: wire_watcher.clone(),
-                to: target.clone(),
-                ref_: wire_ref,
-            })
-            .await?;
+        self.dispatch_control(DistMessage::MonitorP {
+            from: wire_watcher.clone(),
+            to: target.clone(),
+            ref_: wire_ref,
+        })?;
         // Record after successful send so a send failure leaves no stale entry.
         match recipient {
             DistLocalMonitorRecipient::ChannelAlias { wire_watcher } => {
@@ -1511,13 +1506,11 @@ impl PeerConnection {
             DistMonitorTarget::Pid(pid) => MonitorTarget::Pid(pid.to_erly()),
             DistMonitorTarget::Name { name, .. } => MonitorTarget::Name(name.clone()),
         };
-        self.conn
-            .send(DistMessage::DemonitorP {
-                from: wire_watcher,
-                to: wire_target,
-                ref_: wire_ref,
-            })
-            .await?;
+        self.dispatch_control(DistMessage::DemonitorP {
+            from: wire_watcher,
+            to: wire_target,
+            ref_: wire_ref,
+        })?;
         // Remove the connection-level record after a successful send.
         self.local_monitors.remove(ref_);
         Ok(())
@@ -1536,9 +1529,7 @@ impl PeerConnection {
         ref_: ErlRef,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        self.conn
-            .send(DistMessage::DemonitorP { from, to, ref_ })
-            .await
+        self.dispatch_control(DistMessage::DemonitorP { from, to, ref_ })
     }
 
     /// Roll back a channel-owned remote monitor by its completion reference.
@@ -1568,14 +1559,11 @@ impl PeerConnection {
         };
         let wire_ref = entry.ref_.to_erly();
 
-        let result = self
-            .conn
-            .send(DistMessage::DemonitorP {
-                from: wire_watcher.to_erly(),
-                to: entry.wire_target,
-                ref_: wire_ref,
-            })
-            .await;
+        let result = self.dispatch_control(DistMessage::DemonitorP {
+            from: wire_watcher.to_erly(),
+            to: entry.wire_target,
+            ref_: wire_ref,
+        });
         let removed = self.local_monitors.remove_channel_entry(ref_);
         debug_assert!(removed.is_some(), "validated channel monitor disappeared");
         result.map(|()| true)
@@ -1602,12 +1590,10 @@ impl PeerConnection {
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
         let wire_remote = remote.to_erly();
-        self.conn
-            .send(DistMessage::Link {
-                from: local.to_erly(),
-                to: wire_remote.clone(),
-            })
-            .await?;
+        self.dispatch_control(DistMessage::Link {
+            from: local.to_erly(),
+            to: wire_remote.clone(),
+        })?;
         // Record after a successful send so a send failure leaves no stale entry.
         self.dist_links.insert(local.clone(), wire_remote);
         Ok(())
@@ -1667,15 +1653,13 @@ impl PeerConnection {
         // per variant, so the sender chooses). Mirrors OTP `erts_dsig_send_exit`
         // (`dist.c:1772-1784`).
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
-        self.conn
-            .send(exit_signal(
-                exit_payload,
-                requester.to_erly(),
-                wire_child,
-                reason,
-                None,
-            ))
-            .await
+        self.dispatch_control(exit_signal(
+            exit_payload,
+            requester.to_erly(),
+            wire_child,
+            reason,
+            None,
+        ))
     }
 
     /// Send `DOP_EXIT2` to the peer (a direct `erlang:exit/2` to a remote pid).
@@ -1703,15 +1687,13 @@ impl PeerConnection {
         let wire_from = from.to_erly();
         let reason_etf = dream_to_etf(reason)?;
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
-        self.conn
-            .send(choose_exit2_signal(
-                exit_payload,
-                wire_from,
-                to.to_erly(),
-                reason_etf,
-                None,
-            ))
-            .await?;
+        self.dispatch_control(choose_exit2_signal(
+            exit_payload,
+            wire_from,
+            to.to_erly(),
+            reason_etf,
+            None,
+        ))?;
         Ok(())
     }
 
@@ -1757,16 +1739,14 @@ impl PeerConnection {
         }
         let wire_from = from.to_erly();
         let reason_etf = dream_to_etf(reason)?;
-        self.conn
-            .send(DistMessage::AltactSigSend {
-                from: wire_from,
-                to: AltactTarget::Alias(alias.to_erly()),
-                is_exit: true,
-                prio: priority,
-                payload: reason_etf,
-                trace_token: None,
-            })
-            .await?;
+        self.dispatch_control(DistMessage::AltactSigSend {
+            from: wire_from,
+            to: AltactTarget::Alias(alias.to_erly()),
+            is_exit: true,
+            prio: priority,
+            payload: reason_etf,
+            trace_token: None,
+        })?;
         Ok(true)
     }
 
@@ -1791,13 +1771,11 @@ impl PeerConnection {
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
         let wire_remote = remote.to_erly();
-        self.conn
-            .send(DistMessage::UnlinkId {
-                id,
-                from: local.to_erly(),
-                to: wire_remote.clone(),
-            })
-            .await?;
+        self.dispatch_control(DistMessage::UnlinkId {
+            id,
+            from: local.to_erly(),
+            to: wire_remote.clone(),
+        })?;
         // Remove the connection-level record after a successful send.
         self.dist_links.remove(local, &wire_remote);
         Ok(())
@@ -1841,7 +1819,7 @@ impl PeerConnection {
         else {
             return Ok(false);
         };
-        self.conn.send(message).await?;
+        self.dispatch_control(message)?;
         Ok(true)
     }
 
@@ -1877,7 +1855,7 @@ impl PeerConnection {
         else {
             return Ok(false);
         };
-        self.conn.send(message).await?;
+        self.dispatch_control(message)?;
         Ok(true)
     }
 
@@ -1932,7 +1910,7 @@ impl PeerConnection {
             wire_ref.clone(),
             noproc,
         );
-        self.conn.send(msg).await?;
+        self.dispatch_control(msg)?;
         // Remove the dist_monitors entry the inbox path inserted optimistically;
         // the monitor can never fire now that noproc was replied.
         self.dist_monitors.remove(&wire_ref);
@@ -2054,6 +2032,54 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Emit an outbound CONTROL frame through the accumulating producer.
+    ///
+    /// The control counterpart of [`Self::dispatch_with_backpressure`]:
+    /// `enqueue` the frame WITHOUT flushing, feed its wire size into the
+    /// `+zdbbl` watermark, then do a single NON-BLOCKING `try_flush` and
+    /// reconcile the counter to the real pending bytes. A fast peer drains the
+    /// frame in that one `try_flush`; a slow one leaves it queued.
+    ///
+    /// The alternative -- `conn.send`, which is `write_all` on the socket --
+    /// awaits until every byte lands, and erly documents exactly that: "a slow
+    /// peer stalls the sending task". The node coordinator awaits these flushes
+    /// serially on the task that also drives the scheduler
+    /// (`DreamNode::drive_scheduler_once`), so a peer that connects and then
+    /// stops reading stopped every BEAM process on this node rather than only
+    /// the signal's originator.
+    ///
+    /// No sender is parked. A control signal has no BEAM process to suspend --
+    /// an exit signal's originator is typically already dead -- which is OTP's
+    /// `no_suspend` control path: `dsig_send_ctl` sets `ctx->reds = 1` and
+    /// asserts the send never returns `ERTS_DSIG_SEND_CONTINUE`, so the signal
+    /// is enqueued on `dep->out_queue` regardless of `ERTS_DE_QFLG_BUSY`
+    /// (`erts/emulator/beam/dist.c`, OTP 29.0.5). The bytes still count toward
+    /// the watermark, so control traffic contributes to the busy edge that
+    /// parks ordinary senders, exactly as `qsize` does in OTP.
+    ///
+    /// Routability is NOT gated here: each caller keeps whichever
+    /// `ensure_routable` contract it already had, so an inbound-routing
+    /// optimistic ack still writes on a quarantined dial.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if encoding the frame fails, the transport's pending-write
+    /// cap is exceeded, or the non-blocking flush hits a dead socket.
+    fn dispatch_control(&mut self, dist_msg: DistMessage) -> Result<(), DistError> {
+        let pending_before = self.conn.pending_write_bytes();
+        self.conn.enqueue(dist_msg)?;
+        let queued_len = self
+            .conn
+            .pending_write_bytes()
+            .saturating_sub(pending_before) as u64;
+        self.out_queue.note_frame_queued(None, queued_len);
+
+        self.conn.try_flush()?;
+        self.out_queue
+            .reconcile_flushed(self.conn.pending_write_bytes() as u64);
+        Ok(())
+    }
+
     /// Send a detached DREAM term to a *registered name* on the peer.
     ///
     /// The named-destination counterpart of [`PeerConnection::send_term`]: the
@@ -2145,7 +2171,7 @@ impl PeerConnection {
             .monitors_to_notify(local_pid, reason, exit_payload);
 
         for msg in exits.into_iter().chain(downs) {
-            self.conn.send(msg).await?;
+            self.dispatch_control(msg)?;
         }
 
         self.dist_links.remove_local(local_pid);
@@ -2200,15 +2226,13 @@ impl PeerConnection {
                 erly_erldist::SpawnResult::Error(atom)
             }
         };
-        self.conn
-            .send(DistMessage::SpawnReply {
-                request_id: request_ref,
-                to: to.clone(),
-                flags: erly_erldist::SpawnReplyFlags::from_raw(flags_raw),
-                result,
-                trace_token: None,
-            })
-            .await?;
+        self.dispatch_control(DistMessage::SpawnReply {
+            request_id: request_ref,
+            to: to.clone(),
+            flags: erly_erldist::SpawnReplyFlags::from_raw(flags_raw),
+            result,
+            trace_token: None,
+        })?;
         Ok(())
     }
 
@@ -2259,27 +2283,25 @@ impl PeerConnection {
         let from_resolved = from.to_erly();
         let gl_resolved = group_leader.to_erly();
 
-        self.conn
-            .send(DistMessage::SpawnRequest {
-                request_id: request_ref.to_erly(),
-                from: from_resolved,
-                group_leader: gl_resolved,
-                module: module_atom,
-                function: function_atom,
-                arity,
-                arg_list: etf_args,
-                // The option list the BIF already reduced: OTP emits the
-                // rebuilt list as the SPAWN_REQUEST control tuple's OptList
-                // (`dist.c:6062`) -- the initiator-local forms stripped, a
-                // valid `{link,_}` / `{monitor,_}` collapsed to the bare atom,
-                // and everything else forwarded untouched. Nothing is
-                // reconstructed here from a set of options this crate happens
-                // to model: an option the peer understands and we do not must
-                // still reach it verbatim.
-                options: spawn_options_from_term(options)?.into(),
-                trace_token: None,
-            })
-            .await?;
+        self.dispatch_control(DistMessage::SpawnRequest {
+            request_id: request_ref.to_erly(),
+            from: from_resolved,
+            group_leader: gl_resolved,
+            module: module_atom,
+            function: function_atom,
+            arity,
+            arg_list: etf_args,
+            // The option list the BIF already reduced: OTP emits the
+            // rebuilt list as the SPAWN_REQUEST control tuple's OptList
+            // (`dist.c:6062`) -- the initiator-local forms stripped, a
+            // valid `{link,_}` / `{monitor,_}` collapsed to the bare atom,
+            // and everything else forwarded untouched. Nothing is
+            // reconstructed here from a set of options this crate happens
+            // to model: an option the peer understands and we do not must
+            // still reach it verbatim.
+            options: spawn_options_from_term(options)?.into(),
+            trace_token: None,
+        })?;
         Ok(true)
     }
 
@@ -2369,12 +2391,14 @@ impl PeerConnection {
             AliasSendForm::Drop => unreachable!("Drop handled above"),
         };
 
-        // `+zdbbl` back-pressure on the alias send path (same model as
-        // `send_term`): a frame that crosses the busy limit records a
-        // busy_dist_port suspend for `from`.
-        let edges_before = self.out_queue.busy_edges();
-        self.conn.send(wire).await?;
-        self.out_queue.note_send(Some(from), edges_before);
+        // `+zdbbl` back-pressure on the alias send path, through the same
+        // accumulating producer `send_term` uses: a frame that crosses the busy
+        // limit records a busy_dist_port suspend AND a true park for `from`.
+        // This is an ordinary message with a live sender to suspend, so it goes
+        // through `dispatch_with_backpressure` rather than the no-suspend
+        // control path -- and, like every other outbound frame, it must not
+        // block the node on a peer that has stopped reading.
+        self.dispatch_with_backpressure(wire, Some(from)).await?;
         Ok(true)
     }
 }
@@ -3276,6 +3300,87 @@ mod tests {
 
         let client = client.with_net_ticktime(std::time::Duration::from_secs(7));
         assert_eq!(client.net_ticktime, std::time::Duration::from_secs(7));
+    }
+
+    /// A peer that connects and then stops reading must not be able to stop
+    /// this node.
+    ///
+    /// The DATA path already contains such a peer: `dispatch_with_backpressure`
+    /// enqueues the frame, does one NON-BLOCKING `try_flush`, and leaves the
+    /// residual queued behind the `+zdbbl` watermark, suspending the sending
+    /// BEAM process rather than the node. Every CONTROL signal
+    /// (`DOP_LINK`, `DOP_UNLINK_ID`, `DOP_EXIT2`, `DOP_MONITOR_P`,
+    /// `DOP_SPAWN_REQUEST`, ...) instead awaited `conn.send`, which is
+    /// `write_all` on the socket -- erly's own doc for it says "a slow peer
+    /// stalls the sending task". The node coordinator awaits those flushes
+    /// serially on the task that also drives the scheduler
+    /// (`drive_scheduler_once_with_read_window`), so one stalled peer stopped
+    /// every BEAM process on the node, not just the linker.
+    ///
+    /// OTP does not have this asymmetry: `erts_dsig_send_link` ->
+    /// `dsig_send_ctl` -> `erts_dsig_send` reaches
+    /// `ERTS_DSIG_SEND_PHASE_SEND`, which enqueues onto `dep->out_queue` under
+    /// the same `qsize` / `ERTS_DE_QFLG_BUSY` accounting the data path uses and
+    /// never writes the socket synchronously
+    /// (`erts/emulator/beam/dist.c`, OTP 29.0.5).
+    #[tokio::test]
+    async fn a_stalled_peer_cannot_block_a_control_signal() {
+        let (mut peer, stalled_server) = connected_test_peer().await;
+        // The peer stays connected and never reads. Holding the connection
+        // without polling it is what a real stalled peer looks like: the socket
+        // is alive, so writes are accepted until the receive window and the
+        // local send buffer are both full, and then they block forever.
+        let _stalled_server = stalled_server;
+
+        let remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 22, 0, 0);
+        let local = ErlPid::new("client@127.0.0.1".parse().unwrap(), 11, 0, 0);
+        let payload = OffHeapTerm::detach(&Term::binary(vec![0x5a; 256 * 1024]));
+
+        // Fill the socket through the DATA path, which is already non-blocking,
+        // until bytes genuinely accumulate. Without this the control send below
+        // would find a writable socket and pass whether or not it blocks.
+        let mut queued = 0;
+        for _ in 0..64 {
+            peer.send_term(&remote, &payload, None, None)
+                .await
+                .expect("the accumulating data path must not fail on a stalled peer");
+            queued = peer.pending_write_bytes();
+            if queued > 0 {
+                break;
+            }
+        }
+        assert!(
+            queued > 0,
+            "the probe must genuinely back the peer's socket up before it can \
+             prove anything about a control signal"
+        );
+
+        // The control signal itself. `write_all` on a full socket never
+        // returns, so a timeout is the honest discriminator here rather than a
+        // flake risk: the accumulating path does no I/O wait at all once the
+        // socket is full.
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            peer.send_link(
+                &DreamPid::external(local.clone()),
+                &DreamPid::external(remote.clone()),
+            ),
+        )
+        .await;
+        match sent {
+            Ok(result) => result.expect("queuing a control signal must succeed"),
+            Err(_) => panic!(
+                "a stalled peer blocked a DOP_LINK for 10 s; the node coordinator \
+                 awaits this on the same task that drives the scheduler, so every \
+                 BEAM process on the node is stopped for as long as it lasts"
+            ),
+        }
+
+        assert!(
+            peer.pending_write_bytes() > queued,
+            "the control frame must accumulate in the write buffer like a data \
+             frame, not disappear"
+        );
     }
 
     async fn connected_test_peer() -> (PeerConnection, erly_erldist_tokio::DistConnection) {
