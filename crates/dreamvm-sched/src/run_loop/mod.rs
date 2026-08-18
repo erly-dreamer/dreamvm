@@ -3795,21 +3795,33 @@ impl Scheduler {
                         // `reached_max_heap_size` returns non-zero iff MAX_HEAP_SIZE_KILL
                         // is set; OTP callers kill the process on a non-zero return.
                         //
-                        // The check runs after every GC, not just full sweeps, so the
-                        // `on_heap` mailbox content also counts. OTP folds every
-                        // on-heap-mode message's full word-size into `total_heap_size`
-                        // (`erl_gc.c:616-625`; the `FS_ON_HEAP_MSGQ` guard sums
-                        // `erts_msg_attached_data_size(mp)` per message), so a mailbox
-                        // of large terms consumes the same heap budget the live data
-                        // Sum each on-heap message's structural
-                        // word-size via `Term::heap_word_size` (the canonical walk that
-                        // mirrors `size_object`), not `mailbox.len()`. The old
-                        // 1-word-per-message placeholder undercounted a queue of large
-                        // terms and let it blow past C BEAM's kill point silently.
-                        // `off_heap` messages are allocated in their own fragments and
-                        // never folded into `total_heap_size` (`erl_message.c:667-686`),
-                        // so they contribute zero, faithfully matching OTP, where an
+                        // The check runs after every GC, not just full sweeps, and
+                        // OTP's charge has TWO parts. Young usage counts each queued
+                        // `on_heap` message's words exactly once -- attached-fragment
+                        // size or, for a passive receiver whose sender allocated
+                        // directly on its heap
+                        // (`erl_message.c::erts_try_alloc_message_on_heap`), plain
+                        // heap residency (`erl_gc.c::young_gen_usage`). The
+                        // minor/major max-heap blocks then add the PROSPECTIVE new
+                        // heap block on top of that usage (`erl_gc.c` around lines
+                        // 1404-1425 and 1860-1875), so C BEAM kills a mailbox-flooded
+                        // process once roughly TWICE its queued words exceed the
+                        // limit. DREAM's structural inbox walk below is the surrogate
+                        // for that prospective-block term: under `unsafe-arena` the
+                        // mailbox already sits in the receiver's young region (the
+                        // direct-on-heap shape), so usage + walk lands within one
+                        // message of C BEAM's kill point in the mailbox-dominant
+                        // regime (differential-locked by
+                        // `dream_max_heap_size_mailbox_diff`). Removing the walk as a
+                        // "double charge" would silently move the kill point to
+                        // roughly twice C BEAM's. `off_heap` messages live in their
+                        // own fragments, outside young usage
+                        // (`young_gen_usage`'s attached-on-heap-only guard;
+                        // `erl_message.c:667-686`), so they contribute zero: an
                         // `off_heap` mailbox has no `max_heap_size` backstop at all.
+                        // The register documents the residual gap: with an EMPTY
+                        // mailbox DREAM has no prospective-block surrogate and
+                        // under-kills live-data-heavy processes relative to C BEAM.
                         if let Some(limit) = proc.flags.max_heap_size {
                             let post_gc = proc.heap.young_len() + proc.heap.old_len();
                             // Check against the pre-collection high-water
@@ -3848,8 +3860,12 @@ impl Scheduler {
                                 .max(gc_peak_cell.get())
                                 .max(reservation_words)
                                 .max(logical_used_words);
-                            // Count on-heap mailbox messages toward the limit by their
-                            // structural word-size (off-heap msgq is uncounted).
+                            // Charge on-heap mailbox messages by structural
+                            // word-size (off-heap msgq is uncounted). Under
+                            // `unsafe-arena` this is deliberately IN ADDITION to their
+                            // young-region residency inside `heap_words`: the second
+                            // charge stands in for OTP's prospective-new-block term
+                            // (see the block comment above).
                             let mailbox_words: usize = if proc.flags.message_queue_data_off_heap {
                                 0
                             } else {

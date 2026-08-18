@@ -1015,6 +1015,13 @@ static CLOSURE_SPAWN_RUNS_BEAM: &[u8] = include_bytes!("../fixtures/closure_spaw
 /// the child off the run queue, and clears only on `resume_process/1`.
 static PENDING_SPAWN_SUSPEND_BEAM: &[u8] = include_bytes!("../fixtures/pending_spawn_suspend.beam");
 
+/// `max_heap_size` charges an on-heap mailbox the way OTP does: queued words
+/// count once in young usage, and the check adds the prospective new heap
+/// block on top, so a parked receiver dies once roughly twice its queued
+/// words exceed the limit. An off-heap mailbox stays outside the limit.
+static MAX_HEAP_SIZE_MAILBOX_ACCOUNTING_BEAM: &[u8] =
+    include_bytes!("../fixtures/max_heap_size_mailbox_accounting.beam");
+
 /// Thin CallExt wrapper around the `unicode:characters_to_{binary,list}/{1,2,3}`
 /// chardata-conversion surface. Drives the conversions through the production
 /// dispatch path so DREAM's native BIFs shadow the loaded `unicode.beam` as they
@@ -2148,6 +2155,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Process-model fixtures.
         "closure_spawn_runs" => CLOSURE_SPAWN_RUNS_BEAM,
         "pending_spawn_suspend" => PENDING_SPAWN_SUSPEND_BEAM,
+        "max_heap_size_mailbox_accounting" => MAX_HEAP_SIZE_MAILBOX_ACCOUNTING_BEAM,
         "unicode_conv_wrapper" => UNICODE_CONV_WRAPPER_BEAM,
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
@@ -2702,6 +2710,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "maps_fold_throw_probe",
         "maps_iterator_fun",
         "max_heap_size_flag",
+        "max_heap_size_mailbox_accounting",
         "max_heap_size_mailbox_flood",
         "max_heap_size_monitor_down",
         "max_heap_size_offheap_mailbox",

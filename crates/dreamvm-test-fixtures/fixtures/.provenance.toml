@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-14T13:09:07Z"
-git_commit       = "064d1fb6d818aacfbb57773a3d38eac916aa4901"
+generated_at     = "2026-08-18T13:08:25Z"
+git_commit       = "86ff721eeb731c62bfd75623833b8be7fcaea43c"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -222,6 +222,7 @@ maps_advanced_diff = "3dab1dc0fb9b7cdf9aa43e7d494211b30171e441c32ee0be8b159f2e62
 maps_fold_throw_probe = "810b306608ed4157765dcd6c808f70e8947d2d12285a26ec78afb7567e33a7de"
 maps_iterator_fun = "8ad0e7b2e66a9c32121cdedb1659e767dadd5a681cfb9366c1e9a027480cb3c5"
 max_heap_size_flag = "70867e4be721c45c53cb55341567b113845a97bd4edd00aad40483d2fb4a8d82"
+max_heap_size_mailbox_accounting = "4356c69a40bb64bcc0d63fa80144386f8af9b37b3b817c7764c561923a785dda"
 max_heap_size_mailbox_flood = "253024df692664760b8c42a31d68ef311b6a911f33bc9dd5f6526ec9092aa316"
 max_heap_size_monitor_down = "fe04623cb27bce7d426e4c37029bada14ab246fcf67c341488ad4e9baf8f1072"
 max_heap_size_offheap_mailbox = "775a82f6ccecaf88307cd8edafeb7dde2709a1ba48f8236022fd52512ed9e8be"

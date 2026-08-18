@@ -1382,7 +1382,11 @@ The scheduler and native process owners enforce these optional resilience
 bounds:
 
 - `max_heap_size` follows the process heap policy and exits the process when the
-  configured action requires it.
+  configured action requires it. Matching OTP's check (young usage plus the
+  prospective new heap block), an on-heap mailbox is charged twice: once as
+  live heap words and once by a structural inbox walk that stands in for the
+  prospective-block term, which pins the kill threshold to C BEAM's in the
+  mailbox-dominant regime. Off-heap message fragments contribute zero.
 - `max_message_queue_len` terminates the owner with
   `{message_queue_overflow, N}` at its next owner boundary.
 - `max_signal_queue_len` terminates the owner with

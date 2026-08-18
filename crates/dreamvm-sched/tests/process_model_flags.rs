@@ -396,6 +396,46 @@ fn max_heap_size_monitor_down_reason_is_killed() {
     assert_pass(&result, "max_heap_size_monitor_down");
 }
 
+/// OTP's `max_heap_size` check charges young usage (queued on-heap message
+/// words counted once; `erl_gc.c::young_gen_usage`) PLUS the prospective new
+/// heap block (`erl_gc.c` minor/major max-heap blocks), so a parked receiver
+/// whose only live data is its mailbox dies at an explicit collection once
+/// roughly TWICE the queued words exceed the limit. The fixture's middle
+/// probe (30 x 200-word messages, 8192-word limit) sits in that window:
+/// 6000 words alive, ~12000 charged, killed on C BEAM.
+///
+/// Under `unsafe-arena` (the shipped default) the mailbox lives in the
+/// receiver's young region -- OTP's direct-on-heap allocation for a passive
+/// receiver (`erl_message.c::erts_try_alloc_message_on_heap`) -- and the
+/// run-loop's structural inbox walk supplies the missing prospective-block
+/// charge, so the verdicts match OTP exactly. The safe snapshot collector
+/// counts stored values, not words, and has no prospective-block term, so
+/// its single walk charge stays under the limit and the middle probe
+/// survives; that leniency is a documented safe-arm model gap, and the
+/// shipped-default parity is locked by the CLI differential
+/// (`dream_max_heap_size_mailbox_diff`). The off-heap probe is outside the
+/// limit under both collectors, matching `young_gen_usage`'s
+/// attached-on-heap-only guard.
+#[test]
+fn max_heap_size_mailbox_accounting_matches_otp() {
+    #[cfg(feature = "unsafe-arena")]
+    let expected = ["alive", "killed", "alive"];
+    #[cfg(not(feature = "unsafe-arena"))]
+    let expected = ["alive", "alive", "alive"];
+
+    let result = run_fixture("max_heap_size_mailbox_accounting");
+    let ReprView::Tuple(fields) = result.view() else {
+        panic!("max-heap mailbox fixture returned a non-tuple: {result:?}")
+    };
+    assert_eq!(fields.len(), 3, "max-heap mailbox result arity");
+    for (field, expected) in fields.iter().zip(expected) {
+        assert!(
+            matches!(field.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected),
+            "max-heap mailbox verdict mismatch: expected {expected}, got {field:?}"
+        );
+    }
+}
+
 /// M1 (the load-bearing BEAM-compat gate): the ON-HEAP message queue is folded
 /// into `max_heap_size` by each message's structural word-size, NOT by a
 /// 1-word-per-message placeholder.

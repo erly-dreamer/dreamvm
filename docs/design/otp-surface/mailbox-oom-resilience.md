@@ -28,12 +28,19 @@ The watermark is an observation, not a cap.
 ## DREAM's default
 
 With no DREAM-specific cap configured, mailbox length is unbounded just as it
-is in OTP. On-heap messages contribute their structural word size to DREAM's
-`max_heap_size` check; off-heap message fragments contribute zero. This fixes
-the old one-slot-per-message undercount without claiming that DREAM's broader
-heap representation has OTP's exact word count. A `max_heap_size` breach
-follows the process flag's `kill` and `error_logger` settings and uses OTP's
-`killed` exit reason when it terminates the process.
+is in OTP. OTP's `max_heap_size` check charges young usage (queued on-heap
+message words counted once, per `erl_gc.c::young_gen_usage`) plus the
+prospective new heap block the collection would allocate, so C BEAM kills a
+mailbox-flooded process once roughly twice its queued words exceed the limit.
+DREAM matches that observable: on-heap messages are charged as live heap
+words (the arena homes them in the receiver's young region, OTP's
+direct-on-heap shape) plus a structural inbox walk that stands in for the
+prospective-block term, landing within one message of C BEAM's kill point
+(locked by the `dream_max_heap_size_mailbox_diff` differential). Off-heap
+message fragments contribute zero; an off-heap mailbox has no
+`max_heap_size` backstop in either VM. A `max_heap_size` breach follows the
+process flag's `kill` and `error_logger` settings and uses OTP's `killed`
+exit reason when it terminates the process.
 
 This accounting is intentionally above `dreamvm-mailbox`: the value crate and
 `dreamvm-process::Inbox` do not decide runtime policy.
