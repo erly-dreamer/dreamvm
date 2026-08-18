@@ -13776,6 +13776,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the already-advanced post-call IP until the current batch is
             // observably absent from the VM live set; no BEAM instruction
             // from the caller runs between batches.
+            //
+            // Save the module FIRST. `Dispatcher::new` TAKES `dispatch_module`
+            // into `cur_module` at slot entry, and the dispatch loop's own park
+            // arms are what normally put it back. A park returned from this
+            // prologue never reaches them, so the field would stay `None` and
+            // the scheduler's next slot would resolve `resume_ip` against the
+            // process's ENTRY module instead of the one the purge call sits in.
+            // That is invisible only while the two coincide, which is why a
+            // `code:purge/1` issued from the caller's own module survived while
+            // `erlang:purge_module/1` -- whose call site is in preloaded
+            // `erlang` -- resumed at an ip with no instruction behind it and
+            // aborted the VM with `InstructionPointerOutOfRange`.
+            self.save_dispatch_module();
             return Err(InterpError::Trapped {
                 resume_ip: self.process.ip,
                 future: DebugFuture(future),

@@ -64,6 +64,13 @@ The current module must be saved together with an instruction offset whenever
 a process parks. An offset has meaning only within the module that issued the
 wait. The mailbox-await regression tests pin this for cross-module calls.
 
+This holds for every park, including the ones a slot takes before it runs any
+instruction. A slot begins by adopting the saved module as the current one, so
+a park returned from that entry sequence owes the same save as one taken from
+the dispatch loop. The hard-purge kill phase is the case that exercises it: it
+reaps its victims in bounded batches and re-parks the purging process between
+them, from the slot's entry sequence rather than from an instruction.
+
 ### VM-scoped services
 
 `ProcessBifCtx` is the interpreter's view of scheduler-owned VM state. It

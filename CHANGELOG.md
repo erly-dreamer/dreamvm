@@ -11,6 +11,19 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`erlang:purge_module/1` over live old code no longer aborts the VM. A hard
+purge reaches its kill phase only while some process still holds a live frame
+in the old generation, and DREAM reaps those holders in bounded batches,
+re-parking the purging process between them. That re-park did not save the
+process's current module, so the next slot resolved its resume position against
+the process's entry module. The two coincide for a `code:purge/1` issued from
+the caller's own module, which is why that arm looked healthy;
+`erlang:purge_module/1` has its call site in preloaded `erlang`, so the resume
+landed at a position with no instruction behind it. Both entry points, and a
+holder count that crosses OTP's outstanding-kill bound so the kill phase takes
+more than one batch, are locked by a real-BEAM differential against pinned OTP
+29.0.5.
+
 Tracing a recursive binary walker now delivers the same term C BEAM delivers.
 The compiler reuses such a function's binary match context as the callee's
 argument register instead of building a fresh sub-binary, so every call after
