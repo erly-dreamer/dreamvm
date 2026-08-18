@@ -239,7 +239,8 @@ of pinning it.
 
 - [x] Add pinned-OTP fixtures for native pid versus BEAM `self()`, Rust-to-BEAM
   and BEAM-to-Rust mailbox visibility, dictionary retention, and exception
-  identity.
+  identity. Priority message reception is covered too, since it is the case
+  where "one logical queue" is least obvious.
 - [ ] Add received local and external fun fixtures for applying pid, captured
   creator, arity, reload, soft purge, hard purge, missing code, distribution,
   and stacktrace.
@@ -278,14 +279,16 @@ of pinning it.
 | Cross-home compile shapes | `crates/dreamvm-host-runtime/tests/convergence_cross_home_shapes.rs` |
 | Counter rules | `docs/design/process/convergence-counter-rules.md` |
 
-Four divergences from pinned OTP surfaced while freezing these fixtures. All
-four are recorded in the parity register and none was fixed by this package: a
+Five divergences from pinned OTP surfaced while freezing these fixtures. All
+five are recorded in the parity register and none was fixed by this package: a
 dormant local fun re-resolving against the latest generation, `code:purge/1`
 aborting the VM when a process lingers in the purged generation,
 `erlang:fun_info(Fun, pid)` reporting a dead `<0.0.0>` rather than the live
-init process, and `erlang:apply/3`'s `badarg` omitting OTP's
-`{erlang, apply, [M, F, A]}` stacktrace frame. The first two are R5's problem
-directly; the register rows carry the measurement and the closing conditions.
+init process, `erlang:apply/3`'s `badarg` omitting OTP's
+`{erlang, apply, [M, F, A]}` stacktrace frame, and
+`process_info(P, priority_messages)` staying `false` after a priority alias is
+created. The first two are R5's problem directly; the register rows carry the
+measurement and the closing conditions.
 
 ### R2: converge mailbox and process-local authority under C3
 
@@ -457,7 +460,7 @@ an implementation package moves a row to `Passing`.
 | Applying identity | Pinned OTP and real `.beam` fixture | Rust pid equals imported `self()` | Contract pinned. `convergence_apply_identity` proves it for pure BEAM including a fun received from another process; `fiber_eval_target_reports_the_transient_helpers_pid_not_the_fibers` records that a native apply currently reports a transient helper's pid |
 | Mailbox Rust to BEAM | Pinned OTP ordering | Message sent to `P` is received by child without requeue | Contract pinned. `convergence_apply_mailbox` pins visibility, FIFO and `message_queue_len`; `fiber_eval_target_sees_a_separate_mailbox_in_both_directions` records that a queued message stays in the native queue and the applied target sees an empty one |
 | Mailbox BEAM to Rust | Pinned OTP ordering | Child self-send remains next eligible Rust receive | Contract pinned. Same fixture pins the self-send; the same test records that it never reaches the native process |
-| Selective receive and priority | Pinned OTP differential | Save position, markers, signals, and priority survive mode switches | Contract pinned for receive. Save position across an apply, FIFO across the boundary, and an apply inside a receive body are pinned. PRIORITY messages and signal conversion are not covered and stay open |
+| Selective receive and priority | Pinned OTP differential | Save position, markers, signals, and priority survive mode switches | Contract pinned. `convergence_apply_mailbox` pins save position across an apply, FIFO across the boundary, and an apply inside a receive body; `convergence_priority_messages` pins the two-sided opt-in rule, queue jumping, selective-receive preference and deactivation, all of which DREAM already matches apart from one registered `process_info` item. Signal conversion during a mode switch is not covered and stays open |
 | Dictionary and flags | Pinned OTP differential | state persists and native caches cannot become stale | Contract pinned. `convergence_apply_pdict` pins read-through, retention, `erase`, `get_keys`, `process_info(dictionary)` and `trap_exit` across the boundary; `fiber_eval_does_not_retain_process_dictionary_across_applies` records that a native apply retains nothing |
 | Links, monitors, aliases, timers | Pinned OTP differential | effects and failures retain `P` identity | Missing |
 | Observability | Trace and `process_info` oracle | one queue, status, current function, stack, dictionary, and memory | Partial. One-queue `message_queue_len` and `process_info(dictionary)` are pinned; status, current function, stack, memory and the trace oracle are missing |

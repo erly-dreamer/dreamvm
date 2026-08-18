@@ -308,6 +308,36 @@ fn fun_identity_matches_pinned_otp() {
     );
 }
 
+/// Semantic evidence row: the PRIORITY half of "Selective receive and
+/// priority".
+///
+/// OTP 28 gives a process a second arrival class that jumps ahead of
+/// everything already queued. DREAM's ordering is already exact, including the
+/// two-sided opt-in rule (a plain send to a priority alias is ordinary; only
+/// `erlang:send(Alias, Msg, [priority])` is not), selective-receive
+/// preference, and the drop of a priority send to a deactivated alias.
+///
+/// One row is registered as divergent: `process_info(P, priority_messages)`
+/// reports `false` on DREAM after a priority alias is created, so the
+/// introspection that describes the second arrival class is missing even
+/// though the class itself works. That matters for convergence because ADR
+/// 0045 requires standard introspection to observe ONE logical queue; an
+/// arrival class invisible to `process_info` cannot be reconciled with a Rust
+/// receiver's view of the same queue.
+#[test]
+fn priority_message_semantics_match_pinned_otp_except_the_registered_flag() {
+    assert_matches_otp_except(
+        "convergence_priority_messages",
+        "convergence_priority_messages:run()",
+        "Ordering rows are the load-bearing ones: both sides must opt in, and \
+         a priority message jumps messages ALREADY queued, not just later ones.",
+        &[(
+            "flag_after_alias",
+            "process_info(P, priority_messages) stays false after alias([priority])",
+        )],
+    );
+}
+
 /// R1 item 3: the application-shaped mixed target.
 ///
 /// Identity, retained dictionary state and mailbox survive a voluntary yield,

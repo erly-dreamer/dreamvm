@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-18T20:50:14Z"
-git_commit       = "43a993de3197425c95bf7531f9c5d856d78061da"
+generated_at     = "2026-08-18T21:06:10Z"
+git_commit       = "9210664ba168b5c10e6d97bbb540cec73b983ba0"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -56,6 +56,7 @@ convergence_fun_gen_v2 = "b3472a22ea774248ccc05c50a079228a4d9b702d0164132f5029b7
 convergence_fun_identity = "9aefad2fec501f4b3445ebe7235863c30cb95c36f26e9e5fae93ab91b51f18af"
 convergence_fun_lifecycle = "90da8ad4c5a4784c98baaffd0342a4e54949938ab4748a4dde69c707710b77b2"
 convergence_mixed_target = "507a2db91d3642aa821b03f5ed44793f976d117ba794d03d2cfcbb65d802ddcd"
+convergence_priority_messages = "b533d159e4d40dd91a49aff10edecbfa1bd4cf3b1af943526bb36edbc68c032a"
 cover_compiled = "a5d63377d4a4492bfb8125794f939c74aa8ee8ec49250bcdcb2057c5630521b2"
 cprof_driver = "284c16c53da72871f40ed07c0d000de70779e5a89c6c965a296d28128d657d13"
 cross_module_ho_fun_callee = "144ef10a27230d5beca8e41c570bd8f424aedea77a021acfd92395853aba54a4"

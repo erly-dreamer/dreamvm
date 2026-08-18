@@ -1970,6 +1970,11 @@ static CONVERGENCE_FUN_GEN_V2_BEAM: &[u8] =
 // sources/convergence_mixed_target.erl.
 static CONVERGENCE_MIXED_TARGET_BEAM: &[u8] =
     include_bytes!("../fixtures/convergence_mixed_target.beam");
+// Priority message reception: the two-sided opt-in rule, queue jumping,
+// selective-receive preference and the process_info flag that reports the
+// state. Source: sources/convergence_priority_messages.erl.
+static CONVERGENCE_PRIORITY_MESSAGES_BEAM: &[u8] =
+    include_bytes!("../fixtures/convergence_priority_messages.beam");
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -2502,6 +2507,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "convergence_fun_gen_v1" => CONVERGENCE_FUN_GEN_V1_BEAM,
         "convergence_fun_gen_v2" => CONVERGENCE_FUN_GEN_V2_BEAM,
         "convergence_mixed_target" => CONVERGENCE_MIXED_TARGET_BEAM,
+        "convergence_priority_messages" => CONVERGENCE_PRIORITY_MESSAGES_BEAM,
         other => panic!(
             "unknown fixture: {other:?}; known fixtures: {known:?}",
             known = list_fixtures()
@@ -2660,6 +2666,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "convergence_fun_identity",
         "convergence_fun_lifecycle",
         "convergence_mixed_target",
+        "convergence_priority_messages",
         "cover_compiled",
         "cprof_driver",
         "cross_module_ho_fun_callee",
