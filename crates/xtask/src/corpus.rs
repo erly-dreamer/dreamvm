@@ -782,7 +782,7 @@ fn run_suite(
         )),
         // GATE A -- the driver's own verdict on whether `ct:run_test/1`
         // returned a finished run. A zero exit says only that the escript
-        // called `halt(0)`, which it does unconditionally.
+        // reached its bounded `erlang:halt/2`, which it does unconditionally.
         Ok(output) => driver_verdict(&output.stdout).map(|reported| {
             Abort::new(
                 engine,
@@ -839,7 +839,7 @@ fn run_suite(
 /// decision rather than re-deciding it: see [`DRIVER`].
 ///
 /// A missing line is itself a report. The driver prints it unconditionally
-/// between `ct:run_test/1` returning and `halt(0)`, so an exit-zero run with no
+/// between `ct:run_test/1` returning and its halt, so an exit-zero run with no
 /// such line stopped the emulator before Common Test was done -- which several
 /// upstream suites can do to themselves through `init:stop/0`.
 fn driver_verdict(stdout: &[u8]) -> Option<String> {
@@ -2150,7 +2150,22 @@ main([Dir, Suite, LogDir, NodeName, Cookie, PropertyTool]) ->
     R = ct:run_test([{suite, filename:join(Dir, Suite)},
                      {logdir, LogDir}, {auto_compile, false}]),
     io:format("ct_result|~s|~0p~n", [completeness(R), R]),
-    halt(0).
+    %% A BOUNDED halt, and the mirror image of the completeness check above.
+    %% That one stops an UNFINISHED run being recorded as complete; this one
+    %% stops a FINISHED run being thrown away.
+    %%
+    %% `halt/1` flushes with `flush_timeout` defaulting to `infinity`
+    %% (`erts/preloaded/src/erlang.erl`), so a suite that leaves one port unable
+    %% to close hangs here AFTER it has already said everything it has to say.
+    %% `gen_tcp_misc_SUITE` did exactly that on the ORACLE side: it printed
+    %% `ct_result|{85,0,{4,0}}` and then sat in the flush until the harness
+    %% killed it at the run ceiling. The kill is a timeout abort, so a completed
+    %% 89-case run was recorded as a partial -- for both engines, because a
+    %% suite needs both columns.
+    %%
+    %% 30 s is a flush bound, not a run bound: everything the suite produces is
+    %% already on stdout and in `suite.log` by the time this line is reached.
+    erlang:halt(0, [{flush_timeout, 30000}]).
 
 %% Did ct:run_test/1 return a run that FINISHED?
 %%
@@ -3668,7 +3683,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Abort, AbortReason, BaselineProvenance, Engine, SuiteId, SuiteStatus, Verdict,
+        Abort, AbortReason, BaselineProvenance, DRIVER, Engine, SuiteId, SuiteStatus, Verdict,
         driver_verdict, engine_case_asymmetry, included_headers, incomplete_record,
         parse_suite_log_text, qualified_modules, render_baseline, render_status, suite_status,
         toml_multiline, unfinished_tail,
@@ -4024,7 +4039,7 @@ mod tests {
     }
 
     /// The run this whole gate exists for: Common Test's controller was killed
-    /// from inside a case, the driver still called `halt(0)`, and the log
+    /// from inside a case, the driver still halted zero, and the log
     /// simply stops in the middle of the case that killed it. Before the gate,
     /// this was recorded as a complete, clean two-case baseline.
     ///
@@ -4258,6 +4273,36 @@ mod tests {
         let silent = driver_verdict(b"Testing foo_SUITE: Starting test, 3 test cases\n")
             .expect("a driver that never reported");
         assert!(silent.contains("ct_result|"), "{silent}");
+    }
+
+    /// The driver must not be able to hang after it has already reported.
+    ///
+    /// Gate A and Gate B stop an UNFINISHED run being recorded as complete.
+    /// This is the other direction: `gen_tcp_misc_SUITE` printed its tally on
+    /// the ORACLE side and then sat in `halt/1`'s flush -- which defaults to
+    /// `flush_timeout` `infinity` (`erts/preloaded/src/erlang.erl`) -- until
+    /// the harness killed it at the run ceiling, turning a completed 89-case
+    /// run into a partial record for both engines.
+    ///
+    /// Asserted on the source because that is where the regression would be: a
+    /// later edit to [`DRIVER`] that reaches for the reflexive `halt(0)` costs
+    /// a whole suite and nothing else would notice. Both engines accept the
+    /// bounded form and exit zero on it.
+    #[test]
+    fn the_driver_halts_on_a_bounded_flush() {
+        assert!(
+            DRIVER.contains("erlang:halt(0, [{flush_timeout, 30000}])"),
+            "the driver must bound its flush, or a suite that leaves a port \
+             open outlives everything it reported"
+        );
+        let code: String = DRIVER
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("%%"))
+            .collect();
+        assert!(
+            !code.contains("halt(0)."),
+            "an unbounded `halt(0)` flushes forever by default"
+        );
     }
 
     #[test]
