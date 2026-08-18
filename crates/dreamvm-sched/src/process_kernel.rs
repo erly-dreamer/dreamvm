@@ -5211,6 +5211,16 @@ mod tests {
         );
     }
 
+    /// Under `unsafe-arena` an off-heap msgq message is built in its own
+    /// fragment: never in the young region, never in the rootset. The safe
+    /// snapshot collector has no moving young region, so
+    /// `deferred_message_stored_off_heap` is deliberately forced `false`
+    /// there (see `Process::message_stored_off_heap`): every message is an
+    /// owned value that stays ROOTED, and no message ever enters the
+    /// snapshot heap accounting regardless of msgq mode. Both arms deliver
+    /// exactly one message without touching the young generation; only the
+    /// residency marker and rootset membership differ, and this test pins
+    /// each arm's contract.
     #[test]
     fn off_heap_taskless_http_builder_never_enters_process_heap_or_roots() {
         let mut kernel = ProcessKernel::new();
@@ -5221,9 +5231,15 @@ mod tests {
         let process = kernel.table.get_mut(&pid).expect("spawned process");
         let young_before = process.heap.young_len();
         let off_heap = process.deferred_message_stored_off_heap();
+        #[cfg(feature = "unsafe-arena")]
         assert!(
             off_heap,
             "the production arena collector honours off_heap msgq"
+        );
+        #[cfg(not(feature = "unsafe-arena"))]
+        assert!(
+            !off_heap,
+            "the snapshot collector forces the residency marker off"
         );
         process.push_deferred_message_builder(Box::new(
             dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
@@ -5238,7 +5254,11 @@ mod tests {
         assert!(kernel.drain_native_process_signals(&pid));
         let process = kernel.table.get_mut(&pid).expect("live process");
         assert!(process.has_deferred_message_builders());
-        assert_eq!(deferred_builder_root_count(process), 0);
+        if off_heap {
+            assert_eq!(deferred_builder_root_count(process), 0);
+        } else {
+            assert!(deferred_builder_root_count(process) > 0);
+        }
         assert_eq!(process.heap.young_len(), young_before);
 
         assert!(kernel.drain_native_process_signals(&pid));
@@ -5247,12 +5267,22 @@ mod tests {
         assert_eq!(process.heap.young_len(), young_before);
         assert_eq!(
             inbox_root_count(process),
-            0,
-            "completed off-heap DATA is marked outside the process rootset"
+            usize::from(!off_heap),
+            "off-heap DATA sits outside the rootset; a snapshot-collector \
+             message stays rooted"
         );
         assert_eq!(process.inbox.message_len(), 1);
     }
 
+    /// Under `unsafe-arena` the on-heap builder bump-allocates its owner
+    /// cells directly in the receiver's young region, so completion adds
+    /// only the closing tuple words on top of the already-inserted cons
+    /// cells (no second copy) and the exact word growth is observable. The
+    /// safe snapshot collector has no physical region: builder terms are
+    /// owned values outside the snapshot heap, so the young count never
+    /// moves and the no-second-copy property has no word-level observable.
+    /// Both arms keep the builder rooted while incomplete and deliver
+    /// exactly one rooted message.
     #[test]
     fn on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy() {
         let mut kernel = ProcessKernel::new();
@@ -5271,17 +5301,24 @@ mod tests {
 
         assert!(kernel.drain_native_process_signals(&pid));
         let process = kernel.table.get_mut(&pid).expect("live process");
+        #[cfg(feature = "unsafe-arena")]
         assert_eq!(process.heap.young_len() - young_before, 512);
+        #[cfg(not(feature = "unsafe-arena"))]
+        assert_eq!(process.heap.young_len(), young_before);
         assert!(deferred_builder_root_count(process) > 0);
 
         assert!(kernel.drain_native_process_signals(&pid));
         let process = kernel.table.get_mut(&pid).expect("live process");
+        #[cfg(feature = "unsafe-arena")]
         assert_eq!(
             process.heap.young_len() - young_before,
             607,
             "completion adds only its 7 tuple words and reuses the 300 owner cons cells"
         );
+        #[cfg(not(feature = "unsafe-arena"))]
+        assert_eq!(process.heap.young_len(), young_before);
         assert_eq!(inbox_root_count(process), 1);
+        assert_eq!(process.inbox.message_len(), 1);
     }
 
     #[test]

@@ -216,6 +216,19 @@ production runtime collector. It does not expose or infer tagged-pointer
 identity, and it does not replace the arena collector's tracing and root
 rewriting contract.
 
+Because it has no physical region, the snapshot heap denominates occupancy in
+stored values where the arena and C BEAM count heap words, and messages never
+enter its heap accounting (the delivery residency marker is forced off, so
+every message stays a rooted owned value regardless of `message_queue_data`).
+Word-denominated observables therefore diverge on this configuration: a
+`max_heap_size` limit is compared against value counts plus a structural
+mailbox walk, and the `large_heap` system-monitor threshold (which OTP clamps
+to a 16384-word minimum) is out of scale with value counts and cannot fire on
+realistic workloads. The shipped `dreamvm` runtime selects the arena, where
+these observables match C BEAM; the divergence is registered in
+`docs/reference/otp-parity-gaps.md` and pinned by per-configuration
+expectations in the scheduler's kernel tests.
+
 The temporary `term-heap-kernel-migration` feature uses this safe backend and
 adds one private, zero-sized heap-authority witness to `ProcessHeap`. It adds no
 attachment table or eager per-process allocation. It is a composition proof,
