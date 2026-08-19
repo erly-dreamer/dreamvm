@@ -207,9 +207,7 @@ impl LiveVm {
             )
             .expect("live test VM process capacity");
         let sink_name = SINK_NAME.parse::<Atom>().expect("valid atom");
-        let _ = scheduler
-            .process_table_mut()
-            .register_name(AtomIndex::pack(sink_name.clone(), 0, 0), sink_pid.clone());
+        let _ = scheduler.register_name(AtomIndex::pack(sink_name.clone(), 0, 0), sink_pid.clone());
 
         // The kill path reaches the live scheduler off-thread through its
         // host-operation channel.

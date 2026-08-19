@@ -529,6 +529,13 @@ all peers concurrently, then pushes typed distribution events into the
 scheduler's inbox. The scheduler remains the single owner that mutates process
 state and drains that inbox on its next slot.
 
+The driver reaches the scheduler's parked outbound work through
+`Scheduler::dist_outbox`, claiming one category at a time in wire order. It
+names no process storage: the outbox is resident-independent scheduler state.
+The driver asks two questions that do concern residents, and both are separate
+scheduler methods: whether the process that parked a link or monitor is still
+alive, and the `{nodedown, Node}` fan-out a failed dial owes.
+
 `drive_scheduler_boot_once` preserves that ordering but does not wait for a
 quiet socket. It still services transport ticks and dead-peer checks. This
 prevents a per-slot boot hook from multiplying the normal read window into

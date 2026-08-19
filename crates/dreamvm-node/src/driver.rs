@@ -34,16 +34,16 @@ pub(crate) struct DetachedDistSend {
     trace_token: Option<dreamvm_term::OffHeapTerm>,
 }
 
-/// One scheduler's outbound distribution sends, claimed off its process table
-/// and detached from it.
+/// One scheduler's outbound distribution sends, claimed off its distribution
+/// outbox and detached from the scheduler.
 ///
 /// Produced by [`PendingDistSendBatch::take_from`] and consumed by
 /// [`DreamNode::flush_dist_send_batch`]. Opaque: the routing decision belongs
 /// to the node, not to whoever claimed the batch.
 ///
 /// The two halves are separate so a caller can claim under whatever lock
-/// guards its process table and release it before awaiting the transport. That
-/// is the same split the multi-worker runtime makes when a sibling scheduler
+/// guards its scheduler and release it before awaiting the transport. That is
+/// the same split the multi-worker runtime makes when a sibling scheduler
 /// publishes its sends to the peer-pool owner.
 pub struct PendingDistSendBatch {
     sends: Vec<DetachedDistSend>,
@@ -58,7 +58,7 @@ impl PendingDistSendBatch {
     /// a batch of dropped sends.
     pub fn take_from(scheduler: &mut Scheduler) -> Self {
         let atom_table = scheduler.arc_atom_table();
-        let sends = detach_dist_sends(scheduler.process_table_mut().take_pending_dist_sends());
+        let sends = detach_dist_sends(scheduler.dist_outbox().take_sends());
         Self { sends, atom_table }
     }
 
@@ -159,13 +159,8 @@ pub(crate) fn quarantine_dist_spawn_cleanup_overflows(node: &mut DreamNode, sche
     // Claim edge-triggered notifications, then enforce the level-triggered
     // quarantine. The latter matters when the remote side reconnects inbound
     // before every scheduler home has applied the old connection's node-down.
-    let _ = scheduler
-        .process_table()
-        .take_dist_spawn_cleanup_quarantines();
-    for peer in scheduler
-        .process_table()
-        .dist_spawn_cleanup_quarantined_peers()
-    {
+    let _ = scheduler.take_dist_spawn_cleanup_quarantines();
+    for peer in scheduler.dist_spawn_cleanup_quarantined_peers() {
         if !node.is_connected(&peer) {
             continue;
         }
@@ -244,9 +239,10 @@ impl DreamNode {
     /// This is one step of [`Self::drive_scheduler_once`] exposed on its own,
     /// for a caller that drives the wire by hand -- polling peers and applying
     /// inbound events itself rather than calling a whole drive cycle. Such a
-    /// caller still owes this step, because `ProcessTable::pending_dist_sends`
-    /// is where every remote-target send lands: a BEAM `Pid ! Msg` to a remote
-    /// pid, and equally a Rust host's `HostOp::Send` with a remote `SendDest`.
+    /// caller still owes this step, because the scheduler's outbound send
+    /// queue is where every remote-target send lands: a BEAM `Pid ! Msg` to a
+    /// remote pid, and equally a Rust host's `HostOp::Send` with a remote
+    /// `SendDest`.
     /// A pg scope's `discover` / `local_data` / `update` protocol traffic
     /// reaches distribution this way and no other.
     ///
@@ -261,7 +257,7 @@ impl DreamNode {
     ///
     /// The claim is a separate step ([`PendingDistSendBatch::take_from`])
     /// because the batch is detached from the scheduler that produced it. A
-    /// caller whose process table lives behind a lock another thread also
+    /// caller whose scheduler lives behind a lock another thread also
     /// drives claims under that lock and releases it before awaiting here,
     /// which is the same separation the multi-worker runtime already makes
     /// when a sibling scheduler publishes its sends to the pool owner.
@@ -427,10 +423,7 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
             // listener, install the node as its own peer, and turn the later
             // teardown into a spurious local `noconnection`.
             true
-        } else if scheduler
-            .process_table()
-            .dist_spawn_cleanup_peer_quarantined(&peer_node)
-        {
+        } else if scheduler.dist_spawn_cleanup_peer_quarantined(&peer_node) {
             false
         } else if node.is_connected(&peer_node) {
             true
@@ -466,7 +459,7 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
             // `self() ! {nodedown, Node}` (`erlang.erl:12546`). A successful
             // dial leaves the watch armed for the real disconnect.
             if let Ok(node_atom) = erly_symbols::Atom::from_utf8(req.node.as_str().as_bytes()) {
-                scheduler.process_table_mut().fire_node_monitors(&node_atom);
+                scheduler.fire_node_monitors(&node_atom);
             }
         }
         if let Some(reply) = req.reply {
@@ -484,24 +477,17 @@ async fn flush_pending_off_vm_remote_channel_monitors(
     node: &mut DreamNode,
     scheduler: &mut Scheduler,
 ) {
-    let pending = scheduler
-        .process_table_mut()
-        .take_pending_off_vm_remote_channel_monitors();
+    let pending = scheduler.dist_outbox().take_off_vm_channel_monitors();
     for pending_monitor in pending {
-        if !scheduler
-            .process_table()
-            .has_channel_alias(&pending_monitor.ref_)
-        {
+        if !scheduler.has_channel_alias(&pending_monitor.ref_) {
             continue;
         }
 
         let Ok(target_node) = NodeName::parse(pending_monitor.target.node_atom().as_str()) else {
-            scheduler
-                .process_table_mut()
-                .complete_channel_alias_server_down(
-                    &pending_monitor.ref_,
-                    Term::atom(erly_symbols::Atom::known("noconnection")),
-                );
+            scheduler.dist_outbox().complete_channel_alias_server_down(
+                &pending_monitor.ref_,
+                Term::atom(erly_symbols::Atom::known("noconnection")),
+            );
             continue;
         };
         let monitor = node
@@ -516,22 +502,17 @@ async fn flush_pending_off_vm_remote_channel_monitors(
                 let inbox = scheduler.dist_inbox_sender();
                 node.fail_uncertain_connection(&target_node, &inbox);
             }
-            scheduler
-                .process_table_mut()
-                .complete_channel_alias_server_down(
-                    &pending_monitor.ref_,
-                    Term::atom(erly_symbols::Atom::known("noconnection")),
-                );
+            scheduler.dist_outbox().complete_channel_alias_server_down(
+                &pending_monitor.ref_,
+                Term::atom(erly_symbols::Atom::known("noconnection")),
+            );
             continue;
         }
 
         // Recheck after the await so a future concurrently pumped driver cannot
         // leave a remote monitor behind after caller cancellation. The current
         // single-owner driver cannot consume the alias during this await.
-        if !scheduler
-            .process_table()
-            .has_channel_alias(&pending_monitor.ref_)
-        {
+        if !scheduler.has_channel_alias(&pending_monitor.ref_) {
             let rollback = node
                 .rollback_channel_monitor_p(&target_node, &pending_monitor.ref_)
                 .await;
@@ -543,8 +524,8 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         }
 
         scheduler
-            .process_table_mut()
-            .establish_off_vm_remote_channel_monitor(&pending_monitor);
+            .dist_outbox()
+            .establish_off_vm_channel_monitor(&pending_monitor);
         let OffVmRemoteAction::Call(envelope) = &pending_monitor.action else {
             continue;
         };
@@ -578,14 +559,12 @@ async fn flush_pending_off_vm_remote_channel_monitors(
             .rollback_channel_monitor_p(&target_node, &pending_monitor.ref_)
             .await;
         scheduler
-            .process_table_mut()
-            .forget_established_off_vm_remote_channel_monitor(&pending_monitor.ref_);
-        scheduler
-            .process_table_mut()
-            .complete_channel_alias_server_down(
-                &pending_monitor.ref_,
-                Term::atom(erly_symbols::Atom::known("noconnection")),
-            );
+            .dist_outbox()
+            .forget_off_vm_channel_monitor(&pending_monitor.ref_);
+        scheduler.dist_outbox().complete_channel_alias_server_down(
+            &pending_monitor.ref_,
+            Term::atom(erly_symbols::Atom::known("noconnection")),
+        );
         // `Ok(false)` is benign: a same-batch monitor exit or physical
         // connection replacement may already have retired the old entry.
         // Only a write error leaves the peer's monitor state uncertain.
@@ -602,9 +581,7 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
     node: &mut DreamNode,
     scheduler: &mut Scheduler,
 ) {
-    let pending = scheduler
-        .process_table_mut()
-        .take_pending_off_vm_remote_channel_demonitors();
+    let pending = scheduler.dist_outbox().take_off_vm_channel_demonitors();
     for entry in pending {
         // Absence is benign for the same reasons as request-send rollback: the
         // monitor can have been retired earlier in the ordered event batch.
@@ -622,9 +599,9 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
 /// Drain `pending_dist_sends` accumulated by `bif_send` / `bif_send_3` and
 /// route each entry through the dist mesh.
 ///
-/// `bif_send` only sees `&mut ProcessTable`, so a remote-pid, `{Name,
-/// Node}`, or remote-alias-ref target gets parked on the table's
-/// `pending_dist_sends` queue instead of dropped. This helper runs once per
+/// A BIF cannot reach a peer connection, so a remote-pid, `{Name, Node}`, or
+/// remote-alias-ref target gets parked on the scheduler's outbound send queue
+/// instead of dropped. This helper runs once per
 /// drive cycle, between the scheduler batch and the inbound poll, and:
 ///
 /// - `DistSendTarget::Pid(p)`  -> `DreamNode::send(&p, &msg, Some(&from))`
@@ -700,12 +677,11 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
 fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Scheduler) {
     use dreamvm_process::DistSendTarget;
 
-    let table = scheduler.process_table();
-    if table.pending_dist_sends().is_empty() {
+    if scheduler.pending_dist_sends().is_empty() {
         return;
     }
     let connect_state = scheduler.connect_state();
-    for send in table.pending_dist_sends() {
+    for send in scheduler.pending_dist_sends() {
         // Every target shape carries its node's canonical `erly_symbols::Atom`:
         // `AtomIndex` wraps that identity rather than replacing it (ADR 0004),
         // so the name is readable without consulting the atom table the flush
@@ -910,8 +886,8 @@ mod detached_send_tests {
 /// Drain `pending_dist_monitors` accumulated by `bif_monitor_2` /
 /// `bif_monitor_3` and route each entry through the dist mesh.
 ///
-/// `bif_monitor_2` sees only `&mut ProcessTable`, so a remote-pid
-/// target gets parked on the table's `pending_dist_monitors` queue.
+/// A BIF cannot reach a peer connection, so a remote-pid target gets parked
+/// on the scheduler's outbound monitor queue.
 /// This helper runs once per drive cycle, between the scheduler
 /// batch and the inbound poll, and:
 ///
@@ -926,10 +902,10 @@ mod detached_send_tests {
 ///   node (the `erts_dsig_send_monitor` error path).
 async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler
-        .process_table_mut()
-        .take_pending_dist_monitors()
+        .dist_outbox()
+        .take_monitors()
         .into_iter()
-        .filter(|entry| scheduler.process_table().is_alive(&entry.watcher))
+        .filter(|entry| scheduler.is_alive(&entry.watcher))
         .collect();
     flush_dist_monitors(node, pending, scheduler).await;
 }
@@ -975,9 +951,7 @@ pub(crate) async fn flush_dist_monitors(
 /// Bind inbound registered-name monitors after the scheduler has resolved the
 /// name and before local-exit fanout consults the connection monitor table.
 fn flush_pending_dist_name_monitor_binds(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler
-        .process_table_mut()
-        .take_pending_dist_name_monitor_binds();
+    let pending = scheduler.dist_outbox().take_name_monitor_binds();
     for entry in pending {
         node.bind_inbound_name_monitor(&entry.peer_node, &entry.ref_, entry.target);
     }
@@ -997,7 +971,7 @@ fn flush_pending_dist_name_monitor_binds(node: &mut DreamNode, scheduler: &mut S
 /// unsent and remote `monitors_in` dirty. Tracing makes that asymmetry
 /// observable; retry policy remains a separate concern.
 async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.process_table_mut().take_pending_dist_demonitors();
+    let pending = scheduler.dist_outbox().take_demonitors();
     flush_dist_demonitors(node, pending).await;
 }
 
@@ -1039,14 +1013,14 @@ pub(crate) async fn flush_dist_demonitors(
 /// is inert and is cleared by a later relink or process exit.
 async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler
-        .process_table_mut()
-        .take_pending_dist_links()
+        .dist_outbox()
+        .take_links()
         .into_iter()
         // Skip if the linker has already exited between the BIF queue and this
         // drain -- its exit-cleanup already walked its links, and there is no
         // dist_links entry yet to clean up (this PendingDistLink never reached
         // the wire). Mirrors the `flush_pending_dist_monitors` dead-watcher skip.
-        .filter(|entry| scheduler.process_table().is_alive(&entry.local))
+        .filter(|entry| scheduler.is_alive(&entry.local))
         .collect();
     flush_dist_links(node, pending, scheduler).await;
 }
@@ -1092,7 +1066,7 @@ fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler
 /// bookkeeping; an unreachable peer (`Ok(false)`) silently drops the signal
 /// (OTP `exit/2` is best-effort and always returned `true` to the caller).
 async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.process_table_mut().take_pending_dist_exits();
+    let pending = scheduler.dist_outbox().take_exits();
     flush_dist_exits(node, pending).await;
 }
 
@@ -1146,9 +1120,7 @@ pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingD
 /// queued relationship signals in `erts_proc_sig_handle_exit`; established
 /// relationships remain for the following actual-reason fanout.
 async fn flush_pending_dist_relationship_noprocs(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler
-        .process_table_mut()
-        .take_pending_dist_relationship_noprocs();
+    let pending = scheduler.dist_outbox().take_relationship_noprocs();
     flush_dist_relationship_noprocs(node, pending).await;
 }
 
@@ -1187,7 +1159,7 @@ pub(crate) async fn flush_dist_relationship_noprocs(
 /// local link/monitor half already ran in the scheduler. A transport error to
 /// one peer is logged, not fatal (the other peers were still notified).
 async fn flush_pending_dist_link_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.process_table_mut().take_pending_dist_link_exits();
+    let pending = scheduler.dist_outbox().take_link_exits();
     flush_dist_link_exits(node, pending).await;
 }
 
@@ -1218,7 +1190,7 @@ pub(crate) async fn flush_dist_link_exits(node: &mut DreamNode, pending: Vec<Pen
 /// unreachable peer (`Ok(false)`) drops the frame; no ack arrives and the link
 /// is torn down by the eventual nodedown `noconnection` path.
 async fn flush_pending_dist_unlinks(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.process_table_mut().take_pending_dist_unlinks();
+    let pending = scheduler.dist_outbox().take_unlinks();
     flush_dist_unlinks(node, pending).await;
 }
 
@@ -1320,9 +1292,7 @@ pub(crate) async fn flush_dist_noproc_replies(node: &mut DreamNode, pending: Vec
 ///
 /// OTP source: `erts_dsig_send_spawn_request`.
 async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler
-        .process_table_mut()
-        .take_pending_dist_spawn_requests();
+    let pending = scheduler.dist_outbox().take_spawn_requests();
     flush_dist_spawn_requests(node, pending, scheduler).await;
 }
 
@@ -1434,9 +1404,7 @@ fn deliver_noconnection_spawn_reply(
 ///
 /// OTP citation: the distribution spawn-reply emit path.
 async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler
-        .process_table_mut()
-        .take_pending_dist_spawn_req_replies();
+    let pending = scheduler.dist_outbox().take_spawn_replies();
     flush_dist_spawn_replies(node, pending).await;
 }
 
@@ -1487,9 +1455,7 @@ pub(crate) async fn flush_dist_spawn_replies(
 /// requester's actual exit reason. Abandoned requests instead send the child an
 /// immediate `DOP_EXIT` with reason `abandoned` and retain no connection link.
 async fn flush_pending_dist_spawn_links(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler
-        .process_table_mut()
-        .take_pending_dist_spawn_links();
+    let pending = scheduler.dist_outbox().take_spawn_links();
     for entry in pending {
         flush_dist_spawn_link(
             node,
@@ -1521,9 +1487,7 @@ async fn flush_pending_dist_spawn_links(node: &mut DreamNode, scheduler: &mut Sc
 /// `noconnection` DOWN that [`flush_dist_monitors`] delivers for a monitor
 /// whose setup could not be sent.
 async fn flush_pending_dist_spawn_monitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler
-        .process_table_mut()
-        .take_pending_dist_spawn_monitors();
+    let pending = scheduler.dist_outbox().take_spawn_monitors();
     flush_dist_spawn_monitors(node, pending, scheduler).await;
 }
 

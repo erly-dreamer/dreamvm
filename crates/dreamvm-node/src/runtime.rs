@@ -764,10 +764,7 @@ impl DistributionRuntime {
                     timeout,
                     reply,
                 } => {
-                    let result = if scheduler
-                        .process_table()
-                        .dist_spawn_cleanup_peer_quarantined(&peer)
-                    {
+                    let result = if scheduler.dist_spawn_cleanup_peer_quarantined(&peer) {
                         Err(DistributionControlError::Node(
                             crate::NodeCoordError::NoConnection { peer },
                         ))
@@ -896,83 +893,73 @@ fn publish_worker_ops(
         };
     }
     let links = scheduler
-        .process_table_mut()
-        .take_pending_dist_links()
+        .dist_outbox()
+        .take_links()
         .into_iter()
-        .filter(|entry| scheduler.process_table().is_alive(&entry.local))
+        .filter(|entry| scheduler.is_alive(&entry.local))
         .collect::<Vec<_>>();
     if !links.is_empty() {
         publish!(WorkerDistOp::Links(links));
     }
 
     let monitors = scheduler
-        .process_table_mut()
-        .take_pending_dist_monitors()
+        .dist_outbox()
+        .take_monitors()
         .into_iter()
-        .filter(|entry| scheduler.process_table().is_alive(&entry.watcher))
+        .filter(|entry| scheduler.is_alive(&entry.watcher))
         .collect::<Vec<_>>();
     if !monitors.is_empty() {
         publish!(WorkerDistOp::Monitors(monitors));
     }
 
-    let sends = scheduler.process_table_mut().take_pending_dist_sends();
+    let sends = scheduler.dist_outbox().take_sends();
     if !sends.is_empty() {
         publish!(WorkerDistOp::Sends(crate::driver::detach_dist_sends(sends)));
     }
 
-    let demonitors = scheduler.process_table_mut().take_pending_dist_demonitors();
+    let demonitors = scheduler.dist_outbox().take_demonitors();
     if !demonitors.is_empty() {
         publish!(WorkerDistOp::Demonitors(demonitors));
     }
 
-    let exits = scheduler.process_table_mut().take_pending_dist_exits();
+    let exits = scheduler.dist_outbox().take_exits();
     if !exits.is_empty() {
         publish!(WorkerDistOp::Exits(exits));
     }
 
-    let spawn_requests = scheduler
-        .process_table_mut()
-        .take_pending_dist_spawn_requests();
+    let spawn_requests = scheduler.dist_outbox().take_spawn_requests();
     if !spawn_requests.is_empty() {
         publish!(WorkerDistOp::SpawnRequests(spawn_requests));
     }
 
-    let spawn_replies = scheduler
-        .process_table_mut()
-        .take_pending_dist_spawn_req_replies();
+    let spawn_replies = scheduler.dist_outbox().take_spawn_replies();
     if !spawn_replies.is_empty() {
         publish!(WorkerDistOp::SpawnReplies(spawn_replies));
     }
 
-    let spawn_links = scheduler
-        .process_table_mut()
-        .take_pending_dist_spawn_links();
+    let spawn_links = scheduler.dist_outbox().take_spawn_links();
     if !spawn_links.is_empty() {
         publish!(WorkerDistOp::SpawnLinks(
             crate::driver::detach_dist_spawn_links(spawn_links),
         ));
     }
 
-    let spawn_monitors = scheduler
-        .process_table_mut()
-        .take_pending_dist_spawn_monitors();
+    let spawn_monitors = scheduler.dist_outbox().take_spawn_monitors();
     if !spawn_monitors.is_empty() {
         publish!(WorkerDistOp::SpawnMonitors(spawn_monitors));
     }
 
-    let relationship_noprocs = scheduler
-        .process_table_mut()
-        .take_pending_dist_relationship_noprocs();
+    let relationship_noprocs = scheduler.dist_outbox().take_relationship_noprocs();
     if !relationship_noprocs.is_empty() {
         publish!(WorkerDistOp::RelationshipNoprocs(relationship_noprocs));
     }
 
-    let link_exits = scheduler.process_table_mut().take_pending_dist_link_exits();
+    let link_exits = scheduler.dist_outbox().take_link_exits();
     if !link_exits.is_empty() {
         publish!(WorkerDistOp::LinkExits(link_exits));
     }
 
-    let unlinks = scheduler.process_table_mut().take_pending_dist_unlinks();
+    let unlinks = scheduler.dist_outbox().take_unlinks();
     if !unlinks.is_empty() {
         publish!(WorkerDistOp::Unlinks(unlinks));
     }
