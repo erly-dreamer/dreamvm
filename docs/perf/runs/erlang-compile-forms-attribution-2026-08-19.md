@@ -16,7 +16,7 @@ decomposes as:
 | candidate | verdict | evidence |
 | --- | --- | --- |
 | the embedded-bytes code path | **no** | ZIP inflate is 1.33% of the profile; the archive is worth 2.97x on instructions once, at first-load |
-| first-load of the compiler modules | **no** | in the failing test's own configuration a cold VM's first compile of a *three-line* module -- which pays all of first-load -- takes 1.375s of the 45.4s |
+| first-load of the compiler modules | **no** | in the failing test's own configuration a cold VM's first compile of a *three-line* module (which pays all of first-load) takes 1.375s of the 45.4s |
 | the interpreter | **yes** | 65.6x OTP's instructions per compile in the shipped build; 2 330x in the safe collector arm the test binary is built with |
 
 Nothing about this is specific to `compile:forms/2`. 65.6x is where the
@@ -30,9 +30,9 @@ optimisation to take here, and none is proposed.
 
 One Erlang module, `cperf2`, compiled once by the pinned `erlc` and run
 identically on both engines through `-pa`. It times the four stages the host
-runtime's `Node::compile_and_load` uses -- `erl_scan:string/1`,
-`erl_parse:parse_form/1` per form, `compile:forms/2`, then `code:load_binary/3`
--- and repeats them N times in one VM. The subject is the exact 58-line
+runtime's `Node::compile_and_load` uses (`erl_scan:string/1`,
+`erl_parse:parse_form/1` per form, `compile:forms/2`, then
+`code:load_binary/3`), and repeats them N times in one VM. The subject is the exact 58-line
 `SHUTDOWN_ORDER_PROBE` from the failing test; a three-line module is the control.
 
 Each iteration renames the module, which matters: an earlier version of the
@@ -72,8 +72,8 @@ on iterations 5-12, so there is no warm-up term hiding in it.
 
 Cycles rise more slowly than instructions, so DREAM retires this work at 2.32
 instructions per cycle against OTP's 1.62. That is the usual shape in this
-workspace -- DREAM does more work per operation, at better IPC than C BEAM's
-threaded dispatch achieves -- and it is why the wall ratio (41x) is well below
+workspace: DREAM does more work per operation, at better IPC than C BEAM's
+threaded dispatch achieves, and it is why the wall ratio (41x) is well below
 the instruction ratio (66x).
 
 First-load is 40% of DREAM's first compile and 94% of OTP's. OTP's compile is so
@@ -89,8 +89,8 @@ scan (`crates/dreamvm-code-server/src/embedded.rs`), so there is no per-lookup
 re-parse to find, and the profile below puts all zlib work at 1.33%.
 
 The decisive control is in the failing test's own configuration: a cold VM whose
-**first** compile is the three-line module -- so it pays the entire
-compiler-chain first-load and almost no compile -- finishes in **1.375s**.
+**first** compile is the three-line module, so it pays the entire
+compiler-chain first-load and almost no compile, finishes in **1.375s**.
 Against 45.4s for the 58-line module in the same arm, first-load is 3% of what
 the test was waiting for. The other 97% is the compile.
 
@@ -141,7 +141,7 @@ read a few percent off.
 Two things fall out of that table.
 
 **The collector arm is the whole story of the test's 45 seconds.** Between the
-third and fourth rows -- identical but for `unsafe-arena` -- instructions rise
+third and fourth rows, identical but for `unsafe-arena`, instructions rise
 56x and task-clock 30x. `dreamvm-host-runtime`'s default feature set is
 `["beam"]`, so its test binaries run the safe snapshot arm while the shipped
 `dreamvm` runs the arena, and on the safe arm `Term::clone` deep-copies where an
@@ -168,7 +168,7 @@ Wall-clock, three iterations of the 58-line module, milliseconds, as colour only
 | DREAM release, default features | 830 | 516 | 530 |
 | DREAM release, safe arm | 7 971 | 7 643 | 7 225 |
 | DREAM debug, default features | 14 503 | 7 526 | 7 616 |
-| DREAM debug, safe arm -- the test binary's build | 45 400 | 47 600 | — |
+| DREAM debug, safe arm (the test binary's build) | 45 400 | 47 600 | — |
 
 The last row is the earlier idle-host instrumentation of the test itself; the
 rows above it were taken under parallel load and are ordered correctly but not
@@ -183,7 +183,7 @@ is interpreter throughput on ordinary Erlang, already carried as open work in
 
 This row is a better handle on that gap than the existing Mix probe. The
 historical Mix measurement is an 18.90x whole-flow ratio whose honest boundary is
-a fresh-VM app rebuild -- it includes starting Elixir and Mix, loading compiler
+a fresh-VM app rebuild: it includes starting Elixir and Mix, loading compiler
 modules, and discovering manifests. This one compiles a single module in a warm
 VM with boot and first-load subtracted, so it is a clean per-compile number, and
 it reproduces in about a second per sample.
