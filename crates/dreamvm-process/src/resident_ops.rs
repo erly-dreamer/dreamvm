@@ -333,8 +333,6 @@ impl<C> ResidentCallbacks<C> {
         trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
         trace_code_barrier: TraceCodeBarrierCallback<C>,
         native_spawner: NativeSpawnerCallback<C>,
-        #[cfg(feature = "test-observability")] record_selective_receive_scan: fn(&mut C, bool),
-        #[cfg(feature = "test-observability")] record_selective_receive_removal: fn(&mut C),
         semantics: ResidentSemanticCallbacks<C>,
     ) -> Self {
         Self {
@@ -350,11 +348,32 @@ impl<C> ResidentCallbacks<C> {
             trace_code_barrier,
             native_spawner,
             #[cfg(feature = "test-observability")]
-            record_selective_receive_scan,
+            record_selective_receive_scan: |_, _| {},
             #[cfg(feature = "test-observability")]
-            record_selective_receive_removal,
+            record_selective_receive_removal: |_| {},
             semantics,
         }
+    }
+
+    /// Install the selective-receive observation callbacks for this backend.
+    ///
+    /// The observation fields exist only when `dreamvm-process` itself is
+    /// built with `test-observability`, and a scheduler may be built without
+    /// it while a sibling dependency turns it on. Supplying them through a
+    /// separate step rather than through [`Self::new`] keeps this
+    /// constructor's shape independent of any consumer's feature set; a
+    /// backend that does not install them simply records nothing.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn observing_selective_receive(
+        mut self,
+        record_selective_receive_scan: fn(&mut C, bool),
+        record_selective_receive_removal: fn(&mut C),
+    ) -> Self {
+        self.record_selective_receive_scan = record_selective_receive_scan;
+        self.record_selective_receive_removal = record_selective_receive_removal;
+        self
     }
 }
 
