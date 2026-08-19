@@ -14,9 +14,9 @@
 #                     baseline. `just corpus-regen SUITE` re-records one.
 #
 # `just gate`      -- fast pre-commit check: the integrity tier plus
-#                     formatting, clippy, generated-surface checks, agent-pool
-#                     cache relocation, standalone Rust consumers, and native
-#                     SDK lints.
+#                     formatting, clippy, the skewed-feature composition,
+#                     generated-surface checks, agent-pool cache relocation,
+#                     standalone Rust consumers, and native SDK lints.
 # `just check`     -- gate + fast tests (lib + integration). Catches
 #                     test regressions on the local-commit workflow
 #                     without the full preflight overhead (~10s).
@@ -36,6 +36,8 @@
 # `just plt-check`: explicit release/nightly full DREAM-built PLT
 #                     dialyzer check. Too slow for routine preflight.
 # `just check-layers` -- layer rule only.
+# `just check-feature-skew` -- compile the skewed feature compositions a real
+#                     consumer requests; unified builds cannot express them.
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
 # `just lint`      -- clippy `-D warnings` only (subset of `just gate`).
@@ -168,6 +170,14 @@ gate: _guard-cargo-target _agent-pool-cache-test integrity-core
     python3 -B -m unittest scripts/test_perf_process_density.py
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
+    # Immediately after the unified clippy, because that clippy is the reason
+    # this stage exists: `--workspace` UNIFIES features, so a crate and its
+    # dependency always agree about a same-named feature and the skew cannot
+    # arise. One shipped consumer does request a skew, and the last one cost 23
+    # red dreamvm-cli tests that only preflight's nextest stage could see.
+    # Cheap here because the clippy above already compiled everything else:
+    # ~8s after a real edit, ~0.2s with nothing to redo.
+    cargo xtask check-feature-skew
     cargo clippy -p rustler --features serde --all-targets -- -D warnings
     # Bin targets are doc-linted in their own pass, before the lib pass. Doing
     # both in one invocation trips cargo issue 6313: `dreamvm-cli`'s `dreamvm`
@@ -212,6 +222,15 @@ plt-check: _guard-cargo-target
 # Layer rule only.
 check-layers: _guard-cargo-target
     cargo xtask check-layers
+
+# Skewed feature compositions only.
+#
+# Compiles a crate while a dependency's same-named feature is on and its own is
+# off -- the one shape a `--workspace` build can never produce, because
+# unification turns both copies on together. Run it directly when changing an
+# item whose shape sits behind a feature that more than one crate forwards.
+check-feature-skew: _guard-cargo-target
+    cargo xtask check-feature-skew
 
 # Corpus classification only. Expected-red today, so `gate` and `preflight`
 # leave it out; run it directly to see what is still UNCLASSIFIED.

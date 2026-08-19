@@ -5,12 +5,11 @@
 //!   strict release-prerequisite validation, the pinned launcher differential,
 //!   the `--cfg acceptance` clippy pass over `dreamvm-acceptance` (the
 //!   cfg-gated harnesses the default clippy never compiles), test, the JIT
-//!   `unsafe-jit` stages, and the full `just gate` integrity set (check-layers,
-//!   check-bif-duplicates, check-shim-callers, check-runtime-shims,
-//!   check-compat-matrix,
+//!   `unsafe-jit` stages, the skewed-feature composition, and the full
+//!   `just gate` integrity set (check-layers, check-bif-duplicates,
+//!   check-shim-callers, check-runtime-shims, check-compat-matrix,
 //!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
-//!   consumers, and
-//!   native SDK lints).
+//!   consumers, and native SDK lints).
 //! - `check-preflight-prerequisites`: run only the strict, read-only
 //!   environment check (pinned tools, offline Hex fixtures, nextest, PTY
 //!   support) that `preflight` applies after preparing dependencies. Useful
@@ -232,6 +231,10 @@
 //!   called module. Developer report (plain stdout), not a gate.
 //! - `check-process-exit-callers`: reject scheduler process-removal call
 //!   sites that bypass owner revocation. Wired into `just gate`.
+//! - `check-feature-skew`: compile the feature compositions a shipped consumer
+//!   requests but workspace unification never produces, so a same-named
+//!   feature cannot drift out of step across a crate boundary. Wired into
+//!   `just gate`.
 //! - `check-toolchain-resolution`: reject bare-name BEAM engine spawns,
 //!   which can silently resolve to DREAM's own compatibility entries. Wired
 //!   into `just gate`.
@@ -260,6 +263,7 @@ mod check_bif_duplicates;
 mod check_compat_matrix;
 mod check_doc_links;
 mod check_doc_style;
+mod check_feature_skew;
 mod check_process_exit_callers;
 mod check_runtime_shims;
 mod check_shim_callers;
@@ -379,6 +383,7 @@ fn main() {
         Some("check-process-exit-callers") => {
             exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
         }
+        Some("check-feature-skew") => exit_on_err(check_feature_skew::cmd_check_feature_skew()),
         Some("check-toolchain-resolution") => {
             exit_on_err(check_toolchain_resolution::cmd_check_toolchain_resolution())
         }
@@ -584,6 +589,10 @@ fn usage() {
         "  check-process-exit-callers reject scheduler removals that bypass owner revocation"
     );
     eprintln!(
+        "  check-feature-skew    compile the skewed feature compositions a real consumer \
+         requests and workspace unification hides"
+    );
+    eprintln!(
         "  check-toolchain-resolution reject bare-name engine spawns that can resolve to DREAM"
     );
     eprintln!(
@@ -678,6 +687,12 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             None,
         ),
+        // Immediately after the unified clippy, for the reason the stage
+        // exists: `--workspace` UNIFIES features, so a crate and its dependency
+        // always agree about a same-named feature and the skew that one shipped
+        // consumer requests cannot arise in any stage above. Cheap here because
+        // `build` and `clippy` already compiled everything else.
+        ("feature skew", &["xtask", "check-feature-skew"], None),
         // Bin targets get their own pass, before the lib pass. Documenting both
         // in one invocation trips cargo issue 6313: `dreamvm-cli`'s `dreamvm`
         // bin renders to the same doc path as the `dreamvm` facade lib, and

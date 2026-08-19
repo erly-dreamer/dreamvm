@@ -307,13 +307,13 @@ one serialized `just preflight` after the integrated switch and deletion
 series. This changes sweep frequency for that arc, not the requirement that
 every commit remain functional and preflight-capable.
 
-`just preflight` delegates to `cargo xtask preflight`, which runs 44 stages
+`just preflight` delegates to `cargo xtask preflight`, which runs 45 stages
 after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is
 the authoritative list; the groups are:
 
 ```text
-build and lint      fmt, build, clippy, strict rustdoc (bins), strict
-                    rustdoc, acceptance-cfg clippy
+build and lint      fmt, build, clippy, feature skew, strict rustdoc
+                    (bins), strict rustdoc, acceptance-cfg clippy
 Rustler surface     serde clippy, serde strict rustdoc, default-feature UI,
                     serde tests
 tests               test (nextest), dreamvm-process standalone default
@@ -344,6 +344,16 @@ Unix-only           pinned launcher compatibility differential, interactive
 The worked-example stages each assemble a real executable, so preflight is
 much longer than `just gate`. When something fails, run that one stage
 directly rather than re-running the sweep.
+
+The `feature skew` stage is the one build stage that is NOT a workspace build.
+`cargo build`/`clippy --workspace` unify features, so a crate and its
+dependency always agree about a same-named feature; the AOT link probe written
+by `dreamvm build --eject` does not, and a `ResidentCallbacks::new` arity that
+tracked `dreamvm-sched`'s `test-observability` instead of
+`dreamvm-process`'s cost 23 red `dreamvm-cli` tests before anything caught it.
+The stage compiles that skew directly and runs in `just gate` too. Add a
+composition when a consumer starts requesting a new divergence, not when a new
+same-named feature appears.
 
 `check-corpus-classification` is deliberately outside both `gate` and
 `preflight`: it is expected-red until the recorded corpus divergence backlog is
