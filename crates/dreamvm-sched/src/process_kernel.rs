@@ -7654,6 +7654,42 @@ impl ProcessKernel {
         self.table.has_pending_trap_candidates()
     }
 
+    /// Whether one resident of this owner is alive.
+    ///
+    /// A shared read, so it is an owner read rather than a `ResidentOps`
+    /// binding: `ResidentOps` needs `&mut`, and the callers that ask this are
+    /// `&self` contexts filtering work whose owner may have died. A pid this
+    /// owner does not hold answers `false`, exactly as the table does.
+    ///
+    /// Status-flag liveness, not the `erlang:is_process_alive/1` answer;
+    /// [`ProcessTable::is_alive`] carries the OTP reasoning for the
+    /// classification.
+    pub(crate) fn is_alive(&self, pid: &DreamPid) -> bool {
+        self.with_resident(pid, |process| {
+            matches!(
+                process.status,
+                ProcessStatus::Created
+                    | ProcessStatus::Runnable
+                    | ProcessStatus::Running
+                    | ProcessStatus::Waiting
+                    | ProcessStatus::TrapWaiting
+                    | ProcessStatus::Hibernated
+                    | ProcessStatus::Suspended
+            )
+        })
+        .unwrap_or(false)
+    }
+
+    /// Deliver `{nodedown, Node}` to every resident watching `node` and disarm
+    /// those watches.
+    ///
+    /// An owner operation, not a resident visit: it walks residents to find
+    /// the armed watches and then delivers to each, so it needs both halves at
+    /// once.
+    pub(crate) fn fire_node_monitors(&mut self, node: &erly_symbols::Atom) -> usize {
+        self.with_resident_owner(|owner| owner.fire_node_monitors(node))
+    }
+
     /// Record that `pid` may have become runnable.
     pub(crate) fn queue_wakeup(&mut self, pid: DreamPid) {
         self.table.pending_wakeups.push(pid);

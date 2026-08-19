@@ -1596,6 +1596,25 @@ owner reset the shared identity domain. Run-queue and wake routing carry
 Internal pids or validated local keys, so no projected wire identity can be
 stranded in a later slot.
 
+Outbound distribution runs the other way. A BEAM process cannot reach a peer
+connection from inside a BIF, so a remote send, link, unlink, monitor,
+demonitor, exit, or distributed spawn parks a typed record on one of this
+scheduler's outbound queues, and the node driver claims it at its next turn.
+`Scheduler::dist_outbox` is that claim surface: one seam holding the fifteen
+categories a driver routes. It is deliberately per-category rather than one
+whole-outbox batch. The two consumers claim different subsets in different
+orders (the single-scheduler driver claims all fifteen, the multi-worker
+publisher twelve of them). The publisher abandons the rest of its turn when its
+bounded coordinator channel fills, which requires the categories it did not
+reach to stay parked. And the claim is not cancellation-safe, so a dropped
+drive future loses whatever it had already claimed; claiming everything up
+front would widen that loss from one category to fifteen.
+
+Every operation on the seam is resident-independent state, so the seam is
+unaffected by which storage holds residents. The two distribution operations
+that do read residents, `Scheduler::is_alive` and
+`Scheduler::fire_node_monitors`, are scheduler methods for that reason.
+
 `HostOp` applies the same rule to trusted in-process hosts. The first-party
 lane is unbounded because those compiled-in hosts have bounded behavior. The
 external `Node` lane is bounded; producers await capacity and each scheduler

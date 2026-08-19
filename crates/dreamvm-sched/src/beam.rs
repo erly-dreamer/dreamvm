@@ -11,6 +11,7 @@ mod break_info;
 mod code_service;
 pub mod controllers;
 mod crashdump;
+mod dist_outbox;
 pub mod drive_ledger;
 mod environment;
 #[cfg(feature = "test-observability")]
@@ -51,6 +52,7 @@ pub use controllers::boot_executor::{
     BootExecError, BootExecutor, BootWaiter, DEFAULT_APPLY_SLOT_BUDGET,
 };
 pub use crashdump::CrashDumpHandle;
+pub use dist_outbox::DistOutbox;
 pub use dreamvm_node_substrate::{
     BreakInfoKind, ProcessKillEntry, SubstrateQuery, query_break_info, query_kill_process,
     query_process_killer_list,
@@ -105,13 +107,14 @@ use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
 use dreamvm_process::{
-    DistMonitorTarget, ExitReason, ProcessStatus, ProcessTable, RegName, ResidentOps,
+    DistMonitorTarget, ExitReason, NameRegError, PendingDistSend, ProcessStatus, ProcessTable,
+    RegName, ResidentOps,
 };
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 #[cfg(test)]
 use dreamvm_term::VmWireIdentity;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 
@@ -3186,6 +3189,101 @@ impl Scheduler {
     /// to the primary connection owner through its ordered distribution FIFO.
     pub fn take_pending_dist_replies(&mut self) -> Vec<NoprocReply> {
         std::mem::take(&mut self.io.pending_dist_replies)
+    }
+
+    /// Borrow this scheduler's outbound distribution outbox.
+    ///
+    /// A node driver claims parked outbound signals through this seam once per
+    /// drive turn. See [`DistOutbox`] for why the categories are claimed
+    /// separately rather than as one batch.
+    pub fn dist_outbox(&mut self) -> DistOutbox<'_> {
+        DistOutbox {
+            kernel: &mut self.kernel,
+        }
+    }
+
+    /// Observe outbound sends still parked on this scheduler.
+    ///
+    /// A read, not a claim: the auto-connect step reads the targets a turn is
+    /// about to route so a send to a cold node brings its connection up in the
+    /// same cycle, and the routing step still claims the same records.
+    pub fn pending_dist_sends(&self) -> &[PendingDistSend] {
+        self.kernel.state().pending_dist_sends()
+    }
+
+    /// Whether the exact VM-local channel alias is still live.
+    ///
+    /// Visible reference fields are not authority: a reference from another
+    /// VM identity domain cannot address this VM's channel registry, however
+    /// identical its fields look.
+    pub fn has_channel_alias(&self, alias: &DreamRef) -> bool {
+        self.kernel.state().has_channel_alias(alias)
+    }
+
+    /// Claim peers whose next abandoned distributed-spawn relationship could
+    /// not fit in the VM cleanup registry and therefore need their connection
+    /// torn down.
+    ///
+    /// The quarantine itself stays armed until node-down cleanup releases it;
+    /// this claims only the edge-triggered notification.
+    pub fn take_dist_spawn_cleanup_quarantines(&self) -> Vec<erly_symbols::NodeName> {
+        self.kernel.state().take_dist_spawn_cleanup_quarantines()
+    }
+
+    /// Snapshot peers held disconnected until every scheduler has applied
+    /// their node-down.
+    pub fn dist_spawn_cleanup_quarantined_peers(&self) -> Vec<erly_symbols::NodeName> {
+        self.kernel.state().dist_spawn_cleanup_quarantined_peers()
+    }
+
+    /// Whether `node` must stay disconnected until node-down cleanup lands.
+    pub fn dist_spawn_cleanup_peer_quarantined(&self, node: &erly_symbols::NodeName) -> bool {
+        self.kernel.state().dist_spawn_cleanup_peer_quarantined(node)
+    }
+
+    /// Whether one process homed on this scheduler is alive.
+    ///
+    /// A resident read, so it answers `false` for a pid this scheduler does
+    /// not hold as well as for one that is exiting or exited. A driver uses it
+    /// to skip work whose owner died between parking the record and the drive
+    /// turn that would route it.
+    ///
+    /// This reads the status flag directly, as `erlang:link/1` and
+    /// `erlang:monitor/2` do. It is not the `erlang:is_process_alive/1`
+    /// answer, which additionally honours an undrained fatal exit signal.
+    pub fn is_alive(&self, pid: &DreamPid) -> bool {
+        self.kernel.is_alive(pid)
+    }
+
+    /// Deliver `{nodedown, Node}` to every process that armed
+    /// `erlang:monitor_node(Node, true)`, and disarm those watches.
+    ///
+    /// Returns the number of messages delivered: a process that armed the
+    /// watch N times receives N messages, matching OTP's
+    /// `erl_proc_sig_queue.c::convert_to_nodedown_messages`.
+    ///
+    /// Distinct from the `monitor_nodes` subscriber fan-out, which survives
+    /// nodedown and carries an Info term.
+    pub fn fire_node_monitors(&mut self, node: &erly_symbols::Atom) -> usize {
+        self.kernel.fire_node_monitors(node)
+    }
+
+    /// Register `name` for a process homed on this scheduler.
+    ///
+    /// The registry is node-global, so this is the same admission
+    /// `erlang:register/2` performs, including its observed-liveness check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NameRegError`] when the name or the process already holds a
+    /// registration, or when the process is not observably alive.
+    pub fn register_name(
+        &mut self,
+        name: AtomIndex,
+        pid: DreamPid,
+    ) -> Result<(), NameRegError> {
+        self.kernel
+            .with_resident_ops(|residents| residents.register_name(name, pid))
     }
 
     /// Clone the distribution-inbox sender.
