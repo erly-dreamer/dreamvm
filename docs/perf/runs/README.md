@@ -17,6 +17,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-08
 
+- [What a JIT-less DREAM costs, the Slice 5b interval priced: 2026-08-19](jit-less-interval-2026-08-19.md)
 - [JIT admission on a compile workload: 2026-08-19](jit-admission-and-invalidation-2026-08-19.md)
 - [`compile:forms/2` on an embedded OTP profile: 2026-08-19](erlang-compile-forms-attribution-2026-08-19.md)
 - [Safe ArrivalIngress physical choice: 2026-08-11](arrival-ingress-choice-2026-08-11.md)

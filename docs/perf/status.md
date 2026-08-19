@@ -172,6 +172,54 @@ instruction self. `dispatch_resolved_mfa` falls from roughly 12% to below
 and term ownership, not the resolved-MFA transition that this candidate
 removes.
 
+### What the JIT is worth, and what a JIT-less build costs
+
+Slice 5b disables every generated route, so the shipped binary loses its
+default-on JIT until a post-C3 C5 product reopens native execution and earns its
+own default decision. That interval was priced against these same CPU rows, one
+variable changed and the collector arm held at `unsafe-arena`, comparing the
+shipped build with a build carrying no `unsafe-jit` feature at all.
+
+| Row | DREAM/OTP with the JIT | DREAM/OTP without it | Instruction cost |
+| --- | ---: | ---: | ---: |
+| tail-call chain | 0.53 | 58.9 | 111.2x |
+| fib | 1.16 | 70.5 | 60.6x |
+| mutual recursion | 1.22 | 70.9 | 58.3x |
+| call_ext BIF | 0.65 | 27.9 | 43.0x |
+| call_ext | 2.42 | 83.2 | 34.4x |
+| sieve | | | 1.39x |
+| gen_server | 13.05 | 13.8 | 1.06x |
+| ring | 6.04 | 6.4 | 1.06x |
+
+Both ratio columns come from that run's own same-session OTP measurement, which
+reproduces the CPU baseline table's OTP column above to within 1.42% and mostly
+within 0.1%. The DREAM side has moved since that table was taken, most visibly
+on tail-call chain and ring, so read the two ratio columns here against each
+other rather than against the CPU baseline table.
+
+The interpreter alone runs at 28x to 83x OTP on dispatch-bound code, broadly the
+band the interpreted-library-code and `compile:forms/2` rows already occupy. The
+low end is call_ext BIF, where OTP is itself doing real O(n) work in
+`erlang:++/2`. The rows that read at or better than OTP today do so because of
+the JIT.
+
+The cost is not uniform. It falls entirely on dispatch-bound execution: tight
+self and mutual recursion, tail-call chains, and cross-module call loops.
+Rows dominated by term construction and GC (sieve, 1.39x), by process and
+message machinery (ring and gen_server, 1.06x), or by module loading (both CLI
+one-liners, within 3%) do not move. Compile-heavy work gets 35% cheaper, because
+the JIT was already losing there. On a quiet host the wall-clock ratios are
+larger than the instruction ratios on the call rows (call_ext BIF 85.7x
+task-clock against 43.0x instructions), so a timing harness sees more than the
+counters predict. The record is
+[jit-less-interval-2026-08-19.md](runs/jit-less-interval-2026-08-19.md).
+
+The same sweep establishes a measurement rule worth reusing: `instructions:u` on
+this host is invariant to load. Cell medians taken at a one-minute load average
+of 294 and at 3 agree to within 0.019% across 24 cells, while task-clock on an
+unchanged instruction count moved by a factor of 3.3 over the same range. An
+instruction A/B does not need a quiet box; a time A/B does.
+
 ## Wall-clock microbenchmarks
 
 The maintained throughput harness reported these boot-subtracted DREAM to OTP
@@ -372,7 +420,10 @@ The current measured gaps are:
   replace the 15.9% to 17.0% cross-version instruction comparison; and
 - JIT cache invalidation, which is VM-global on a content-addressed cache and
   costs 66.3% of instructions on a compile-plus-load loop while suppressing
-  admission entirely during boot.
+  admission entirely during boot; and
+- the maintained baseline rows have no JIT-less comparator outside the seven CPU
+  rows measured for the Slice 5b interval, so the subsystem rows cannot yet be
+  read across a build that carries no generated route.
 
 Implementation work belongs in [the backlog](../process/backlog.md). Experiment
 notes should explain a measured decision; this page should remain a compact

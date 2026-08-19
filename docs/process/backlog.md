@@ -247,16 +247,33 @@ alone.
   costs 16.0% on the same workload without the interleaved load. Record and raw
   censuses:
   `docs/perf/runs/jit-admission-and-invalidation-2026-08-19.md`.
-- **The `unsafe-jit` build retires 8% fewer instructions than the build without
-  it, with admission disabled.** Measured incidentally alongside the entry
-  above: 1 578.1 M against 1 714.9 M instructions per compile with
-  `DREAM_JIT_HOTNESS` set high enough that nothing compiles, reproducing on both
-  probes and both directions in one session. The feature is supposed to add a
-  seam, not remove work, so either the interpreter's `unsafe-jit` configuration
-  changes something structural or it is codegen luck; until it is attributed,
-  any JIT-versus-interpreter comparison drawn across the two binaries carries an
-  8% offset in the JIT's favour and should use a same-binary admission-off
-  control instead.
+- **The `unsafe-jit` build runs the interpreter 5 to 15% more cheaply than the
+  build without the feature.** First seen on the compile probe (1 578.1 M
+  against 1 714.9 M instructions per compile with `DREAM_JIT_HOTNESS` set high
+  enough that nothing compiles), then confirmed as structural across eight
+  workloads: `nojit` over same-binary `deny` is 1.151 on call_ext BIF, 1.116 on
+  fib, 1.113 on call_ext, 1.112 on mutual recursion, 1.119 on sieve, 1.101 on
+  the tail-call chain, 1.062 on gen_server and 1.055 on ring. Boot is the sole
+  inversion at 0.972, which is the JIT's own startup cost appearing where it
+  should. The feature is supposed to add a seam, not remove work. Two
+  monomorphizations of the dispatch loop against one (the
+  `run<const JIT: bool>` split) is the obvious suspect but is unattributed. Until
+  it is explained, a JIT-versus-interpreter comparison drawn across the two
+  binaries carries that offset in the JIT's favour. Note the consequence runs
+  both ways: a same-binary admission-off control is right when isolating the
+  admission decision, and wrong when pricing a real feature-off configuration,
+  because it understates it. Evidence:
+  `docs/perf/runs/jit-less-interval-2026-08-19.md`.
+- **The subsystem baseline rows have no JIT-less comparator.** Slice 5b disables
+  every generated route, and the seven CPU rows have been measured in that
+  configuration (34x to 111x on dispatch-bound rows, 1.06x on process and
+  message rows, 0.65x on compile). The subsystem rows, the daemon rows and the
+  application rows have not. Without them the first post-5b measurement has
+  nothing like-for-like to be compared against, on the one commit where "did the
+  cut break anything" matters most. Retake them with a binary built
+  `--no-default-features --features unsafe-arena,embedded-otp,embedded-elixir,embedded-source,alloc-jemalloc`
+  before the 5b centre commit. Method and harness:
+  `docs/perf/runs/jit-less-interval-2026-08-19.md` and its sidecars.
 - **Compiling a real dependency tree: 53x, and now measurable.** The Mix
   compile row had only synthetic inputs behind it. Giving each engine its own
   `_build` root in the ecosystem tier made a real one routine: Phoenix 1.8.9
