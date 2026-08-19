@@ -18516,39 +18516,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        if let Some(mut mark) = self.local_call_trace(target_ip, true) {
-            // OTP `return_to` collapse: a stacked chain of locally-traced tail
-            // calls emits ONE `return_to` for the shared caller, not one per
-            // frame. If the chain already carries an armed `return_to`, suppress
-            // it on this frame (`return_from` stays -- OTP still pushes a
-            // per-call `return_trace` frame). See `tail_chain_has_return_to`.
-            if mark.return_to && Self::tail_chain_has_return_to(&self.process.call_stack) {
-                mark.return_to = false;
-            }
-            // `{return_trace}` armed on a tail call: insert the trace return
-            // frame. `caller_y_top` is the current watermark, but the sentinel
-            // path skips the y_top restore (re-returning through the real frame
-            // below restores it), so it is inert here. `return_module` is set to
-            // the current module (non-`None`) purely so a subsequent
-            // cross-module tail call's `stamp_caller_return_module` skips this
-            // synthetic frame and stamps the REAL caller frame below it; the
-            // value itself is never consumed (the sentinel path re-returns
-            // without a module switch).
-            //
-            // When the collapse leaves nothing to emit on return (a pure
-            // `return_to` mark that just got suppressed), push NO frame at all
-            // -- OTP pushes none for such a tail call either.
-            if mark.return_from || mark.return_to {
-                let cur_mod = Arc::clone(&self.cur_module);
-                self.process.call_stack.push(ReturnFrame {
-                    return_ip: TAIL_TRACE_RETURN_SENTINEL,
-                    return_module: Some(cur_mod),
-                    caller_y_top: self.process.y_top,
-                    caller_stack_words: self.process.stack_words,
-                    return_trace: Some(mark),
-                });
-            }
-        }
+        let mark = self.local_call_trace(target_ip, true);
+        self.push_tail_trace_return_frame(mark);
         self.process.ip = target_ip;
         let _ = arity;
         Ok(DispatchStep::Continue)
@@ -26534,6 +26503,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let func_name: &str = dest.function.atom().as_str();
         let dest_arity: u32 = dest.arity;
         if let Some(ctx) = self.proc_ctx.as_mut() {
+            // Read up front, because this is the only thing the not-dispatched
+            // path still needs `ctx` for. Reading it here ends the `ctx` borrow
+            // before the dispatched arm below, which lets that arm call
+            // `&mut self` helpers (`push_tail_trace_return_frame`) rather than
+            // open-code them. The two paths are mutually exclusive, so the
+            // conflict this avoids was a borrow-checker constraint rather than a
+            // real one, and the cost is one `Option::is_some()` on a field.
+            let can_autoload = ctx.code_server.is_some();
             // Fallback 3: cross-module user-code dispatch via
             // module_table (G1b). Tail-call variant: no new
             // return frame is pushed; just switch self.cur_module.
@@ -26646,31 +26623,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 {
                     frame.return_module = Some(Arc::clone(&self.cur_module));
                 }
-                // `{return_trace}` on a tail call: insert the
-                // synthetic trace return frame (same mechanism as the
-                // local `op_call_only` path). `return_module` is set
-                // non-`None` so it is never re-stamped; the sentinel
-                // path re-returns without consuming it.
-                if let Some(mut mark) = return_trace_mark {
-                    // OTP `return_to` collapse across a stacked
-                    // (cross-module) tail chain: suppress a duplicate
-                    // `return_to` when the chain already carries one,
-                    // and push no frame if nothing is left to emit.
-                    // See `tail_chain_has_return_to` + `op_call_only`.
-                    if mark.return_to && Self::tail_chain_has_return_to(&self.process.call_stack) {
-                        mark.return_to = false;
-                    }
-                    if mark.return_from || mark.return_to {
-                        let cur_mod = Arc::clone(&self.cur_module);
-                        self.process.call_stack.push(ReturnFrame {
-                            return_ip: TAIL_TRACE_RETURN_SENTINEL,
-                            return_module: Some(cur_mod),
-                            caller_y_top: self.process.y_top,
-                            caller_stack_words: self.process.stack_words,
-                            return_trace: Some(mark),
-                        });
-                    }
-                }
+                self.push_tail_trace_return_frame(return_trace_mark);
                 self.cur_module = target_mod;
                 self.process.ip = entry_ip;
                 true
@@ -26689,7 +26642,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // re-executes the tail call. Module present
                 // but no export -> catchable undef (S1).
                 if !module_present {
-                    let can_autoload = ctx.code_server.is_some();
                     return self.signal_autoload(
                         "CallExtOnly",
                         target_module.clone(),
@@ -30617,28 +30569,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process
                         .shrink_stack_words((d as usize).saturating_add(1));
                     self.stamp_caller_return_module();
-                    // A tail call has no return frame to hang a `{return_trace}`
-                    // / `return_to` mark on, so insert the synthetic trace frame
-                    // the local tail form (`op_call_only`) uses -- including its
-                    // `return_to` collapse, which keeps a chain of traced tail
-                    // calls to one `return_to` for the shared caller.
-                    if let Some(mut mark) = return_trace_mark {
-                        if mark.return_to
-                            && Self::tail_chain_has_return_to(&self.process.call_stack)
-                        {
-                            mark.return_to = false;
-                        }
-                        if mark.return_from || mark.return_to {
-                            let cur_mod = Arc::clone(&self.cur_module);
-                            self.process.call_stack.push(ReturnFrame {
-                                return_ip: TAIL_TRACE_RETURN_SENTINEL,
-                                return_module: Some(cur_mod),
-                                caller_y_top: self.process.y_top,
-                                caller_stack_words: self.process.stack_words,
-                                return_trace: Some(mark),
-                            });
-                        }
-                    }
+                    self.push_tail_trace_return_frame(return_trace_mark);
                 }
                 None => {
                     self.process.call_stack.push(ReturnFrame {
@@ -30689,31 +30620,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.dispatch_call_fun_term(fun_term, *arity, "CallFun2Last", Some(*dealloc))
     }
 
-    /// apply {arity} -- call M:F(args) where M=X[arity], F=X[arity+1].
-    ///
-    /// X[0..arity-1] are the arguments; X[arity]=Module atom;
-    /// X[arity+1]=Function atom. Dispatches via the module's function
-    /// table (intra-module) or raises error:badarg if M/F are not atoms
-    /// or the function is not found in this module.
-    ///
-    /// OTP source: erts/emulator/beam/emu/instrs.tab i_apply.
-    /// Semantics: M = reg(arity); F = reg(arity+1); call M:F(X[0..arity-1]).
-    ///
-    /// Cross-module targets resolve through the shared MFA funnel and the
-    /// module table; an unresolvable one signals an autoload or raises
-    /// `error:undef`, never an interpreter fault.
-    /// Opcode helper for [`Instruction::Apply`].
     /// Insert the synthetic tail-trace return frame for a tail call whose
     /// callee-entry breakpoint armed `{return_trace}` / `return_to`.
     ///
     /// A tail call pushes no frame of its own, so the return event has nothing
     /// to hang off; OTP keeps the trace continuation on the stack instead
     /// (`erts/emulator/beam/beam_common.c`'s `return_trace` continuation
-    /// pointer). `return_module` is set non-`None` so the frame is never
-    /// re-stamped, and the sentinel path re-returns without consuming it.
+    /// pointer).
     ///
-    /// The `call_ext_only` arm open-codes this same block because its `ctx`
-    /// borrow is live across it and a `&mut self` method call would conflict.
+    /// Every tail-call site that can arm a mark goes through here: the local
+    /// `op_call_only`, the cross-module `call_ext_only`, the `call_fun_last`
+    /// family and `op_apply_last`. `caller_y_top` is the current watermark, but
+    /// the sentinel path skips the y_top restore (re-returning through the real
+    /// frame below restores it), so it is inert. `return_module` is set to the
+    /// current module purely so a subsequent cross-module tail call's
+    /// `stamp_caller_return_module` skips this synthetic frame and stamps the
+    /// REAL caller frame below it; the value itself is never consumed, because
+    /// the sentinel path re-returns without a module switch. When the
+    /// `return_to` collapse leaves nothing to emit, no frame is pushed at all,
+    /// which is what OTP does for such a tail call too.
     fn push_tail_trace_return_frame(&mut self, mark: Option<Box<ReturnTraceMark>>) {
         let Some(mut mark) = mark else {
             return;
@@ -30737,6 +30662,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         });
     }
 
+    /// apply {arity} -- call M:F(args) where M=X[arity], F=X[arity+1].
+    ///
+    /// X[0..arity-1] are the arguments; X[arity]=Module atom;
+    /// X[arity+1]=Function atom. Dispatches via the module's function
+    /// table (intra-module) or raises error:badarg if M/F are not atoms
+    /// or the function is not found in this module.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab i_apply.
+    /// Semantics: M = reg(arity); F = reg(arity+1); call M:F(X[0..arity-1]).
+    ///
+    /// Cross-module targets resolve through the shared MFA funnel and the
+    /// module table; an unresolvable one signals an autoload or raises
+    /// `error:undef`, never an interpreter fault.
+    /// Opcode helper for [`Instruction::Apply`].
     fn op_apply(&mut self, arity: &u32, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let arity_usize = *arity as usize;
         // M/F live at X[arity]/X[arity+1] (placed by the caller); read via
