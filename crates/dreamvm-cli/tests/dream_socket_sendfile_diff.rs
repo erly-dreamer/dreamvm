@@ -34,8 +34,34 @@ mod support;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
-use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
+use support::{TempFile, dream_bin, executable_tempfile, otp_root, scaled, tool_bin};
+
+/// How long the pinned OTP's leg of a driver may run.
+///
+/// A flat constant, because the oracle is the pinned installation and DREAM's
+/// build profile does not touch it. Measured on an otherwise quiet host: 2.34s
+/// for the nowait driver.
+const OTP_LEG: Duration = Duration::from_secs(30);
+
+/// How long DREAM's leg of a driver may run, before scaling for the build.
+///
+/// This leg runs BEAM code on DREAM's interpreter, so it pays the debug
+/// build's penalty and takes `scaled`. Measured on an otherwise quiet host for
+/// the nowait driver: 2.0s in a release build against 18.0s in a debug one, a
+/// ratio of 9.0, which is what `timeout_scale` already assumes. Six seconds is
+/// three times the release measurement, and at the debug scale it is 60s
+/// against a measured 18s.
+///
+/// The bound this replaces was a flat 25s shared by both legs, which is 1.4x
+/// the debug measurement. That is not a margin: under an ordinary parallel
+/// sweep the leg crossed it, and because the bound is an external `timeout`
+/// the leg was SIGTERMed with no output at all, so the failure read as
+/// "DREAM produced nothing" rather than as a deadline. Confirmed by
+/// measurement rather than inferred: the same test passed at 25.3s and 23.4s
+/// on a quiet host and failed at 27.9s beside a saturating workload.
+const DREAM_LEG_BASE: Duration = Duration::from_secs(6);
 
 /// The sendfile driver. Fixed file/socket paths so terms are identical across
 /// the two sequential runs (each cleans up first).
@@ -248,9 +274,15 @@ fn write_nowait_driver() -> TempFile {
     executable_tempfile("socket-sendfile-nowait", ".escript", NOWAIT_DRIVER)
 }
 
-fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
+fn run_driver(
+    bin: &Path,
+    prefix_args: &[&str],
+    script: &Path,
+    otp_root: &Path,
+    limit: Duration,
+) -> Vec<String> {
     let out = Command::new("timeout")
-        .arg("25")
+        .arg(limit.as_secs().to_string())
         .arg(bin)
         .args(prefix_args)
         .arg(script)
@@ -276,7 +308,13 @@ fn dream_socket_sendfile_matches_otp() {
     };
     let script = write_driver();
 
-    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_driver(
+        &tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+        OTP_LEG,
+    );
     assert!(
         otp_lines.len() >= 6,
         "sanity: OTP 29.0.5 sendfile driver emitted too few lines ({}); output:\n{}",
@@ -284,7 +322,13 @@ fn dream_socket_sendfile_matches_otp() {
         otp_lines.join("\n")
     );
 
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_driver(
+        &dream_bin(),
+        &["escript"],
+        &script,
+        &otp_root,
+        scaled(DREAM_LEG_BASE),
+    );
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM socket:sendfile/5 diverged from OTP 29.0.5 (a divergence means the \
@@ -304,14 +348,26 @@ fn dream_socket_sendfile_nowait_matches_otp() {
         return;
     };
     let script = write_nowait_driver();
-    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_driver(
+        &tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+        OTP_LEG,
+    );
     assert_eq!(
         otp_lines.len(),
         2,
         "sanity: OTP 29.0.5 nowait sendfile driver failed:\n{}",
         otp_lines.join("\n")
     );
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_driver(
+        &dream_bin(),
+        &["escript"],
+        &script,
+        &otp_root,
+        scaled(DREAM_LEG_BASE),
+    );
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM socket:sendfile nowait/continuation behavior diverged from OTP 29.0.5"
