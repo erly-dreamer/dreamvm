@@ -3715,27 +3715,6 @@ impl ProcessState {
             .collect()
     }
 
-    #[doc(hidden)]
-    pub fn restore_pending_dist_monitors(&mut self, pending: Vec<PendingDistMonitor>) {
-        assert!(self.pending_dist_monitors.is_empty());
-        self.pending_dist_monitors = pending;
-    }
-
-    #[doc(hidden)]
-    pub fn restore_pending_dist_spawn_monitors(&mut self, pending: Vec<PendingDistSpawnMonitor>) {
-        assert!(self.pending_dist_spawn_monitors.is_empty());
-        self.pending_dist_spawn_monitors = pending;
-    }
-
-    #[doc(hidden)]
-    pub fn restore_pending_off_vm_remote_channel_monitors(
-        &mut self,
-        pending: Vec<PendingOffVmRemoteChannelMonitor>,
-    ) {
-        assert!(self.pending_off_vm_remote_channel_monitors.is_empty());
-        self.pending_off_vm_remote_channel_monitors = pending;
-    }
-
     /// Read the newest parked exit trace token for one exact local process.
     #[doc(hidden)]
     pub fn pending_dist_exit_trace_token(&self, pid: &Pid) -> Option<OffHeapTerm> {
