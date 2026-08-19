@@ -125,7 +125,11 @@ exact VM/generation readiness before entering a body.
 Every path returns `NativeOutcome`: a value, an exception, a trap, or a
 mailbox wait. User-supplied bad arguments become BEAM exceptions. Panics are
 contained at the dispatch boundary and become a process-level `rust_panic`
-exception; they must not unwind through the scheduler.
+exception; they must not unwind through the scheduler. Each contained panic
+also logs its payload as the `panic` field of an `ERROR` event. That log is the
+only place the message survives: `rust_panic` is a bare reason atom, and the
+daemon's panic hook stays silent for a panic the dispatch boundary is about to
+contain.
 
 ## Surface organization
 

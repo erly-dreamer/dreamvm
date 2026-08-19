@@ -60,6 +60,30 @@ pub(crate) fn rust_panic_exception() -> Exception {
     Exception::error(Term::atom(atom))
 }
 
+/// Render a caught panic payload as a diagnostic string.
+///
+/// A caught BIF-body panic is reported here or nowhere: the daemon's panic hook
+/// deliberately stays silent for a panic a caught-dispatch guard is about to
+/// isolate (`docs/stewardship/resilience.md` P6), and `error:rust_panic` is a
+/// bare atom that carries no message. Discarding the payload therefore left "a
+/// DREAM bug happened somewhere" as the entire diagnostic, in both build
+/// profiles.
+///
+/// `std` boxes a `&'static str` for `panic!("literal")` and a `String` for a
+/// formatted `panic!("{}", ..)`; those are the only two shapes it produces.
+/// Anything else came from [`std::panic::panic_any`] and has no string form.
+///
+/// Shared with [`crate::process::ProcessBifTable::dispatch_isolated`]'s
+/// equivalent inline downcast so every registry-shim path names its panic the
+/// same way.
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>")
+}
+
 /// Direct isolated entry for the `erlang:++/2` call_ext fast path.
 ///
 /// The interpreter owns trace emission and policy scaling around this helper.
@@ -91,8 +115,9 @@ pub fn dispatch_append_op_direct(
             };
             (result, raw_cost)
         }),
-        Err(_payload) => {
+        Err(payload) => {
             tracing::error!(
+                panic = panic_payload_message(&*payload),
                 "BIF body panicked during direct erlang:++/2 dispatch; isolated to \
                  error:rust_panic so the scheduler thread and VM survive."
             );
@@ -1293,7 +1318,15 @@ impl BifTable {
             )
         })) {
             Ok(outcome) => outcome,
-            Err(_) => dreamvm_error::NativeOutcome::Except(rust_panic_exception()),
+            Err(payload) => {
+                tracing::error!(
+                    panic = panic_payload_message(&*payload),
+                    "dirty Rustler NIF body panicked during dispatch; isolated to \
+                     error:rust_panic so the dirty scheduler thread and VM survive (the \
+                     offending process raises instead)."
+                );
+                dreamvm_error::NativeOutcome::Except(rust_panic_exception())
+            }
         }
     }
 
@@ -1329,8 +1362,9 @@ impl BifTable {
     fn dispatch_isolated(func: BifFn, args: &[Term]) -> dreamvm_error::NativeOutcome {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| func(args))) {
             Ok(outcome) => outcome,
-            Err(_payload) => {
+            Err(payload) => {
                 tracing::error!(
+                    panic = panic_payload_message(&*payload),
                     "BIF body panicked during dispatch; isolated to error:rust_panic so the \
                      scheduler thread and VM survive (the offending process raises instead). \
                      A panicking BIF body is a DREAM bug -- a release build masks it as a typed \
@@ -2157,6 +2191,189 @@ mod tests {
             ),
             other => panic!("expected an atom reason, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // The isolated panic must NAME itself.
+    //
+    // `error:rust_panic` is a bare atom, and the daemon's panic hook stays
+    // silent for a panic a caught-dispatch guard is about to isolate
+    // (resilience.md P6), so the `tracing` event raised beside the exception is
+    // the only place the payload survives. The test above proves a panic is
+    // caught; it passes just as happily when the payload is thrown away. This
+    // one asserts the message reaches the diagnostic.
+    //
+    // A scoped subscriber (`with_default`) records the event without touching
+    // the process-global subscriber. `rebuild_interest_cache()` inside the
+    // scope is load-bearing and not ceremony: the `event!` macro consults the
+    // per-callsite cached `Interest` and the process-wide `MAX_LEVEL` BEFORE
+    // any dispatcher, and with no global subscriber installed both are set
+    // against `Dispatch::none` -- so the event is dropped before the scoped
+    // subscriber is ever asked. tracing-core 0.1.36 makes the rebuild resolve
+    // to OUR subscriber: thread-local `set_default` never calls
+    // `register_dispatch`, so `Dispatchers::rebuilder()` stays `JustOne`, and
+    // `JustOne` walks `dispatcher::get_default` -- this thread's scoped
+    // default. Raising the global MAX_LEVEL is the only process-wide effect,
+    // and it can only make other tests emit more.
+    // -----------------------------------------------------------------------
+
+    /// A BIF body whose panic payload is a formatted `String` rather than a
+    /// `&'static str`, so the test covers the arm a real formatted `unwrap`
+    /// message lands in (the live instance was `failed printing to stdout:
+    /// Broken pipe (os error 32)`).
+    fn panicking_bif_with_formatted_payload(_args: &[Term]) -> dreamvm_error::NativeOutcome {
+        panic!("panic payload carrying detail {}", 32_u32);
+    }
+
+    #[derive(Default)]
+    struct CapturedEvent {
+        level: Option<tracing::Level>,
+        panic_field: Option<String>,
+    }
+
+    struct PanicFieldVisitor {
+        captured: CapturedEvent,
+    }
+
+    impl tracing::field::Visit for PanicFieldVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "panic" {
+                self.captured.panic_field = Some(format!("{value:?}"));
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "panic" {
+                self.captured.panic_field = Some(value.to_string());
+            }
+        }
+    }
+
+    struct CapturingSubscriber {
+        events: std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl tracing::Subscriber for CapturingSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = PanicFieldVisitor {
+                captured: CapturedEvent {
+                    level: Some(*event.metadata().level()),
+                    ..CapturedEvent::default()
+                },
+            };
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .expect("capture lock")
+                .push(visitor.captured);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn an_isolated_bif_panic_reports_its_payload_in_the_diagnostic() {
+        let mut table = BifTable::new();
+        table.extend_entries([
+            test_registration(
+                "erlang",
+                "dream_panic_payload_str_test_bif",
+                0u32,
+                1u32,
+                panicking_bif as BifFn,
+            ),
+            test_registration(
+                "erlang",
+                "dream_panic_payload_string_test_bif",
+                0u32,
+                1u32,
+                panicking_bif_with_formatted_payload as BifFn,
+            ),
+        ]);
+        let str_bif = table
+            .lookup("erlang", "dream_panic_payload_str_test_bif", 0)
+            .expect("the &str-payload test BIF must resolve after extend");
+        let string_bif = table
+            .lookup("erlang", "dream_panic_payload_string_test_bif", 0)
+            .expect("the String-payload test BIF must resolve after extend");
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: std::sync::Arc::clone(&events),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            // The default panic hook prints each payload to stderr. Left alone
+            // on purpose: `std::panic::set_hook` is process-global, and this
+            // crate's tests share one process under `cargo test`, so silencing
+            // it here would swallow a sibling test's panic.
+            let _ = table.dispatch(str_bif, &[]);
+            let _ = table.dispatch(string_bif, &[]);
+        });
+
+        let events = events.lock().expect("capture lock");
+        let panics: Vec<&str> = events
+            .iter()
+            .filter(|event| event.level == Some(tracing::Level::ERROR))
+            .filter_map(|event| event.panic_field.as_deref())
+            .collect();
+
+        // Pre-fix both arms bound no `panic` field at all, so this vector was
+        // empty and every assertion below failed.
+        assert_eq!(
+            panics.len(),
+            2,
+            "each isolated BIF-body panic must raise exactly one ERROR event              carrying a `panic` field, got {panics:?}"
+        );
+        assert!(
+            panics[0].contains("simulated BIF-body panic reachable from user bytecode"),
+            "a `&str` panic payload must reach the diagnostic verbatim, got {:?}",
+            panics[0]
+        );
+        assert!(
+            panics[1].contains("panic payload carrying detail 32"),
+            "a formatted `String` panic payload must reach the diagnostic verbatim, got {:?}",
+            panics[1]
+        );
+    }
+
+    #[test]
+    fn a_non_string_panic_payload_is_named_rather_than_rendered() {
+        // `panic_any` with a non-string payload is the one shape `std` cannot
+        // give us a message for. Report that fact rather than an empty field,
+        // so an operator can tell "no message" from "message lost".
+        let payload = std::panic::catch_unwind(|| std::panic::panic_any(7_u32))
+            .expect_err("panic_any must unwind");
+        assert_eq!(
+            panic_payload_message(&*payload),
+            "<non-string panic payload>"
+        );
+
+        let payload = std::panic::catch_unwind(|| panic!("borrowed literal"))
+            .expect_err("panic! must unwind");
+        assert_eq!(panic_payload_message(&*payload), "borrowed literal");
+
+        let payload = std::panic::catch_unwind(|| panic!("owned {}", "format"))
+            .expect_err("panic! must unwind");
+        assert_eq!(panic_payload_message(&*payload), "owned format");
     }
 
     #[test]
