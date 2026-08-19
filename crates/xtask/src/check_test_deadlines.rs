@@ -61,21 +61,19 @@ use std::time::Duration;
 ///
 /// These are not exceptions to the rule; they are the backlog this check was
 /// written from. Each was found by the scan that motivated the check, measured
-/// in a debug build, and queued under "Nine tests keep an internal deadline
-/// that nextest's cap can never let fire" in `docs/process/backlog.md`. The
-/// check fails on a waiver that has become unnecessary, so the list cannot
-/// outlive the work.
-const WAIVED: &[&str] = &[
-    "dream_plug_bandit_http_cycle_matches_oracle",
-    "dream_mix_test_exunit_suite_matches_otp",
-    "dream_concurrent_stderr_capture_matches_oracle",
-    "code_reload_matches_otp",
-    "dream_elixirc_doctest_matches_oracle",
-    "dream_exunit_assertion_failures_match_oracle",
-    "r6_distributed_app_failover_and_takeover_matching_c_beam",
-    "dream_mix_keeps_eex_on_code_path_matching_oracle",
-    "session_cookie_round_trip_returns_200",
-];
+/// in a debug build, and queued in `docs/process/backlog.md`. The check fails
+/// on a waiver that has become unnecessary, so the list cannot outlive the
+/// work, and deleting a name is the last step of fixing one.
+///
+/// Eight of the original nine were already resized or given a scoped cap
+/// before this check landed, and are deleted from here accordingly. The one
+/// that remains wants a look rather than a constant: it returns in 0.4s
+/// against a 245s budget because the acceptance fixture it needs is absent, its
+/// 240s is spent on the two cheapest legs it has, and the leg that can actually
+/// wedge -- booting the acceptance Phoenix app on DREAM's interpreter -- has no
+/// deadline at all. Sizing the request legs down would clear the scan and leave
+/// the real hazard exactly as unbounded.
+const WAIVED: &[&str] = &["session_cookie_round_trip_returns_200"];
 
 /// One `#[test]` and what it asks for.
 #[derive(Debug, PartialEq, Eq)]

@@ -822,10 +822,11 @@ flake means the isolation is incomplete.
   `Duration::from_secs` in each body, dropping `#[ignore]`d tests (which run
   through `cargo test -- --ignored` in the acceptance suite under no cap at
   all), and reading the caps out of `.config/nextest.toml`. It independently
-  reproduces exactly these nine, and each is listed in the check's `WAIVED`
-  const. Deleting a name from that list is the last step of fixing it -- the
-  check fails on a waiver that no longer describes anything, so the list cannot
-  outlive the work.
+  reproduced exactly these nine. Eight had already been resized or given a
+  scoped cap before the check landed, so its `WAIVED` const now names only
+  `session_cookie_round_trip_returns_200`. Deleting a name from that list is the
+  last step of fixing it -- the check fails on a waiver that no longer describes
+  anything, so the list cannot outlive the work.
 
 - **Two `process_kernel` HTTP-builder tests are red, and they are not ours.**
   `on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy` asserts
