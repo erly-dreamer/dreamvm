@@ -36,54 +36,743 @@ name = "port_trace_SUITE.erl"
 
 [suite.otp]
 "call" = "skipped"
+"call #2" = "skipped"
 "command" = "skipped"
+"command #2" = "skipped"
 "connect" = "skipped"
+"connect #2" = "skipped"
 "control" = "skipped"
+"control #2" = "skipped"
 "driver_output_term" = "skipped"
+"driver_output_term #2" = "skipped"
 "driver_remote_send_term" = "skipped"
+"driver_remote_send_term #2" = "skipped"
 "driver_send_term" = "skipped"
+"driver_send_term #2" = "skipped"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "failure" = "skipped"
+"failure #2" = "skipped"
 "failure_atom" = "skipped"
+"failure_atom #2" = "skipped"
 "failure_eof" = "skipped"
+"failure_eof #2" = "skipped"
 "failure_posix" = "skipped"
+"failure_posix #2" = "skipped"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "open_close" = "skipped"
+"open_close #2" = "skipped"
 "output" = "skipped"
+"output #2" = "skipped"
 "output2" = "skipped"
+"output2 #2" = "skipped"
 "output_binary" = "skipped"
+"output_binary #2" = "skipped"
 "output_term" = "skipped"
+"output_term #2" = "skipped"
 "outputv" = "skipped"
+"outputv #2" = "skipped"
 "port_specs" = "skipped"
+"port_specs #2" = "skipped"
 "ports" = "skipped"
+"ports #2" = "skipped"
 "send_term" = "skipped"
+"send_term #2" = "skipped"
 "set_timer" = "skipped"
+"set_timer #2" = "skipped"
 
 [suite.dream]
 "call" = "skipped"
+"call #2" = "skipped"
 "command" = "skipped"
+"command #2" = "skipped"
 "connect" = "skipped"
+"connect #2" = "skipped"
 "control" = "skipped"
+"control #2" = "skipped"
 "driver_output_term" = "skipped"
+"driver_output_term #2" = "skipped"
 "driver_remote_send_term" = "skipped"
+"driver_remote_send_term #2" = "skipped"
 "driver_send_term" = "skipped"
+"driver_send_term #2" = "skipped"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "failure" = "skipped"
+"failure #2" = "skipped"
 "failure_atom" = "skipped"
+"failure_atom #2" = "skipped"
 "failure_eof" = "skipped"
+"failure_eof #2" = "skipped"
 "failure_posix" = "skipped"
+"failure_posix #2" = "skipped"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "open_close" = "skipped"
+"open_close #2" = "skipped"
 "output" = "skipped"
+"output #2" = "skipped"
 "output2" = "skipped"
+"output2 #2" = "skipped"
 "output_binary" = "skipped"
+"output_binary #2" = "skipped"
 "output_term" = "skipped"
+"output_term #2" = "skipped"
 "outputv" = "skipped"
+"outputv #2" = "skipped"
 "port_specs" = "skipped"
+"port_specs #2" = "skipped"
 "ports" = "skipped"
+"ports #2" = "skipped"
 "send_term" = "skipped"
+"send_term #2" = "skipped"
 "set_timer" = "skipped"
+"set_timer #2" = "skipped"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "call"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "call #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "command"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "command #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "connect"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "connect #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "control"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "control #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "driver_output_term"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "driver_output_term #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "driver_remote_send_term"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "driver_remote_send_term #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "driver_send_term"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "driver_send_term #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "failure"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "failure #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "failure_atom"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "failure_atom #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "failure_eof"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "failure_eof #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "failure_posix"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "failure_posix #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "open_close"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "open_close #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "output"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "output #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "output2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "output2 #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "output_binary"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "output_binary #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "output_term"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "output_term #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "outputv"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "outputv #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "port_specs"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "port_specs #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "ports"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "ports #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "send_term"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "send_term #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "set_timer"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "set_timer #2"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{error,{open_error,-10}}},[{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.erl"},{line,92}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""

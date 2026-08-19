@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 139
+budget_secs = 120
 
 [[suite]]
 name = "busy_port_SUITE.erl"
@@ -69,3 +69,230 @@ name = "busy_port_SUITE.erl"
 "soft_busy_driver" = "failed"
 "system_monitor" = "failed"
 "trap_exit" = "failed"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "busy_with_signals"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file or directory"}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "hard_busy_driver"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,"cannot open shared object file: No such file or directory"},[{busy_port_SUITE,hs_test,406},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,hs_test,2,[{file,"busy_port_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{l ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "io_to_busy"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file or directory"}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "message_order"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file or directory"}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "multiple_writers"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file or directory"}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "no_trap_exit"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,{unexpected_message,{'EXIT',<pid>,{test_case_failed,"cannot open shared object file: No such file or directory"}}}},[{busy_port_SUITE,no_trap_exit,263},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_message,{'EXIT',<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,load_busy_driver,1,[{file,"busy_port_SUITE.erl"},{line,919}]},{busy_port_SUITE,no_trap_exit_process,3,[{file,"busy_port_SUITE ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "no_trap_exit_unlinked"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,{unexpected_message,{'EXIT',<pid>,{test_case_failed,"cannot open shared object file: No such file or directory"}}}},[{busy_port_SUITE,no_trap_exit_unlinked,286},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_message,{'EXIT',<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,load_busy_driver,1,[{file,"busy_port_SUITE.erl"},{line,919}]},{busy_port_SUITE,no_trap_exit_process,3,[{file,"busy_port_SUITE ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "scheduling_busy_link"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,"cannot open shared object file: No such file or directory"},[{busy_port_SUITE,port_scheduling,736},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,port_scheduling,3,[{file,"busy_port_SUITE.erl"},{line,733}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server. ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "scheduling_delay_busy"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,"cannot open shared object file: No such file or directory"},[{busy_port_SUITE,port_scheduling,736},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,port_scheduling,3,[{file,"busy_port_SUITE.erl"},{line,733}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server. ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "scheduling_delay_busy_nosuspend"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,"cannot open shared object file: No such file or directory"},[{busy_port_SUITE,port_scheduling,736},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,port_scheduling,3,[{file,"busy_port_SUITE.erl"},{line,733}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server. ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "send_3"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file or directory"}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "soft_busy_driver"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,"cannot open shared object file: No such file or directory"},[{busy_port_SUITE,hs_test,406},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,hs_test,2,[{file,"busy_port_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{l ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "system_monitor"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file or directory"}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "trap_exit"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file or directory"}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""

@@ -111,3 +111,35 @@ name = "dirty_nif_SUITE.erl"
 "set_halt_options_from_nif #3" = "skipped"
 "sync_halt" = "skipped"
 "sync_halt #2" = "skipped"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "init_per_suite"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot open shared object file: No such file or directory'"}}},[{dirty_nif_SUITE,init_per_suite,1,[{file,"dirty_nif_SUITE.erl"},{line,122}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1396}]},{test_server,run_test_case_eval,9,[{file,"test_se ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{load,not_supported}}},[{dirty_nif_SUITE,init_per_suite,1,[{file,"dirty_nif_SUITE.erl"},{line,122}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1396}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dirty_nif_SUITE,init_per_suite,122},{test_server,ts_tc,1799} ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""

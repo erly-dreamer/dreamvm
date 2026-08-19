@@ -29,76 +29,76 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 659
+budget_secs = 667
 
 [[suite]]
 name = "socket_api_SUITE.erl"
 
 [suite.otp]
 "api_b_dgram_connect_udp4" = "ok"
-"api_b_dgram_connect_udp6" = "ok"
+"api_b_dgram_connect_udp6" = "skipped"
 "api_b_open_and_close_seqpL" = "ok"
-"api_b_open_and_close_seqp_sctp4" = "ok"
-"api_b_open_and_close_seqp_sctp6" = "ok"
-"api_b_open_and_close_stream_sctp4" = "ok"
-"api_b_open_and_close_stream_sctp6" = "ok"
+"api_b_open_and_close_seqp_sctp4" = "skipped"
+"api_b_open_and_close_seqp_sctp6" = "skipped"
+"api_b_open_and_close_stream_sctp4" = "skipped"
+"api_b_open_and_close_stream_sctp6" = "skipped"
 "api_b_open_and_close_tcp4" = "ok"
-"api_b_open_and_close_tcp6" = "ok"
+"api_b_open_and_close_tcp6" = "skipped"
 "api_b_open_and_close_tcpL" = "ok"
 "api_b_open_and_close_udp4" = "ok"
-"api_b_open_and_close_udp6" = "ok"
+"api_b_open_and_close_udp6" = "skipped"
 "api_b_open_and_close_udpL" = "ok"
 "api_b_open_and_info_tcp4" = "ok"
-"api_b_open_and_info_tcp6" = "ok"
+"api_b_open_and_info_tcp6" = "skipped"
 "api_b_open_and_info_udp4" = "ok"
-"api_b_open_and_info_udp6" = "ok"
+"api_b_open_and_info_udp6" = "skipped"
 "api_b_open_and_maybe_close_raw" = "skipped"
 "api_b_send_and_recv_seqpL" = "ok"
-"api_b_send_and_recv_stream_sctp4" = "ok"
+"api_b_send_and_recv_stream_sctp4" = "skipped"
 "api_b_send_and_recv_tcp4" = "ok"
 "api_b_send_and_recv_tcpL" = "ok"
 "api_b_sendmsg_and_recvmsg_seqpL" = "ok"
-"api_b_sendmsg_and_recvmsg_stream_sctp4" = "ok"
+"api_b_sendmsg_and_recvmsg_stream_sctp4" = "skipped"
 "api_b_sendmsg_and_recvmsg_tcp4" = "ok"
 "api_b_sendmsg_and_recvmsg_tcpL" = "ok"
 "api_b_sendmsg_and_recvmsg_udp4" = "ok"
 "api_b_sendmsg_and_recvmsg_udpL" = "ok"
 "api_b_sendmsg_iov_dgram_inet" = "ok"
-"api_b_sendmsg_iov_dgram_inet6" = "ok"
+"api_b_sendmsg_iov_dgram_inet6" = "skipped"
 "api_b_sendmsg_iov_dgram_local" = "ok"
 "api_b_sendmsg_iov_stream_inet" = "ok"
-"api_b_sendmsg_iov_stream_inet6" = "ok"
+"api_b_sendmsg_iov_stream_inet6" = "skipped"
 "api_b_sendmsg_iov_stream_local" = "ok"
 "api_b_sendto_and_recvfrom_udp4" = "ok"
 "api_b_sendto_and_recvfrom_udpL" = "ok"
 "api_b_sendv_and_recv_tcp4" = "ok"
 "api_b_sendv_tcp4" = "ok"
-"api_b_sendv_tcp6" = "ok"
+"api_b_sendv_tcp6" = "skipped"
 "api_b_simple_open_and_close_tcp4" = "ok"
-"api_b_simple_open_and_close_tcp6" = "ok"
+"api_b_simple_open_and_close_tcp6" = "skipped"
 "api_b_simple_open_and_close_udp4" = "ok"
-"api_b_simple_open_and_close_udp6" = "ok"
+"api_b_simple_open_and_close_udp6" = "skipped"
 "api_ffd_open_and_open_wd_and_send_udp4" = "ok"
-"api_ffd_open_and_open_wd_and_send_udp6" = "ok"
+"api_ffd_open_and_open_wd_and_send_udp6" = "skipped"
 "api_ffd_open_and_open_wod_and_send_udp4" = "ok"
-"api_ffd_open_and_open_wod_and_send_udp6" = "ok"
+"api_ffd_open_and_open_wod_and_send_udp6" = "skipped"
 "api_ffd_open_connect_and_open_wd_and_send_tcp4" = "ok"
-"api_ffd_open_connect_and_open_wd_and_send_tcp6" = "ok"
+"api_ffd_open_connect_and_open_wd_and_send_tcp6" = "skipped"
 "api_ffd_open_connect_and_open_wod_and_send_tcp4" = "ok"
-"api_ffd_open_connect_and_open_wod_and_send_tcp6" = "ok"
+"api_ffd_open_connect_and_open_wod_and_send_tcp6" = "skipped"
 "api_ffd_open_wd_and_info_tcp4" = "ok"
-"api_ffd_open_wd_and_info_tcp6" = "ok"
+"api_ffd_open_wd_and_info_tcp6" = "skipped"
 "api_ffd_open_wd_and_info_udp4" = "ok"
-"api_ffd_open_wd_and_info_udp6" = "ok"
+"api_ffd_open_wd_and_info_udp6" = "skipped"
 "api_ffd_open_wod_and_info_tcp4" = "ok"
-"api_ffd_open_wod_and_info_tcp6" = "ok"
+"api_ffd_open_wod_and_info_tcp6" = "skipped"
 "api_ffd_open_wod_and_info_udp4" = "ok"
-"api_ffd_open_wod_and_info_udp6" = "ok"
+"api_ffd_open_wod_and_info_udp6" = "skipped"
 "api_m_debug" = "ok"
 "api_m_error_bind" = "ok"
 "api_m_error_open" = "ok"
 "api_m_info" = "ok"
-"api_opt_ip_add_drop_membership" = "ok"
+"api_opt_ip_add_drop_membership" = "skipped"
 "api_opt_ip_mopts_udp4" = "ok"
 "api_opt_ip_pktinfo_udp4" = "ok"
 "api_opt_ip_recverr_udp4" = "ok"
@@ -107,12 +107,12 @@ name = "socket_api_SUITE.erl"
 "api_opt_ip_recvtos_udp4" = "ok"
 "api_opt_ip_recvttl_udp4" = "ok"
 "api_opt_ip_tos_udp4" = "ok"
-"api_opt_ipv6_flowinfo_udp6" = "ok"
-"api_opt_ipv6_hoplimit_udp6" = "ok"
-"api_opt_ipv6_mopts_udp6" = "ok"
-"api_opt_ipv6_recverr_udp6" = "ok"
-"api_opt_ipv6_recvpktinfo_udp6" = "ok"
-"api_opt_ipv6_tclass_udp6" = "ok"
+"api_opt_ipv6_flowinfo_udp6" = "skipped"
+"api_opt_ipv6_hoplimit_udp6" = "skipped"
+"api_opt_ipv6_mopts_udp6" = "skipped"
+"api_opt_ipv6_recverr_udp6" = "skipped"
+"api_opt_ipv6_recvpktinfo_udp6" = "skipped"
+"api_opt_ipv6_tclass_udp6" = "skipped"
 "api_opt_simple_otp_controlling_process" = "ok"
 "api_opt_simple_otp_meta_option" = "ok"
 "api_opt_simple_otp_options" = "ok"
@@ -158,27 +158,27 @@ name = "socket_api_SUITE.erl"
 "api_opt_tcp_nodelay_tcp4" = "ok"
 "api_opt_udp_cork_udp4" = "ok"
 "api_sendfile_inet" = "ok"
-"api_sendfile_inet6" = "ok"
+"api_sendfile_inet6" = "skipped"
 "api_sendfile_local" = "ok"
 "api_sendfile_loop_inet" = "ok"
-"api_sendfile_loop_inet6" = "ok"
+"api_sendfile_loop_inet6" = "skipped"
 "api_sendfile_loop_local" = "ok"
 "api_to_accept_tcp4" = "ok"
-"api_to_accept_tcp6" = "ok"
+"api_to_accept_tcp6" = "skipped"
 "api_to_connect_tcp4" = "ok"
-"api_to_connect_tcp6" = "ok"
+"api_to_connect_tcp6" = "skipped"
 "api_to_maccept_tcp4" = "ok"
-"api_to_maccept_tcp6" = "ok"
+"api_to_maccept_tcp6" = "skipped"
 "api_to_recv_tcp4" = "ok"
-"api_to_recv_tcp6" = "ok"
+"api_to_recv_tcp6" = "skipped"
 "api_to_recv_udp4" = "skipped"
 "api_to_recv_udp6" = "skipped"
 "api_to_recvfrom_udp4" = "ok"
-"api_to_recvfrom_udp6" = "ok"
+"api_to_recvfrom_udp6" = "skipped"
 "api_to_recvmsg_tcp4" = "ok"
-"api_to_recvmsg_tcp6" = "ok"
+"api_to_recvmsg_tcp6" = "skipped"
 "api_to_recvmsg_udp4" = "ok"
-"api_to_recvmsg_udp6" = "ok"
+"api_to_recvmsg_udp6" = "skipped"
 "api_to_send_tcp4" = "skipped"
 "api_to_send_tcp6" = "skipped"
 "api_to_sendmsg_tcp4" = "skipped"
@@ -192,22 +192,22 @@ name = "socket_api_SUITE.erl"
 
 [suite.dream]
 "api_b_dgram_connect_udp4" = "ok"
-"api_b_dgram_connect_udp6" = "ok"
+"api_b_dgram_connect_udp6" = "skipped"
 "api_b_open_and_close_seqpL" = "failed"
 "api_b_open_and_close_seqp_sctp4" = "failed"
-"api_b_open_and_close_seqp_sctp6" = "failed"
+"api_b_open_and_close_seqp_sctp6" = "skipped"
 "api_b_open_and_close_stream_sctp4" = "failed"
-"api_b_open_and_close_stream_sctp6" = "failed"
+"api_b_open_and_close_stream_sctp6" = "skipped"
 "api_b_open_and_close_tcp4" = "failed"
-"api_b_open_and_close_tcp6" = "failed"
+"api_b_open_and_close_tcp6" = "skipped"
 "api_b_open_and_close_tcpL" = "failed"
 "api_b_open_and_close_udp4" = "failed"
-"api_b_open_and_close_udp6" = "failed"
+"api_b_open_and_close_udp6" = "skipped"
 "api_b_open_and_close_udpL" = "failed"
 "api_b_open_and_info_tcp4" = "ok"
-"api_b_open_and_info_tcp6" = "ok"
+"api_b_open_and_info_tcp6" = "skipped"
 "api_b_open_and_info_udp4" = "ok"
-"api_b_open_and_info_udp6" = "ok"
+"api_b_open_and_info_udp6" = "skipped"
 "api_b_open_and_maybe_close_raw" = "skipped"
 "api_b_send_and_recv_seqpL" = "failed"
 "api_b_send_and_recv_stream_sctp4" = "ok"
@@ -220,36 +220,36 @@ name = "socket_api_SUITE.erl"
 "api_b_sendmsg_and_recvmsg_udp4" = "ok"
 "api_b_sendmsg_and_recvmsg_udpL" = "ok"
 "api_b_sendmsg_iov_dgram_inet" = "failed"
-"api_b_sendmsg_iov_dgram_inet6" = "failed"
+"api_b_sendmsg_iov_dgram_inet6" = "skipped"
 "api_b_sendmsg_iov_dgram_local" = "failed"
 "api_b_sendmsg_iov_stream_inet" = "ok"
-"api_b_sendmsg_iov_stream_inet6" = "ok"
+"api_b_sendmsg_iov_stream_inet6" = "skipped"
 "api_b_sendmsg_iov_stream_local" = "ok"
 "api_b_sendto_and_recvfrom_udp4" = "ok"
 "api_b_sendto_and_recvfrom_udpL" = "ok"
 "api_b_sendv_and_recv_tcp4" = "ok"
 "api_b_sendv_tcp4" = "ok"
-"api_b_sendv_tcp6" = "ok"
+"api_b_sendv_tcp6" = "skipped"
 "api_b_simple_open_and_close_tcp4" = "ok"
-"api_b_simple_open_and_close_tcp6" = "ok"
+"api_b_simple_open_and_close_tcp6" = "skipped"
 "api_b_simple_open_and_close_udp4" = "ok"
-"api_b_simple_open_and_close_udp6" = "ok"
+"api_b_simple_open_and_close_udp6" = "skipped"
 "api_ffd_open_and_open_wd_and_send_udp4" = "ok"
-"api_ffd_open_and_open_wd_and_send_udp6" = "ok"
+"api_ffd_open_and_open_wd_and_send_udp6" = "skipped"
 "api_ffd_open_and_open_wod_and_send_udp4" = "ok"
-"api_ffd_open_and_open_wod_and_send_udp6" = "ok"
+"api_ffd_open_and_open_wod_and_send_udp6" = "skipped"
 "api_ffd_open_connect_and_open_wd_and_send_tcp4" = "ok"
-"api_ffd_open_connect_and_open_wd_and_send_tcp6" = "ok"
+"api_ffd_open_connect_and_open_wd_and_send_tcp6" = "skipped"
 "api_ffd_open_connect_and_open_wod_and_send_tcp4" = "ok"
-"api_ffd_open_connect_and_open_wod_and_send_tcp6" = "ok"
+"api_ffd_open_connect_and_open_wod_and_send_tcp6" = "skipped"
 "api_ffd_open_wd_and_info_tcp4" = "failed"
-"api_ffd_open_wd_and_info_tcp6" = "failed"
+"api_ffd_open_wd_and_info_tcp6" = "skipped"
 "api_ffd_open_wd_and_info_udp4" = "failed"
-"api_ffd_open_wd_and_info_udp6" = "failed"
+"api_ffd_open_wd_and_info_udp6" = "skipped"
 "api_ffd_open_wod_and_info_tcp4" = "failed"
-"api_ffd_open_wod_and_info_tcp6" = "failed"
+"api_ffd_open_wod_and_info_tcp6" = "skipped"
 "api_ffd_open_wod_and_info_udp4" = "failed"
-"api_ffd_open_wod_and_info_udp6" = "failed"
+"api_ffd_open_wod_and_info_udp6" = "skipped"
 "api_m_debug" = "failed"
 "api_m_error_bind" = "failed"
 "api_m_error_open" = "ok"
@@ -263,13 +263,13 @@ name = "socket_api_SUITE.erl"
 "api_opt_ip_recvtos_udp4" = "ok"
 "api_opt_ip_recvttl_udp4" = "ok"
 "api_opt_ip_tos_udp4" = "ok"
-"api_opt_ipv6_flowinfo_udp6" = "ok"
-"api_opt_ipv6_hoplimit_udp6" = "ok"
-"api_opt_ipv6_mopts_udp6" = "failed"
-"api_opt_ipv6_recverr_udp6" = "failed"
-"api_opt_ipv6_recvpktinfo_udp6" = "ok"
-"api_opt_ipv6_tclass_udp6" = "failed"
-"api_opt_simple_otp_controlling_process" = "failed"
+"api_opt_ipv6_flowinfo_udp6" = "skipped"
+"api_opt_ipv6_hoplimit_udp6" = "skipped"
+"api_opt_ipv6_mopts_udp6" = "skipped"
+"api_opt_ipv6_recverr_udp6" = "skipped"
+"api_opt_ipv6_recvpktinfo_udp6" = "skipped"
+"api_opt_ipv6_tclass_udp6" = "skipped"
+"api_opt_simple_otp_controlling_process" = "skipped"
 "api_opt_simple_otp_meta_option" = "failed"
 "api_opt_simple_otp_options" = "failed"
 "api_opt_simple_otp_rcvbuf_option" = "failed"
@@ -314,27 +314,27 @@ name = "socket_api_SUITE.erl"
 "api_opt_tcp_nodelay_tcp4" = "ok"
 "api_opt_udp_cork_udp4" = "skipped"
 "api_sendfile_inet" = "ok"
-"api_sendfile_inet6" = "ok"
+"api_sendfile_inet6" = "skipped"
 "api_sendfile_local" = "ok"
 "api_sendfile_loop_inet" = "ok"
-"api_sendfile_loop_inet6" = "ok"
+"api_sendfile_loop_inet6" = "skipped"
 "api_sendfile_loop_local" = "ok"
 "api_to_accept_tcp4" = "ok"
-"api_to_accept_tcp6" = "ok"
-"api_to_connect_tcp4" = "skipped"
+"api_to_accept_tcp6" = "skipped"
+"api_to_connect_tcp4" = "ok"
 "api_to_connect_tcp6" = "skipped"
 "api_to_maccept_tcp4" = "ok"
-"api_to_maccept_tcp6" = "ok"
+"api_to_maccept_tcp6" = "skipped"
 "api_to_recv_tcp4" = "ok"
-"api_to_recv_tcp6" = "ok"
+"api_to_recv_tcp6" = "skipped"
 "api_to_recv_udp4" = "skipped"
 "api_to_recv_udp6" = "skipped"
 "api_to_recvfrom_udp4" = "ok"
-"api_to_recvfrom_udp6" = "ok"
+"api_to_recvfrom_udp6" = "skipped"
 "api_to_recvmsg_tcp4" = "ok"
-"api_to_recvmsg_tcp6" = "ok"
+"api_to_recvmsg_tcp6" = "skipped"
 "api_to_recvmsg_udp4" = "ok"
-"api_to_recvmsg_udp6" = "ok"
+"api_to_recvmsg_udp6" = "skipped"
 "api_to_send_tcp4" = "skipped"
 "api_to_send_tcp6" = "skipped"
 "api_to_sendmsg_tcp4" = "skipped"
@@ -348,11 +348,31 @@ name = "socket_api_SUITE.erl"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "api_b_open_and_close_seqpL"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{invalid,{socket_option,{otp,controlling_process}}},{#{domain => local,parent => <pid>,protocol => default,socket =>{'$socket',#Ref<>},type => seqpacket},{error,{invalid,{socket_option,{otp,controlling_process}}}}}}}]},[{socket_api_SUITE,api_b_open_and_close,1,[{file,"socket_api_SUITE.erl"},{line,1563}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -374,8 +394,14 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 
 [[suite.divergence]]
 case = "api_b_open_and_close_seqp_sctp4"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: "Not supported"
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{invalid,{socket_option,{otp,controlling_process}}},{#{domain => inet,parent => <pid>,protocol => sctp,socket =>{'$socket',#Ref<>},type => seqpacket},{error,{invalid,{socket_option,{otp,controlling_process}}}}}}}]},[{socket_api_SUITE,api_b_open_and_close,1,[{file,"socket_api_SUITE.erl"},{line,1563}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -397,8 +423,14 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 
 [[suite.divergence]]
 case = "api_b_open_and_close_seqp_sctp6"
-otp = "ok"
-dream = "failed"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: "Not supported"
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -420,8 +452,14 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 
 [[suite.divergence]]
 case = "api_b_open_and_close_stream_sctp4"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: "Not supported"
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{invalid,{socket_option,{otp,controlling_process}}},{#{domain => inet,parent => <pid>,protocol => sctp,socket =>{'$socket',#Ref<>},type => stream},{error,{invalid,{socket_option,{otp,controlling_process}}}}}}}]},[{socket_api_SUITE,api_b_open_and_close,1,[{file,"socket_api_SUITE.erl"},{line,1563}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"}, ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -443,8 +481,14 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 
 [[suite.divergence]]
 case = "api_b_open_and_close_stream_sctp6"
-otp = "ok"
-dream = "failed"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: "Not supported"
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -468,29 +512,12 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 case = "api_b_open_and_close_tcp4"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-The suite's basic open-and-close sequence does not complete. Eleven cases fail
-at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
-reporting that step 10 of its scripted sequence got an invalid answer, and they
-span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
-seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
-`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
-one step further and die on `unexpected_exit` or a `badmatch` inside the same
-scripted exchange.
-
-That it fails identically for tcp and udp and local sockets says the divergence
-is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
-`socket` broadly works.
-
-ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
-DREAM gave, is one evaluator log away and is the next thing to read.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "api_b_open_and_close_tcp6"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{invalid,{socket_option,{otp,controlling_process}}},{#{domain => inet,parent => <pid>,protocol => tcp,socket =>{'$socket',#Ref<>},type => stream},{error,{invalid,{socket_option,{otp,controlling_process}}}}}}}]},[{socket_api_SUITE,api_b_open_and_close,1,[{file,"socket_api_SUITE.erl"},{line,1563}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{ ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -514,6 +541,12 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 case = "api_b_open_and_close_tcpL"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{invalid,{socket_option,{otp,controlling_process}}},{#{domain => local,parent => <pid>,protocol => default,socket =>{'$socket',#Ref<>},type => stream},{error,{invalid,{socket_option,{otp,controlling_process}}}}}}}]},[{socket_api_SUITE,api_b_open_and_close,1,[{file,"socket_api_SUITE.erl"},{line,1563}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.er ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -537,29 +570,12 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 case = "api_b_open_and_close_udp4"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-The suite's basic open-and-close sequence does not complete. Eleven cases fail
-at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
-reporting that step 10 of its scripted sequence got an invalid answer, and they
-span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
-seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
-`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
-one step further and die on `unexpected_exit` or a `badmatch` inside the same
-scripted exchange.
-
-That it fails identically for tcp and udp and local sockets says the divergence
-is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
-`socket` broadly works.
-
-ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
-DREAM gave, is one evaluator log away and is the next thing to read.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "api_b_open_and_close_udp6"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{invalid,{socket_option,{otp,controlling_process}}},{#{domain => inet,parent => <pid>,protocol => udp,socket =>{'$socket',#Ref<>},type => dgram},{error,{invalid,{socket_option,{otp,controlling_process}}}}}}}]},[{socket_api_SUITE,api_b_open_and_close,1,[{file,"socket_api_SUITE.erl"},{line,1563}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{l ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -583,6 +599,12 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 case = "api_b_open_and_close_udpL"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{invalid,{socket_option,{otp,controlling_process}}},{#{domain => local,parent => <pid>,protocol => default,socket =>{'$socket',#Ref<>},type => dgram},{error,{invalid,{socket_option,{otp,controlling_process}}}}}}}]},[{socket_api_SUITE,api_b_open_and_close,1,[{file,"socket_api_SUITE.erl"},{line,1563}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -606,6 +628,12 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 case = "api_b_send_and_recv_seqpL"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{unexpected_exit,client,{command_failed,8,econnrefused,#{domain => local,local_sa => #{family => local,path => <path>},parent => <pid>,proto => default,recv => #Fun<>,send => #Fun<>,server_path => <path>,server_sa => #{family => local,path => <path>},sock =>{'$socket',#Ref<>},tester => <pid>,type => seqpacket}}},#{client => <pid>,parent => <pid>,server  ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -626,9 +654,30 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
+case = "api_b_send_and_recv_stream_sctp4"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: "Not supported"
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "api_b_sendmsg_and_recvmsg_seqpL"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{unexpected_exit,client,{command_failed,8,econnrefused,#{domain => local,local_sa => #{family => local,path => <path>},parent => <pid>,proto => default,recv => #Fun<>,send => #Fun<>,server_path => <path>,server_sa => #{family => local,path => <path>},sock =>{'$socket',#Ref<>},tester => <pid>,type => seqpacket}}},#{client => <pid>,parent => <pid>,server  ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -650,8 +699,14 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 
 [[suite.divergence]]
 case = "api_b_sendmsg_and_recvmsg_stream_sctp4"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: "Not supported"
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_crashed,13,{error,{badmatch,{error,closed}},[{socket_api_SUITE,'-api_b_send_and_recv_conn/1-fun-27-',1,[{file,"socket_api_SUITE.erl"},{line,2445}]},{socket_test_evaluator,loop,3,[{file,"socket_test_evaluator.erl"},{line,128}]}]},#{domain => inet,local_sa => #{addr =>{10,74,0,18},family => inet},parent => <pid>,proto => sctp,recv => #Fun<>,send => #Fun<>,server_po ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's basic open-and-close sequence does not complete. Eleven cases fail
@@ -675,21 +730,12 @@ DREAM gave, is one evaluator log away and is the next thing to read.
 case = "api_b_sendmsg_iov_dgram_inet"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
-these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
-(inet, inet6 and local) sends a datagram with an iov the case expects to be
-refused, and `api_m_error_bind` binds an address the case expects to fail.
-
-ADDRESS, and it is the silent direction: a program that relies on the error to
-detect a bad message or a taken address gets an `ok` here and finds out later.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "api_b_sendmsg_iov_dgram_inet6"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,ok},[{socket_api_SUITE,api_b_sendmsg_iov_dgram,1,[{file,"socket_api_SUITE.erl"},{line,3761}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{socket_api_SUITE,api_b_sendmsg_iov_dgram,3761},{test_server,ts_tc,1799},{t ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
@@ -705,6 +751,12 @@ detect a bad message or a taken address gets an `ok` here and finds out later.
 case = "api_b_sendmsg_iov_dgram_local"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,ok},[{socket_api_SUITE,api_b_sendmsg_iov_dgram,1,[{file,"socket_api_SUITE.erl"},{line,3761}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{socket_api_SUITE,api_b_sendmsg_iov_dgram,3761},{test_server,ts_tc,1799},{t ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
@@ -720,23 +772,12 @@ detect a bad message or a taken address gets an `ok` here and finds out later.
 case = "api_ffd_open_wd_and_info_tcp4"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-`socket:info/1` crashes on a socket opened from an existing file descriptor.
-All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
-without domain) and then ask for the socket's info; the evaluator reports
-`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
-raised inside the info path rather than an error being returned.
-
-ADDRESS. A crash rather than an error value is the part that matters: opening
-from an fd is how a socket handed over by another program enters the VM, and
-`info/1` is the first thing a caller does with it.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "api_ffd_open_wd_and_info_tcp6"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_crashed,9,{error,function_clause,[{socket_api_SUITE,'-api_ffd_open_and_info/1-fun-3-',[#{domain => inet,dup => true,fd => 16,info1 => #{counters => #{acc_fails => 0,acc_success => 0,acc_tries => 0,acc_waits => 0,read_byte => 0,read_fails => 0,read_pkg => 0,read_pkg_max => 0,read_tries => 0,read_waits => 0,write_byte => 0,write_fails => 0,write_pkg => 0,write_pkg_ ...
+"""
 classification = "ADDRESS"
 note = """
 `socket:info/1` crashes on a socket opened from an existing file descriptor.
@@ -754,23 +795,12 @@ from an fd is how a socket handed over by another program enters the VM, and
 case = "api_ffd_open_wd_and_info_udp4"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-`socket:info/1` crashes on a socket opened from an existing file descriptor.
-All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
-without domain) and then ask for the socket's info; the evaluator reports
-`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
-raised inside the info path rather than an error being returned.
-
-ADDRESS. A crash rather than an error value is the part that matters: opening
-from an fd is how a socket handed over by another program enters the VM, and
-`info/1` is the first thing a caller does with it.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "api_ffd_open_wd_and_info_udp6"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_crashed,9,{error,function_clause,[{socket_api_SUITE,'-api_ffd_open_and_info/1-fun-3-',[#{domain => inet,dup => true,fd => 16,info1 => #{counters => #{acc_fails => 0,acc_success => 0,acc_tries => 0,acc_waits => 0,read_byte => 0,read_fails => 0,read_pkg => 0,read_pkg_max => 0,read_tries => 0,read_waits => 0,write_byte => 0,write_fails => 0,write_pkg => 0,write_pkg_ ...
+"""
 classification = "ADDRESS"
 note = """
 `socket:info/1` crashes on a socket opened from an existing file descriptor.
@@ -788,23 +818,12 @@ from an fd is how a socket handed over by another program enters the VM, and
 case = "api_ffd_open_wod_and_info_tcp4"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-`socket:info/1` crashes on a socket opened from an existing file descriptor.
-All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
-without domain) and then ask for the socket's info; the evaluator reports
-`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
-raised inside the info path rather than an error being returned.
-
-ADDRESS. A crash rather than an error value is the part that matters: opening
-from an fd is how a socket handed over by another program enters the VM, and
-`info/1` is the first thing a caller does with it.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "api_ffd_open_wod_and_info_tcp6"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_crashed,9,{error,function_clause,[{socket_api_SUITE,'-api_ffd_open_and_info/1-fun-3-',[#{domain => inet,dup => false,fd => 16,info1 => #{counters => #{acc_fails => 0,acc_success => 0,acc_tries => 0,acc_waits => 0,read_byte => 0,read_fails => 0,read_pkg => 0,read_pkg_max => 0,read_tries => 0,read_waits => 0,write_byte => 0,write_fails => 0,write_pkg => 0,write_pkg ...
+"""
 classification = "ADDRESS"
 note = """
 `socket:info/1` crashes on a socket opened from an existing file descriptor.
@@ -822,23 +841,12 @@ from an fd is how a socket handed over by another program enters the VM, and
 case = "api_ffd_open_wod_and_info_udp4"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-`socket:info/1` crashes on a socket opened from an existing file descriptor.
-All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
-without domain) and then ask for the socket's info; the evaluator reports
-`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
-raised inside the info path rather than an error being returned.
-
-ADDRESS. A crash rather than an error value is the part that matters: opening
-from an fd is how a socket handed over by another program enters the VM, and
-`info/1` is the first thing a caller does with it.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "api_ffd_open_wod_and_info_udp6"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_crashed,9,{error,function_clause,[{socket_api_SUITE,'-api_ffd_open_and_info/1-fun-3-',[#{domain => inet,dup => false,fd => 16,info1 => #{counters => #{acc_fails => 0,acc_success => 0,acc_tries => 0,acc_waits => 0,read_byte => 0,read_fails => 0,read_pkg => 0,read_pkg_max => 0,read_tries => 0,read_waits => 0,write_byte => 0,write_fails => 0,write_pkg => 0,write_pkg ...
+"""
 classification = "ADDRESS"
 note = """
 `socket:info/1` crashes on a socket opened from an existing file descriptor.
@@ -856,6 +864,12 @@ from an fd is how a socket handed over by another program enters the VM, and
 case = "api_m_debug"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{notsup,[{erlang,nif_error,[notsup],[{error_info,#{module => erl_erts_errors}}]},{prim_socket,nif_command,1,[{file,"prim_socket.erl"},{line,1324}]},{socket_api_SUITE,api_m_debug,0,[{file,"socket_api_SUITE.erl"},{line,907}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{f ...
+"""
 classification = "ADDRESS"
 note = """
 Three IPv6 option cases and three OTP-level option cases that do not share one
@@ -880,6 +894,12 @@ because they are at least four fixes.
 case = "api_m_error_bind"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,ok},[{socket_api_SUITE,api_m_error_bind,1,[{file,"socket_api_SUITE.erl"},{line,998}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{socket_api_SUITE,api_m_error_bind,998},{test_server,ts_tc,1799},{test_server,run_t ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
@@ -893,8 +913,14 @@ detect a bad message or a taken address gets an `ok` here and finds out later.
 
 [[suite.divergence]]
 case = "api_opt_ip_add_drop_membership"
-otp = "ok"
+otp = "skipped"
 dream = "skipped"
+otp_reason = """
+skipped:{not_supported,no_netstat}
+"""
+dream_reason = """
+skipped: "Not Supported: ip option add_membership"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -920,6 +946,12 @@ missing is the capability.
 case = "api_opt_ip_recverr_udp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: ip option recverr"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -942,81 +974,15 @@ missing is the capability.
 """
 
 [[suite.divergence]]
-case = "api_opt_ipv6_mopts_udp6"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Three IPv6 option cases and three OTP-level option cases that do not share one
-mechanism beyond the option surface.
-
-`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
-`{invalid, {msg, ...}}`, so the option is set and the control message that comes
-back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
-the error-queue path. `api_opt_simple_otp_options` and
-`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
-`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
-`api_opt_simple_otp_meta_option` exceed their timetraps.
-
-`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
-debug entry point is a stub.
-
-ADDRESS. Grouped because they are all option-surface rows, listed separately
-because they are at least four fixes.
-"""
-
-[[suite.divergence]]
-case = "api_opt_ipv6_recverr_udp6"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Three IPv6 option cases and three OTP-level option cases that do not share one
-mechanism beyond the option surface.
-
-`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
-`{invalid, {msg, ...}}`, so the option is set and the control message that comes
-back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
-the error-queue path. `api_opt_simple_otp_options` and
-`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
-`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
-`api_opt_simple_otp_meta_option` exceed their timetraps.
-
-`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
-debug entry point is a stub.
-
-ADDRESS. Grouped because they are all option-surface rows, listed separately
-because they are at least four fixes.
-"""
-
-[[suite.divergence]]
-case = "api_opt_ipv6_tclass_udp6"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Three IPv6 option cases and three OTP-level option cases that do not share one
-mechanism beyond the option surface.
-
-`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
-`{invalid, {msg, ...}}`, so the option is set and the control message that comes
-back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
-the error-queue path. `api_opt_simple_otp_options` and
-`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
-`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
-`api_opt_simple_otp_meta_option` exceed their timetraps.
-
-`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
-debug entry point is a stub.
-
-ADDRESS. Grouped because they are all option-surface rows, listed separately
-because they are at least four fixes.
-"""
-
-[[suite.divergence]]
 case = "api_opt_simple_otp_controlling_process"
 otp = "ok"
-dream = "failed"
+dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "TC failure with system events"
+"""
 classification = "ADDRESS"
 note = """
 Three IPv6 option cases and three OTP-level option cases that do not share one
@@ -1041,6 +1007,12 @@ because they are at least four fixes.
 case = "api_opt_simple_otp_meta_option"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{socket_test_evaluator,await_finish,193},{socket_api_SUITE,api_opt_simple_otp_meta_option,11323},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Three IPv6 option cases and three OTP-level option cases that do not share one
@@ -1065,6 +1037,12 @@ because they are at least four fixes.
 case = "api_opt_simple_otp_options"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,3,{invalid,{socket_option,{otp,iow}}},#{domain => inet,dummy => <pid>,parent => <pid>,protocol => tcp,sock =>{'$socket',#Ref<>},type => stream}}}]},[{socket_api_SUITE,api_opt_simple_otp_options,0,[{file,"socket_api_SUITE.erl"},{line,11144}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"} ...
+"""
 classification = "ADDRESS"
 note = """
 Three IPv6 option cases and three OTP-level option cases that do not share one
@@ -1089,6 +1067,12 @@ because they are at least four fixes.
 case = "api_opt_simple_otp_rcvbuf_option"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,16,{unexpected_exit,tester,{command_failed,21,{unexpected_exit,client,{command_failed,15,{invalid,{socket_option,{otp,rcvbuf}}},#{domain => inet,local_sa => #{addr =>{10,74,0,18},family => inet},lport => 47119,lsock =>{'$socket',#Ref<>},msg_sz => 6144,parent => <pid>,rcvbuf =>{8,1024},sock =>{'$socket',#Ref<>},tester => <pid>}}},#{client => <pid>,data => < ...
+"""
 classification = "ADDRESS"
 note = """
 Three IPv6 option cases and three OTP-level option cases that do not share one
@@ -1113,6 +1097,12 @@ because they are at least four fixes.
 case = "api_opt_sock_bindtodevice"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: socket option bindtodevice"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1135,9 +1125,30 @@ missing is the capability.
 """
 
 [[suite.divergence]]
+case = "api_opt_sock_debug"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: eacces
+"""
+dream_reason = """
+skipped: "Not Supported: socket option debug"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "api_opt_sock_dontroute"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: socket option dontroute"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1163,6 +1174,12 @@ missing is the capability.
 case = "api_opt_sock_oobinline"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: socket option oobinline"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1185,9 +1202,30 @@ missing is the capability.
 """
 
 [[suite.divergence]]
+case = "api_opt_sock_passcred_tcp4"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: "not yet implemented"
+"""
+dream_reason = """
+skipped: "Not Supported: socket option passcred"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "api_opt_sock_priority_tcp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: socket option priority"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1213,6 +1251,12 @@ missing is the capability.
 case = "api_opt_sock_priority_udp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: socket option priority"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1238,6 +1282,12 @@ missing is the capability.
 case = "api_opt_sock_rcvlowat_udp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: socket option rcvlowat"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1260,9 +1310,30 @@ missing is the capability.
 """
 
 [[suite.divergence]]
+case = "api_opt_sock_sndlowat_udp4"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: "Not changeable"
+"""
+dream_reason = """
+skipped: "Not Supported: socket option sndlowat"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "api_opt_sock_timestamp_tcp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: socket option timestamp"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1288,6 +1359,12 @@ missing is the capability.
 case = "api_opt_sock_timestamp_udp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: socket option timestamp"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1313,6 +1390,12 @@ missing is the capability.
 case = "api_opt_sock_timestampns_udp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: socket option timestampns"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1338,6 +1421,12 @@ missing is the capability.
 case = "api_opt_tcp_congestion_tcp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: tcp option congestion"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1363,6 +1452,12 @@ missing is the capability.
 case = "api_opt_tcp_cork_tcp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: tcp option cork"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1388,6 +1483,12 @@ missing is the capability.
 case = "api_opt_tcp_keepcnt_tcp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: tcp option keepcnt"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1413,6 +1514,12 @@ missing is the capability.
 case = "api_opt_tcp_keepidle_tcp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: tcp option keepidle"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1438,6 +1545,12 @@ missing is the capability.
 case = "api_opt_tcp_keepintvl_tcp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: tcp option keepintvl"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1463,6 +1576,12 @@ missing is the capability.
 case = "api_opt_tcp_maxseg_tcp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: tcp option maxseg"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1488,6 +1607,12 @@ missing is the capability.
 case = "api_opt_udp_cork_udp4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Not Supported: udp option cork"
+"""
 classification = "ADDRESS"
 note = """
 DREAM's `socket` declines the option outright, and the suite skips rather than
@@ -1507,36 +1632,4 @@ the `timestamp` family changes what arrives in control messages.
 
 ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
 missing is the capability.
-"""
-
-[[suite.divergence]]
-case = "api_to_connect_tcp4"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-"""
-
-[[suite.divergence]]
-case = "api_to_connect_tcp6"
-otp = "ok"
-dream = "skipped"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 """

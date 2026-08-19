@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 2450
+budget_secs = 2497
 
 [[suite]]
 name = "application_SUITE.erl"
@@ -140,11 +140,31 @@ name = "application_SUITE.erl"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "configfd_bash"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,"error: configuration from file descriptor 3: resolver failed for include path <path> No such file or directory(os error 2)\\n"},[{application_SUITE,'-do_configfd_test_bash/0-fun-1-',2,[{file,"application_SUITE.erl"},{line,2141}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{application_SUITE,do_configfd_test_bash,0,[{file,"application_SUITE.erl"},{line,2139}]},{test_serv ...
+"""
 classification = "ADDRESS"
 note = """
 The only case in this suite where DREAM and the pinned OTP still disagree, and

@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 120
+budget_secs = 138
 
 [[suite]]
 name = "logger_env_var_SUITE.erl"
@@ -79,7 +79,7 @@ name = "logger_env_var_SUITE.erl"
 "bad_error_logger" = "ok"
 "bad_level" = "ok"
 "bad_sasl_compatibility" = "ok"
-"default" = "ok"
+"default" = "failed"
 "default_sasl_compatible" = "failed"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
@@ -89,7 +89,7 @@ name = "logger_env_var_SUITE.erl"
 "error_logger_file" = "failed"
 "error_logger_silent" = "failed"
 "error_logger_silent_sasl_compatible" = "failed"
-"error_logger_tty" = "ok"
+"error_logger_tty" = "failed"
 "error_logger_tty_sasl_compatible" = "failed"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
@@ -116,39 +116,92 @@ name = "logger_env_var_SUITE.erl"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
-case = "default"
+case = "logger_filters"
 otp = "failed"
-dream = "ok"
-classification = "VERIFY"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_filters,1,[{file,"logger_env_var_SUITE.erl"},{line,343}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_filters,343},{t ...
+"""
+dream_reason = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_filters,1,[{file,"logger_env_var_SUITE.erl"},{line,343}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_filters,343},{test_server,ts_tc,1799},{test_s ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-Stale, and in the direction that is easy to misread. These two rows record OTP
-`failed` against DREAM `ok`, which reads as DREAM outperforming the reference.
-A re-run on today's main reports both as `recorded ok, observed failed`: DREAM
-now fails them the same way OTP does, on `{badmatch,{ok,{badrpc,nodedown},...}}`
-from `logger_test_lib`'s peer node.
 
-So neither engine can run this suite's node-based cases under the corpus
-harness (OTP fails 31 of 38 itself), and the pair proves nothing about DREAM in
-either direction. VERIFY, and what settles it is a re-record: if DREAM fails
-them too, the rows disappear.
 """
 
 [[suite.divergence]]
-case = "error_logger_tty"
+case = "logger_filters_stop"
 otp = "failed"
-dream = "ok"
-classification = "VERIFY"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_filters_stop,1,[{file,"logger_env_var_SUITE.erl"},{line,369}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_filters_st ...
+"""
+dream_reason = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_filters_stop,1,[{file,"logger_env_var_SUITE.erl"},{line,369}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_filters_stop,369},{test_server,ts_tc,179 ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-Stale, and in the direction that is easy to misread. These two rows record OTP
-`failed` against DREAM `ok`, which reads as DREAM outperforming the reference.
-A re-run on today's main reports both as `recorded ok, observed failed`: DREAM
-now fails them the same way OTP does, on `{badmatch,{ok,{badrpc,nodedown},...}}`
-from `logger_test_lib`'s peer node.
 
-So neither engine can run this suite's node-based cases under the corpus
-harness (OTP fails 31 of 38 itself), and the pair proves nothing about DREAM in
-either direction. VERIFY, and what settles it is a re-record: if DREAM fails
-them too, the rows disappear.
+"""
+
+[[suite.divergence]]
+case = "logger_many_handlers_default_first"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"logger_env_var_SUITE.erl"},{line,665}]},{logger_env_var_SUITE,check_single_log,5,[{file,"logger_env_var_SUITE.erl"},{line,652}]},{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,537}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{ ...
+"""
+dream_reason = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,536}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_many_handlers,536},{test_server,ts_tc,1 ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "logger_many_handlers_default_last"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"logger_env_var_SUITE.erl"},{line,665}]},{logger_env_var_SUITE,check_single_log,5,[{file,"logger_env_var_SUITE.erl"},{line,652}]},{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,537}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{ ...
+"""
+dream_reason = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,536}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_many_handlers,536},{test_server,ts_tc,1 ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "logger_many_handlers_default_last_broken_filter"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"logger_env_var_SUITE.erl"},{line,665}]},{logger_env_var_SUITE,check_single_log,5,[{file,"logger_env_var_SUITE.erl"},{line,652}]},{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,537}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{ ...
+"""
+dream_reason = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,536}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_many_handlers,536},{test_server,ts_tc,1 ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """

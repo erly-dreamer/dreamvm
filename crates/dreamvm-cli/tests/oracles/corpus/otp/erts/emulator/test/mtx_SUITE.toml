@@ -31,6 +31,8 @@ corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
 budget_secs = 120
 
+# SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one
+# structural reason, so its divergences are not reviewed case by case.
 suite_classification = "OUT-OF-DOMAIN"
 suite_classification_note = """
 mtx_SUITE tests the C emulator's own rwlock implementation. Every one of its
@@ -107,3 +109,35 @@ name = "mtx_SUITE.erl"
 "hammer_tryrwlock_check" = "skipped"
 "init_per_suite" = "failed"
 "long_rwlock" = "skipped"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "init_per_suite"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot open shared object file: No such file or directory'"}}},[{mtx_SUITE,init_per_suite,1,[{file,"mtx_SUITE.erl"},{line,85}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1396}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{l ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{load,not_supported}}},[{mtx_SUITE,init_per_suite,1,[{file,"mtx_SUITE.erl"},{line,85}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1396}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{mtx_SUITE,init_per_suite,85},{test_server,ts_tc,1799},{test_server,run_te ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""

@@ -20,9 +20,9 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6220 cases. **5434 actually compared**, of which 4059 agree with C BEAM. 77 suites are fully compared and fully agreeing.
+268 suites, 6241 cases. **5394 actually compared**, of which 3997 agree with C BEAM. 76 suites are fully compared and fully agreeing.
 
-**786 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**847 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
 **30 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
@@ -46,16 +46,16 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `bs_match_misc_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_misc_SUITE.erl` | 13 | 0 | 0 | 0 | 13 |
 | `bs_match_tail_SUITE.erl` | `erts/emulator/test/bs_match_tail_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `bs_utf_SUITE.erl` | `erts/emulator/test/bs_utf_SUITE.erl` | 10 | 10 | 9 | 1 | 0 |
-| `busy_port_SUITE.erl` | `erts/emulator/test/busy_port_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
+| `busy_port_SUITE.erl` | `erts/emulator/test/busy_port_SUITE.erl` | 16 | 16 | 2 | 14 | 0 |
 | `call_trace_SUITE.erl` | `erts/emulator/test/call_trace_SUITE.erl` | 18 | 18 | 1 | 17 | 0 |
 | `code_SUITE.erl` (did not finish) | `erts/emulator/test/code_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
 | `code_parallel_load_SUITE.erl` | `erts/emulator/test/code_parallel_load_SUITE.erl` | 4 | 4 | 2 | 2 | 0 |
 | `counters_SUITE.erl` | `erts/emulator/test/counters_SUITE.erl` | 8 | 8 | 5 | 3 | 0 |
 | `crypto_SUITE.erl` | `erts/emulator/test/crypto_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
-| `ddll_SUITE.erl` | `erts/emulator/test/ddll_SUITE.erl` | 28 | 28 | 27 | 1 | 0 |
+| `ddll_SUITE.erl` | `erts/emulator/test/ddll_SUITE.erl` | 28 | 28 | 4 | 24 | 0 |
 | `decode_packet_SUITE.erl` | `erts/emulator/test/decode_packet_SUITE.erl` | 12 | 12 | 7 | 5 | 0 |
 | `dirty_bif_SUITE.erl` (did not finish) | `erts/emulator/test/dirty_bif_SUITE.erl` | 12 | 0 | 0 | 0 | 12 |
-| `dirty_nif_SUITE.erl` | `erts/emulator/test/dirty_nif_SUITE.erl` | 37 | 1 | 1 | 0 | 36 |
+| `dirty_nif_SUITE.erl` | `erts/emulator/test/dirty_nif_SUITE.erl` | 37 | 1 | 0 | 1 | 36 |
 | `distribution_SUITE.erl` (did not finish) | `erts/emulator/test/distribution_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
 | `driver_SUITE.erl` | `erts/emulator/test/driver_SUITE.erl` | 74 | 74 | 4 | 70 | 0 |
 | `dump_SUITE.erl` (did not finish) | `erts/emulator/test/dump_SUITE.erl` | 2 | 0 | 0 | 0 | 2 |
@@ -85,7 +85,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `message_queue_data_SUITE.erl` | `erts/emulator/test/message_queue_data_SUITE.erl` | 7 | 7 | 5 | 2 | 0 |
 | `module_info_SUITE.erl` | `erts/emulator/test/module_info_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
 | `monitor_SUITE.erl` (did not finish) | `erts/emulator/test/monitor_SUITE.erl` | 22 | 0 | 0 | 0 | 22 |
-| `mtx_SUITE.erl` | `erts/emulator/test/mtx_SUITE.erl` | 24 | 1 | 1 | 0 | 23 |
+| `mtx_SUITE.erl` | `erts/emulator/test/mtx_SUITE.erl` | 24 | 1 | 0 | 1 | 23 |
 | `multi_load_SUITE.erl` | `erts/emulator/test/multi_load_SUITE.erl` | 5 | 5 | 3 | 2 | 0 |
 | `native_record_SUITE.erl` | `erts/emulator/test/native_record_SUITE.erl` | 11 | 11 | 7 | 4 | 0 |
 | `nested_SUITE.erl` | `erts/emulator/test/nested_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
@@ -98,7 +98,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `persistent_term_SUITE.erl` | `erts/emulator/test/persistent_term_SUITE.erl` | 24 | 24 | 7 | 17 | 0 |
 | `port_SUITE.erl` (did not finish) | `erts/emulator/test/port_SUITE.erl` | 4 | 0 | 0 | 0 | 4 |
 | `port_bif_SUITE.erl` | `erts/emulator/test/port_bif_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
-| `port_trace_SUITE.erl` | `erts/emulator/test/port_trace_SUITE.erl` | 25 | 4 | 4 | 0 | 21 |
+| `port_trace_SUITE.erl` | `erts/emulator/test/port_trace_SUITE.erl` | 46 | 4 | 4 | 0 | 42 |
 | `prim_eval_SUITE.erl` | `erts/emulator/test/prim_eval_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `process_SUITE.erl` (did not finish) | `erts/emulator/test/process_SUITE.erl` | 16 | 0 | 0 | 0 | 16 |
 | `process_max_heap_size_SUITE.erl` | `erts/emulator/test/process_max_heap_size_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
@@ -168,7 +168,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `global_group_SUITE.erl` | `lib/kernel/test/global_group_SUITE.erl` | 12 | 12 | 2 | 10 | 0 |
 | `group_SUITE.erl` | `lib/kernel/test/group_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `heart_SUITE.erl` | `lib/kernel/test/heart_SUITE.erl` | 14 | 14 | 6 | 8 | 0 |
-| `inet_SUITE.erl` | `lib/kernel/test/inet_SUITE.erl` | 40 | 27 | 18 | 9 | 13 |
+| `inet_SUITE.erl` | `lib/kernel/test/inet_SUITE.erl` | 40 | 27 | 20 | 7 | 13 |
 | `inet_res_SUITE.erl` | `lib/kernel/test/inet_res_SUITE.erl` | 28 | 17 | 17 | 0 | 11 |
 | `inet_sockopt_SUITE.erl` | `lib/kernel/test/inet_sockopt_SUITE.erl` | 22 | 21 | 17 | 4 | 1 |
 | `init_SUITE.erl` (did not finish) | `lib/kernel/test/init_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
@@ -177,7 +177,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `kernel_config_SUITE.erl` | `lib/kernel/test/kernel_config_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
 | `logger_SUITE.erl` | `lib/kernel/test/logger_SUITE.erl` | 32 | 32 | 27 | 5 | 0 |
 | `logger_disk_log_h_SUITE.erl` | `lib/kernel/test/logger_disk_log_h_SUITE.erl` | 31 | 29 | 24 | 5 | 2 |
-| `logger_env_var_SUITE.erl` | `lib/kernel/test/logger_env_var_SUITE.erl` | 38 | 38 | 36 | 2 | 0 |
+| `logger_env_var_SUITE.erl` | `lib/kernel/test/logger_env_var_SUITE.erl` | 38 | 38 | 33 | 5 | 0 |
 | `logger_filters_SUITE.erl` | `lib/kernel/test/logger_filters_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `logger_formatter_SUITE.erl` | `lib/kernel/test/logger_formatter_SUITE.erl` | 20 | 20 | 20 | 0 | 0 |
 | `logger_legacy_SUITE.erl` | `lib/kernel/test/logger_legacy_SUITE.erl` | 10 | 10 | 10 | 0 | 0 |
@@ -198,7 +198,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 16 | 10 | 6 | 0 |
 | `seq_trace_SUITE.erl` | `lib/kernel/test/seq_trace_SUITE.erl` | 22 | 22 | 9 | 13 | 0 |
 | `socket_SUITE.erl` | `lib/kernel/test/socket_SUITE.erl` | 101 | 97 | 71 | 26 | 4 |
-| `socket_api_SUITE.erl` | `lib/kernel/test/socket_api_SUITE.erl` | 154 | 128 | 74 | 54 | 26 |
+| `socket_api_SUITE.erl` | `lib/kernel/test/socket_api_SUITE.erl` | 154 | 88 | 52 | 36 | 66 |
 | `socket_sctp_SUITE.erl` | `lib/kernel/test/socket_sctp_SUITE.erl` | 34 | 2 | 0 | 2 | 32 |
 | `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 6 | 3 | 3 | 0 | 3 |
 | `socket_traffic_SUITE.erl` | `lib/kernel/test/socket_traffic_SUITE.erl` | 73 | 73 | 26 | 47 | 0 |
@@ -824,6 +824,25 @@ too-general claim.
 
 - **`utf8_roundtrip`** — UNCLASSIFIED. 
 
+### `busy_port_SUITE.erl`
+
+`erts/emulator/test/busy_port_SUITE.erl`
+
+- **`busy_with_signals`** — UNCLASSIFIED. 
+- **`hard_busy_driver`** — UNCLASSIFIED. 
+- **`io_to_busy`** — UNCLASSIFIED. 
+- **`message_order`** — UNCLASSIFIED. 
+- **`multiple_writers`** — UNCLASSIFIED. 
+- **`no_trap_exit`** — UNCLASSIFIED. 
+- **`no_trap_exit_unlinked`** — UNCLASSIFIED. 
+- **`scheduling_busy_link`** — UNCLASSIFIED. 
+- **`scheduling_delay_busy`** — UNCLASSIFIED. 
+- **`scheduling_delay_busy_nosuspend`** — UNCLASSIFIED. 
+- **`send_3`** — UNCLASSIFIED. 
+- **`soft_busy_driver`** — UNCLASSIFIED. 
+- **`system_monitor`** — UNCLASSIFIED. 
+- **`trap_exit`** — UNCLASSIFIED. 
+
 ### `call_trace_SUITE.erl`
 
 `erts/emulator/test/call_trace_SUITE.erl`
@@ -872,7 +891,30 @@ too-general claim.
 
 `erts/emulator/test/ddll_SUITE.erl`
 
+- **`ddll_test`** — UNCLASSIFIED. 
+- **`delayed_unload_with_ports`** — UNCLASSIFIED. 
+- **`errors`** — UNCLASSIFIED. 
+- **`forced_port_killing`** — UNCLASSIFIED. 
+- **`load_and_unload`** — UNCLASSIFIED. 
+- **`load_fail_init`** — UNCLASSIFIED. 
+- **`lock_driver`** — UNCLASSIFIED. 
+- **`monitor_demonitor`** — UNCLASSIFIED. 
+- **`monitor_demonitor_load`** — UNCLASSIFIED. 
 - **`more_error_codes`** — UNCLASSIFIED. 
+- **`new_interface`** — UNCLASSIFIED. 
+- **`no_trap_exit_and_kill_ports`** — UNCLASSIFIED. 
+- **`no_unload_due_to_process_exit`** — UNCLASSIFIED. 
+- **`no_unload_due_to_process_exit_2`** — UNCLASSIFIED. 
+- **`properties`** — UNCLASSIFIED. 
+- **`reference_count`** — UNCLASSIFIED. 
+- **`reload_pending`** — UNCLASSIFIED. 
+- **`reload_pending_fail_init`** — UNCLASSIFIED. 
+- **`reload_pending_kill`** — UNCLASSIFIED. 
+- **`unload_due_to_process_exit`** — UNCLASSIFIED. 
+- **`unload_on_process_exit`** — UNCLASSIFIED. 
+- **`unload_reload_thingie`** — UNCLASSIFIED. 
+- **`unload_reload_thingie_2`** — UNCLASSIFIED. 
+- **`unload_reload_thingie_3`** — UNCLASSIFIED. 
 
 ### `decode_packet_SUITE.erl`
 
@@ -883,6 +925,12 @@ too-general claim.
 - **`ipv6`** — UNCLASSIFIED. 
 - **`packet_size`** — UNCLASSIFIED. 
 - **`ssl`** — UNCLASSIFIED. 
+
+### `dirty_nif_SUITE.erl`
+
+`erts/emulator/test/dirty_nif_SUITE.erl`
+
+- **`init_per_suite`** — UNCLASSIFIED. 
 
 ### `driver_SUITE.erl`
 
@@ -1837,6 +1885,12 @@ it are two different decisions, and only the first is settled.
 - **`native`** — UNCLASSIFIED. 
 - **`nifs`** — UNCLASSIFIED. 
 
+### `mtx_SUITE.erl`
+
+`erts/emulator/test/mtx_SUITE.erl`
+
+- **`init_per_suite`** — UNCLASSIFIED. 
+
 ### `multi_load_SUITE.erl`
 
 `erts/emulator/test/multi_load_SUITE.erl`
@@ -1895,6 +1949,53 @@ it are two different decisions, and only the first is settled.
 `erts/emulator/test/port_bif_SUITE.erl`
 
 - **`port_info_race`** — UNCLASSIFIED. 
+
+### `port_trace_SUITE.erl`
+
+`erts/emulator/test/port_trace_SUITE.erl`
+
+- **`call`** — UNCLASSIFIED. 
+- **`call #2`** — UNCLASSIFIED. 
+- **`command`** — UNCLASSIFIED. 
+- **`command #2`** — UNCLASSIFIED. 
+- **`connect`** — UNCLASSIFIED. 
+- **`connect #2`** — UNCLASSIFIED. 
+- **`control`** — UNCLASSIFIED. 
+- **`control #2`** — UNCLASSIFIED. 
+- **`driver_output_term`** — UNCLASSIFIED. 
+- **`driver_output_term #2`** — UNCLASSIFIED. 
+- **`driver_remote_send_term`** — UNCLASSIFIED. 
+- **`driver_remote_send_term #2`** — UNCLASSIFIED. 
+- **`driver_send_term`** — UNCLASSIFIED. 
+- **`driver_send_term #2`** — UNCLASSIFIED. 
+- **`failure`** — UNCLASSIFIED. 
+- **`failure #2`** — UNCLASSIFIED. 
+- **`failure_atom`** — UNCLASSIFIED. 
+- **`failure_atom #2`** — UNCLASSIFIED. 
+- **`failure_eof`** — UNCLASSIFIED. 
+- **`failure_eof #2`** — UNCLASSIFIED. 
+- **`failure_posix`** — UNCLASSIFIED. 
+- **`failure_posix #2`** — UNCLASSIFIED. 
+- **`open_close`** — UNCLASSIFIED. 
+- **`open_close #2`** — UNCLASSIFIED. 
+- **`output`** — UNCLASSIFIED. 
+- **`output #2`** — UNCLASSIFIED. 
+- **`output2`** — UNCLASSIFIED. 
+- **`output2 #2`** — UNCLASSIFIED. 
+- **`output_binary`** — UNCLASSIFIED. 
+- **`output_binary #2`** — UNCLASSIFIED. 
+- **`output_term`** — UNCLASSIFIED. 
+- **`output_term #2`** — UNCLASSIFIED. 
+- **`outputv`** — UNCLASSIFIED. 
+- **`outputv #2`** — UNCLASSIFIED. 
+- **`port_specs`** — UNCLASSIFIED. 
+- **`port_specs #2`** — UNCLASSIFIED. 
+- **`ports`** — UNCLASSIFIED. 
+- **`ports #2`** — UNCLASSIFIED. 
+- **`send_term`** — UNCLASSIFIED. 
+- **`send_term #2`** — UNCLASSIFIED. 
+- **`set_timer`** — UNCLASSIFIED. 
+- **`set_timer #2`** — UNCLASSIFIED. 
 
 ### `ref_SUITE.erl`
 
@@ -7379,22 +7480,6 @@ module has no clause for, so the failure is at the boundary between DREAM's
 
 ADDRESS. `inet:getifaddrs/0` is how a program finds its own addresses, so this
 is reachable from ordinary code rather than only from the suite.
-- **`hosts_file_quirks`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`missing_hosts_reload`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 - **`parse_address`** — ADDRESS. Three separate `inet` option and address gaps that share only the module.
 
 `parse_address` gets `{error, einval}` where OTP parses the address
@@ -8236,26 +8321,11 @@ filesync) never gets to run.
 
 `lib/kernel/test/logger_env_var_SUITE.erl`
 
-- **`default`** — VERIFY. Stale, and in the direction that is easy to misread. These two rows record OTP
-`failed` against DREAM `ok`, which reads as DREAM outperforming the reference.
-A re-run on today's main reports both as `recorded ok, observed failed`: DREAM
-now fails them the same way OTP does, on `{badmatch,{ok,{badrpc,nodedown},...}}`
-from `logger_test_lib`'s peer node.
-
-So neither engine can run this suite's node-based cases under the corpus
-harness (OTP fails 31 of 38 itself), and the pair proves nothing about DREAM in
-either direction. VERIFY, and what settles it is a re-record: if DREAM fails
-them too, the rows disappear.
-- **`error_logger_tty`** — VERIFY. Stale, and in the direction that is easy to misread. These two rows record OTP
-`failed` against DREAM `ok`, which reads as DREAM outperforming the reference.
-A re-run on today's main reports both as `recorded ok, observed failed`: DREAM
-now fails them the same way OTP does, on `{badmatch,{ok,{badrpc,nodedown},...}}`
-from `logger_test_lib`'s peer node.
-
-So neither engine can run this suite's node-based cases under the corpus
-harness (OTP fails 31 of 38 itself), and the pair proves nothing about DREAM in
-either direction. VERIFY, and what settles it is a re-record: if DREAM fails
-them too, the rows disappear.
+- **`logger_filters`** — UNCLASSIFIED. 
+- **`logger_filters_stop`** — UNCLASSIFIED. 
+- **`logger_many_handlers_default_first`** — UNCLASSIFIED. 
+- **`logger_many_handlers_default_last`** — UNCLASSIFIED. 
+- **`logger_many_handlers_default_last_broken_filter`** — UNCLASSIFIED. 
 
 ### `logger_proxy_SUITE.erl`
 
@@ -9276,21 +9346,6 @@ is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
 
 ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
 DREAM gave, is one evaluator log away and is the next thing to read.
-- **`api_b_open_and_close_tcp6`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
-at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
-reporting that step 10 of its scripted sequence got an invalid answer, and they
-span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
-seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
-`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
-one step further and die on `unexpected_exit` or a `badmatch` inside the same
-scripted exchange.
-
-That it fails identically for tcp and udp and local sockets says the divergence
-is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
-`socket` broadly works.
-
-ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
-DREAM gave, is one evaluator log away and is the next thing to read.
 - **`api_b_open_and_close_tcpL`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
 at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
 reporting that step 10 of its scripted sequence got an invalid answer, and they
@@ -9307,21 +9362,6 @@ is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
 ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
 DREAM gave, is one evaluator log away and is the next thing to read.
 - **`api_b_open_and_close_udp4`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
-at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
-reporting that step 10 of its scripted sequence got an invalid answer, and they
-span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
-seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
-`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
-one step further and die on `unexpected_exit` or a `badmatch` inside the same
-scripted exchange.
-
-That it fails identically for tcp and udp and local sockets says the divergence
-is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
-`socket` broadly works.
-
-ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
-DREAM gave, is one evaluator log away and is the next thing to read.
-- **`api_b_open_and_close_udp6`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
 at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
 reporting that step 10 of its scripted sequence got an invalid answer, and they
 span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
@@ -9366,6 +9406,7 @@ is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
 
 ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
 DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_send_and_recv_stream_sctp4`** — UNCLASSIFIED. 
 - **`api_b_sendmsg_and_recvmsg_seqpL`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
 at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
 reporting that step 10 of its scripted sequence got an invalid answer, and they
@@ -9403,13 +9444,6 @@ refused, and `api_m_error_bind` binds an address the case expects to fail.
 
 ADDRESS, and it is the silent direction: a program that relies on the error to
 detect a bad message or a taken address gets an `ok` here and finds out later.
-- **`api_b_sendmsg_iov_dgram_inet6`** — ADDRESS. DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
-these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
-(inet, inet6 and local) sends a datagram with an iov the case expects to be
-refused, and `api_m_error_bind` binds an address the case expects to fail.
-
-ADDRESS, and it is the silent direction: a program that relies on the error to
-detect a bad message or a taken address gets an `ok` here and finds out later.
 - **`api_b_sendmsg_iov_dgram_local`** — ADDRESS. DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
 these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
 (inet, inet6 and local) sends a datagram with an iov the case expects to be
@@ -9418,15 +9452,6 @@ refused, and `api_m_error_bind` binds an address the case expects to fail.
 ADDRESS, and it is the silent direction: a program that relies on the error to
 detect a bad message or a taken address gets an `ok` here and finds out later.
 - **`api_ffd_open_wd_and_info_tcp4`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
-All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
-without domain) and then ask for the socket's info; the evaluator reports
-`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
-raised inside the info path rather than an error being returned.
-
-ADDRESS. A crash rather than an error value is the part that matters: opening
-from an fd is how a socket handed over by another program enters the VM, and
-`info/1` is the first thing a caller does with it.
-- **`api_ffd_open_wd_and_info_tcp6`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
 All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
 without domain) and then ask for the socket's info; the evaluator reports
 `{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
@@ -9444,15 +9469,6 @@ raised inside the info path rather than an error being returned.
 ADDRESS. A crash rather than an error value is the part that matters: opening
 from an fd is how a socket handed over by another program enters the VM, and
 `info/1` is the first thing a caller does with it.
-- **`api_ffd_open_wd_and_info_udp6`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
-All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
-without domain) and then ask for the socket's info; the evaluator reports
-`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
-raised inside the info path rather than an error being returned.
-
-ADDRESS. A crash rather than an error value is the part that matters: opening
-from an fd is how a socket handed over by another program enters the VM, and
-`info/1` is the first thing a caller does with it.
 - **`api_ffd_open_wod_and_info_tcp4`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
 All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
 without domain) and then ask for the socket's info; the evaluator reports
@@ -9462,25 +9478,7 @@ raised inside the info path rather than an error being returned.
 ADDRESS. A crash rather than an error value is the part that matters: opening
 from an fd is how a socket handed over by another program enters the VM, and
 `info/1` is the first thing a caller does with it.
-- **`api_ffd_open_wod_and_info_tcp6`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
-All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
-without domain) and then ask for the socket's info; the evaluator reports
-`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
-raised inside the info path rather than an error being returned.
-
-ADDRESS. A crash rather than an error value is the part that matters: opening
-from an fd is how a socket handed over by another program enters the VM, and
-`info/1` is the first thing a caller does with it.
 - **`api_ffd_open_wod_and_info_udp4`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
-All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
-without domain) and then ask for the socket's info; the evaluator reports
-`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
-raised inside the info path rather than an error being returned.
-
-ADDRESS. A crash rather than an error value is the part that matters: opening
-from an fd is how a socket handed over by another program enters the VM, and
-`info/1` is the first thing a caller does with it.
-- **`api_ffd_open_wod_and_info_udp6`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
 All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
 without domain) and then ask for the socket's info; the evaluator reports
 `{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
@@ -9546,54 +9544,6 @@ the `timestamp` family changes what arrives in control messages.
 
 ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
 missing is the capability.
-- **`api_opt_ipv6_mopts_udp6`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
-mechanism beyond the option surface.
-
-`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
-`{invalid, {msg, ...}}`, so the option is set and the control message that comes
-back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
-the error-queue path. `api_opt_simple_otp_options` and
-`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
-`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
-`api_opt_simple_otp_meta_option` exceed their timetraps.
-
-`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
-debug entry point is a stub.
-
-ADDRESS. Grouped because they are all option-surface rows, listed separately
-because they are at least four fixes.
-- **`api_opt_ipv6_recverr_udp6`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
-mechanism beyond the option surface.
-
-`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
-`{invalid, {msg, ...}}`, so the option is set and the control message that comes
-back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
-the error-queue path. `api_opt_simple_otp_options` and
-`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
-`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
-`api_opt_simple_otp_meta_option` exceed their timetraps.
-
-`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
-debug entry point is a stub.
-
-ADDRESS. Grouped because they are all option-surface rows, listed separately
-because they are at least four fixes.
-- **`api_opt_ipv6_tclass_udp6`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
-mechanism beyond the option surface.
-
-`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
-`{invalid, {msg, ...}}`, so the option is set and the control message that comes
-back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
-the error-queue path. `api_opt_simple_otp_options` and
-`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
-`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
-`api_opt_simple_otp_meta_option` exceed their timetraps.
-
-`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
-debug entry point is a stub.
-
-ADDRESS. Grouped because they are all option-surface rows, listed separately
-because they are at least four fixes.
 - **`api_opt_simple_otp_controlling_process`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
 mechanism beyond the option surface.
 
@@ -9675,6 +9625,7 @@ the `timestamp` family changes what arrives in control messages.
 
 ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
 missing is the capability.
+- **`api_opt_sock_debug`** — UNCLASSIFIED. 
 - **`api_opt_sock_dontroute`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
 fails: each of these records its own refusal, for example
 `Not Supported: tcp option congestion`, `Not Supported: socket option
@@ -9709,6 +9660,7 @@ the `timestamp` family changes what arrives in control messages.
 
 ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
 missing is the capability.
+- **`api_opt_sock_passcred_tcp4`** — UNCLASSIFIED. 
 - **`api_opt_sock_priority_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
 fails: each of these records its own refusal, for example
 `Not Supported: tcp option congestion`, `Not Supported: socket option
@@ -9760,6 +9712,7 @@ the `timestamp` family changes what arrives in control messages.
 
 ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
 missing is the capability.
+- **`api_opt_sock_sndlowat_udp4`** — UNCLASSIFIED. 
 - **`api_opt_sock_timestamp_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
 fails: each of these records its own refusal, for example
 `Not Supported: tcp option congestion`, `Not Supported: socket option
@@ -9930,22 +9883,6 @@ the `timestamp` family changes what arrives in control messages.
 
 ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
 missing is the capability.
-- **`api_to_connect_tcp4`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`api_to_connect_tcp6`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 
 ### `socket_sctp_SUITE.erl`
 

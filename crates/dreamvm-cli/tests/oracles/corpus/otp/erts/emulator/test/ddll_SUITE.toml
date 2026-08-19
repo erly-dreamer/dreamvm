@@ -96,11 +96,376 @@ name = "ddll_SUITE.erl"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "ddll_test"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,load_echo_driver,1,[{file,"ddll_SUITE.erl"},{line,967}]},{ddll_SUITE,ddll_test,1,[{file,"ddll_SUITE.erl"},{line,743}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,loaded_drivers,0,[{file,"erl_ddll.erl"},{line,737}]},{ddll_SUITE,load_echo_driver,1,[{file,"ddll_SUITE.erl"},{line,966}]},{ddll_SUITE,ddll_test,1,[{file,"ddll_SUITE.erl"},{line,743}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl" ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "delayed_unload_with_ports"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{erl_ddll,info,[echo_drv,port_count],[]},{ddll_SUITE,delayed_unload_with_ports,1,[{file,"ddll_SUITE.erl"},{line,111}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_ddll,info},{ddll_SUITE,delayed_unload_with_port ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,delayed_unload_with_ports,1,[{file,"ddll_SUITE.erl"},{line,108}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"t ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "errors"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,errors,1,[{file,"ddll_SUITE.erl"},{line,776}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,errors,776},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1 ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,loaded_drivers,0,[{file,"erl_ddll.erl"},{line,737}]},{ddll_SUITE,errors,1,[{file,"ddll_SUITE.erl"},{line,773}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.er ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "forced_port_killing"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,forced_port_killing,1,[{file,"ddll_SUITE.erl"},{line,578}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,forced_port_killing,578},{test_server,ts_tc,1799},{test_se ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,forced_port_killing,1,[{file,"ddll_SUITE.erl"},{line,578}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "load_and_unload"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,load_and_unload,1,[{file,"ddll_SUITE.erl"},{line,939}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,load_and_unload,939},{test_server,ts_tc,1799},{test_server,run ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,loaded_drivers,0,[{file,"erl_ddll.erl"},{line,737}]},{ddll_SUITE,load_and_unload,1,[{file,"ddll_SUITE.erl"},{line,938}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "load_fail_init"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,load_fail_init,1,[{file,"ddll_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,load_fail_init,403},{test_server,ts_tc,1799},{test_server,run_t ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,load_fail_init,1,[{file,"ddll_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server. ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "lock_driver"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,lock_driver,1,[{file,"ddll_SUITE.erl"},{line,953}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,lock_driver,953},{test_server,ts_tc,1799},{test_server,run_test_ca ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,lock_driver,1,[{file,"ddll_SUITE.erl"},{line,953}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "monitor_demonitor"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{erl_ddll,info,[echo_drv,awaiting_unload],[]},{ddll_SUITE,monitor_demonitor,1,[{file,"ddll_SUITE.erl"},{line,642}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_ddll,info},{ddll_SUITE,monitor_demonitor,642},{tes ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,monitor_demonitor,1,[{file,"ddll_SUITE.erl"},{line,639}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serv ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "monitor_demonitor_load"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,monitor_demonitor_load,1,[{file,"ddll_SUITE.erl"},{line,652}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,monitor_demonitor_load,652},{test_server,ts_tc,1799},{t ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,monitor_demonitor_load,1,[{file,"ddll_SUITE.erl"},{line,652}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
 
 [[suite.divergence]]
 case = "more_error_codes"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,more_error_codes,1,[{file,"ddll_SUITE.erl"},{line,564}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serve ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "new_interface"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,new_interface,1,[{file,"ddll_SUITE.erl"},{line,679}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,new_interface,679},{test_server,ts_tc,1799},{test_server,run_tes ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{ddll_SUITE,new_interface,1,[{file,"ddll_SUITE.erl"},{line,679}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line, ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "no_trap_exit_and_kill_ports"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,'-no_trap_exit_and_kill_ports/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,612}]}]}}}},[{ddll_SUITE,no_trap_exit_and_kill_ports,1,[{file,"ddll_SUITE.erl"},{line,622}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,13 ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-no_trap_exit_and_kill_ports/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,612}]}]}}}},[{ddll_SUITE,no_trap_exit_and_kill_ports,1,[{file,"ddll_SUITE.erl"},{line,622}]},{test_server,ts_tc,3,[{file,"tes ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "no_unload_due_to_process_exit"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,'-no_unload_due_to_process_exit/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,164}]}]}}}},[{ddll_SUITE,no_unload_due_to_process_exit,1,[{file,"ddll_SUITE.erl"},{line,173}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{lin ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-no_unload_due_to_process_exit/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,164}]}]}}}},[{ddll_SUITE,no_unload_due_to_process_exit,1,[{file,"ddll_SUITE.erl"},{line,173}]},{test_server,ts_tc,3,[{file, ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "no_unload_due_to_process_exit_2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,'-no_unload_due_to_process_exit_2/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,196}]}]}}}},[{ddll_SUITE,no_unload_due_to_process_exit_2,1,[{file,"ddll_SUITE.erl"},{line,205}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"}, ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-no_unload_due_to_process_exit_2/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,196}]}]}}}},[{ddll_SUITE,no_unload_due_to_process_exit_2,1,[{file,"ddll_SUITE.erl"},{line,205}]},{test_server,ts_tc,3,[{f ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "properties"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{badmatch,{error,{open_error,-10}}}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "reference_count"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{badmatch,{error,{open_error,-10}}}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "reload_pending"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,'-reload_pending/1-fun-1-',3,[{file,"ddll_SUITE.erl"},{line,350}]}]}}}},[{ddll_SUITE,reload_pending,1,[{file,"ddll_SUITE.erl"},{line,361}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_tes ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-reload_pending/1-fun-1-',3,[{file,"ddll_SUITE.erl"},{line,350}]}]}}}},[{ddll_SUITE,reload_pending,1,[{file,"ddll_SUITE.erl"},{line,361}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799} ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "reload_pending_fail_init"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,'-reload_pending_fail_init/1-fun-2-',3,[{file,"ddll_SUITE.erl"},{line,435}]}]}}}},[{ddll_SUITE,reload_pending_fail_init,1,[{file,"ddll_SUITE.erl"},{line,446}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}, ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-reload_pending_fail_init/1-fun-2-',3,[{file,"ddll_SUITE.erl"},{line,435}]}]}}}},[{ddll_SUITE,reload_pending_fail_init,1,[{file,"ddll_SUITE.erl"},{line,446}]},{test_server,ts_tc,3,[{file,"test_serv ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "reload_pending_kill"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,'-reload_pending_kill/1-fun-1-',3,[{file,"ddll_SUITE.erl"},{line,483}]}]}}}},[{ddll_SUITE,reload_pending_kill,1,[{file,"ddll_SUITE.erl"},{line,503}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_serv ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-reload_pending_kill/1-fun-1-',3,[{file,"ddll_SUITE.erl"},{line,483}]}]}}}},[{ddll_SUITE,reload_pending_kill,1,[{file,"ddll_SUITE.erl"},{line,503}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "unload_due_to_process_exit"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,'-unload_due_to_process_exit/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,135}]}]}}}},[{ddll_SUITE,unload_due_to_process_exit,1,[{file,"ddll_SUITE.erl"},{line,144}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308 ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-unload_due_to_process_exit/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,135}]}]}}}},[{ddll_SUITE,unload_due_to_process_exit,1,[{file,"ddll_SUITE.erl"},{line,144}]},{test_server,ts_tc,3,[{file,"test_ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "unload_on_process_exit"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,false},[{ddll_SUITE,unload_on_process_exit,1,[{file,"ddll_SUITE.erl"},{line,95}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,unload_on_process_exit,95},{test_server,ts_tc,1799},{test_server,run_test_c ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,loaded_drivers,0,[{file,"erl_ddll.erl"},{line,737}]},{ddll_SUITE,unload_on_process_exit,1,[{file,"ddll_SUITE.erl"},{line,79}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file, ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "unload_reload_thingie"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,unload_reload_thingie,1,[{file,"ddll_SUITE.erl"},{line,222}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,unload_reload_thingie,222},{test_server,ts_tc,1799},{tes ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,unload_reload_thingie,1,[{file,"ddll_SUITE.erl"},{line,222}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "unload_reload_thingie_2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,unload_reload_thingie_2,1,[{file,"ddll_SUITE.erl"},{line,262}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,unload_reload_thingie_2,262},{test_server,ts_tc,1799}, ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,unload_reload_thingie_2,1,[{file,"ddll_SUITE.erl"},{line,262}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"tes ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "unload_reload_thingie_3"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{ddll_SUITE,unload_reload_thingie_3,1,[{file,"ddll_SUITE.erl"},{line,302}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,unload_reload_thingie_3,302},{test_server,ts_tc,1799}, ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,unload_reload_thingie_3,1,[{file,"ddll_SUITE.erl"},{line,302}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"tes ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
