@@ -231,8 +231,9 @@ its home is the store's own; and refusing a reservation that still carries a
 table seat is the store's counterpart of the seat authority.
 
 The scheduler-owned operations that are neither a resident visit nor a state
-read fall into four groups, each of which has to name what the store owes it
-before the field is cut. Publication of pending work (traps, spawn intents,
+read fall into four groups. Each has an owner entry whose documentation names
+what the store owes it, so the cut redirects one body per operation rather than
+deciding per call site. Publication of pending work (traps, spawn intents,
 parked introspection) is already the store's `PendingResidentKind`, but the
 publication key changes from an exact pid to a generation-checked resident
 address, so a retired slot can no longer be handed back at all while a resident
@@ -244,17 +245,38 @@ the acceptance guarantee that closes the exit-after-drain race. Await timers and
 fiber wake arming need no new store primitive at all; they are compositions
 whose order is load-bearing, arming the wheel before retaining the minted ref so
 a vanished resident leaves a lazy tombstone rather than a retained ref for a
-timer that was never armed, and clearing a fiber wake is a plain resident write
-that was never scheduler-owned. Pending-work limits are mostly present as
-`limited_residents`, but the store still owes a membership-emptiness predicate:
-the obvious substitute allocates a pid vector on the path the table
-deliberately keeps allocation-free, and resolving one effective limit has to
-read the cached defaults and answer from them before reaching any resident. Wake
-nomination and the fiber-apply cancel queue are present except for the drained
-buffer's return, which exists inside the store's own drain but not as an
-operation the run loop can call; and that run-loop drain stays where it is,
-because the store's same-named drain queues any parked nominee without the
-eligibility translation the pool applies.
+timer that was never armed. Clearing a fiber wake, taking a fired receive
+timer's resume IP, and taking a spawn intent turn out not to be scheduler-owned
+at all: all three are plain resident writes and are already expressed as visits.
+Pending-work limits are mostly present as `limited_residents`, but the store
+still owes a membership-emptiness predicate: the obvious substitute allocates a
+pid vector on the path the table deliberately keeps allocation-free, and
+resolving one effective limit has to read the cached defaults and answer from
+them before reaching any resident. Resident enumeration splits deliberately in
+two, an owned pid vector for a caller that keeps identities past the walk and an
+allocation-free scan for a per-iteration question. Wake nomination and the
+fiber-apply cancel queue are present except for the drained buffer's return,
+which exists inside the store's own drain but not as an operation the run loop
+can call; and that run-loop drain stays where it is, because the store's
+same-named drain queues any parked nominee without the eligibility translation
+the pool applies.
+
+Delivery and distribution are a fifth group, and none of them splits into
+halves. Each needs the state half's directory, routing, alias or name registry
+AND the target resident's mailbox in one operation, so none becomes a
+`ProcessState` call after the cut and none becomes a pure resident visit; they
+stay owner methods whose bodies reach residents through a visit instead of a
+local pid map. Two of them are deliberately not folded into the semantic
+surface's similarly named operation: a protocol DOWN for a monitor that
+resolved while it was being established nominates a wake and consumes no custom
+tag, where `ResidentOps::deliver_immediate_process_down` does the opposite.
+
+What still names the storage outside the kernel is the run slice's own current
+resident, plus the two task seats that hold a resident borrow for as long as the
+seated task lives. Under the store the current resident is the LEASE rather than
+a lookup: its body is withdrawn from the arena for the duration of the slice, so
+a keyed store visit would not find it. Those convert with the run-slice lease
+and the pool task map, not with a mechanical pass.
 
 The production switch still must prove VM, PID, directory, route, lifecycle,
 resident, slot, and lease generations, attachment recovery, and final-thread
