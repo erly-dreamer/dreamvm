@@ -128,6 +128,41 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   a single local open/close instead of asserting process-global absolute
   values.
 
+## Modern socket string-valued options
+
+### A binary value for `bindtodevice` or `congestion` is measured past its end
+
+- **Audit:** when an option takes a string, does the runtime you are matching
+  bound the value by the binary's length or by a NUL scan? If it scans, a
+  binary value has no stable answer and cannot be an oracle.
+- **What bit us:** OTP 29.0.5's `esock_setopt_str_opt` measures a binary value
+  with `esock_strnlen(bin.data, max - 1)` and never reads `bin.size`. An
+  `ErlNifBinary` is not NUL-terminated, so
+  `socket:setopt(S, {socket, bindtodevice}, <<"lo">>)` answers `ok` on one run
+  and `{error, enodev}` on another, and `<<"">>` answers `{error, enodev}`
+  where `""` answers `ok`. The charlist branch is bounded and correct.
+- **Mitigation:** DREAM truncates at the first NUL inside the binary's own
+  bytes and at `max - 1`, matching what the charlist branch produces for the
+  same characters. Binary-valued string options are therefore left out of the
+  option-table differential; the charlist form and the getter are locked. See
+  the [upstream issue](upstream-issues.md#otp-esock-setopt-str-opt-binary-overread).
+- **Test:** the option-table differential writes `bindtodevice` and
+  `congestion` as charlists only, and reads both back.
+
+### `SO_BINDTODEVICE` needs `CAP_NET_RAW` only to *re*bind
+
+- **Audit:** an option whose first write succeeds and whose second fails is not
+  necessarily flaky. Check whether the kernel's permission test is conditional
+  on current state.
+- **What bit us:** Linux's `sock_bindtoindex_locked` tests
+  `sk->sk_bound_dev_if && !ns_capable(..., CAP_NET_RAW)`, so an unprivileged
+  process may bind an unbound socket to a device once and gets `EPERM` for
+  every write after that. A probe that writes the option twice therefore reads
+  `[ok, {error, eperm}]` and is stable, not intermittent.
+- **Mitigation:** none needed; both engines take the same syscall path and
+  agree. Worth knowing before deleting the second write as "flaky".
+- **Test:** the option-table differential writes it twice deliberately.
+
 ## Modern socket address validation
 
 ### `socket:connect/2,3` reports `einval` where every other entry point reports `{invalid, sockaddr}`

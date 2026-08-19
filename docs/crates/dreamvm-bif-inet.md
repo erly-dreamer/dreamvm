@@ -449,15 +449,27 @@ one using the caller's descriptor directly. Closing clears none of that, so a
 closed adopted socket still reports its origin. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
 actual smaller host surface: IPv6, Unix-domain streams, IP/TCP/UDP and SCTP
-where the kernel provides it, sendfile, socket
-metadata, the Linux message-flag table, boolean options
-`reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
-`tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing, linger,
-IPv4 packet lifetime and type of service, the IPv6 unicast hop limit, the IPv6
-traffic class, the IPv6 multicast controls (`multicast_hops`,
-`multicast_if`, `multicast_loop`, and `add_membership` / `drop_membership`),
-and the IPv6 receive-ancillary enables (`recvtclass`, `recvhoplimit`,
-`hoplimit`, `recvpktinfo`, and `flowinfo`).
+where the kernel provides it, sendfile, socket metadata, the Linux
+message-flag table, and the option surface below.
+
+Kernel options live in a declarative table, one row per option naming its
+`setsockopt(2)` level and number and one of four value shapes: boolean,
+integer, unsigned integer, and NUL-padded string. That mirrors OTP's own
+`optLevel*` tables and their `bool_opt` / `int_opt` / `uint_opt` / `str_opt`
+codecs, and it is also what the capability queries read, so an option cannot be
+hosted without being reported or reported without being hosted (a unit test
+asserts both directions). The `socket`, `ip`, `ipv6`, `tcp`, and `udp` levels
+all have rows. A row can be marked absent on a target that lacks the option, as
+OTP's `#ifdef`-guarded entries are, and separately marked unadvertised:
+`{socket, peek_off}` is served but reported unsupported, exactly as
+`prim_socket.erl` reports it, because a peek receive can loop forever while a
+peek offset is set.
+
+Options whose value has more structure keep a handler of their own and are
+listed beside the table: `{socket, linger}`, the `{socket, domain | protocol |
+type}` metadata reads, `{ip, tos}` in its native, legacy-map, and DSCP-atom
+forms, the IPv6 hop limits (whose setter also takes `default`),
+`{ipv6, mtu_discover}`, `{ipv6, addrform}`, and the IPv6 memberships.
 The `otp` option level is hosted separately from the kernel levels, because it
 is not a kernel level: OTP keeps `debug`, `iow`, `select_read`, `meta`,
 `controlling_process`, `rcvbuf`, `rcvctrlbuf`, `sndctrlbuf`, `use_registry`,
@@ -769,13 +781,10 @@ claims that the behavior is permanently out of scope.
   partially applied: `use_registry` selects registry participation and is
   inherited by accepted sockets, while `debug` is recorded on the descriptor
   and read back by `getopt(S, {otp, debug})` without producing any trace.
-- `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`,
-  `tcp:nodelay`, `{ipv6, v6only}`, receive/send buffer sizing, linger, IPv4
-  `ttl`, IPv4 `tos`, IPv6 `unicast_hops`, IPv6 `tclass`, and the IPv6 multicast
-  controls (`multicast_hops`, `multicast_if`, `multicast_loop`, and the set-only
-  `add_membership` / `drop_membership`), plus `reuseport` where the target
-  exposes the safe host option and the metadata reads needed by `socket.erl`.
-  Capability queries follow that target-specific availability. Packet-lifetime
+- `setopt` and `getopt` host every option in the kernel option table plus the
+  structured handlers listed beside it, and capability queries are derived from
+  the same two lists rather than restated. Capability queries follow that
+  target-specific availability. Packet-lifetime
   options use the live descriptor, including the IPv6 `default` value and
   OTP's validation boundary. IPv4 TOS accepts OTP's native integer, legacy
   map/atom, and DSCP atom forms; reads return the live value's native, legacy,
@@ -795,12 +804,12 @@ claims that the behavior is permanently out of scope.
   `{error, enoprotoopt}`), and a non-atom value is `{invalid, value}`. Option
   dispatch borrows level and name atoms from the input term, so
   ordinary `setopt` and `getopt` calls do not allocate temporary Rust strings.
-  The rest
-  of OTP's much larger option table is not implemented and returns the
-  structured `invalid` socket-option error. Remaining common gaps include the
-  IPv4 receive-ancillary controls on the modern host, timeouts, and the
-  remaining IPv6 protocol-level toggles (`addrform`, `mtu_discover`,
-  `router_alert`, and the extension-header options).
+  An option OTP knows and DREAM does not returns the structured `invalid`
+  socket-option error, and the capability queries say so.
+  A binary value for a string option truncates at the first NUL inside the
+  binary's own bytes; the pinned OTP scans past the binary instead, so its
+  answer for the same value is not stable, which is recorded in the
+  [upstream issue register](../process/upstream-issues.md#otp-esock-setopt-str-opt-binary-overread).
 - Stream receive failures now report OTP's specific reason: an orderly peer
   shutdown is `{error, closed}`, while a read error carries the mapped errno
   (`econnreset`, `etimedout`, ...), and a `Length > 0` receive that got some
@@ -812,16 +821,17 @@ claims that the behavior is permanently out of scope.
   subsequent NIF call can report the errno for that call's own bytes but wrap
   the earlier would-block chunk one level deeper than OTP: a bounded edge of
   an already-pathological interleaving.
-  Option levels the modern host still refuses outright, each answering
+  Options the modern host still refuses outright, each answering
   `{error, {invalid, {socket_option, _}}}` and reporting `false` from
-  `socket:is_supported(options, _)` where OTP accepts them: `{socket,
-  bindtodevice | debug | dontroute | oobinline | passcred | priority | rcvlowat
-  | sndlowat | timestamp | timestampns}`, the `{ip, ...}` options beyond `tos`,
-  `ttl`, and the receive-ancillary enables, `{tcp, congestion | cork | keepcnt |
-  keepidle | keepintvl | maxseg | user_timeout}`, `{udp, cork}`, and the modern
-  `{sctp, ...}` level. The refusal is loud and the capability query is honest,
-  so nothing is accepted and dropped, but a program that sets one of these under
-  OTP does not get the same effect under DREAM.
+  `socket:is_supported(options, _)` where OTP accepts them: the structured
+  IPv4 group (`add_membership`, `add_source_membership`, `block_source`,
+  `drop_membership`, `drop_source_membership`, `msfilter`, `mtu_discover`,
+  `multicast_if`, `pktoptions`, `unblock_source`) and the modern `{sctp, ...}`
+  level. The refusal is loud and the capability query is honest, so nothing is
+  accepted and dropped, but a program that sets one of these under OTP does not
+  get the same effect under DREAM. `socket:supports(options)` also omits the
+  names the pinned OTP itself reports as unsupported, so its list is shorter
+  than OTP's while never disagreeing with it on a name both report.
 - A well-formed `sockaddr()` naming `unspec` or an integer native family
   reaches the host as a raw `struct sockaddr` on OTP, which then reports the
   syscall's result. DREAM models neither family and answers

@@ -6597,6 +6597,11 @@ fn named_capabilities(names: &[&str]) -> Term {
     term_list(names.iter().map(|name| capability(atom(name), true)))
 }
 
+/// The option levels `socket:supports(options)` reports, in its order.
+fn supported_option_levels() -> Vec<&'static str> {
+    OPTION_LEVELS.iter().map(|(level, _)| *level).collect()
+}
+
 /// Every `ioctl` request the native host implements, all reported supported:
 /// the table is the implementation, so a name here has a real syscall behind
 /// it.
@@ -6642,120 +6647,14 @@ fn supported_protocols() -> &'static [&'static str] {
         &["ip", "tcp", "udp"]
     }
 }
-#[cfg(not(any(
-    target_os = "fuchsia",
-    target_os = "redox",
-    target_os = "solaris",
-    target_os = "illumos",
-    target_os = "haiku"
-)))]
-const SUPPORTED_IP_OPTIONS: &[&str] = &[
-    "pktinfo",
-    "recvopts",
-    "recvorigdstaddr",
-    "recvtos",
-    "recvttl",
-    "retopts",
-    "tos",
-    "ttl",
-];
-#[cfg(any(
-    target_os = "fuchsia",
-    target_os = "redox",
-    target_os = "solaris",
-    target_os = "illumos",
-    target_os = "haiku"
-))]
-const SUPPORTED_IP_OPTIONS: &[&str] = &[
-    "pktinfo",
-    "recvopts",
-    "recvorigdstaddr",
-    "recvtos",
-    "recvttl",
-    "retopts",
-    "ttl",
-];
-#[cfg(all(
-    unix,
-    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
-))]
-const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
-    "acceptconn",
-    "broadcast",
-    "domain",
-    "keepalive",
-    "linger",
-    "protocol",
-    "rcvbuf",
-    "reuseaddr",
-    "reuseport",
-    "sndbuf",
-    "type",
-];
-#[cfg(not(all(
-    unix,
-    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
-)))]
-const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
-    "acceptconn",
-    "broadcast",
-    "domain",
-    "keepalive",
-    "linger",
-    "protocol",
-    "rcvbuf",
-    "reuseaddr",
-    "sndbuf",
-    "type",
-];
-const SUPPORTED_IPV6_OPTIONS: &[&str] = &[
-    "add_membership",
-    "addrform",
-    "authhdr",
-    "drop_membership",
-    "dstopts",
-    "flowinfo",
-    "hoplimit",
-    "hopopts",
-    "mtu",
-    "mtu_discover",
-    "multicast_hops",
-    "multicast_if",
-    "multicast_loop",
-    "recverr",
-    "recvhoplimit",
-    "recvpktinfo",
-    "recvtclass",
-    "router_alert",
-    "rthdr",
-    "tclass",
-    "unicast_hops",
-    "v6only",
-];
-const SUPPORTED_TCP_OPTIONS: &[&str] = &["nodelay"];
-
+/// `socket:supports(options)`, derived from the option table and the
+/// structured options beside it rather than restated.
 fn supported_options() -> Term {
-    term_list(
-        [
-            SUPPORTED_SOCKET_OPTIONS
-                .iter()
-                .map(|name| capability(socket_option("socket", name), true))
-                .collect::<Vec<_>>(),
-            SUPPORTED_IP_OPTIONS
-                .iter()
-                .map(|name| capability(socket_option("ip", name), true))
-                .collect(),
-            SUPPORTED_IPV6_OPTIONS
-                .iter()
-                .map(|name| capability(socket_option("ipv6", name), true))
-                .collect(),
-            SUPPORTED_TCP_OPTIONS
-                .iter()
-                .map(|name| capability(socket_option("tcp", name), true))
-                .collect(),
-        ]
-        .concat(),
-    )
+    term_list(supported_option_levels().into_iter().flat_map(|level| {
+        supported_option_names(level)
+            .into_iter()
+            .map(move |name| capability(socket_option(level, name), true))
+    }))
 }
 
 /// `prim_socket:supports() -> [{Feature, boolean()}]`
@@ -6798,10 +6697,7 @@ pub fn bif_ps_supports_1(key: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 2, cost = 3)]
 pub fn bif_ps_supports_2(key: Term, level: Term) -> Result<Term, Exception> {
     Ok(match (atom_name(&key), atom_name(&level)) {
-        (Some("options"), Some("socket")) => named_capabilities(SUPPORTED_SOCKET_OPTIONS),
-        (Some("options"), Some("ip")) => named_capabilities(SUPPORTED_IP_OPTIONS),
-        (Some("options"), Some("ipv6")) => named_capabilities(SUPPORTED_IPV6_OPTIONS),
-        (Some("options"), Some("tcp")) => named_capabilities(SUPPORTED_TCP_OPTIONS),
+        (Some("options"), Some(level)) => named_capabilities(&supported_option_names(level)),
         _ => Term::nil(),
     })
 }
@@ -6831,13 +6727,8 @@ pub fn bif_ps_is_supported_1(key: Term) -> Result<Term, Exception> {
 fn is_supported_option(option: &Term) -> bool {
     match option.view() {
         ReprView::Tuple(elements) if elements.len() == 2 => {
-            let level = atom_name(&elements[0]);
-            let name = atom_name(&elements[1]);
-            match level {
-                Some("socket") => name.is_some_and(|name| SUPPORTED_SOCKET_OPTIONS.contains(&name)),
-                Some("ip") => name.is_some_and(|name| SUPPORTED_IP_OPTIONS.contains(&name)),
-                Some("ipv6") => name.is_some_and(|name| SUPPORTED_IPV6_OPTIONS.contains(&name)),
-                Some("tcp") => name.is_some_and(|name| SUPPORTED_TCP_OPTIONS.contains(&name)),
+            match (atom_name(&elements[0]), atom_name(&elements[1])) {
+                (Some(level), Some(name)) => supported_option_names(level).contains(&name),
                 _ => false,
             }
         }
@@ -7527,6 +7418,706 @@ fn otp_setopt_read_only(name: &str) -> Exception {
     ]))
 }
 
+// ---------------------------------------------------------------------------
+// The kernel option table
+// ---------------------------------------------------------------------------
+
+/// How a plain kernel option's value crosses the `setsockopt(2)` boundary.
+///
+/// OTP: the four value codecs the option tables in
+/// `erts/emulator/nifs/common/prim_socket_nif.c` point at, `esock_setopt_*`
+/// and `esock_getopt_*` for `bool_opt`, `int_opt`, `uint_opt`, and `str_opt`.
+/// Anything with more structure than these keeps a handler of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptShape {
+    /// `esock_decode_bool` and `esock_encode_bool` over a `c_int` 0/1. Only
+    /// the atoms `true` and `false`; an integer is `{invalid, value}`.
+    Bool,
+    /// A `c_int`, as `GET_INT` accepts it.
+    Int,
+    /// An `unsigned int`, as `GET_UINT` accepts it. `TCP_USER_TIMEOUT` is the
+    /// only option OTP reads this way.
+    Uint,
+    /// A NUL-padded string of at most `max - 1` bytes, written from a charlist
+    /// or a binary and read back as a charlist. `strip_nul` drops a trailing
+    /// NUL the kernel reported, which OTP does for `TCP_CONGESTION` and not
+    /// for `SO_BINDTODEVICE`.
+    Str { max: usize, strip_nul: bool },
+}
+
+/// Whether the kernel option can be written, read, or both.
+///
+/// A `NULL` setter or getter in OTP's table is `{invalid, {socket_option, _}}`
+/// from `esock_setopt` / `esock_getopt`, distinct from the option being
+/// unknown, and distinct again from the kernel refusing the call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptAccess {
+    ReadWrite,
+    ReadOnly,
+}
+
+/// One kernel socket option DREAM carries to and from `setsockopt(2)` without
+/// interpreting its value.
+///
+/// The table is the implementation *and* the capability answer: `supports/1,2`
+/// and `is_supported/2` read it, so an option cannot be hosted without being
+/// advertised or advertised without being hosted. The per-option `match` arm
+/// this replaces let that pair drift.
+struct PlainOpt {
+    name: &'static str,
+    sys_level: libc::c_int,
+    sys_opt: libc::c_int,
+    shape: OptShape,
+    access: OptAccess,
+    /// Whether this target has the option at all. A `false` row is invisible
+    /// to both the lookup and the capability answer, which is how OTP's own
+    /// `#ifdef`-guarded entries behave.
+    hosted: bool,
+    /// Whether the capability queries name it. `prim_socket.erl` serves
+    /// `{socket, peek_off}` and reports it *unsupported* on every host, so
+    /// hosting and advertising are separate facts.
+    advertised: bool,
+}
+
+/// Build one `PlainOpt` row.
+macro_rules! plain_opt {
+    ($name:literal, $level:expr, $opt:expr, $shape:expr) => {
+        PlainOpt {
+            name: $name,
+            sys_level: $level,
+            sys_opt: $opt,
+            shape: $shape,
+            access: OptAccess::ReadWrite,
+            hosted: true,
+            advertised: true,
+        }
+    };
+    ($name:literal, $level:expr, $opt:expr, $shape:expr, read_only) => {
+        PlainOpt {
+            name: $name,
+            sys_level: $level,
+            sys_opt: $opt,
+            shape: $shape,
+            access: OptAccess::ReadOnly,
+            hosted: true,
+            advertised: true,
+        }
+    };
+    ($name:literal, $level:expr, $opt:expr, $shape:expr, hosted = $hosted:expr) => {
+        PlainOpt {
+            name: $name,
+            sys_level: $level,
+            sys_opt: $opt,
+            shape: $shape,
+            access: OptAccess::ReadWrite,
+            hosted: $hosted,
+            advertised: true,
+        }
+    };
+    ($name:literal, $level:expr, $opt:expr, $shape:expr, unadvertised) => {
+        PlainOpt {
+            name: $name,
+            sys_level: $level,
+            sys_opt: $opt,
+            shape: $shape,
+            access: OptAccess::ReadWrite,
+            hosted: true,
+            advertised: false,
+        }
+    };
+}
+
+/// Whether this target exposes `SO_REUSEPORT`, which OTP guards the same way.
+const REUSEPORT_HOSTED: bool = cfg!(all(
+    unix,
+    not(any(
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "cygwin"
+    ))
+));
+
+/// `SOL_SOCKET` options with a plain value.
+const PLAIN_SOCKET_OPTIONS: &[PlainOpt] = &[
+    plain_opt!(
+        "acceptconn",
+        libc::SOL_SOCKET,
+        libc::SO_ACCEPTCONN,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "bindtodevice",
+        libc::SOL_SOCKET,
+        libc::SO_BINDTODEVICE,
+        OptShape::Str {
+            max: libc::IFNAMSIZ,
+            strip_nul: false
+        }
+    ),
+    plain_opt!(
+        "broadcast",
+        libc::SOL_SOCKET,
+        libc::SO_BROADCAST,
+        OptShape::Bool
+    ),
+    // `SO_DEBUG` is an *integer* option on OTP, not a boolean one.
+    plain_opt!("debug", libc::SOL_SOCKET, libc::SO_DEBUG, OptShape::Int),
+    plain_opt!(
+        "dontroute",
+        libc::SOL_SOCKET,
+        libc::SO_DONTROUTE,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "keepalive",
+        libc::SOL_SOCKET,
+        libc::SO_KEEPALIVE,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "oobinline",
+        libc::SOL_SOCKET,
+        libc::SO_OOBINLINE,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "passcred",
+        libc::SOL_SOCKET,
+        libc::SO_PASSCRED,
+        OptShape::Bool
+    ),
+    // Served, but reported unsupported: `prim_socket.erl`'s
+    // `is_supported_option({socket, peek_off}, _)` answers `false` on every
+    // host, because `recv` with the `peek` flag can loop forever while a peek
+    // offset is set. The option itself still reads and writes.
+    plain_opt!(
+        "peek_off",
+        libc::SOL_SOCKET,
+        libc::SO_PEEK_OFF,
+        OptShape::Int,
+        unadvertised
+    ),
+    plain_opt!(
+        "priority",
+        libc::SOL_SOCKET,
+        libc::SO_PRIORITY,
+        OptShape::Int
+    ),
+    plain_opt!("rcvbuf", libc::SOL_SOCKET, libc::SO_RCVBUF, OptShape::Int),
+    plain_opt!(
+        "rcvlowat",
+        libc::SOL_SOCKET,
+        libc::SO_RCVLOWAT,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "reuseaddr",
+        libc::SOL_SOCKET,
+        libc::SO_REUSEADDR,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "reuseport",
+        libc::SOL_SOCKET,
+        libc::SO_REUSEPORT,
+        OptShape::Bool,
+        hosted = REUSEPORT_HOSTED
+    ),
+    plain_opt!("sndbuf", libc::SOL_SOCKET, libc::SO_SNDBUF, OptShape::Int),
+    plain_opt!(
+        "sndlowat",
+        libc::SOL_SOCKET,
+        libc::SO_SNDLOWAT,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "timestamp",
+        libc::SOL_SOCKET,
+        libc::SO_TIMESTAMP,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "timestampns",
+        libc::SOL_SOCKET,
+        libc::SO_TIMESTAMPNS,
+        OptShape::Bool
+    ),
+];
+
+/// `IPPROTO_IP` options with a plain value.
+const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
+    plain_opt!(
+        "freebind",
+        libc::IPPROTO_IP,
+        libc::IP_FREEBIND,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "hdrincl",
+        libc::IPPROTO_IP,
+        libc::IP_HDRINCL,
+        OptShape::Bool
+    ),
+    plain_opt!("minttl", libc::IPPROTO_IP, libc::IP_MINTTL, OptShape::Int),
+    plain_opt!(
+        "mtu",
+        libc::IPPROTO_IP,
+        libc::IP_MTU,
+        OptShape::Int,
+        read_only
+    ),
+    plain_opt!(
+        "multicast_all",
+        libc::IPPROTO_IP,
+        libc::IP_MULTICAST_ALL,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "multicast_loop",
+        libc::IPPROTO_IP,
+        libc::IP_MULTICAST_LOOP,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "multicast_ttl",
+        libc::IPPROTO_IP,
+        libc::IP_MULTICAST_TTL,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "nodefrag",
+        libc::IPPROTO_IP,
+        libc::IP_NODEFRAG,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "pktinfo",
+        libc::IPPROTO_IP,
+        libc::IP_PKTINFO,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "recverr",
+        libc::IPPROTO_IP,
+        libc::IP_RECVERR,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "recvopts",
+        libc::IPPROTO_IP,
+        libc::IP_RECVOPTS,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "recvorigdstaddr",
+        libc::IPPROTO_IP,
+        libc::IP_RECVORIGDSTADDR,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "recvtos",
+        libc::IPPROTO_IP,
+        libc::IP_RECVTOS,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "recvttl",
+        libc::IPPROTO_IP,
+        libc::IP_RECVTTL,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "retopts",
+        libc::IPPROTO_IP,
+        libc::IP_RETOPTS,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "router_alert",
+        libc::IPPROTO_IP,
+        libc::IP_ROUTER_ALERT,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "transparent",
+        libc::IPPROTO_IP,
+        libc::IP_TRANSPARENT,
+        OptShape::Bool
+    ),
+    plain_opt!("ttl", libc::IPPROTO_IP, libc::IP_TTL, OptShape::Int),
+];
+
+/// `IPPROTO_IPV6` options with a plain value.
+///
+/// `unicast_hops` and `multicast_hops` are absent: their setter accepts the
+/// atom `default` for the route default, which `esock_setopt_hops` decodes and
+/// a plain integer codec cannot.
+const PLAIN_IPV6_OPTIONS: &[PlainOpt] = &[
+    plain_opt!(
+        "authhdr",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_AUTHHDR,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "dstopts",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_DSTOPTS,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "flowinfo",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_FLOWINFO,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "hoplimit",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_HOPLIMIT,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "hopopts",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_HOPOPTS,
+        OptShape::Bool
+    ),
+    plain_opt!("mtu", libc::IPPROTO_IPV6, libc::IPV6_MTU, OptShape::Int),
+    plain_opt!(
+        "multicast_if",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_MULTICAST_IF,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "multicast_loop",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_MULTICAST_LOOP,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "recverr",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_RECVERR,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "recvhoplimit",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_RECVHOPLIMIT,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "recvpktinfo",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_RECVPKTINFO,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "recvtclass",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_RECVTCLASS,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "router_alert",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_ROUTER_ALERT,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "rthdr",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_RTHDR,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "tclass",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_TCLASS,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "v6only",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_V6ONLY,
+        OptShape::Bool
+    ),
+];
+
+/// `IPPROTO_TCP` options with a plain value.
+const PLAIN_TCP_OPTIONS: &[PlainOpt] = &[
+    plain_opt!(
+        "congestion",
+        libc::IPPROTO_TCP,
+        libc::TCP_CONGESTION,
+        OptShape::Str {
+            max: TCP_CONGESTION_NAME_MAX + 1,
+            strip_nul: true
+        }
+    ),
+    plain_opt!("cork", libc::IPPROTO_TCP, libc::TCP_CORK, OptShape::Bool),
+    plain_opt!(
+        "keepcnt",
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPCNT,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "keepidle",
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPIDLE,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "keepintvl",
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPINTVL,
+        OptShape::Int
+    ),
+    plain_opt!("maxseg", libc::IPPROTO_TCP, libc::TCP_MAXSEG, OptShape::Int),
+    plain_opt!(
+        "nodelay",
+        libc::IPPROTO_TCP,
+        libc::TCP_NODELAY,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "user_timeout",
+        libc::IPPROTO_TCP,
+        libc::TCP_USER_TIMEOUT,
+        OptShape::Uint
+    ),
+];
+
+/// `IPPROTO_UDP` options with a plain value.
+const PLAIN_UDP_OPTIONS: &[PlainOpt] = &[plain_opt!(
+    "cork",
+    libc::IPPROTO_UDP,
+    libc::UDP_CORK,
+    OptShape::Bool
+)];
+
+/// `TCP_CA_NAME_MAX`, which `libc` does not export.
+///
+/// OTP: `ESOCK_OPT_TCP_CONGESTION_NAME_MAX`, defined as `TCP_CA_NAME_MAX`
+/// where the header provides it. Linux fixes it at 16 in
+/// `include/uapi/linux/tcp.h`.
+const TCP_CONGESTION_NAME_MAX: usize = 16;
+
+/// Every option level the modern host serves, and the plain options at each.
+///
+/// The order is the one `socket:supports(options)` reports, and the same list
+/// drives `supports/2` and `is_supported/2`.
+const OPTION_LEVELS: &[(&str, &[PlainOpt])] = &[
+    ("socket", PLAIN_SOCKET_OPTIONS),
+    ("ip", PLAIN_IP_OPTIONS),
+    ("ipv6", PLAIN_IPV6_OPTIONS),
+    ("tcp", PLAIN_TCP_OPTIONS),
+    ("udp", PLAIN_UDP_OPTIONS),
+];
+
+/// Options this host serves with a handler of its own because their value has
+/// more structure than a boolean, an integer, or a string.
+///
+/// Kept beside [`OPTION_LEVELS`] rather than inside it so the capability
+/// answer stays derived from the implementation: every name here has a real
+/// `setopt`/`getopt` arm, and every name in the table has a kernel option.
+/// `{ip, tos}` decodes OTP's native, legacy-map, and DSCP-atom forms, and its
+/// handler carries the same target guard the constant does.
+#[cfg(not(any(
+    target_os = "fuchsia",
+    target_os = "redox",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "haiku"
+)))]
+const STRUCTURED_IP_OPTIONS: &[&str] = &["tos"];
+#[cfg(any(
+    target_os = "fuchsia",
+    target_os = "redox",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "haiku"
+))]
+const STRUCTURED_IP_OPTIONS: &[&str] = &[];
+
+const STRUCTURED_OPTIONS: &[(&str, &[&str])] = &[
+    ("socket", &["domain", "linger", "protocol", "type"]),
+    ("ip", STRUCTURED_IP_OPTIONS),
+    (
+        "ipv6",
+        &[
+            "add_membership",
+            "addrform",
+            "drop_membership",
+            "mtu_discover",
+            "multicast_hops",
+            "unicast_hops",
+        ],
+    ),
+];
+
+/// Look up a plain kernel option by its public level and name.
+fn find_plain_option(level: &str, name: &str) -> Option<&'static PlainOpt> {
+    OPTION_LEVELS
+        .iter()
+        .find(|(candidate, _)| *candidate == level)
+        .and_then(|(_, options)| {
+            options
+                .iter()
+                .find(|option| option.hosted && option.name == name)
+        })
+}
+
+/// Every option name this host serves at `level`, in `socket:supports/2` order.
+fn supported_option_names(level: &str) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = OPTION_LEVELS
+        .iter()
+        .find(|(candidate, _)| *candidate == level)
+        .map(|(_, options)| {
+            options
+                .iter()
+                .filter(|option| option.hosted && option.advertised)
+                .map(|option| option.name)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some((_, structured)) = STRUCTURED_OPTIONS
+        .iter()
+        .find(|(candidate, _)| *candidate == level)
+    {
+        names.extend_from_slice(structured);
+    }
+    names.sort_unstable();
+    names
+}
+
+/// Encode a plain option value for `setsockopt(2)`.
+///
+/// `None` is OTP's `{invalid, value}`: the codecs reject anything their
+/// `esock_decode_bool` / `GET_INT` / `GET_UINT` / `GET_STR` counterpart
+/// rejects.
+fn plain_option_payload(shape: OptShape, value: &Term) -> Option<Vec<u8>> {
+    match shape {
+        OptShape::Bool => Some((otp_bool(value)? as libc::c_int).to_ne_bytes().to_vec()),
+        OptShape::Int => Some(socket_option_int(value)?.to_ne_bytes().to_vec()),
+        OptShape::Uint => Some(socket_option_uint(value)?.to_ne_bytes().to_vec()),
+        // `esock_setopt_str_opt` takes a charlist through `enif_get_string`
+        // into a `max`-byte buffer and writes it without its terminating NUL,
+        // or a binary truncated at its first NUL and at `max - 1` bytes.
+        OptShape::Str { max, .. } => match value.view() {
+            ReprView::Binary(bytes) => {
+                let end = bytes
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(bytes.len())
+                    .min(max.saturating_sub(1));
+                Some(bytes[..end].to_vec())
+            }
+            ReprView::Nil | ReprView::Cons(_, _) => {
+                let mut out = Vec::new();
+                for element in list_elements(value)? {
+                    match element.view() {
+                        ReprView::Int(byte) if (0..=255).contains(&byte) => out.push(byte as u8),
+                        _ => return None,
+                    }
+                }
+                // `enif_get_string` reports truncation rather than writing a
+                // short value, and the binary arm is not reached for a list.
+                (out.len() < max).then_some(out)
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Decode a plain option value read back from `getsockopt(2)`.
+fn plain_option_term(shape: OptShape, bytes: &[u8]) -> Term {
+    match shape {
+        OptShape::Bool => {
+            let mut buf = [0u8; size_of::<libc::c_int>()];
+            let n = bytes.len().min(buf.len());
+            buf[..n].copy_from_slice(&bytes[..n]);
+            atom(if libc::c_int::from_ne_bytes(buf) != 0 {
+                "true"
+            } else {
+                "false"
+            })
+        }
+        OptShape::Int | OptShape::Uint => {
+            let mut buf = [0u8; size_of::<libc::c_int>()];
+            let n = bytes.len().min(buf.len());
+            buf[..n].copy_from_slice(&bytes[..n]);
+            let raw = libc::c_int::from_ne_bytes(buf);
+            if shape == OptShape::Uint {
+                Term::from(i64::from(raw as libc::c_uint))
+            } else {
+                Term::from(i64::from(raw))
+            }
+        }
+        OptShape::Str { strip_nul, .. } => {
+            let mut bytes = bytes;
+            if strip_nul && bytes.last() == Some(&0) {
+                bytes = &bytes[..bytes.len() - 1];
+            }
+            term_list(bytes.iter().map(|byte| Term::from(i64::from(*byte))))
+        }
+    }
+}
+
+/// What a `setopt` on a table option produced, before the caller names the
+/// option and value OTP puts in the error.
+enum PlainSet {
+    /// The write reached `setsockopt(2)`; this is its result.
+    Applied(Term),
+    /// The codec refused the value: OTP's `{invalid, value}`.
+    InvalidValue,
+    /// The option has no setter in OTP's table, which is
+    /// `{invalid, {socket_option, _}}` rather than a kernel error.
+    NotSettable,
+}
+
+/// `prim_socket:setopt/3` for an option the table describes.
+fn plain_setopt(slot: &Arc<Slot>, option: &PlainOpt, value: &Term) -> PlainSet {
+    if option.access == OptAccess::ReadOnly {
+        return PlainSet::NotSettable;
+    }
+    let Some(payload) = plain_option_payload(option.shape, value) else {
+        return PlainSet::InvalidValue;
+    };
+    let state = slot.state.lock().expect("slot");
+    PlainSet::Applied(
+        match with_host_socket(&state, |socket| {
+            crate::raw_sockopt::raw_setsockopt(
+                socket.as_fd(),
+                option.sys_level,
+                option.sys_opt,
+                &payload,
+            )
+        }) {
+            Ok(()) => ok(),
+            Err(error) => io_err(&error),
+        },
+    )
+}
+
+/// `prim_socket:getopt/2` for an option the table describes.
+fn plain_getopt(slot: &Arc<Slot>, option: &PlainOpt) -> Term {
+    let size = match option.shape {
+        OptShape::Str { max, .. } => max,
+        _ => size_of::<libc::c_int>(),
+    };
+    let state = slot.state.lock().expect("slot");
+    match with_host_socket(&state, |socket| {
+        crate::raw_sockopt::raw_getsockopt(socket.as_fd(), option.sys_level, option.sys_opt, size)
+    }) {
+        Ok(bytes) => ok_tuple(plain_option_term(option.shape, &bytes)),
+        Err(error) => io_err(&error),
+    }
+}
+
 fn socket_option_int(value: &Term) -> Option<i32> {
     match value.view() {
         ReprView::Int(value) => i32::try_from(value).ok(),
@@ -7566,38 +8157,6 @@ fn read_int_sockopt(fd: impl std::os::fd::AsFd, level: i32, optname: i32) -> io:
     Ok(libc::c_int::from_ne_bytes(buf))
 }
 
-/// The `IPPROTO_IPV6` option number for a receive-enable boolean option.
-///
-/// OTP: `prim_socket_nif.c` IPv6 setopt table (`esock_setopt_bool_opt`).
-/// The `IPPROTO_IP` option behind each IPv4 receive-ancillary enable.
-///
-/// Enabling one of these is the only way the matching control message reaches
-/// `recvmsg`, so an option that is accepted but never written is the same as
-/// an option that does nothing.
-fn ip_recv_optname(name: &str) -> i32 {
-    match name {
-        "recvtos" => libc::IP_RECVTOS,
-        "recvttl" => libc::IP_RECVTTL,
-        "pktinfo" => libc::IP_PKTINFO,
-        "recvorigdstaddr" => libc::IP_RECVORIGDSTADDR,
-        "recvopts" => libc::IP_RECVOPTS,
-        "retopts" => libc::IP_RETOPTS,
-        _ => unreachable!("guarded by the option match"),
-    }
-}
-
-/// The `IPPROTO_IPV6` option behind each boolean protocol toggle.
-fn ipv6_bool_optname(name: &str) -> i32 {
-    match name {
-        "authhdr" => libc::IPV6_AUTHHDR,
-        "dstopts" => libc::IPV6_DSTOPTS,
-        "hopopts" => libc::IPV6_HOPOPTS,
-        "recverr" => libc::IPV6_RECVERR,
-        "rthdr" => libc::IPV6_RTHDR,
-        _ => unreachable!("guarded by the option match"),
-    }
-}
-
 /// OTP's `mtu_discover` names and their `IPV6_PMTUDISC_*` values.
 const IPV6_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
     ("want", libc::IPV6_PMTUDISC_WANT),
@@ -7605,17 +8164,6 @@ const IPV6_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
     ("do", libc::IPV6_PMTUDISC_DO),
     ("probe", libc::IPV6_PMTUDISC_PROBE),
 ];
-
-fn ipv6_recv_optname(name: &str) -> i32 {
-    match name {
-        "recvtclass" => libc::IPV6_RECVTCLASS,
-        "recvhoplimit" => libc::IPV6_RECVHOPLIMIT,
-        "hoplimit" => libc::IPV6_HOPLIMIT,
-        "recvpktinfo" => libc::IPV6_RECVPKTINFO,
-        "flowinfo" => libc::IPV6_FLOWINFO,
-        _ => unreachable!("guarded by the setopt/getopt match arms"),
-    }
-}
 
 /// Decode an `ipv6_mreq()` map `#{multiaddr := ip6_address(), interface := N}`
 /// into a `(group, interface_index)` pair.
@@ -7761,14 +8309,6 @@ fn socket_option_ip_tos_term(value: i32) -> Term {
     ])
 }
 
-fn socket_option_buffer_size(value: i32) -> usize {
-    // OTP passes an Erlang integer through a C `int` to setsockopt. Preserve
-    // that two's-complement bit pattern when socket2's safe API asks for a
-    // `usize`; socket2 casts it back to `c_int` at the syscall boundary. This
-    // matters on Linux, where -1 requests the host maximum.
-    value as u32 as usize
-}
-
 fn socket_option_ipv6_hops(value: &Term) -> Option<u32> {
     if atom_name(value) == Some("default") {
         // `IPV6_UNICAST_HOPS` uses the signed C value -1 for the route
@@ -7844,6 +8384,19 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
             value.clone(),
         ]))
     };
+    let invalid_option = || err_invalid(Term::tuple(vec![atom("socket_option"), option.clone()]));
+    // The declarative table first: every kernel option whose value is a
+    // boolean, an integer, or a string is written from one place, so it cannot
+    // be hosted without also being reported by `supports/1,2`.
+    if let (Some(level), Some(name)) = (level, name)
+        && let Some(plain) = find_plain_option(level, name)
+    {
+        return returned(match plain_setopt(&slot, plain, &value) {
+            PlainSet::Applied(result) => result,
+            PlainSet::InvalidValue => invalid_value(),
+            PlainSet::NotSettable => invalid_option(),
+        });
+    }
     match (level, name) {
         (Some("otp"), Some("use_registry")) => {
             if atom_name(&value) != Some("true") {
@@ -7882,72 +8435,6 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
             OtpSet::InvalidValue => invalid_value(),
             OtpSet::NotOwner => err_invalid(atom("not_owner")),
         }),
-        (Some("socket"), Some("reuseaddr" | "keepalive" | "broadcast"))
-        | (Some("ipv6"), Some("v6only"))
-        | (Some("tcp"), Some("nodelay")) => {
-            let bool_value = match atom_name(&value) {
-                Some("true") => true,
-                Some("false") => false,
-                _ => return returned(invalid_value()),
-            };
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| match (level, name) {
-                (Some("socket"), Some("reuseaddr")) => socket.set_reuse_address(bool_value),
-                (Some("socket"), Some("keepalive")) => socket.set_keepalive(bool_value),
-                (Some("socket"), Some("broadcast")) => socket.set_broadcast(bool_value),
-                (Some("ipv6"), Some("v6only")) => socket.set_only_v6(bool_value),
-                (Some("tcp"), Some("nodelay")) => socket.set_nodelay(bool_value),
-                _ => unreachable!("guarded by outer match"),
-            });
-            returned(match result {
-                Ok(()) => ok(),
-                Err(e) => io_err(&e),
-            })
-        }
-        #[cfg(all(
-            unix,
-            not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
-        ))]
-        (Some("socket"), Some("reuseport")) => {
-            let bool_value = match atom_name(&value) {
-                Some("true") => true,
-                Some("false") => false,
-                _ => return returned(invalid_value()),
-            };
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| socket.set_reuse_port(bool_value));
-            returned(match result {
-                Ok(()) => ok(),
-                Err(e) => io_err(&e),
-            })
-        }
-        (Some("socket"), Some("rcvbuf" | "sndbuf")) => {
-            let Some(value) = socket_option_int(&value) else {
-                return returned(invalid_value());
-            };
-            let size = socket_option_buffer_size(value);
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| match name {
-                Some("rcvbuf") => socket.set_recv_buffer_size(size),
-                Some("sndbuf") => socket.set_send_buffer_size(size),
-                _ => unreachable!("guarded by outer match"),
-            });
-            returned(match result {
-                Ok(()) => ok(),
-                Err(e) => io_err(&e),
-            })
-        }
-        (Some("ip"), Some("ttl")) => {
-            let Some(value) = socket_option_int(&value) else {
-                return returned(invalid_value());
-            };
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| socket.set_ttl(value as u32));
-            returned(match result {
-                Ok(()) => ok(),
-                Err(e) => io_err(&e),
-            })
-        }
         #[cfg(not(any(
             target_os = "fuchsia",
             target_os = "redox",
@@ -7977,51 +8464,12 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 Err(e) => io_err(&e),
             })
         }
-        (Some("ipv6"), Some("tclass")) => {
-            let Some(value) = socket_option_int(&value) else {
-                return returned(invalid_value());
-            };
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, value)
-            });
-            returned(match result {
-                Ok(()) => ok(),
-                Err(e) => io_err(&e),
-            })
-        }
         (Some("ipv6"), Some("multicast_hops")) => {
             let Some(value) = socket_option_ipv6_hops(&value) else {
                 return returned(invalid_value());
             };
             let state = slot.state.lock().expect("slot");
             let result = with_host_socket(&state, |socket| socket.set_multicast_hops_v6(value));
-            returned(match result {
-                Ok(()) => ok(),
-                Err(e) => io_err(&e),
-            })
-        }
-        (Some("ipv6"), Some("multicast_if")) => {
-            let Some(value) = socket_option_int(&value) else {
-                return returned(invalid_value());
-            };
-            let state = slot.state.lock().expect("slot");
-            let result =
-                with_host_socket(&state, |socket| socket.set_multicast_if_v6(value as u32));
-            returned(match result {
-                Ok(()) => ok(),
-                Err(e) => io_err(&e),
-            })
-        }
-        (Some("ipv6"), Some("multicast_loop")) => {
-            let bool_value = match atom_name(&value) {
-                Some("true") => true,
-                Some("false") => false,
-                _ => return returned(invalid_value()),
-            };
-            let state = slot.state.lock().expect("slot");
-            let result =
-                with_host_socket(&state, |socket| socket.set_multicast_loop_v6(bool_value));
             returned(match result {
                 Ok(()) => ok(),
                 Err(e) => io_err(&e),
@@ -8043,91 +8491,6 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
             returned(match result {
                 Ok(()) => ok(),
                 Err(e) => io_err(&e),
-            })
-        }
-        (
-            Some("ipv6"),
-            Some(
-                recv_opt
-                @ ("recvtclass" | "recvhoplimit" | "hoplimit" | "recvpktinfo" | "flowinfo"),
-            ),
-        ) => {
-            // Receive-enable booleans. OTP's `bool_opt` accepts only the atoms
-            // `true`/`false` (an integer is `{invalid, value}`) and writes a
-            // `c_int` 0/1 to the descriptor; a host that rejects the option
-            // (e.g. `hoplimit` is not settable on Linux) surfaces its errno.
-            let bool_value = match atom_name(&value) {
-                Some("true") => true,
-                Some("false") => false,
-                _ => return returned(invalid_value()),
-            };
-            let optname = ipv6_recv_optname(recv_opt);
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname, bool_value as i32)
-            });
-            returned(match result {
-                Ok(()) => ok(),
-                Err(e) => io_err(&e),
-            })
-        }
-        (
-            Some("ip"),
-            Some(
-                recv_opt @ ("recvtos" | "recvttl" | "pktinfo" | "recvorigdstaddr" | "recvopts"
-                | "retopts"),
-            ),
-        ) => {
-            let bool_value = match atom_name(&value) {
-                Some("true") => true,
-                Some("false") => false,
-                _ => return returned(invalid_value()),
-            };
-            let optname = ip_recv_optname(recv_opt);
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                write_int_sockopt(&**socket, libc::IPPROTO_IP, optname, bool_value as i32)
-            });
-            returned(match result {
-                Ok(()) => ok(),
-                Err(error) => io_err(&error),
-            })
-        }
-        (
-            Some("ipv6"),
-            Some(bool_opt @ ("authhdr" | "dstopts" | "hopopts" | "recverr" | "rthdr")),
-        ) => {
-            let bool_value = match atom_name(&value) {
-                Some("true") => true,
-                Some("false") => false,
-                _ => return returned(invalid_value()),
-            };
-            let optname = ipv6_bool_optname(bool_opt);
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname, bool_value as i32)
-            });
-            returned(match result {
-                Ok(()) => ok(),
-                Err(error) => io_err(&error),
-            })
-        }
-        (Some("ipv6"), Some(int_opt @ ("router_alert" | "mtu"))) => {
-            let Some(int_value) = socket_option_int(&value) else {
-                return returned(invalid_value());
-            };
-            let optname = if int_opt == "mtu" {
-                libc::IPV6_MTU
-            } else {
-                libc::IPV6_ROUTER_ALERT
-            };
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname, int_value)
-            });
-            returned(match result {
-                Ok(()) => ok(),
-                Err(error) => io_err(&error),
             })
         }
         (Some("ipv6"), Some("mtu_discover")) => {
@@ -8162,30 +8525,6 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
             let state = slot.state.lock().expect("slot");
             let result = with_host_socket(&state, |socket| {
                 write_int_sockopt(&**socket, libc::IPPROTO_IPV6, libc::IPV6_ADDRFORM, family)
-            });
-            returned(match result {
-                Ok(()) => ok(),
-                Err(error) => io_err(&error),
-            })
-        }
-        (Some("socket"), Some("acceptconn")) => {
-            // Read-only at the kernel. OTP does not special-case it either: the
-            // write reaches `setsockopt(2)` and reports its `enoprotoopt`.
-            let Some(bool_value) = atom_name(&value).and_then(|name| match name {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => None,
-            }) else {
-                return returned(invalid_value());
-            };
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                write_int_sockopt(
-                    &**socket,
-                    libc::SOL_SOCKET,
-                    libc::SO_ACCEPTCONN,
-                    bool_value as i32,
-                )
             });
             returned(match result {
                 Ok(()) => ok(),
@@ -8262,6 +8601,13 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             ])));
         }
     };
+    // Same table the writer uses, so a name cannot be readable without being
+    // writable-or-declared-read-only, or reported without being either.
+    if let (Some(level), Some(name)) = (level, name)
+        && let Some(plain) = find_plain_option(level, name)
+    {
+        return Ok(plain_getopt(&slot, plain));
+    }
     match (level, name) {
         (Some("otp"), Some("domain")) => {
             let d = match slot.domain {
@@ -8296,52 +8642,6 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             SockDomain::Inet6 => "inet6",
             SockDomain::Local => "local",
         }))),
-        (
-            Some("ip"),
-            Some(
-                recv_opt @ ("recvtos" | "recvttl" | "pktinfo" | "recvorigdstaddr" | "recvopts"
-                | "retopts"),
-            ),
-        ) => {
-            let optname = ip_recv_optname(recv_opt);
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                read_int_sockopt(&**socket, libc::IPPROTO_IP, optname)
-            });
-            Ok(match result {
-                Ok(value) => ok_tuple(atom(if value != 0 { "true" } else { "false" })),
-                Err(error) => io_err(&error),
-            })
-        }
-        (
-            Some("ipv6"),
-            Some(bool_opt @ ("authhdr" | "dstopts" | "hopopts" | "recverr" | "rthdr")),
-        ) => {
-            let optname = ipv6_bool_optname(bool_opt);
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                read_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname)
-            });
-            Ok(match result {
-                Ok(value) => ok_tuple(atom(if value != 0 { "true" } else { "false" })),
-                Err(error) => io_err(&error),
-            })
-        }
-        (Some("ipv6"), Some(int_opt @ ("router_alert" | "mtu"))) => {
-            let optname = if int_opt == "mtu" {
-                libc::IPV6_MTU
-            } else {
-                libc::IPV6_ROUTER_ALERT
-            };
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                read_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname)
-            });
-            Ok(match result {
-                Ok(value) => ok_tuple(Term::from(i64::from(value))),
-                Err(error) => io_err(&error),
-            })
-        }
         (Some("ipv6"), Some("mtu_discover")) => {
             let state = slot.state.lock().expect("slot");
             let result = with_host_socket(&state, |socket| {
@@ -8354,16 +8654,6 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                         .find(|(_, mode)| *mode == value)
                         .map_or_else(|| Term::from(i64::from(value)), |(name, _)| atom(name)),
                 ),
-                Err(error) => io_err(&error),
-            })
-        }
-        (Some("socket"), Some("acceptconn")) => {
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                read_int_sockopt(&**socket, libc::SOL_SOCKET, libc::SO_ACCEPTCONN)
-            });
-            Ok(match result {
-                Ok(value) => ok_tuple(atom(if value != 0 { "true" } else { "false" })),
                 Err(error) => io_err(&error),
             })
         }
@@ -8394,55 +8684,6 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             SockDomain::Local => atom("default"),
             SockDomain::Inet | SockDomain::Inet6 => protocol_info_term(slot.protocol),
         })),
-        (Some("socket"), Some("reuseaddr" | "keepalive" | "broadcast"))
-        | (Some("ipv6"), Some("v6only"))
-        | (Some("tcp"), Some("nodelay")) => {
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| match (level, name) {
-                (Some("socket"), Some("reuseaddr")) => socket.reuse_address(),
-                (Some("socket"), Some("keepalive")) => socket.keepalive(),
-                (Some("socket"), Some("broadcast")) => socket.broadcast(),
-                (Some("ipv6"), Some("v6only")) => socket.only_v6(),
-                (Some("tcp"), Some("nodelay")) => socket.nodelay(),
-                _ => unreachable!("guarded by outer match"),
-            });
-            Ok(match result {
-                Ok(value) => ok_tuple(atom(if value { "true" } else { "false" })),
-                Err(e) => io_err(&e),
-            })
-        }
-        #[cfg(all(
-            unix,
-            not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
-        ))]
-        (Some("socket"), Some("reuseport")) => {
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| socket.reuse_port());
-            Ok(match result {
-                Ok(value) => ok_tuple(atom(if value { "true" } else { "false" })),
-                Err(e) => io_err(&e),
-            })
-        }
-        (Some("socket"), Some("rcvbuf" | "sndbuf")) => {
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| match name {
-                Some("rcvbuf") => socket.recv_buffer_size(),
-                Some("sndbuf") => socket.send_buffer_size(),
-                _ => unreachable!("guarded by outer match"),
-            });
-            Ok(match result {
-                Ok(value) => ok_tuple(Term::from(value as i64)),
-                Err(e) => io_err(&e),
-            })
-        }
-        (Some("ip"), Some("ttl")) => {
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| socket.ttl());
-            Ok(match result {
-                Ok(value) => ok_tuple(Term::from(value as i64)),
-                Err(e) => io_err(&e),
-            })
-        }
         #[cfg(not(any(
             target_os = "fuchsia",
             target_os = "redox",
@@ -8469,55 +8710,12 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                 Err(e) => io_err(&e),
             })
         }
-        (Some("ipv6"), Some("tclass")) => {
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                read_int_sockopt(&**socket, libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
-            });
-            Ok(match result {
-                Ok(value) => ok_tuple(Term::from(value as i64)),
-                Err(e) => io_err(&e),
-            })
-        }
         (Some("ipv6"), Some("multicast_hops")) => {
             let state = slot.state.lock().expect("slot");
             let result = with_host_socket(&state, |socket| socket.multicast_hops_v6());
             Ok(match result {
                 // Same signed-`int` bit-pattern round-trip as `unicast_hops`.
                 Ok(value) => ok_tuple(Term::from(value as i32 as i64)),
-                Err(e) => io_err(&e),
-            })
-        }
-        (Some("ipv6"), Some("multicast_if")) => {
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| socket.multicast_if_v6());
-            Ok(match result {
-                Ok(value) => ok_tuple(Term::from(value as i64)),
-                Err(e) => io_err(&e),
-            })
-        }
-        (Some("ipv6"), Some("multicast_loop")) => {
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| socket.multicast_loop_v6());
-            Ok(match result {
-                Ok(value) => ok_tuple(atom(if value { "true" } else { "false" })),
-                Err(e) => io_err(&e),
-            })
-        }
-        (
-            Some("ipv6"),
-            Some(
-                recv_opt
-                @ ("recvtclass" | "recvhoplimit" | "hoplimit" | "recvpktinfo" | "flowinfo"),
-            ),
-        ) => {
-            let optname = ipv6_recv_optname(recv_opt);
-            let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| {
-                read_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname)
-            });
-            Ok(match result {
-                Ok(value) => ok_tuple(atom(if value != 0 { "true" } else { "false" })),
                 Err(e) => io_err(&e),
             })
         }
@@ -11526,18 +11724,55 @@ mod tests {
                 .expect("unsupported capability query"),
             atom("false")
         );
-        assert_eq!(
-            bif_ps_supports_2_inner(atom("options"), atom("ip")).expect("IP option list"),
-            named_capabilities(SUPPORTED_IP_OPTIONS)
-        );
-        assert_eq!(
-            bif_ps_supports_2_inner(atom("options"), atom("ipv6")).expect("IPv6 option list"),
-            named_capabilities(SUPPORTED_IPV6_OPTIONS)
-        );
-        assert_eq!(
-            bif_ps_supports_2_inner(atom("options"), atom("tcp")).expect("TCP option list"),
-            named_capabilities(SUPPORTED_TCP_OPTIONS)
-        );
+        for level in supported_option_levels() {
+            assert_eq!(
+                bif_ps_supports_2_inner(atom("options"), atom(level)).expect("option list"),
+                named_capabilities(&supported_option_names(level)),
+                "{level} option list"
+            );
+        }
+    }
+
+    /// The table is the capability answer, so nothing may be reachable through
+    /// `setopt`/`getopt` without being advertised, and nothing advertised may
+    /// be missing an implementation.
+    #[test]
+    fn every_advertised_option_is_hosted_and_every_hosted_option_is_advertised() {
+        for level in supported_option_levels() {
+            let advertised = supported_option_names(level);
+            let structured: &[&str] = STRUCTURED_OPTIONS
+                .iter()
+                .find(|(candidate, _)| *candidate == level)
+                .map_or(&[], |(_, names)| *names);
+            for name in &advertised {
+                assert!(
+                    find_plain_option(level, name).is_some() || structured.contains(name),
+                    "{level}/{name} is advertised with no implementation behind it"
+                );
+                assert!(
+                    is_supported_option(&socket_option(level, name)),
+                    "{level}/{name} is listed but `is_supported/2` denies it"
+                );
+            }
+            for option in OPTION_LEVELS
+                .iter()
+                .find(|(candidate, _)| *candidate == level)
+                .map_or::<&[PlainOpt], _>(&[], |(_, options)| *options)
+                .iter()
+                .filter(|option| option.hosted && option.advertised)
+            {
+                assert!(
+                    advertised.contains(&option.name),
+                    "{level}/{} is hosted but not advertised",
+                    option.name
+                );
+                assert!(
+                    !structured.contains(&option.name),
+                    "{level}/{} is both a table row and a structured option",
+                    option.name
+                );
+            }
+        }
     }
 
     #[test]

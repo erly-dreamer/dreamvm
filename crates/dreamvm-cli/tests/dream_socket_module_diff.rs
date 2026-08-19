@@ -2770,30 +2770,131 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         target_os = "illumos",
         target_os = "haiku"
     ));
-    let option_pairs = match (reuseport, tos) {
-        (true, true) => {
-            "[{ip,pktinfo},{ip,recvopts},{ip,recvorigdstaddr},{ip,recvtos},{ip,recvttl},{ip,retopts},{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,addrform},{ipv6,authhdr},{ipv6,drop_membership},{ipv6,dstopts},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,hopopts},{ipv6,mtu},{ipv6,mtu_discover},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recverr},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,router_alert},{ipv6,rthdr},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
-        }
-        (true, false) => {
-            "[{ip,pktinfo},{ip,recvopts},{ip,recvorigdstaddr},{ip,recvtos},{ip,recvttl},{ip,retopts},{ip,ttl},{ipv6,add_membership},{ipv6,addrform},{ipv6,authhdr},{ipv6,drop_membership},{ipv6,dstopts},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,hopopts},{ipv6,mtu},{ipv6,mtu_discover},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recverr},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,router_alert},{ipv6,rthdr},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
-        }
-        (false, true) => {
-            "[{ip,pktinfo},{ip,recvopts},{ip,recvorigdstaddr},{ip,recvtos},{ip,recvttl},{ip,retopts},{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,addrform},{ipv6,authhdr},{ipv6,drop_membership},{ipv6,dstopts},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,hopopts},{ipv6,mtu},{ipv6,mtu_discover},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recverr},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,router_alert},{ipv6,rthdr},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
-        }
-        (false, false) => {
-            "[{ip,pktinfo},{ip,recvopts},{ip,recvorigdstaddr},{ip,recvtos},{ip,recvttl},{ip,retopts},{ip,ttl},{ipv6,add_membership},{ipv6,addrform},{ipv6,authhdr},{ipv6,drop_membership},{ipv6,dstopts},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,hopopts},{ipv6,mtu},{ipv6,mtu_discover},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recverr},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,router_alert},{ipv6,rthdr},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
-        }
-    };
-    let socket_options = if reuseport {
-        "[acceptconn,broadcast,domain,keepalive,linger,protocol,rcvbuf,reuseaddr,reuseport,sndbuf,type]"
-    } else {
-        "[acceptconn,broadcast,domain,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type]"
-    };
-    let ip_options = if tos {
-        "[pktinfo,recvopts,recvorigdstaddr,recvtos,recvttl,retopts,tos,ttl]"
-    } else {
-        "[pktinfo,recvopts,recvorigdstaddr,recvtos,recvttl,retopts,ttl]"
-    };
+    // Restated here as an independent list, not derived from the host's own
+    // tables: the point of this assertion is to fail when DREAM starts
+    // advertising a name it does not implement, which a derivation could not
+    // catch. Each entry is one option `setopt`/`getopt` really serves.
+    let socket_options: Vec<&str> = [
+        "acceptconn",
+        "bindtodevice",
+        "broadcast",
+        "debug",
+        "domain",
+        "dontroute",
+        "keepalive",
+        "linger",
+        "oobinline",
+        "passcred",
+        "priority",
+        "protocol",
+        "rcvbuf",
+        "rcvlowat",
+        "reuseaddr",
+        "sndbuf",
+        "sndlowat",
+        "timestamp",
+        "timestampns",
+        "type",
+    ]
+    .into_iter()
+    .chain(reuseport.then_some("reuseport"))
+    .collect();
+    let ip_options: Vec<&str> = [
+        "freebind",
+        "hdrincl",
+        "minttl",
+        "mtu",
+        "multicast_all",
+        "multicast_loop",
+        "multicast_ttl",
+        "nodefrag",
+        "pktinfo",
+        "recverr",
+        "recvopts",
+        "recvorigdstaddr",
+        "recvtos",
+        "recvttl",
+        "retopts",
+        "router_alert",
+        "transparent",
+        "ttl",
+    ]
+    .into_iter()
+    .chain(tos.then_some("tos"))
+    .collect();
+    let ipv6_options: Vec<&str> = vec![
+        "add_membership",
+        "addrform",
+        "authhdr",
+        "drop_membership",
+        "dstopts",
+        "flowinfo",
+        "hoplimit",
+        "hopopts",
+        "mtu",
+        "mtu_discover",
+        "multicast_hops",
+        "multicast_if",
+        "multicast_loop",
+        "recverr",
+        "recvhoplimit",
+        "recvpktinfo",
+        "recvtclass",
+        "router_alert",
+        "rthdr",
+        "tclass",
+        "unicast_hops",
+        "v6only",
+    ];
+    let tcp_options: Vec<&str> = vec![
+        "congestion",
+        "cork",
+        "keepcnt",
+        "keepidle",
+        "keepintvl",
+        "maxseg",
+        "nodelay",
+        "user_timeout",
+    ];
+    let udp_options: Vec<&str> = vec!["cork"];
+
+    /// Render one level's names as the sorted `[a,b,c]` list the probe prints.
+    fn level_list(names: &[&str]) -> String {
+        let mut names = names.to_vec();
+        names.sort_unstable();
+        format!("[{}]", names.join(","))
+    }
+    /// Render the whole `{Level, Opt}` pair list, sorted the way the probe is.
+    ///
+    /// Sorting the *pair* rather than the rendered text matters: Erlang orders
+    /// `{ipv6, mtu}` before `{ipv6, mtu_discover}`, while the rendered strings
+    /// put `mtu_discover` first because `_` sorts below `}`.
+    fn pair_list(levels: &[(&str, &[&str])]) -> String {
+        let mut pairs: Vec<(&str, &str)> = levels
+            .iter()
+            .flat_map(|(level, names)| names.iter().map(move |name| (*level, *name)))
+            .collect();
+        pairs.sort_unstable();
+        format!(
+            "[{}]",
+            pairs
+                .iter()
+                .map(|(level, name)| format!("{{{level},{name}}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+
+    let option_pairs = pair_list(&[
+        ("ip", &ip_options),
+        ("ipv6", &ipv6_options),
+        ("socket", &socket_options),
+        ("tcp", &tcp_options),
+        ("udp", &udp_options),
+    ]);
+    let socket_options = level_list(&socket_options);
+    let ip_options = level_list(&ip_options);
+    let ipv6_options = level_list(&ipv6_options);
     let msg_flags = if cfg!(target_os = "linux") {
         "[{cmsg_cloexec,true},{confirm,true},{ctrunc,true},{dontroute,true},{eor,true},{errqueue,true},{more,true},{nosignal,true},{oob,true},{peek,true},{trunc,true},{notification,false}]"
     } else {
@@ -2824,7 +2925,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         )
     };
     let expected_contract = format!(
-        "dream_contract={{{{true,true,false,true}},{protocols},{option_pairs},{socket_options},{ip_options},[add_membership,addrform,authhdr,drop_membership,dstopts,flowinfo,hoplimit,hopopts,mtu,mtu_discover,multicast_hops,multicast_if,multicast_loop,recverr,recvhoplimit,recvpktinfo,recvtclass,router_alert,rthdr,tclass,unicast_hops,v6only],{msg_flags},{ioctl_requests},{ioctl_flags},{dream_has_sctp},true,{},{nread_supported}}}",
+        "dream_contract={{{{true,true,false,true}},{protocols},{option_pairs},{socket_options},{ip_options},{ipv6_options},{msg_flags},{ioctl_requests},{ioctl_flags},{dream_has_sctp},true,{},{nread_supported}}}",
         cfg!(target_os = "linux")
     );
     assert_eq!(

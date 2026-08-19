@@ -11,6 +11,25 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+The modern socket's kernel options moved into a declarative table, and the
+table brought thirty more options with it. `{socket, bindtodevice | debug |
+dontroute | oobinline | passcred | peek_off | priority | rcvlowat | sndlowat |
+timestamp | timestampns}`, `{ip, freebind | hdrincl | minttl | mtu |
+multicast_all | multicast_ttl | nodefrag | recverr | router_alert |
+transparent}`, `{tcp, congestion | cork | keepcnt | keepidle | keepintvl |
+maxseg | user_timeout}`, and the whole `udp` level now work, where they used to
+answer `{error, {invalid, {socket_option, _}}}`. Each is one row naming a
+`setsockopt(2)` level and number and one of four value shapes, mirroring OTP's
+own option tables and their four codecs, so the shapes agree too: a boolean
+takes only `true` and `false`, `{socket, debug}` is an integer option despite
+its name, `{tcp, user_timeout}` is unsigned and refuses `-1`, and `{ip, mtu}`
+is read-only and refuses a write before any syscall.
+
+`socket:supports(options)` and `socket:is_supported(options, _)` now read that
+same table instead of a list restated beside it, so an option cannot be hosted
+without being reported or reported without being hosted. The advertised set
+grew from 42 names to 71, and every one of them agrees with the pinned OTP.
+
 `socket:bind/2`, `connect/2,3`, `sendto/3,4,5`, `sendmsg/2,3,4`, and
 `sendmmsg/4` now validate a `sockaddr()` map the way OTP does, instead of
 accepting addresses it refuses. A map with no `family` key was read as IPv4, so

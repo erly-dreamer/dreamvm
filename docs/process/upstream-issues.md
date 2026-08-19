@@ -414,3 +414,40 @@ result. DREAM returns `{error, {invalid, {sockaddr, SockAddr}}}`, the shape
 `do_connect/4` names and the shape `bind/2` and `sendto/4` already produce for
 the same address. This is a deliberate deviation from the pinned OTP on a
 malformed input; see [upstream footguns](upstream-footguns.md).
+
+<a id="otp-esock-setopt-str-opt-binary-overread"></a>
+
+### `esock_setopt_str_opt` reads past a binary option value
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/nifs/common/prim_socket_nif.c`
+- **Found while:** hosting the modern socket's string-valued kernel options in
+  DREAM.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+The binary branch of `esock_setopt_str_opt` measures the value with
+`optLen = esock_strnlen((char*) bin.data, max - 1);` and never consults
+`bin.size`. `esock_strnlen` scans forward for a NUL, and an `ErlNifBinary` is
+not NUL-terminated, so a value shorter than `max - 1` is measured against
+whatever bytes follow it, and that many bytes are then copied into the option
+buffer and handed to `setsockopt(2)`. The two options that reach this branch
+are `{socket, bindtodevice}` (`max` = `IFNAMSIZ`, 16) and `{tcp, congestion}`
+(`max` = `TCP_CA_NAME_MAX + 1`, 17).
+
+The effect is visible without any instrumentation:
+`socket:setopt(S, {socket, bindtodevice}, <<"lo">>)` answers `ok` on one run
+and `{error, enodev}` on another, and
+`socket:setopt(S, {socket, bindtodevice}, <<"">>)` answers `{error, enodev}`
+where the equivalent `""` answers `ok`, because the kernel's
+`sock_setbindtodevice` sees a name assembled from bytes past the binary. The
+charlist branch above it is correct: `enif_get_string` bounds itself and the
+code drops the NUL it wrote.
+
+The fix is to bound the scan by the binary's own length, e.g.
+`optLen = esock_strnlen((char*) bin.data, MIN(bin.size, max - 1));`. DREAM
+truncates at the first NUL *within the binary's own bytes* and at `max - 1`,
+which is what the charlist branch already does, so its answer for a given
+binary is deterministic. Because OTP's is not, a binary-valued string option is
+excluded from DREAM's option-table differential rather than locked to an
+unstable oracle; see [upstream footguns](upstream-footguns.md).
