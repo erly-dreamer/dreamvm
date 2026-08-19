@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-18T21:06:10Z"
-git_commit       = "9210664ba168b5c10e6d97bbb540cec73b983ba0"
+generated_at     = "2026-08-19T06:18:11Z"
+git_commit       = "d48ef3e857451ff74229daba5e46850dc0e34802"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -51,6 +51,7 @@ convergence_apply_exception = "76fa9abe05be41254bc9706b61e773f9681c7c29b484d42ce
 convergence_apply_identity = "3b058890f7ee726e8ca2f65470d5f55e672891fea8fb471c8869d6d7b0058c27"
 convergence_apply_mailbox = "a6ac5b68c714f560d3ef7997d3cd597f93d848aaa2e13f7921c78a6ec229f76c"
 convergence_apply_pdict = "4d972b316c4a90cb5b078cbc9971ad996fe9194934bda41e4e9cf0f46500ddf6"
+convergence_fun_dist = "915204330e6890ba196c056127394ff3cd40efa75b70b085c68f19d170f1638c"
 convergence_fun_gen_v1 = "696df30fcd5d1c1a48ced6c6802cc26813937b35aac4de0bca8fdc6d47beb07e"
 convergence_fun_gen_v2 = "b3472a22ea774248ccc05c50a079228a4d9b702d0164132f5029b7676329b35c"
 convergence_fun_identity = "9aefad2fec501f4b3445ebe7235863c30cb95c36f26e9e5fae93ab91b51f18af"

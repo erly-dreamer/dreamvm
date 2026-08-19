@@ -241,33 +241,33 @@ of pinning it.
   and BEAM-to-Rust mailbox visibility, dictionary retention, and exception
   identity. Priority message reception is covered too, since it is the case
   where "one logical queue" is least obvious.
-- [ ] Add received local and external fun fixtures for applying pid, captured
+- [x] Add received local and external fun fixtures for applying pid, captured
   creator, arity, reload, soft purge, hard purge, missing code, distribution,
   and stacktrace.
-  - Landed: applying pid and higher-order provenance (a fun created in another
-    process runs as the receiver), captured creator including OTP 27+'s
+  - In-process: applying pid and higher-order provenance (a fun created in
+    another process runs as the receiver), captured creator including OTP 27+'s
     normalisation to the local init process, arity and `badarity`, reload,
     soft purge refusal and `check_process_code/2`, hard purge terminals,
     missing code, and the two stale-fun edges (`badfun` when another
     generation is current, `undef` when none is). Stacktrace shape is covered
     by the exception fixture.
-  - Remaining: DISTRIBUTION and cross-VM rejection. Both need a two-node
-    harness, which the in-process and single-CLI differentials used here
-    cannot express. Everything needed already exists:
-    `crates/dreamvm-cli/tests/dream_dist_spawn_opts_diff.rs` is the closest
-    topology (one constant OTP peer on a private epmd, node under test is
-    `erl` for the reference run and `dreamvm erl` for the DREAM run), and the
-    committed `convergence_fun_gen_v1` / `_v2` generations are exactly the two
-    module versions the cross-VM cases need. Three observations close it:
-    (a) a LOCAL fun created on the node under test, sent to the peer and
-    invoked there, where the peer has the SAME generation loaded;
-    (b) the same fun invoked on a peer holding a DIFFERENT generation, which
-    is the cross-VM rejection case;
-    (c) `erlang:fun_info(Fun, pid)` read on the peer for a fun created on the
-    node under test, which must report the PEER's local `init` process per
-    OTP 27+'s creator normalisation. Expect (c) to reproduce the already
-    registered dead-`<0.0.0>` divergence; assert it as a recorded divergence
-    the way the other differentials do rather than leaving the test red.
+  - Distribution: a two-node topology on a private epmd, one constant OTP peer
+    holding generation 1 for the life of the run while the node under test
+    moves to generation 2, so the two nodes disagree about what the module
+    means. A received LOCAL fun runs the receiver's copy of the generation
+    that defined it; a local fun whose generation the receiver has never
+    loaded is refused with `badfun` rather than re-resolved against the
+    generation the receiver does hold; and an external `fun M:F/A` invoked
+    while the generations disagree returns the PEER's number, which is the
+    control proving the call really crossed the wire. DREAM matches pinned OTP
+    on every one of those.
+  - `erlang:fun_info(Fun, pid)` reproduced the registered dead-`<0.0.0>` row
+    exactly as expected, and only on the side DREAM answers: read on the OTP
+    peer the value is the peer's own live `init` in both runs, because the
+    creator is not a property of the fun and does not travel. Read on the node
+    under test for a peer-created fun, OTP names its live `init` and DREAM
+    names a dead pid. Asserted as a recorded divergence, so closing it fails
+    the test.
 - [x] Add one application-shaped mixed Rust loop and one yielding or receiving
   target. Keep source and committed `.beam` provenance together.
 - [x] Define counter reset, readiness, terminal snapshot, aggregation, and
@@ -286,6 +286,7 @@ of pinning it.
 | Pinned-OTP contract fixtures | `crates/dreamvm-test-fixtures/sources/convergence_*.erl` |
 | Contract differential | `crates/dreamvm/tests/convergence_semantics_diff.rs` |
 | Code-lifetime differential | `crates/dreamvm-cli/tests/dream_fun_generation_lifecycle_diff.rs` |
+| Cross-node fun differential | `crates/dreamvm-cli/tests/dream_dist_fun_generation_diff.rs` |
 | DREAM current behaviour, controls, mixed loop | `crates/dreamvm-host-runtime/tests/convergence_current_behaviour.rs` |
 | Cross-home compile shapes | `crates/dreamvm-host-runtime/tests/convergence_cross_home_shapes.rs` |
 | Counter rules | `docs/design/process/convergence-counter-rules.md` |
@@ -477,8 +478,8 @@ an implementation package moves a row to `Passing`.
 | Observability | Trace and `process_info` oracle | one queue, status, current function, stack, dictionary, and memory | Partial. One-queue `message_queue_len` and `process_info(dictionary)` are pinned; status, current function, stack, memory and the trace oracle are missing |
 | Exception and panic | Independent interpreter plus OTP | caught and uncaught edges, one lifecycle terminal | Contract pinned. `convergence_apply_exception` pins class, reason, `catch` shape, structural apply failures, `raise/3`, and the decisive `caller_frame_present` observation, with one registered `apply/3` frame divergence; `fiber_eval_forwards_a_raise_as_a_value_without_unwinding_the_fiber` records that a native apply forwards a raise as a value instead |
 | Cancellation | Fault injection and Loom | no active orphan child and no double parent resume | Missing |
-| Local fun | OTP reload and purge oracle | exact callable generation and universal execution lease at call, generated-only native binding, stale after purge, applying pid | Contract pinned. `convergence_fun_identity` and `convergence_fun_lifecycle` pin identity, creator normalisation, arity, reload, purge terminals and both stale-fun edges. DREAM re-resolves a dormant local fun against the latest generation and aborts on a hard purge with a lingering process; both are registered parity rows |
-| External fun | OTP reload oracle | latest exported callable generation and execution lease at call, generated-only native binding | Contract pinned and already matching: latest-generation resolution, `undef` on missing code, and creation against an unloaded module all agree with pinned OTP |
+| Local fun | OTP reload and purge oracle | exact callable generation and universal execution lease at call, generated-only native binding, stale after purge, applying pid | Contract pinned. `convergence_fun_identity` and `convergence_fun_lifecycle` pin identity, creator normalisation, arity, reload, purge terminals and both stale-fun edges. `convergence_fun_dist` pins the cross-node half: a received local fun runs the receiver's copy of its own generation, and one whose generation the receiver never loaded is refused rather than re-resolved, both of which DREAM already matches. DREAM re-resolves a dormant local fun against the latest generation in-process and aborts on a hard purge with a lingering process; both are registered parity rows |
+| External fun | OTP reload oracle | latest exported callable generation and execution lease at call, generated-only native binding | Contract pinned and already matching: latest-generation resolution, `undef` on missing code, and creation against an unloaded module all agree with pinned OTP. `convergence_fun_dist` adds the cross-node reading, where the latest generation that matters is the RECEIVER's |
 | Nested re-entry | Independent interpreter plus OTP | parent and child survive GC, yield, migration, raise, takeover | Missing. The yielding, collecting and receiving targets exist in `convergence_mixed_target`; nesting BEAM to Rust to BEAM needs a native re-entry path first |
 | Supervision and registry | OTP application fixtures | caller, ancestry, group leader, restart, registry callback parity | Missing. `convergence_apply_identity` pins group-leader stability across a pure-BEAM apply, which is one row of it |
 | Pure-BEAM compatibility | Pinned OTP differential | no behavior changes for ordinary BEAM inputs | Continuous |

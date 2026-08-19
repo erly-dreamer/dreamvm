@@ -1964,6 +1964,12 @@ static CONVERGENCE_FUN_GEN_V1_BEAM: &[u8] =
     include_bytes!("../fixtures/convergence_fun_gen_v1.beam");
 static CONVERGENCE_FUN_GEN_V2_BEAM: &[u8] =
     include_bytes!("../fixtures/convergence_fun_gen_v2.beam");
+// The distribution half of the fun semantics: which node's code a received
+// fun resolves against, what a receiver does with a generation it has never
+// loaded, and whose init process `fun_info(Fun, pid)` names once a fun has
+// crossed a wire. Drives the two convergence_fun_gen generations above from
+// both ends of a two-node topology. Source: sources/convergence_fun_dist.erl.
+static CONVERGENCE_FUN_DIST_BEAM: &[u8] = include_bytes!("../fixtures/convergence_fun_dist.beam");
 // The application-shaped mixed-loop target: yielding, collecting, receiving
 // and served-process entry points called both by the pure-BEAM differential
 // and by the Rust-side native loop. Source:
@@ -2506,6 +2512,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "convergence_fun_lifecycle" => CONVERGENCE_FUN_LIFECYCLE_BEAM,
         "convergence_fun_gen_v1" => CONVERGENCE_FUN_GEN_V1_BEAM,
         "convergence_fun_gen_v2" => CONVERGENCE_FUN_GEN_V2_BEAM,
+        "convergence_fun_dist" => CONVERGENCE_FUN_DIST_BEAM,
         "convergence_mixed_target" => CONVERGENCE_MIXED_TARGET_BEAM,
         "convergence_priority_messages" => CONVERGENCE_PRIORITY_MESSAGES_BEAM,
         other => panic!(
@@ -2663,6 +2670,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // through fixture_bytes / fixture_path: the lifecycle differential
         // installs both with code:load_binary/3 and must not find a
         // convergence_fun_gen.beam to autoload.
+        "convergence_fun_dist",
         "convergence_fun_identity",
         "convergence_fun_lifecycle",
         "convergence_mixed_target",
