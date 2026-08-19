@@ -2769,7 +2769,8 @@ pub(crate) fn trace_info_body(
                 function: f,
                 arity: a,
             };
-            trace_info_mfa_item_with_key(&item_name, &key, session_id)
+            let exists = mfa_function_exists(table.as_deref(), &key);
+            trace_info_mfa_item_with_key(&item_name, &key, session_id, exists)
         }
 
         ReprView::Atom(a) if matches!(a.atom().as_str(), "new" | "new_processes") => {
@@ -2915,11 +2916,84 @@ fn trace_info_pid_item(
     Ok(Term::tuple(vec![atom_named(item), value]))
 }
 
+/// Whether `key` names a function that EXISTS on this VM, DREAM's answer to
+/// OTP's `erts_find_local_func(mfa)` probe in
+/// `erts/emulator/beam/erl_bif_trace.c::function_is_traced`.
+///
+/// A function exists when some loaded module defines it (exported OR local --
+/// `trace_info({M,F,A}, _)` answers `false`, not `undefined`, for a private
+/// function of a loaded module) or when a native BIF provides it. The second
+/// half matters because DREAM serves whole modules natively without ever
+/// loading their `.beam`: `io:format/2` is a `#[bif]`, so it is a function that
+/// exists even though no loaded module defines it, and OTP -- which does load
+/// `io.beam` -- answers `false` for it.
+///
+/// Without a process-table seam (the internal `erts_internal:trace_info/3`
+/// body callers and unit tests) there is nothing to ask, so the answer is
+/// "exists": reporting `undefined` for every target would be worse than the
+/// pre-existing `false`. The public `erlang:trace_info/2` path always threads
+/// the lookup.
+///
+/// A non-concrete key (a `'_'` component, which reaches here only through the
+/// internal callers) is never resolvable to one function, so it too is treated
+/// as existing and falls through to the pattern read-back below.
+fn mfa_function_exists(table: Option<&dreamvm_process::ResidentOps<'_>>, key: &MfaKey) -> bool {
+    if key.module == "$unknown$" || key.function == "$unknown$" || key.arity == u32::MAX {
+        return true;
+    }
+    let Ok(module) = Atom::from_utf8(key.module.as_bytes()) else {
+        return false;
+    };
+    let Ok(function) = Atom::from_utf8(key.function.as_bytes()) else {
+        return false;
+    };
+    if crate::process::is_builtin_atoms(&module, &function, key.arity) {
+        return true;
+    }
+    let Some(exports) = table.and_then(|t| t.export_lookup()) else {
+        return true;
+    };
+    exports.count_matching_functions(Some(&module), Some(&function), Some(key.arity), true) > 0
+}
+
+/// Every `trace_info/2` item defined for an `{M,F,A}` target.
+///
+/// OTP validates the item BEFORE it looks the function up
+/// (`erts_internal_trace_info_3` rejects an unknown key with `badarg`, then
+/// `trace_info_func` decides between `undefined` and a value), so an unknown
+/// item raises `badarg` for a nonexistent function exactly as it does for a
+/// loaded one.
+const MFA_TRACE_INFO_ITEMS: [&str; 8] = [
+    "traced",
+    "match_spec",
+    "meta",
+    "meta_match_spec",
+    "call_count",
+    "call_time",
+    "call_memory",
+    "all",
+];
+
+/// Answer one `trace_info({M,F,A}, Item)` query.
+///
+/// `function_exists` is the caller's answer to OTP's
+/// `erts_find_local_func(mfa)` probe (`erl_bif_trace.c::function_is_traced`):
+/// when no loaded module defines the function and no native BIF provides it,
+/// every item answers `undefined`, which is what separates "there is no such
+/// function" from "this function carries no breakpoint" (`false`) and from
+/// "it is armed and has not been called" (`0`).
 fn trace_info_mfa_item_with_key(
     item: &str,
     key: &MfaKey,
     session_id: u64,
+    function_exists: bool,
 ) -> Result<Term, Exception> {
+    if !MFA_TRACE_INFO_ITEMS.contains(&item) {
+        return Err(Exception::badarg_no_interner());
+    }
+    if !function_exists {
+        return Ok(Term::tuple(vec![atom_named(item), atom_undefined()]));
+    }
     let value = match item {
         "call_count" => {
             // Return the current call-count accumulator for the given MFA.
@@ -3066,7 +3140,8 @@ fn trace_info_mfa_item_with_key(
         // `all` aggregates the per-item read-backs in OTP's exact order, or the
         // bare atom `false` when the function is wholly untraced.
         "all" => return trace_info_mfa_all(key, session_id),
-        _ => atom_undefined(),
+        // Unreachable: the item was validated against MFA_TRACE_INFO_ITEMS above.
+        _ => return Err(Exception::badarg_no_interner()),
     };
     Ok(Term::tuple(vec![atom_named(item), value]))
 }
@@ -3171,9 +3246,9 @@ fn trace_info_mfa_all(key: &MfaKey, session_id: u64) -> Result<Term, Exception> 
     // Compute each sub-item via the existing per-item resolvers.
     let traced = trace_info_mfa_traced(key, session_id);
     let match_spec = trace_info_mfa_match_spec(key, session_id);
-    let call_count = trace_info_mfa_item_with_key("call_count", key, session_id)?;
-    let call_time = trace_info_mfa_item_with_key("call_time", key, session_id)?;
-    let call_memory = trace_info_mfa_item_with_key("call_memory", key, session_id)?;
+    let call_count = trace_info_mfa_item_with_key("call_count", key, session_id, true)?;
+    let call_time = trace_info_mfa_item_with_key("call_time", key, session_id, true)?;
+    let call_memory = trace_info_mfa_item_with_key("call_memory", key, session_id, true)?;
 
     // `false` for every column means the function is wholly untraced: OTP
     // collapses that to the bare atom `false`.

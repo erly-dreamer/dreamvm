@@ -73,6 +73,19 @@ holder count that crosses OTP's outstanding-kill bound so the kill phase takes
 more than one batch, are locked by a real-BEAM differential against pinned OTP
 29.0.5.
 
+`erlang:trace_info/2` now tells a missing function apart from an untraced one.
+OTP answers `undefined` when no such function exists, `false` when it exists and
+carries no breakpoint, and a value when it is armed; DREAM had no existence
+probe, so a typo and an unarmed function read identically, and under the
+`{'_','_','_'}` wildcard that `cprof`, `eprof`, `fprof` and `tprof` all install
+a nonexistent MFA answered `0`, indistinguishable from "armed, never called".
+Existence spans both the loaded-function table and the native BIF registries,
+because DREAM serves whole modules natively without loading their `.beam`.
+Fixed alongside it: an unknown item now raises `badarg` as OTP does, in place of
+the `{Item, undefined}` DREAM used to return. A real-BEAM differential locks all
+three states, every item, both orders of the item and existence checks, and the
+wildcard read-back against pinned OTP 29.0.5.
+
 `code:purge/1` with a process parked inside the purged generation no longer
 takes the VM down, and the whole OTP hard-purge contract is now pinned against
 it rather than the crash. The purge returns `true`, the lingering process is

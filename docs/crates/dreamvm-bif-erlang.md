@@ -418,6 +418,16 @@ existing one are the same event here, and both leave the module uncovered until
 a NEW pattern operation names it. Covering future loads is a separate subject
 (`trace_pattern(on_load, ...)`), accepted and not yet acted on.
 
+`trace_info/2` on an `{M,F,A}` target answers with three states, not two.
+`undefined` means there is no such function, `false` means it exists and carries
+no breakpoint, and a value means it is armed. Existence spans two tables: some
+loaded module defines the function (exported or private), or a native BIF
+provides it. The second half is required because DREAM serves whole modules
+natively without ever loading their `.beam`: `io:format/2` is a BIF, so it
+exists here even though no loaded module defines it. The item name is validated
+before the function is looked up, so an unknown item raises `badarg` whether or
+not the target exists.
+
 Session-scoped tracing BIFs resolve only live custom sessions. Invalid terms
 and destroyed handles raise `badarg` before they can touch legacy trace state;
 `trace_session_destroy/1` separately recognizes an already-destroyed strong
