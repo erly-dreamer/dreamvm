@@ -47,7 +47,7 @@ use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
 use crate::host_attachment::{HostAttachmentKey, HostAttachmentStore, PreparedHostAttachment};
-use crate::resident_store::RunLease;
+use crate::resident_store::{FiberAttachmentGeneration, FiberAttachmentKey, RunLease};
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 
@@ -2267,21 +2267,105 @@ impl NativeFiber {
 
 struct NativeFiberEntry {
     pid: DreamPid,
+    /// Directory generation the resident held when this fiber was installed.
+    directory: dreamvm_process::DirectoryGeneration,
+    /// Independent attachment generation, so a wire-equal PID replacement
+    /// cannot be authorized by a delayed key.
+    attachment: FiberAttachmentGeneration,
     fiber: NativeFiber,
 }
 
 #[cfg(feature = "beam")]
 impl NativeFiberEntry {
     fn assert_gc_field_contract(&mut self) {
-        let Self { pid: _pid, fiber } = self;
+        let Self {
+            pid: _pid,
+            directory: _directory,
+            attachment: _attachment,
+            fiber,
+        } = self;
         fiber.assert_gc_field_contract();
     }
+}
+
+/// One capacity-complete fiber prepared before its resident is published.
+///
+/// The guard owns the payload while the admission is still fallible; dropping
+/// it destroys the fiber under containment, so a rolled-back admission never
+/// leaks a coroutine. Unreachable until the resident store becomes the
+/// production owner.
+#[allow(dead_code)]
+pub(crate) struct PreparedNativeFiber {
+    pid: DreamPid,
+    directory: dreamvm_process::DirectoryGeneration,
+    key: FiberAttachmentKey,
+    fiber: Option<NativeFiber>,
+}
+
+#[allow(dead_code)]
+impl PreparedNativeFiber {
+    pub(crate) const fn key(&self) -> FiberAttachmentKey {
+        self.key
+    }
+}
+
+impl Drop for PreparedNativeFiber {
+    fn drop(&mut self) {
+        if let Some(fiber) = self.fiber.take() {
+            drop_native_fiber_contained(fiber);
+        }
+    }
+}
+
+/// One installed fiber that stays private until PID publication.
+///
+/// Drop takes the exact entry back out and destroys the payload, so the
+/// rollback order is resident, then attachment, then `+P`.
+#[allow(dead_code)]
+struct CommittedNativeFiber<'store> {
+    registry: Option<&'store mut NativeFiberRegistry>,
+    pid: DreamPid,
+    key: FiberAttachmentKey,
+}
+
+#[allow(dead_code)]
+impl CommittedNativeFiber<'_> {
+    fn commit(mut self) -> FiberAttachmentKey {
+        self.registry = None;
+        self.key
+    }
+}
+
+impl Drop for CommittedNativeFiber<'_> {
+    fn drop(&mut self) {
+        let Some(registry) = self.registry.take() else {
+            return;
+        };
+        let fiber = registry
+            .take_exact(&self.pid, self.key)
+            .expect("an armed private fiber remains installed");
+        drop_native_fiber_contained(fiber);
+    }
+}
+
+/// Destroy one fiber payload without letting its destructor panic escape.
+fn drop_native_fiber_contained(fiber: NativeFiber) {
+    let already_panicking = std::thread::panicking();
+    let dropped = drop_native_fiber_result(fiber);
+    if !already_panicking && let Err(payload) = dropped {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn drop_native_fiber_result(fiber: NativeFiber) -> std::thread::Result<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(fiber)))
 }
 
 /// VM-scoped fiber registry keyed only after local provenance validation.
 struct NativeFiberRegistry {
     identity_domain: dreamvm_term::VmIdentityDomain,
     entries: HashMap<(u32, u32), NativeFiberEntry>,
+    next_attachment: FiberAttachmentGeneration,
 }
 
 #[cfg(feature = "beam")]
@@ -2291,6 +2375,7 @@ impl NativeFiberRegistry {
         let Self {
             identity_domain: _identity_domain,
             entries: _entries,
+            next_attachment: _next_attachment,
         } = self;
         let _: fn(&mut NativeFiberEntry) = NativeFiberEntry::assert_gc_field_contract;
     }
@@ -2301,6 +2386,7 @@ impl NativeFiberRegistry {
         Self {
             identity_domain,
             entries: HashMap::new(),
+            next_attachment: FiberAttachmentGeneration::INITIAL,
         }
     }
 
@@ -2308,13 +2394,135 @@ impl NativeFiberRegistry {
         pid.local_parts(&self.identity_domain)
     }
 
-    fn insert(&mut self, pid: DreamPid, fiber: NativeFiber) -> Option<NativeFiber> {
+    /// Allocate the next independent attachment generation.
+    fn next_attachment(&mut self) -> FiberAttachmentGeneration {
+        let attachment = self.next_attachment;
+        self.next_attachment = attachment
+            .checked_next()
+            .expect("one VM cannot exhaust 2^64 fiber attachments");
+        attachment
+    }
+
+    fn insert(
+        &mut self,
+        pid: DreamPid,
+        directory: dreamvm_process::DirectoryGeneration,
+        fiber: NativeFiber,
+    ) -> Option<NativeFiber> {
         let key = self
             .key(&pid)
             .expect("a native fiber belongs to this process kernel's VM");
+        let attachment = self.next_attachment();
         self.entries
-            .insert(key, NativeFiberEntry { pid, fiber })
+            .insert(
+                key,
+                NativeFiberEntry {
+                    pid,
+                    directory,
+                    attachment,
+                    fiber,
+                },
+            )
             .map(|entry| entry.fiber)
+    }
+
+    /// The exact key naming the fiber currently installed for `pid`.
+    #[allow(dead_code)]
+    fn exact_key(&self, pid: &DreamPid) -> Option<FiberAttachmentKey> {
+        let entry = self.entries.get(&self.key(pid)?)?;
+        FiberAttachmentKey::validated(
+            &self.identity_domain,
+            pid,
+            entry.directory,
+            entry.attachment,
+        )
+    }
+
+    /// Whether `key` still names the fiber installed for `pid`.
+    #[allow(dead_code)]
+    fn exact_terminal_matches(&self, pid: &DreamPid, key: FiberAttachmentKey) -> bool {
+        key.matches(&self.identity_domain, pid, key.directory_generation())
+            && self.key(pid).is_some_and(|resident| {
+                self.entries.get(&resident).is_some_and(|entry| {
+                    entry.pid == *pid
+                        && entry.directory == key.directory_generation()
+                        && entry.attachment == key.attachment_generation()
+                })
+            })
+    }
+
+    /// Reserve capacity and one attachment generation for a fiber that is not
+    /// installed yet.
+    #[allow(dead_code)]
+    fn prepare(
+        &mut self,
+        pid: DreamPid,
+        directory: dreamvm_process::DirectoryGeneration,
+        fiber: NativeFiber,
+    ) -> Result<PreparedNativeFiber, crate::resident_store::ResidentSeatError> {
+        use crate::resident_store::ResidentSeatError;
+        let resident = self.key(&pid).ok_or(ResidentSeatError::ForeignPid)?;
+        if self.entries.contains_key(&resident) {
+            return Err(ResidentSeatError::Duplicate);
+        }
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| ResidentSeatError::Allocation)?;
+        let attachment = self.next_attachment;
+        self.next_attachment = attachment
+            .checked_next()
+            .ok_or(ResidentSeatError::AttachmentGenerationExhausted)?;
+        let key = FiberAttachmentKey::validated(&self.identity_domain, &pid, directory, attachment)
+            .ok_or(ResidentSeatError::ProcessIdentity)?;
+        Ok(PreparedNativeFiber {
+            pid,
+            directory,
+            key,
+            fiber: Some(fiber),
+        })
+    }
+
+    /// Install a prepared fiber behind an armed private rollback guard.
+    #[allow(dead_code)]
+    fn install_private(&mut self, mut prepared: PreparedNativeFiber) -> CommittedNativeFiber<'_> {
+        let resident = self
+            .key(&prepared.pid)
+            .expect("a prepared native fiber belongs to this VM");
+        assert!(
+            !self.entries.contains_key(&resident),
+            "a prepared native fiber cannot replace a live attachment"
+        );
+        self.entries.insert(
+            resident,
+            NativeFiberEntry {
+                pid: prepared.pid.clone(),
+                directory: prepared.directory,
+                attachment: prepared.key.attachment_generation(),
+                fiber: prepared
+                    .fiber
+                    .take()
+                    .expect("one prepared native fiber owns its payload"),
+            },
+        );
+        CommittedNativeFiber {
+            registry: Some(self),
+            pid: prepared.pid.clone(),
+            key: prepared.key,
+        }
+    }
+
+    /// Detach the fiber payload named exactly by `key`.
+    ///
+    /// The composite resident close calls this after its directory close
+    /// claim. A stale directory or attachment generation answers `None`
+    /// rather than surrendering a live successor's payload.
+    #[allow(dead_code)]
+    fn take_exact(&mut self, pid: &DreamPid, key: FiberAttachmentKey) -> Option<NativeFiber> {
+        if !self.exact_terminal_matches(pid, key) {
+            return None;
+        }
+        let resident = self.key(pid)?;
+        self.entries.remove(&resident).map(|entry| entry.fiber)
     }
 
     fn remove(&mut self, pid: &DreamPid) -> Option<NativeFiber> {
@@ -3851,8 +4059,14 @@ impl ProcessKernel {
             process.flags.is_fiber = true;
             process.status = ProcessStatus::TrapWaiting;
         }
+        let directory = self
+            .table
+            .pid_directory_handle()
+            .directory_generation(&resident_pid)
+            .expect("a freshly spawned fiber holds one directory generation");
         self.fibers.insert(
             resident_pid.clone(),
+            directory,
             NativeFiber {
                 future,
                 resume: Resume::Start,
@@ -3877,8 +4091,14 @@ impl ProcessKernel {
             "a reserved fiber remains PendingSpawn until its execution owner is seated"
         );
         process.flags.is_fiber = true;
+        let directory = self
+            .table
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .expect("a reserved child holds one directory generation");
         let replaced = self.fibers.insert(
             pid,
+            directory,
             NativeFiber {
                 future,
                 resume: Resume::Start,
@@ -6393,6 +6613,65 @@ mod tests {
     use super::*;
     #[cfg(feature = "beam")]
     use crate::root_inventory::{RootCategory, RootLifecycle};
+
+    /// A fiber attachment key names one exact installation, not a pid.
+    ///
+    /// The composite resident close detaches the payload by key after its
+    /// directory close claim. A stale key - a reinstalled fiber at the same
+    /// wire-equal pid - must not authorize that detach, or a close would
+    /// destroy a live successor's coroutine.
+    #[test]
+    fn a_stale_fiber_attachment_key_cannot_detach_a_reinstalled_fiber() {
+        fn stub_fiber(label: &str) -> FiberFuture {
+            FiberFuture::from_body(
+                FiberBuild {
+                    label: label.to_owned(),
+                    stack_bytes: DEFAULT_STACK_BYTES,
+                    on_init_ack: None,
+                    on_pre_ack_fault: None,
+                },
+                |_fiber| Ok(normal_result_term()),
+            )
+            .expect("fiber stack allocation")
+        }
+
+        let mut kernel = ProcessKernel::new();
+        let pid = kernel.spawn_fiber(stub_fiber("first"), SpawnOpts::default());
+        let first = kernel
+            .fibers
+            .exact_key(&pid)
+            .expect("the installed fiber has one exact key");
+        assert!(kernel.fibers.exact_terminal_matches(&pid, first));
+
+        // Reinstall at the same pid: the entry is replaced and the attachment
+        // generation advances, so the retained key is stale.
+        let directory = kernel
+            .table
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .expect("the fiber resident holds one directory generation");
+        let replaced = kernel.fibers.insert(
+            pid.clone(),
+            directory,
+            NativeFiber {
+                future: stub_fiber("second"),
+                resume: Resume::Start,
+                park: NativeFiberPark::Ready,
+            },
+        );
+        assert!(replaced.is_some(), "the fixture replaced the first fiber");
+        let second = kernel
+            .fibers
+            .exact_key(&pid)
+            .expect("the reinstalled fiber has one exact key");
+        assert_ne!(first, second);
+
+        assert!(!kernel.fibers.exact_terminal_matches(&pid, first));
+        assert!(kernel.fibers.take_exact(&pid, first).is_none());
+        assert!(kernel.fibers.exact_terminal_matches(&pid, second));
+        assert!(kernel.fibers.take_exact(&pid, second).is_some());
+        assert!(kernel.fibers.exact_key(&pid).is_none());
+    }
 
     /// Seat one taskless runtime resident in `store` and return its pid.
     fn seat_runtime_resident(
