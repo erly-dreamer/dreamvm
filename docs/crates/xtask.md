@@ -86,6 +86,15 @@ Layer + integrity gates (wired into `just gate`):
   carries the reasoning, the measured effect of widening to `dreamvm-node`, and
   the receiver-anchoring limit. Wired into `just gate`.
 
+- `check-test-deadlines`: reject a test whose own wall-clock budget sums to at
+  least the `cargo nextest` cap that applies to it. The cap `SIGKILL`s and
+  reports "test timed out"; the test's own deadline panics with the child
+  process's output, so an inverted ordering makes the useful diagnostic
+  unreachable exactly when a run wedges. Scans `crates/*/tests/`, exempts
+  `#[ignore]`d tests (the acceptance recipes run those through `cargo test --
+  --ignored`, under no cap), and reads the caps out of `.config/nextest.toml`.
+  Wired into `just gate`.
+
 External example gates (wired into preflight and exposed as `just` recipes):
 
 - `check-sdk-consumer`: compile and test the public Rust facade from
@@ -313,6 +322,11 @@ unmodified, on both engines, and compare them per case:
 - `corpus-run-all` / `corpus-regen-all`: the same, across the whole corpus,
   `--jobs` at a time. `corpus-regen-all --rerecord` re-records suites that
   already have a baseline, which is what a toolchain bump needs.
+- `corpus reap [--check]`: kill, or with `--check` only report, corpus
+  processes still running under this worktree's `corpus-run` directory. A run
+  the harness no longer owns is a leftover by construction, and the emulators
+  it started keep a core apiece. The runs sweep for their own leftovers
+  automatically, so this is for looking at a host directly.
 - `corpus-status [CORPUS|--check]`: regenerate the per-corpus status pages
   under `docs/reference/conformance/` from the baselines. `--check` is in the
   integrity tier, so a stale page is a gate failure.
@@ -576,6 +590,36 @@ blocking filesystem I/O, but it has no async runtime: no `tokio`, no
 discipline is about the runtime tier; xtask has no runtime tier and is
 never part of any shipped crate's compiled output.
 
+### Child process lifetime
+
+Every subprocess xtask starts is killable as a GROUP and dies with the run.
+The corpus harness starts BEAM emulators, and an emulator that outlives its
+harness spins a core until someone notices: an interrupted regen once left an
+escript at 96% CPU for 53 minutes and distribution emulators up to 4.7 hours
+old, which every measurement taken on that host in the meantime charged to real
+work.
+
+Four mechanisms, because no one of them covers every escape:
+
+- Bounded children are spawned into their own process group and killed as a
+  group, so an escript's emulators go with it. `Child::kill` signals one pid,
+  which is the wrong granularity for anything that starts a VM.
+- `SIGINT` / `SIGTERM` / `SIGHUP` reap the child tree before exiting.
+- A watchdog notices the parent going away and stops. `cargo run`
+  exec-replaces itself with the binary, so a signal sent to a backgrounded
+  `cargo xtask ...` does reach this process; a `just` recipe is `just` -> a
+  generated `bash` -> `cargo xtask`, and killing the pid the launcher printed
+  leaves the xtask below it running with a new parent.
+- `corpus reap` finds leftovers by the work directory in their argv, which is
+  the only handle left on a process that called `setsid` (`run_erl`,
+  `erl -detached`) and was reparented away. It also reaps the private `epmd`
+  those leftovers name, since a stale one keeps answering for the node names
+  of a run that no longer exists. The corpus commands sweep before they start.
+
+`SIGKILL` of xtask itself is not covered: nothing a process installs survives
+it, and closing that would need `PR_SET_PDEATHSIG` through an `unsafe`
+`pre_exec` hook. The work-directory sweep is the recovery path for it.
+
 ## Dependencies
 
 - `cargo_metadata`: read the workspace dependency graph for
@@ -604,5 +648,9 @@ never part of any shipped crate's compiled output.
   ledger without adding a serialization model.
 - `tempfile`: scratch dirs for the mismatched-module compile path
   and provenance tests.
+- `rustix` and `signal-hook` (Unix only): the interrupt reaper. xtask starts
+  BEAM emulators that outlive a killed harness, so it needs a real signal
+  handler and a process-group kill, neither of which `std` offers. Both are
+  safe wrappers; the crate still forbids `unsafe`.
 - The pinned OTP toolchain (via `mise`) is a runtime prerequisite for
   the oracle and `gen-fixtures` commands, not a Cargo dependency.

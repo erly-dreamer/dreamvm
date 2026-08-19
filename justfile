@@ -114,6 +114,7 @@ integrity-core: _guard-cargo-target
     sweep_step "shim callers"          'cargo xtask check-shim-callers'
     sweep_step "runtime shims"         'cargo xtask check-runtime-shims'
     sweep_step "process-exit callers"  'cargo xtask check-process-exit-callers'
+    sweep_step "test deadlines"        'cargo xtask check-test-deadlines'
     sweep_step "toolchain resolution"  'cargo xtask check-toolchain-resolution'
     sweep_step "compat matrix"         'cargo xtask check-compat-matrix'
     sweep_step "doc links"             'cargo xtask check-doc-links'

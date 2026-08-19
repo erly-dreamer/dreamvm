@@ -235,6 +235,10 @@
 //!   requests but workspace unification never produces, so a same-named
 //!   feature cannot drift out of step across a crate boundary. Wired into
 //!   `just gate`.
+//! - `check-test-deadlines`: reject a test whose own wall-clock budget sums
+//!   past the `cargo nextest` cap that applies to it, which makes the cap's
+//!   `SIGKILL` win and the test's own diagnostic unreachable. Wired into
+//!   `just gate`.
 //! - `check-toolchain-resolution`: reject bare-name BEAM engine spawns,
 //!   which can silently resolve to DREAM's own compatibility entries. Wired
 //!   into `just gate`.
@@ -267,6 +271,7 @@ mod check_feature_skew;
 mod check_process_exit_callers;
 mod check_runtime_shims;
 mod check_shim_callers;
+mod check_test_deadlines;
 mod check_toolchain_resolution;
 mod corpus;
 mod ecosystem;
@@ -280,12 +285,18 @@ mod oracle;
 mod otp_matrix;
 mod preflight;
 mod prune_worktrees;
+mod reaper;
 mod regen_canonical;
 mod surface_inventory;
 mod upstream_corpus;
 mod version_stamps;
 
 fn main() {
+    // Before anything is spawned. `xtask` starts BEAM emulators that survive
+    // an interrupted harness; the reaper is what makes Ctrl+C and `kill` take
+    // the whole tree with them. See `reaper`.
+    reaper::install();
+
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
@@ -384,6 +395,9 @@ fn main() {
             exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
         }
         Some("check-feature-skew") => exit_on_err(check_feature_skew::cmd_check_feature_skew()),
+        Some("check-test-deadlines") => {
+            exit_on_err(check_test_deadlines::cmd_check_test_deadlines())
+        }
         Some("check-toolchain-resolution") => {
             exit_on_err(check_toolchain_resolution::cmd_check_toolchain_resolution())
         }
@@ -593,12 +607,18 @@ fn usage() {
          requests and workspace unification hides"
     );
     eprintln!(
+        "  check-test-deadlines  reject a test budget that its nextest cap can never let fire"
+    );
+    eprintln!(
         "  check-toolchain-resolution reject bare-name engine spawns that can resolve to DREAM"
     );
     eprintln!(
         "  upstream-corpus <refresh|path NAME> fetch upstream conformance suites by pinned commit"
     );
     eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
+    eprintln!(
+        "  corpus reap [--check]  kill (or report) corpus processes left running by an          interrupted run"
+    );
     eprintln!(
         "  corpus-status [CORPUS|--check]  regenerate the per-corpus status pages under \
          docs/reference/conformance/; with a corpus name, only that one"
@@ -669,12 +689,26 @@ fn cmd_preflight() -> Result<(), String> {
     preflight::prepare_release_dependencies()?;
     preflight::check_release_prerequisites()?;
 
+    // Everything from here down is COLLECTED rather than aborted on, so one
+    // red stage does not hide the other forty-four. See `Sweep`.
+    //
+    // Two stages stay abort-first, and only two:
+    //
+    // * the prerequisite pair above. With a pinned toolchain missing, every
+    //   downstream failure is a restatement of that one fact, and forty of
+    //   them is noise rather than a diagnosis.
+    // * `build`, immediately below. It is the sweep's one real data
+    //   dependency: clippy, rustdoc, nextest, the doctests, the SDK consumers
+    //   and every worked example all need a workspace that compiles, so
+    //   continuing past a broken build produces ~40 cascading failures that
+    //   say nothing the compiler error did not.
+    //
+    // `fmt` is not a dependency of anything, so it collects.
+    //
     // Each stage is (label, cargo args, optional RUSTFLAGS). The RUSTFLAGS
     // slot lets a stage lint/build code that only compiles under a `--cfg`
     // the workspace default never sets; `None` uses the ambient environment.
     let stages: &[(&str, &[&str], Option<&str>)] = &[
-        ("fmt", &["fmt", "--check", "--all"], None),
-        ("build", &["build", "--workspace"], None),
         (
             "clippy",
             &[
@@ -1013,6 +1047,11 @@ fn cmd_preflight() -> Result<(), String> {
             None,
         ),
         (
+            "xtask check-test-deadlines",
+            &["xtask", "check-test-deadlines"],
+            None,
+        ),
+        (
             "xtask check-toolchain-resolution",
             &["xtask", "check-toolchain-resolution"],
             None,
@@ -1049,6 +1088,7 @@ fn cmd_preflight() -> Result<(), String> {
     ];
 
     let total_start = Instant::now();
+    let mut sweep = Sweep::default();
 
     // Integrity first. These are seconds for the whole set and they answer a
     // question that does not depend on anything below: are the repo's
@@ -1056,17 +1096,20 @@ fn cmd_preflight() -> Result<(), String> {
     // meant a broken doc link surfaced after the 36-minute build and test
     // sweep rather than before it.
     let integrity_start = Instant::now();
+    let integrity_mark = sweep.mark();
     for (label, args, rustflags) in integrity {
-        run_preflight_stage(label, args, *rustflags)?;
+        sweep.stage(label, args, *rustflags);
     }
-    report_tier(
+    sweep.report_tier(
         "integrity",
         "are the repo invariants intact?",
         integrity_start,
+        integrity_mark,
     );
 
     let harness_start = Instant::now();
-    run_external_preflight_stage(
+    let harness_mark = sweep.mark();
+    sweep.external(
         "process-density harness tests",
         "python3",
         &[
@@ -1075,16 +1118,26 @@ fn cmd_preflight() -> Result<(), String> {
             "unittest",
             "scripts/test_perf_process_density.py",
         ],
-    )?;
-    report_tier(
+    );
+    sweep.report_tier(
         "harness",
         "does the measurement harness itself still work?",
         harness_start,
+        harness_mark,
     );
 
     let build_start = Instant::now();
+    let build_mark = sweep.mark();
+    sweep.stage("fmt", &["fmt", "--check", "--all"], None);
+    // The one abort. A workspace that does not compile makes every stage below
+    // fail for the same reason, and forty restatements of one compiler error
+    // is strictly less information than the error. What has already been
+    // collected is reported first, so nothing found above is lost.
+    if let Err(error) = run_preflight_stage("build", &["build", "--workspace"], None) {
+        return Err(sweep.abort(&error));
+    }
     for (label, args, rustflags) in stages {
-        run_preflight_stage(label, args, *rustflags)?;
+        sweep.stage(label, args, *rustflags);
     }
     // The term-kernel migration composition, for the same reason the two
     // `unsafe-jit` stages above exist: `term-heap-kernel-migration` is
@@ -1105,22 +1158,25 @@ fn cmd_preflight() -> Result<(), String> {
     // Not in `just gate`: cold, the composition is its own feature unification
     // and costs about 2m45s, against a gate measured in seconds. Warm it is
     // ~11s, which is what it costs here, preflight having built none of it.
-    run_external_preflight_stage(
+    sweep.external(
         "term-heap kernel migration matrix",
         "bash",
         &["scripts/check-term-heap-kernel-matrix.sh"],
-    )?;
-    report_tier(
+    );
+    sweep.report_tier(
         "build, test, and assembly",
         "does it compile, pass, and assemble?",
         build_start,
+        build_mark,
     );
 
     #[cfg(unix)]
     let unix_start = Instant::now();
+    #[cfg(unix)]
+    let unix_mark = sweep.mark();
 
     #[cfg(unix)]
-    run_preflight_stage(
+    sweep.stage(
         "pinned launcher compatibility differential",
         &[
             "test",
@@ -1135,10 +1191,10 @@ fn cmd_preflight() -> Result<(), String> {
             "--test-threads=1",
         ],
         None,
-    )?;
+    );
 
     #[cfg(unix)]
-    run_preflight_stage(
+    sweep.stage(
         "interactive IEx Ctrl+C compatibility differential",
         &[
             "test",
@@ -1154,13 +1210,14 @@ fn cmd_preflight() -> Result<(), String> {
             "--test-threads=1",
         ],
         None,
-    )?;
+    );
 
     #[cfg(unix)]
-    report_tier(
+    sweep.report_tier(
         "Unix-only differentials",
         "do the PTY and launcher paths match OTP?",
         unix_start,
+        unix_mark,
     );
 
     #[cfg(not(unix))]
@@ -1170,24 +1227,136 @@ fn cmd_preflight() -> Result<(), String> {
         std::env::consts::OS
     );
 
-    eprintln!(
-        "preflight: all required gates green ({:.1}s total)",
-        total_start.elapsed().as_secs_f32()
-    );
-    Ok(())
+    sweep.finish(total_start)
 }
 
-/// Close one tier with its question and elapsed time.
+/// Where a sweep stood when a tier opened, so the tier can report its own
+/// share of the run rather than the whole.
+#[derive(Clone, Copy)]
+struct TierMark {
+    run: usize,
+    failed: usize,
+}
+
+/// Run every preflight stage, remember which failed, and report at the end.
 ///
-/// Naming the question each tier answers is not decoration: the sweep was a
-/// flat list of 38 stages, so "what did this prove?" had no answer short of
-/// reading the whole thing. The elapsed line is what makes a budget
-/// enforceable later -- there is no point setting one before it is measured.
-fn report_tier(name: &str, question: &str, start: Instant) {
-    eprintln!(
-        "preflight: [{name}] {question} -- {:.1}s",
-        start.elapsed().as_secs_f32()
-    );
+/// `?` on each stage made the longest sweep in the project stop at its first
+/// red -- on exactly the run where a complete failure list is worth the most,
+/// because the next attempt costs another forty minutes to reach the same
+/// point. Preflight is a diagnosis, not a tripwire, and this is the same
+/// collect-and-continue shape `scripts/sweep.sh` gives `just gate`, so the two
+/// read alike.
+#[derive(Default)]
+struct Sweep {
+    run: usize,
+    failures: Vec<(String, String)>,
+}
+
+impl Sweep {
+    /// Where the sweep stands now, for the next [`Self::report_tier`].
+    fn mark(&self) -> TierMark {
+        TierMark {
+            run: self.run,
+            failed: self.failures.len(),
+        }
+    }
+
+    /// Run one `cargo` stage, recording a failure rather than propagating it.
+    fn stage(&mut self, label: &str, args: &[&str], rustflags: Option<&str>) {
+        let outcome = run_preflight_stage(label, args, rustflags);
+        self.record(label, outcome);
+    }
+
+    /// Run one non-cargo stage, recording a failure rather than propagating it.
+    fn external(&mut self, label: &str, program: &str, args: &[&str]) {
+        let outcome = run_external_preflight_stage(label, program, args);
+        self.record(label, outcome);
+    }
+
+    fn record(&mut self, label: &str, outcome: Result<(), String>) {
+        self.run += 1;
+        if let Err(error) = outcome {
+            // Announced here as well as in the summary: in a sweep this long
+            // the streamed position is what ties a failure to the output above
+            // it, and the summary is read after everything has scrolled past.
+            eprintln!("preflight: !!!! {label} FAILED -- {error}");
+            self.failures.push((label.to_owned(), error));
+        }
+    }
+
+    /// Close one tier with its question, its failure count, and elapsed time.
+    ///
+    /// Naming the question each tier answers is not decoration: the sweep was
+    /// a flat list of stages, so "what did this prove?" had no answer short of
+    /// reading the whole thing. The COUNT is what a collecting sweep adds --
+    /// with no `?` to stop it, a tier's line is otherwise indistinguishable
+    /// whether nothing failed or all of it did. The elapsed line is what makes
+    /// a budget enforceable later.
+    fn report_tier(&self, name: &str, question: &str, start: Instant, mark: TierMark) {
+        let run = self.run - mark.run;
+        let failed = self.failures.len() - mark.failed;
+        let verdict = if failed == 0 {
+            format!("{run} stage(s) ok")
+        } else {
+            format!("{failed} of {run} stage(s) FAILED")
+        };
+        eprintln!(
+            "preflight: [{name}] {question} -- {verdict}, {:.1}s",
+            start.elapsed().as_secs_f32()
+        );
+    }
+
+    /// Stop the sweep on a stage nothing below it can survive.
+    ///
+    /// Everything already collected is named first: an abort is a reason to
+    /// stop running, not a reason to throw away what the run has found.
+    fn abort(self, reason: &str) -> String {
+        let mut message = String::new();
+        if !self.failures.is_empty() {
+            message.push_str(&format!(
+                "{} stage(s) had already failed before this:\n{}\n",
+                self.failures.len(),
+                self.listed()
+            ));
+        }
+        message.push_str(&format!(
+            "{reason}\nEverything below this stage needs a workspace that compiles, so the sweep              stopped here rather than reporting the same error forty more times."
+        ));
+        message
+    }
+
+    /// Report the whole sweep. `Err` whenever anything failed.
+    fn finish(self, start: Instant) -> Result<(), String> {
+        let elapsed = start.elapsed().as_secs_f32();
+        if self.failures.is_empty() {
+            eprintln!(
+                "preflight: all {} required gates green ({elapsed:.1}s total)",
+                self.run
+            );
+            return Ok(());
+        }
+        Err(format!(
+            "preflight: {} of {} stages FAILED ({elapsed:.1}s total)\n{}",
+            self.failures.len(),
+            self.run,
+            self.listed()
+        ))
+    }
+
+    /// The failures, one indented line each, in the order they happened.
+    ///
+    /// Labels only: each stage's own output is already streamed above, and a
+    /// summary that repeats it is only an improvement while it stays readable.
+    fn listed(&self) -> String {
+        self.failures
+            .iter()
+            .map(|(label, error)| {
+                let first_line = error.lines().next().unwrap_or(error);
+                format!("  {label}: {first_line}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 fn run_preflight_stage(label: &str, args: &[&str], rustflags: Option<&str>) -> Result<(), String> {
@@ -2156,10 +2325,24 @@ pub(crate) fn run_command_bounded(
 ) -> Result<std::process::Output, BoundedCommandError> {
     let stdout_file = tempfile::tempfile()?;
     let stderr_file = tempfile::tempfile()?;
-    let mut child = command
-        .stdout(std::process::Stdio::from(stdout_file.try_clone()?))
-        .stderr(std::process::Stdio::from(stderr_file.try_clone()?))
-        .spawn()?;
+    // Supervised, not a plain `Child`: the bounded command here is usually an
+    // escript that starts one or more BEAM emulators, and `Child::kill`
+    // signals the escript alone. Killing the whole process GROUP is what stops
+    // a timed-out suite leaving an emulator spinning a core behind it. The
+    // guard also covers the paths that never reach the loop's end -- the `?`
+    // on the output reads below, and a panic anywhere in this function.
+    let mut child = reaper::SupervisedChild::spawn(
+        command
+            // Null, not inherited. A child in its own process group is a
+            // BACKGROUND group as far as the terminal is concerned, and a
+            // background read from the tty raises `SIGTTIN` and stops the
+            // process -- a hang where there used to be none. Every bounded
+            // command here is a batch run that has no business reading a
+            // terminal, so EOF is what it should see.
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(stdout_file.try_clone()?))
+            .stderr(std::process::Stdio::from(stderr_file.try_clone()?)),
+    )?;
 
     let deadline = std::time::Instant::now() + timeout;
     let mut timed_out = false;
@@ -2178,18 +2361,14 @@ pub(crate) fn run_command_bounded(
                     peak_kib = peak_kib.max(kib);
                     if kib > RSS_CEILING_KIB {
                         out_of_memory = true;
-                        if let Err(source) = child.kill() {
-                            poll_error = Some(source);
-                        }
+                        child.kill_group();
                         break;
                     }
                 }
                 let now = std::time::Instant::now();
                 if now >= deadline {
                     timed_out = true;
-                    if let Err(source) = child.kill() {
-                        poll_error = Some(source);
-                    }
+                    child.kill_group();
                     break;
                 }
                 std::thread::sleep(
@@ -2200,13 +2379,15 @@ pub(crate) fn run_command_bounded(
             }
             Err(source) => {
                 poll_error = Some(source);
-                let _ = child.kill();
+                child.kill_group();
                 break;
             }
         }
     }
 
-    let status = child.wait();
+    // Kills whatever is left in the group before reaping, so a child that
+    // exited cleanly while its own children did not still cannot leak them.
+    let status = child.finish();
     let stdout = collect_bounded_output(stdout_file)?;
     let stderr = collect_bounded_output(stderr_file)?;
     if let Some(source) = poll_error {
@@ -3951,6 +4132,58 @@ fn check_same_layer_dag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The whole point of the change: a red stage no longer hides the stages
+    /// after it, and the summary names every one of them.
+    #[test]
+    fn a_failing_stage_does_not_hide_the_stages_after_it() {
+        let mut sweep = Sweep::default();
+        sweep.record("first", Ok(()));
+        sweep.record("second", Err("stage `second` failed (exit 101)".to_owned()));
+        sweep.record("third", Ok(()));
+        sweep.record("fourth", Err("stage `fourth` failed (exit 1)".to_owned()));
+
+        let reported = sweep
+            .finish(Instant::now())
+            .expect_err("a sweep with failures must fail");
+        assert!(reported.contains("2 of 4 stages FAILED"), "{reported}");
+        assert!(reported.contains("second"), "{reported}");
+        assert!(
+            reported.contains("fourth"),
+            "the stage AFTER the first failure is the one that used to be \
+             invisible: {reported}"
+        );
+    }
+
+    /// A tier's line has to say how much of it failed. Without a `?` to stop
+    /// the run, an all-green tier and an all-red one print the same thing if
+    /// the line carries only elapsed time.
+    #[test]
+    fn a_tier_reports_its_own_failures_and_not_the_whole_sweeps() {
+        let mut sweep = Sweep::default();
+        sweep.record("earlier tier", Err("failed".to_owned()));
+
+        let mark = sweep.mark();
+        assert_eq!(mark.run, 1);
+        assert_eq!(mark.failed, 1);
+
+        sweep.record("in tier", Ok(()));
+        sweep.record("in tier too", Err("failed".to_owned()));
+        assert_eq!(sweep.run - mark.run, 2);
+        assert_eq!(sweep.failures.len() - mark.failed, 1);
+    }
+
+    /// An abort is a reason to stop running, not a reason to discard what the
+    /// run already found.
+    #[test]
+    fn an_abort_still_names_what_had_already_failed() {
+        let mut sweep = Sweep::default();
+        sweep.record("check-doc-links", Err("two dead links".to_owned()));
+
+        let reported = sweep.abort("stage `build` failed (exit 101)");
+        assert!(reported.contains("check-doc-links"), "{reported}");
+        assert!(reported.contains("build"), "{reported}");
+    }
 
     #[cfg(unix)]
     #[test]

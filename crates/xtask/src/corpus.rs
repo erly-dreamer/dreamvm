@@ -402,8 +402,60 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
             let aborts: Vec<Abort> = otp.aborted.into_iter().chain(dream.aborted).collect();
             write_baseline(&root, &suite, &otp.log, &dream.log, budget, &aborts)
         }
-        _ => Err("usage: cargo xtask corpus <run|regen> <suite>".to_owned()),
+        // Named `reap` rather than folded into the runs alone because a leak
+        // survives the run that made it: the runs sweep their OWN work
+        // directory, and this sweeps every one of them at once, which is what
+        // someone looking at an unexplained load average needs.
+        Some("reap") => cmd_corpus_reap(&root, suite == Some("--check")),
+        _ => Err("usage: cargo xtask corpus <run|regen|reap> <suite>".to_owned()),
     }
+}
+
+/// The directory every corpus work tree lives under.
+///
+/// The whole identity of a corpus child, for the signature scan: it is a
+/// per-worktree target path, so a sweep cannot reach another worktree's run.
+fn corpus_run_dir(root: &Path) -> PathBuf {
+    crate::target_dir(root).join("corpus-run")
+}
+
+/// Report -- and by default kill -- corpus processes left by an earlier run.
+///
+/// An interrupted harvest used to leave BEAM emulators running against work
+/// directories nothing owned any more: one `dreamvm` escript at 96% CPU for 53
+/// minutes, `run_erl` and distribution emulators up to 4.7 hours old. They are
+/// invisible until someone reads a process table, and until then their cost is
+/// charged to whoever measures next. `--check` reports without killing, for a
+/// caller that wants to look before acting.
+///
+/// Whole-directory, so it does not distinguish a leftover from a corpus run
+/// this worktree is deliberately running right now. Two concurrent corpus
+/// commands in one worktree already collide over the work trees themselves, so
+/// there is nothing here for this to make worse; `--check` is the form to reach
+/// for when that is in doubt.
+fn cmd_corpus_reap(root: &Path, check_only: bool) -> Result<(), String> {
+    let dir = corpus_run_dir(root);
+    let orphans = crate::reaper::orphans_under(&dir);
+    if orphans.is_empty() {
+        eprintln!("corpus reap: nothing left over under {}", dir.display());
+        return Ok(());
+    }
+    if check_only {
+        let listed = orphans
+            .iter()
+            .map(|orphan| format!("  {orphan}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!(
+            "{} corpus process(es) from an earlier run are still running under {}:\n{listed}\n\
+             Run `cargo xtask corpus reap` to kill them.",
+            orphans.len(),
+            dir.display()
+        ));
+    }
+    let killed = crate::reaper::reap_orphans_under(&dir);
+    eprintln!("corpus reap: killed {killed} leftover process(es)");
+    Ok(())
 }
 
 /// The wall budget a committed baseline recorded for this suite, if any.
@@ -588,6 +640,11 @@ fn run_suite(
         suite.slug(),
         engine_label(engine)
     ));
+    // Anything still running against this work tree belongs to a previous run
+    // of THIS suite and engine: the directory is about to be deleted under it.
+    // Scoped to the one directory rather than to `corpus-run` as a whole so a
+    // suite running under `regen-all` cannot reap its siblings.
+    crate::reaper::reap_orphans_under(&work);
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(work.join("logs"))
         .map_err(|e| format!("creating {}: {e}", work.display()))?;
@@ -4013,6 +4070,28 @@ fn warm_package_builds(root: &Path, action: &str, queue: &[SuiteId]) -> Result<(
     Ok(())
 }
 
+/// Record one suite through a child `cargo xtask`, supervised.
+///
+/// Supervised because this thread blocks in `wait` for the length of a whole
+/// suite, and an interrupt arriving in that window used to orphan the entire
+/// subtree below it: `cargo`, the child `xtask`, its escript, and the BEAM
+/// emulators the escript started. Its own process group means one signal
+/// reaches all of them.
+fn run_child_xtask(
+    root: &Path,
+    action: &str,
+    qualified: &str,
+) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = crate::reaper::SupervisedChild::spawn(
+        Command::new("cargo")
+            .args(["xtask", "corpus", action, qualified])
+            .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )?;
+    child.finish()
+}
+
 /// Drive `cargo xtask corpus <action> <suite>` across a queue, N at a time.
 fn drive_parallel(
     root: &Path,
@@ -4020,6 +4099,23 @@ fn drive_parallel(
     queue: Vec<SuiteId>,
     jobs: Option<usize>,
 ) -> Result<(), String> {
+    // Before anything starts, and across every work tree rather than one:
+    // this is the top of the fan-out, so a leftover here is from a PREVIOUS
+    // harvest, and letting it run means measuring this one against a host it
+    // is still loading. The per-suite sweep in `run_suite` cannot do this --
+    // it only knows about the one directory it is about to delete.
+    //
+    // "Previous" is what makes it safe, and it is the same assumption the work
+    // trees themselves already make: two corpus commands running at once in
+    // one worktree would share and delete each other's directories regardless.
+    let leftover = crate::reaper::reap_orphans_under(&corpus_run_dir(root));
+    if leftover > 0 {
+        eprintln!(
+            "corpus {action}-all: reaped {leftover} process(es) left by an earlier run before \
+             starting"
+        );
+    }
+
     // Materialise every corpus once, before any thread starts.
     let matrix = OtpMatrix::load(root)?;
     for corpus in &matrix.corpora {
@@ -4051,12 +4147,7 @@ fn drive_parallel(
                     // suite this thread picked rather than re-searching by a
                     // basename that may name several.
                     let qualified = suite.qualified();
-                    let outcome = Command::new("cargo")
-                        .args(["xtask", "corpus", action, &qualified])
-                        .current_dir(root)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                    let outcome = run_child_xtask(root, action, &qualified);
                     let index = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     match outcome {
                         Ok(status) if status.success() => {
@@ -4100,12 +4191,7 @@ fn drive_parallel(
         );
         let mut confirmed = Vec::new();
         for suite in failures {
-            let retried = Command::new("cargo")
-                .args(["xtask", "corpus", action, &suite.qualified()])
-                .current_dir(root)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            let retried = run_child_xtask(root, action, &suite.qualified());
             match retried {
                 Ok(status) if status.success() => {
                     eprintln!("  {suite}: passed alone -- load artifact, not a divergence");

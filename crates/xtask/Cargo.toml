@@ -60,6 +60,15 @@ syn = { workspace = true }
 
 tempfile = { workspace = true }
 
+# The interrupt reaper. `xtask` starts BEAM emulators that outlive a killed
+# harness, so it needs a real signal handler (signal-hook) and a process-group
+# kill (rustix), neither of which std provides. Both are safe wrappers; the
+# workspace forbids `unsafe` here. Unix-only: there is no process group to kill
+# anywhere else, and the reaper compiles out.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
+
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 

@@ -770,6 +770,24 @@ flake means the isolation is incomplete.
   reaching a call site as a bare `const` name rather than a literal was invisible
   (that alone hid four tests, one of them a 300s leg behind a 60s one), and a sum
   exactly equal to the cap counts as an inversion because the cap wins the tie.
+  Fix each the way the rebar3 one was fixed: size the legs that shell out to
+  the pinned OTP as flat constants, since DREAM's build profile does not touch
+  them, and put `scaled` on the legs that run BEAM code on DREAM's interpreter,
+  since those pay the debug penalty. Raise the cap with a scoped override only
+  where measurement says the work needs it, as
+  `dream_protocol_consolidation_matches_otp` did. `session_cookie_round_trip_returns_200`
+  wants a look before it is sized: 0.4s against a 245s budget suggests it is
+  returning early rather than doing the work its deadlines describe.
+
+  The scan is now `cargo xtask check-test-deadlines`, in the integrity tier of
+  `just gate` and preflight: a per-`#[test]` walk over `crates/*/tests/` summing
+  `Duration::from_secs` in each body, dropping `#[ignore]`d tests (which run
+  through `cargo test -- --ignored` in the acceptance suite under no cap at
+  all), and reading the caps out of `.config/nextest.toml`. It independently
+  reproduces exactly these nine, and each is listed in the check's `WAIVED`
+  const. Deleting a name from that list is the last step of fixing it -- the
+  check fails on a waiver that no longer describes anything, so the list cannot
+  outlive the work.
 
 - **Two `process_kernel` HTTP-builder tests are red, and they are not ours.**
   `on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy` asserts

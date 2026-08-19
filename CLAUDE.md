@@ -301,13 +301,21 @@ just gate        # fmt-check + clippy + check-layers + check-version-stamps -- r
 just preflight   # full local CI sweep -- run before push or when in doubt
 ```
 
-`just gate`, `just check`, `just integrity`, `just compat-cli`, and the
-acceptance suite run EVERY step even after one fails, then list the failures
-together and exit non-zero (`scripts/sweep.sh`). A sweep is a diagnosis, not a
-tripwire: stopping at the first red used to hide the steps below it, so fixing
-one failure only revealed the next. `_guard-cargo-target` remains the one
-abort-first dependency: a wrong Cargo target dir must stop everything before
-the next command writes tens of gigabytes into the worktree.
+`just gate`, `just check`, `just integrity`, `just compat-cli`, `just
+preflight`, and the acceptance suite run EVERY step even after one fails, then
+list the failures together and exit non-zero (`scripts/sweep.sh` for the shell
+recipes; `Sweep` in `crates/xtask/src/main.rs` for preflight). A sweep is a
+diagnosis, not a tripwire: stopping at the first red used to hide the steps
+below it, so fixing one failure only revealed the next.
+
+Three steps stay abort-first, and only three. `_guard-cargo-target`: a wrong
+Cargo target dir must stop everything before the next command writes tens of
+gigabytes into the worktree. Preflight's prerequisite pair
+(`prepare_release_dependencies`, `check_release_prerequisites`): with a pinned
+toolchain missing, every downstream failure restates that one fact. And
+preflight's `build` stage: everything below it needs a workspace that compiles,
+so continuing produces ~40 cascading failures that say nothing the compiler
+error did not. Preflight's `fmt` collects, because nothing depends on it.
 
 The ADR 0048 direct-cutover arc uses focused checks plus `just gate` for each
 coherent commit, workspace nextest after each production authority switch, and
@@ -315,7 +323,7 @@ one serialized `just preflight` after the integrated switch and deletion
 series. This changes sweep frequency for that arc, not the requirement that
 every commit remain functional and preflight-capable.
 
-`just preflight` delegates to `cargo xtask preflight`, which runs 45 stages
+`just preflight` delegates to `cargo xtask preflight`, which runs 46 stages
 after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is
 the authoritative list; the groups are:
 
@@ -339,7 +347,8 @@ integrity           corpus-status, check-ecosystem-anchors,
                     check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,
                     check-runtime-shims,
-                    check-process-exit-callers, check-toolchain-resolution,
+                    check-process-exit-callers, check-test-deadlines,
+                    check-toolchain-resolution,
                     check-compat-matrix,
                     check-doc-links, check-doc-style, surface-inventory,
                     check-fixture-provenance, check-trace-oracle,
@@ -385,6 +394,20 @@ one at a time. Doctests stay on `cargo test --doc` (nextest's doctest
 support is gated behind an unbuilt experimental feature). cargo-nextest is
 pinned in `mise.toml` and installed by `mise install` with the other release
 tools.
+
+`cargo xtask check-test-deadlines` guards the other half of that config: a
+test whose own wall-clock budgets sum to at least the nextest cap that applies
+to it can never have its own deadline fire, so a wedge reports "test timed out"
+instead of which leg stopped and what the child printed. It is in the integrity
+tier (~0.5s). Nine known offenders are waived in the check with a pointer to
+`docs/process/backlog.md`; `#[ignore]`d tests are exempt because the acceptance
+recipes run them through `cargo test -- --ignored`, under no cap at all.
+
+An interrupted `cargo xtask` reaps its children rather than orphaning them:
+process groups for bounded children, a signal handler, a parent-death watchdog
+(killing a `just` recipe leaves the `cargo xtask` under it running), and
+`cargo xtask corpus reap` to find leftovers by their work directory after a
+`SIGKILL`. See `docs/crates/xtask.md`.
 
 `.config/nextest.toml` sets `fail-fast = false`, so a bare
 `cargo nextest run -p <crate>` reports every failure rather than cancelling at
