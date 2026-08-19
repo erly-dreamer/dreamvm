@@ -44,6 +44,27 @@ same table instead of a list restated beside it, so an option cannot be hosted
 without being reported or reported without being hosted. The advertised set
 grew from 42 names to 71, and every one of them agrees with the pinned OTP.
 
+The ten structured `{ip, _}` options are hosted, which closes the IPv4 option
+level: `add_membership`, `add_source_membership`, `block_source`,
+`drop_membership`, `drop_source_membership`, `msfilter`, `mtu_discover`,
+`multicast_if`, `pktoptions`, and `unblock_source`. Their values are
+structures rather than scalars, so each has a decoder rather than a table row:
+a multicast membership takes `#{multiaddr, interface}` and a source filter that
+plus `sourceaddr`, with every address decoding from a 4-tuple or the atoms
+`any`, `loopback`, and `broadcast`; `msfilter` takes `null` or
+`#{multiaddr, interface, mode, slist}`, whose source count sizes the request;
+and `mtu_discover` takes a named mode or any integer. A value that does not
+decode is `{invalid, {socket_option, _, _}}` before any syscall, while a
+well-formed request the kernel refuses reports its errno. `{ip, pktoptions}`
+reports a stream socket's pending ancillary data in the same
+`#{level, type, data, value}` shape `recvmsg` uses. `socket:supports(options)`
+now advertises 81 names, still with nothing DREAM cannot serve.
+
+`socket:setopt(S, {ipv6, mtu_discover}, N)` accepts an integer mode. OTP's
+`decode_ipv6_pmtudisc` takes a known atom *or* any `int`, and DREAM took only
+the atom, so a mode with no name (`IPV6_PMTUDISC_INTERFACE`, for instance)
+could not be written even though it read back as a number.
+
 `socket:bind/2`, `connect/2,3`, `sendto/3,4,5`, `sendmsg/2,3,4`, and
 `sendmmsg/4` now validate a `sockaddr()` map the way OTP does, instead of
 accepting addresses it refuses. A map with no `family` key was read as IPv4, so

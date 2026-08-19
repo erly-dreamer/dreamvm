@@ -2800,15 +2800,24 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     .chain(reuseport.then_some("reuseport"))
     .collect();
     let ip_options: Vec<&str> = [
+        "add_membership",
+        "add_source_membership",
+        "block_source",
+        "drop_membership",
+        "drop_source_membership",
         "freebind",
         "hdrincl",
         "minttl",
+        "msfilter",
         "mtu",
+        "mtu_discover",
         "multicast_all",
+        "multicast_if",
         "multicast_loop",
         "multicast_ttl",
         "nodefrag",
         "pktinfo",
+        "pktoptions",
         "recverr",
         "recvopts",
         "recvorigdstaddr",
@@ -2818,6 +2827,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         "router_alert",
         "transparent",
         "ttl",
+        "unblock_source",
     ]
     .into_iter()
     .chain(tos.then_some("tos"))

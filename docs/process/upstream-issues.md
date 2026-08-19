@@ -451,3 +451,45 @@ which is what the charlist branch already does, so its answer for a given
 binary is deterministic. Because OTP's is not, a binary-valued string option is
 excluded from DREAM's option-table differential rather than locked to an
 unstable oracle; see [upstream footguns](upstream-footguns.md).
+
+<a id="otp-ip-pktoptions-type-and-level"></a>
+
+### `{ip, pktoptions}` is supported but absent from `socket_option()`, and its control messages report a numeric level
+
+- **Project / module:** `erlang/otp`, `lib/kernel/src/socket.erl`,
+  `erts/emulator/nifs/common/prim_socket_nif.c`
+- **Found while:** hosting the modern socket's structured IPv4 options in
+  DREAM.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+Two mismatches between what `{ip, pktoptions}` does and what `socket.erl`
+declares.
+
+The `socket_option()` type names `pktoptions` under `{Level :: ipv6, ...}` and
+not under `{Level :: ip, ...}`, yet the IPv4 one is the one that works:
+`optLevelIP` gives it `esock_getopt_pktoptions`,
+`socket:is_supported(options, {ip, pktoptions})` answers `true`, and
+`socket:getopt(S, {ip, pktoptions})` returns a list on a connected stream
+socket. The IPv6 one is the reverse: it is named in the type,
+`is_supported(options, {ipv6, pktoptions})` answers `false`, and a read is
+`{error, {invalid, {socket_option, {ipv6, pktoptions}}}}`. So the type names
+the unsupported spelling and omits the supported one, and a Dialyzer run
+rejects the call that works.
+
+The returned control messages also do not match `cmsg_recv()`, which declares
+`level := ip` for every IP-level entry. `esock_getopt_pktoptions` encodes the
+level with `esock_encode_level`, which names only `SOL_SOCKET` and returns the
+raw number for everything else, and the result is returned to the caller
+without the `prim_socket:decode_control_messages/1` pass that maps a `recvmsg`
+result's numeric levels back to atoms. The observable difference on one socket:
+
+```erlang
+{ok, #{ctrl := [#{level := ip} | _]}} = socket:recvmsg(S),
+{ok, [#{level := 0} | _]}             = socket:getopt(S, {ip, pktoptions}).
+```
+
+Either running the getopt result through `dec_cmsgs/2` as well, or having
+`esock_encode_level` name the protocol levels, would make the two agree.
+DREAM reproduces the numeric level, because that is the observable behaviour,
+and records the divergence from the declared type here.

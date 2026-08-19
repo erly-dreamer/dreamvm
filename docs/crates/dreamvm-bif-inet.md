@@ -469,7 +469,42 @@ Options whose value has more structure keep a handler of their own and are
 listed beside the table: `{socket, linger}`, the `{socket, domain | protocol |
 type}` metadata reads, `{ip, tos}` in its native, legacy-map, and DSCP-atom
 forms, the IPv6 hop limits (whose setter also takes `default`),
-`{ipv6, mtu_discover}`, `{ipv6, addrform}`, and the IPv6 memberships.
+`{ipv6, mtu_discover}`, `{ipv6, addrform}`, the IPv6 memberships, and the ten
+structured IPv4 options described below.
+
+The structured `{ip, _}` group carries multicast group state rather than a
+scalar. `add_membership` and `drop_membership` take `#{multiaddr, interface}`
+and `add_source_membership`, `drop_source_membership`, `block_source`, and
+`unblock_source` take that plus `sourceaddr`; each address decodes from a
+4-tuple or the atoms `any`, `loopback`, and `broadcast`, so `#{interface =>
+any}` is a valid request and `broadcast` decodes and then fails at the syscall.
+`msfilter` takes the atom `null` or `#{multiaddr, interface, mode, slist}`,
+whose source count sizes the request; the kernel refuses every filter with
+`EINVAL` until the socket has joined the group. `multicast_if` takes one
+address. `mtu_discover` takes a named mode or any integer, at `ip` and at
+`ipv6` alike, and reads back as an atom only for the modes the runtime names,
+so a host-set `IP_PMTUDISC_INTERFACE` reads back as `4`. The five memberships
+and `msfilter` are set-only and `pktoptions` is read-only, each answering
+OTP's `invalid` socket-option error, carrying no value, in the direction it
+does not serve.
+
+`{ip, pktoptions}` reports the ancillary data a stream socket's `ip` receive
+options asked for, in the `#{level, type, data, value}` shape `recvmsg` uses,
+sized by the `{otp, rcvctrlbuf}` buffer. A datagram socket answers
+`{error, enoprotoopt}`. Its control-message *level* is the raw protocol number
+rather than the atom `ip`, because OTP encodes it through `esock_encode_level`,
+which names only `SOL_SOCKET`, and does not run the result through the
+`decode_control_messages/1` pass that maps a `recvmsg` result's levels to
+atoms. Control-message values follow OTP's `cmsgLevelIP` table for `tos`,
+`ttl`, `recvttl`, `pktinfo`, and `origdstaddr`; a type the table does not carry
+keeps its raw number and gets no `value` key, as `esock_encode_cmsg` does for
+`IP_RECVOPTS`, `IP_RETOPTS`, and `IP_CHECKSUM`. `IP_RECVERR` is deliberately
+not in that table: its value is a `sock_extended_err` with OTP's ICMP type and
+code names, and the error queue reaches a process through
+`recvmsg(2)`/`MSG_ERRQUEUE`, never through `getsockopt(IP_PKTOPTIONS)`. That
+was measured against the pinned OTP on a socket with `{ip, recverr}` set and a
+real ICMP port-unreachable pending, which still reported only `pktinfo`.
+
 The `otp` option level is hosted separately from the kernel levels, because it
 is not a kernel level: OTP keeps `debug`, `iow`, `select_read`, `meta`,
 `controlling_process`, `rcvbuf`, `rcvctrlbuf`, `sndctrlbuf`, `use_registry`,
@@ -821,17 +856,24 @@ claims that the behavior is permanently out of scope.
   subsequent NIF call can report the errno for that call's own bytes but wrap
   the earlier would-block chunk one level deeper than OTP: a bounded edge of
   an already-pathological interleaving.
-  Options the modern host still refuses outright, each answering
-  `{error, {invalid, {socket_option, _}}}` and reporting `false` from
-  `socket:is_supported(options, _)` where OTP accepts them: the structured
-  IPv4 group (`add_membership`, `add_source_membership`, `block_source`,
-  `drop_membership`, `drop_source_membership`, `msfilter`, `mtu_discover`,
-  `multicast_if`, `pktoptions`, `unblock_source`) and the modern `{sctp, ...}`
-  level. The refusal is loud and the capability query is honest, so nothing is
-  accepted and dropped, but a program that sets one of these under OTP does not
-  get the same effect under DREAM. `socket:supports(options)` also omits the
+  The IPv4 memberships and source filters reach `IP_ADD_MEMBERSHIP`,
+  `IP_DROP_MEMBERSHIP`, `IP_ADD_SOURCE_MEMBERSHIP`,
+  `IP_DROP_SOURCE_MEMBERSHIP`, `IP_BLOCK_SOURCE`, `IP_UNBLOCK_SOURCE`,
+  `IP_MSFILTER`, and `IP_MULTICAST_IF` on the live descriptor, so a request
+  the host refuses reports its errno rather than a structured error, and a
+  value that does not decode reports the structured error before any syscall.
+  The modern `{sctp, ...}` option level is the one the modern host still
+  refuses outright, answering `{error, {invalid, {socket_option, _}}}` for
+  every name and reporting nothing from `socket:supports(options)`. The pinned
+  OTP answers identically, because it was built without `HAVE_SCTP` and so
+  never registers `optLevelSCTP`. `socket:is_supported(sctp)` is `false` there
+  even though `socket:open(inet, seqpacket, sctp)` succeeds, since the kernel
+  has SCTP and the NIF's option tables do not. There is therefore no
+  oracle for that level on the pinned toolchain, and hosting it would mean
+  writing behaviour the differential cannot check; it stays refused until the
+  reference build can answer for it. `socket:supports(options)` also omits the
   names the pinned OTP itself reports as unsupported, so its list is shorter
-  than OTP's while never disagreeing with it on a name both report.
+  than OTP's while agreeing exactly on the set both report as supported.
 - A well-formed `sockaddr()` naming `unspec` or an integer native family
   reaches the host as a raw `struct sockaddr` on OTP, which then reports the
   syscall's result. DREAM models neither family and answers

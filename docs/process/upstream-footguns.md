@@ -163,6 +163,49 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   agree. Worth knowing before deleting the second write as "flaky".
 - **Test:** the option-table differential writes it twice deliberately.
 
+## Modern socket ancillary data read back as an option
+
+### `getopt({ip, pktoptions})` reports a numeric control-message level where `recvmsg` reports an atom
+
+- **Audit:** are you matching `#{level := ip}` on the control messages
+  `socket:getopt(S, {ip, pktoptions})` returns, because that is what
+  `socket:recvmsg/1,2,3,4,5` gives you for the same messages? It will not
+  match.
+- **What bit us:** the two results are built by different code.
+  `esock_getopt_pktoptions` encodes the level with `esock_encode_level`, which
+  names only `SOL_SOCKET` and returns the raw protocol number otherwise, and
+  the result is handed back without the
+  `prim_socket:decode_control_messages/1` pass that maps a `recvmsg` result's
+  numeric levels to atoms. The same `IP_PKTINFO` message is
+  `#{level => ip, type => pktinfo, ...}` out of `recvmsg` and
+  `#{level => 0, type => pktinfo, ...}` out of `getopt`. `cmsg_recv()`
+  declares the atom for both.
+- **Mitigation:** DREAM reproduces the numeric level, because it is the
+  observable behaviour on the pinned OTP. Match on `type` and treat `level` as
+  `level() | integer()`, which is what `msg_data_recv()`'s own `ctrl` type
+  already allows for an unrecognised level.
+- **Test:** the structured IPv4 option differential compares the whole
+  `getopt({ip, pktoptions})` result against live OTP, levels included. See the
+  [upstream issue](upstream-issues.md#otp-ip-pktoptions-type-and-level), which
+  also covers `{ip, pktoptions}` being missing from the `socket_option()` type
+  that names the unsupported `{ipv6, pktoptions}` instead.
+
+### An IPv4 multicast filter is refused until the socket has joined the group
+
+- **Audit:** is a `{ip, msfilter}` write answering `{error, einval}` and being
+  read as a malformed request?
+- **What bit us:** `IP_MSFILTER` updates the source filter *of an existing
+  membership*. On a socket that has not run `{ip, add_membership}` for the
+  group, the kernel has no filter to update and refuses every well-formed
+  request with `EINVAL`, which is the same answer a decoded-but-invalid struct
+  would get. The atom `null` is refused for a different reason: OTP passes
+  `NULL` with length zero, which is shorter than `IP_MSFILTER_SIZE(0)`.
+- **Mitigation:** none needed; both engines take the same syscall path. Bind,
+  join, then filter when you want to see it succeed.
+- **Test:** the structured IPv4 option differential probes both the unjoined
+  and the bound-and-joined socket, because the unjoined answer is the one a
+  caller meets first.
+
 ## Modern socket address validation
 
 ### `socket:connect/2,3` reports `einval` where every other entry point reports `{invalid, sockaddr}`

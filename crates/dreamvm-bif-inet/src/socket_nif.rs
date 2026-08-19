@@ -5898,6 +5898,177 @@ fn ipv4_octets_term(address: Ipv4Addr) -> Term {
     )
 }
 
+// ---------------------------------------------------------------------------
+// {ip, pktoptions}: ancillary data read back through getsockopt(2)
+// ---------------------------------------------------------------------------
+
+/// `CMSG_ALIGN`: round a control-message length up to the platform's
+/// `size_t` alignment.
+const fn cmsg_align(len: usize) -> usize {
+    let step = size_of::<usize>();
+    (len + step - 1) & !(step - 1)
+}
+
+/// Where a control message's data starts, relative to its header.
+///
+/// `CMSG_DATA` skips `CMSG_ALIGN(sizeof(struct cmsghdr))` bytes. Linux lays
+/// the header out as `{ size_t cmsg_len; int cmsg_level; int cmsg_type; }`
+/// (`include/linux/socket.h`), which is what the field offsets below read.
+const CMSG_DATA_OFFSET: usize = cmsg_align(size_of::<libc::cmsghdr>());
+const CMSG_LEVEL_OFFSET: usize = size_of::<usize>();
+const CMSG_TYPE_OFFSET: usize = size_of::<usize>() + size_of::<libc::c_int>();
+
+/// A protocol level as `getopt({ip, pktoptions})` reports it.
+///
+/// OTP: `esock_encode_level` names *only* `SOL_SOCKET` and returns the raw
+/// number for every other level, so an IP-level control message here reports
+/// `level => 0` rather than `level => ip`. `recvmsg/1,2,3,4,5` reports the
+/// atom for the same message, because `prim_socket:decode_control_messages/1`
+/// runs `dec_cmsgs/2` over that result and this one is returned unmapped.
+fn getopt_cmsg_level_term(level: libc::c_int) -> Term {
+    if level == libc::SOL_SOCKET {
+        atom("socket")
+    } else {
+        Term::from(i64::from(level))
+    }
+}
+
+/// Decode `struct in_pktinfo` into OTP's `esock_cmsg_encode_in_pktinfo` map.
+fn in_pktinfo_term(data: &[u8]) -> Option<Term> {
+    let ifindex = data.get(..4)?;
+    let spec_dst = data.get(4..8)?;
+    let addr = data.get(8..12)?;
+    let octets =
+        |bytes: &[u8]| -> Ipv4Addr { Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]) };
+    Some(Term::map_from_pairs(vec![
+        (atom("addr"), ipv4_octets_term(octets(addr))),
+        // OTP reports the index through `MKUI`, so it is unsigned.
+        (
+            atom("ifindex"),
+            Term::from(i64::from(u32::from_ne_bytes(ifindex.try_into().ok()?))),
+        ),
+        (atom("spec_dst"), ipv4_octets_term(octets(spec_dst))),
+    ]))
+}
+
+/// Decode a `struct sockaddr_in` control payload into OTP's socket address
+/// map, mirroring `esock_cmsg_encode_sockaddr`.
+///
+/// Only `AF_INET` is decoded: `IP_ORIGDSTADDR` is the one IP-level control
+/// message carrying an address, and it always carries an IPv4 one.
+fn sockaddr_in_cmsg_term(data: &[u8]) -> Option<Term> {
+    let family = u16::from_ne_bytes(data.get(..2)?.try_into().ok()?);
+    if libc::c_int::from(family) != libc::AF_INET {
+        return None;
+    }
+    let port = u16::from_be_bytes(data.get(2..4)?.try_into().ok()?);
+    let address = data.get(4..8)?;
+    let endpoint = SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(address[0], address[1], address[2], address[3]),
+        port,
+    )));
+    Some(endpoint_term(&endpoint))
+}
+
+/// Name one control message and decode its value, mirroring OTP's
+/// `esock_encode_cmsg` over the `cmsgLevelIP` table.
+///
+/// A type the table does not carry keeps its raw number and gets no `value`
+/// key, which is `esock_encode_cmsg`'s own fallback: that is what
+/// `IP_RECVOPTS`, `IP_RETOPTS`, and `IP_CHECKSUM` produce, none of which OTP
+/// names either.
+///
+/// `IP_RECVERR` is deliberately absent. Its value is a `sock_extended_err`
+/// with OTP's ICMP type and code names, and the error queue reaches a process
+/// through `recvmsg(2)` with `MSG_ERRQUEUE`, never through
+/// `getsockopt(IP_PKTOPTIONS)` -- measured on the pinned OTP against a socket
+/// with `{ip, recverr}` set and a real ICMP port-unreachable pending, which
+/// still reported only `pktinfo`.
+fn pktoptions_cmsg(level: libc::c_int, typ: libc::c_int, data: &[u8]) -> (Term, Option<Term>) {
+    if level == libc::IPPROTO_IP {
+        let tos = || {
+            data.first()
+                .map(|tos| socket_option_ip_tos_term(i32::from(*tos)))
+        };
+        match typ {
+            libc::IP_TOS => return (atom("tos"), tos()),
+            libc::IP_RECVTOS => return (atom("recvtos"), tos()),
+            libc::IP_TTL => {
+                return (
+                    atom("ttl"),
+                    read_c_int(data).map(|v| Term::from(i64::from(v))),
+                );
+            }
+            // `esock_cmsg_encode_uchar`, not the `int` codec `ttl` uses.
+            libc::IP_RECVTTL => {
+                return (
+                    atom("recvttl"),
+                    data.first().map(|v| Term::from(i64::from(*v))),
+                );
+            }
+            libc::IP_PKTINFO => return (atom("pktinfo"), in_pktinfo_term(data)),
+            libc::IP_ORIGDSTADDR => return (atom("origdstaddr"), sockaddr_in_cmsg_term(data)),
+            _ => {}
+        }
+    }
+    (Term::from(i64::from(typ)), None)
+}
+
+/// Walk a raw ancillary-data buffer into `getopt({ip, pktoptions})`'s list of
+/// control messages.
+///
+/// OTP reads the option into a zeroed `rcvctrlbuf`-sized binary and then walks
+/// the *whole* buffer rather than the length `getsockopt(2)` reported. That
+/// terminates on the zero fill past the answer: a header the kernel never
+/// wrote has `cmsg_len == 0`, so OTP's data length underflows its `size_t`
+/// and its own bounds check stops the walk. This reproduces that termination
+/// with a checked subtraction, and additionally refuses a data range that
+/// leaves the buffer -- OTP's third guard compares an offset against an
+/// absolute address and so never fires, which is harmless for kernel-written
+/// bytes and cannot be reproduced safely.
+fn pktoptions_ctrl(buffer: &[u8]) -> Vec<Term> {
+    let mut entries = Vec::new();
+    let mut position = 0usize;
+    while position + CMSG_DATA_OFFSET <= buffer.len() {
+        let header = &buffer[position..position + CMSG_DATA_OFFSET];
+        let length = usize::from_ne_bytes(
+            header[..size_of::<usize>()]
+                .try_into()
+                .expect("cmsg length field"),
+        );
+        let level = read_c_int(&header[CMSG_LEVEL_OFFSET..]).expect("cmsg level field");
+        let typ = read_c_int(&header[CMSG_TYPE_OFFSET..]).expect("cmsg type field");
+
+        let data_start = position + CMSG_DATA_OFFSET;
+        let Some(data_len) = position
+            .checked_add(length)
+            .and_then(|end| end.checked_sub(data_start))
+        else {
+            break;
+        };
+        let Some(data_end) = data_start.checked_add(data_len) else {
+            break;
+        };
+        if data_end > buffer.len() {
+            break;
+        }
+
+        let data = &buffer[data_start..data_end];
+        let (typ, value) = pktoptions_cmsg(level, typ, data);
+        entries.push(
+            CtrlEntry {
+                level: getopt_cmsg_level_term(level),
+                typ,
+                data: data.to_vec(),
+                value,
+            }
+            .into_map(),
+        );
+        position = data_start + cmsg_align(data_len);
+    }
+    entries
+}
+
 /// Encode returned `recvmsg` message flags into OTP's `[msg_flag() |
 /// integer()]` list. An empty flag set is `[]`.
 fn encode_msg_flags(flags: nix::sys::socket::MsgFlags) -> Term {
@@ -7933,7 +8104,19 @@ const OPTION_LEVELS: &[(&str, &[PlainOpt])] = &[
     target_os = "illumos",
     target_os = "haiku"
 )))]
-const STRUCTURED_IP_OPTIONS: &[&str] = &["tos"];
+const STRUCTURED_IP_OPTIONS: &[&str] = &[
+    "add_membership",
+    "add_source_membership",
+    "block_source",
+    "drop_membership",
+    "drop_source_membership",
+    "msfilter",
+    "mtu_discover",
+    "multicast_if",
+    "pktoptions",
+    "tos",
+    "unblock_source",
+];
 #[cfg(any(
     target_os = "fuchsia",
     target_os = "redox",
@@ -7941,7 +8124,18 @@ const STRUCTURED_IP_OPTIONS: &[&str] = &["tos"];
     target_os = "illumos",
     target_os = "haiku"
 ))]
-const STRUCTURED_IP_OPTIONS: &[&str] = &[];
+const STRUCTURED_IP_OPTIONS: &[&str] = &[
+    "add_membership",
+    "add_source_membership",
+    "block_source",
+    "drop_membership",
+    "drop_source_membership",
+    "msfilter",
+    "mtu_discover",
+    "multicast_if",
+    "pktoptions",
+    "unblock_source",
+];
 
 const STRUCTURED_OPTIONS: &[(&str, &[&str])] = &[
     ("socket", &["domain", "linger", "protocol", "type"]),
@@ -8080,6 +8274,24 @@ enum PlainSet {
 }
 
 /// `prim_socket:setopt/3` for an option the table describes.
+/// Apply one `IPPROTO_IP` option whose value decoded to a struct.
+///
+/// OTP: `esock_setopt_level_opt`, which is `setsockopt(2)` with the decoded
+/// bytes and the errno as the answer. Every structured IPv4 option lands here
+/// once its decoder has run, which is why those decoders yield the payload
+/// bytes rather than a typed struct. `msfilter`'s `null` decodes to an empty
+/// payload, matching OTP's `NULL`-and-zero-length call, which the kernel
+/// refuses with `EINVAL` for being shorter than `IP_MSFILTER_SIZE(0)`.
+fn set_structured_ip_option(slot: &Arc<Slot>, sys_opt: libc::c_int, payload: &[u8]) -> Term {
+    let state = slot.state.lock().expect("slot");
+    match with_host_socket(&state, |socket| {
+        crate::raw_sockopt::raw_setsockopt(socket.as_fd(), libc::IPPROTO_IP, sys_opt, payload)
+    }) {
+        Ok(()) => ok(),
+        Err(error) => io_err(&error),
+    }
+}
+
 fn plain_setopt(slot: &Arc<Slot>, option: &PlainOpt, value: &Term) -> PlainSet {
     if option.access == OptAccess::ReadOnly {
         return PlainSet::NotSettable;
@@ -8164,6 +8376,132 @@ const IPV6_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
     ("do", libc::IPV6_PMTUDISC_DO),
     ("probe", libc::IPV6_PMTUDISC_PROBE),
 ];
+
+/// OTP's `mtu_discover` names and their `IP_PMTUDISC_*` values.
+///
+/// OTP: `decode_ip_pmtudisc` / `encode_ip_pmtudisc` in `prim_socket_nif.c`.
+/// The IPv4 and IPv6 constants happen to share their numeric values on Linux,
+/// but they are distinct option namespaces, so each level names its own.
+const IP_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
+    ("want", libc::IP_PMTUDISC_WANT),
+    ("dont", libc::IP_PMTUDISC_DONT),
+    ("do", libc::IP_PMTUDISC_DO),
+    ("probe", libc::IP_PMTUDISC_PROBE),
+];
+
+/// Decode an `ip_pmtudisc()` / `ipv6_pmtudisc()` value.
+///
+/// OTP: `decode_ip_pmtudisc` and `decode_ipv6_pmtudisc` both take *either* a
+/// known atom *or* any `int`, so a mode the runtime has no name for can still
+/// be written by number, and the kernel decides whether it is valid.
+fn socket_option_pmtudisc(modes: &[(&str, i32)], value: &Term) -> Option<i32> {
+    match atom_name(value) {
+        Some(name) => modes
+            .iter()
+            .find_map(|(candidate, mode)| (*candidate == name).then_some(*mode)),
+        None => socket_option_int(value),
+    }
+}
+
+/// Encode an `ip_pmtudisc()` / `ipv6_pmtudisc()` value.
+///
+/// OTP: `encode_ip_pmtudisc` and `encode_ipv6_pmtudisc` name the modes they
+/// know and fall back to the raw integer, which is how a host-set
+/// `IP_PMTUDISC_INTERFACE` reads back as `4`.
+fn socket_option_pmtudisc_term(modes: &'static [(&'static str, i32)], value: i32) -> Term {
+    modes
+        .iter()
+        .find(|(_, mode)| *mode == value)
+        .map_or_else(|| Term::from(i64::from(value)), |(name, _)| atom(name))
+}
+
+/// Decode an `ip4_address()` into the four network-order bytes of a
+/// `struct in_addr`.
+///
+/// OTP: `esock_decode_in_addr` takes the atoms `any`, `loopback`, and
+/// `broadcast` or a 4-tuple of `0..255`, which is exactly [`parse_v4`]'s
+/// accepted set. The address is the payload for `{ip, multicast_if}` and one
+/// member of every IPv4 membership request.
+fn in_addr_bytes(value: &Term) -> Option<[u8; 4]> {
+    parse_v4(Some(value)).map(|address| address.octets())
+}
+
+/// Decode an `ip_mreq()` map into `struct ip_mreq` bytes.
+///
+/// OTP: `esock_setopt_in_update_membership` reads the `multiaddr` and
+/// `interface` keys, decodes both with `esock_decode_in_addr`, and hands the
+/// 8-byte struct to `setsockopt(2)`. A missing key, a non-map, or a member
+/// that does not decode is `{invalid, value}` before any syscall.
+fn socket_option_ip_mreq(value: &Term) -> Option<[u8; 8]> {
+    if !matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return None;
+    }
+    let multiaddr = in_addr_bytes(&map_get(value, "multiaddr")?)?;
+    let interface = in_addr_bytes(&map_get(value, "interface")?)?;
+    let mut payload = [0u8; 8];
+    payload[..4].copy_from_slice(&multiaddr);
+    payload[4..].copy_from_slice(&interface);
+    Some(payload)
+}
+
+/// Decode an `ip_mreq_source()` map into `struct ip_mreq_source` bytes.
+///
+/// OTP: `esock_setopt_in_update_source` reads `multiaddr`, `interface`, and
+/// `sourceaddr`, decodes all three with `esock_decode_in_addr`, and hands the
+/// 12-byte struct to `setsockopt(2)`. It serves the four source-filter
+/// options, which differ only in the option number.
+fn socket_option_ip_mreq_source(value: &Term) -> Option<[u8; 12]> {
+    if !matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return None;
+    }
+    let multiaddr = in_addr_bytes(&map_get(value, "multiaddr")?)?;
+    let interface = in_addr_bytes(&map_get(value, "interface")?)?;
+    let sourceaddr = in_addr_bytes(&map_get(value, "sourceaddr")?)?;
+    let mut payload = [0u8; 12];
+    payload[..4].copy_from_slice(&multiaddr);
+    payload[4..8].copy_from_slice(&interface);
+    payload[8..].copy_from_slice(&sourceaddr);
+    Some(payload)
+}
+
+/// Decode an `ip_msfilter()` value into `struct ip_msfilter` bytes.
+///
+/// The atom `null` is an empty payload: OTP's `esock_setopt_msfilter` passes
+/// `NULL` and length `0` for it, which the kernel refuses with `EINVAL`
+/// because the length is below `IP_MSFILTER_SIZE(0)`. Otherwise the value is a
+/// map of `multiaddr`, `interface`, `mode`, and `slist`, laid out as
+/// `{multiaddr, interface, fmode, numsrc, slist...}` -- the `IP_MSFILTER_SIZE`
+/// of the source count, which is 16 bytes plus four per source.
+///
+/// `fmode` and `numsrc` are host-order `u32`; the addresses are network-order.
+fn socket_option_ip_msfilter(value: &Term) -> Option<Vec<u8>> {
+    if atom_name(value) == Some("null") {
+        return Some(Vec::new());
+    }
+    if !matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return None;
+    }
+    // OTP decodes the source list first, because its length sizes the
+    // allocation; a non-list `slist` is `{invalid, value}` like any other
+    // malformed member.
+    let sources = list_elements(&map_get(value, "slist")?)?;
+    let multiaddr = in_addr_bytes(&map_get(value, "multiaddr")?)?;
+    let interface = in_addr_bytes(&map_get(value, "interface")?)?;
+    let mode = match atom_name(&map_get(value, "mode")?)? {
+        "include" => libc::MCAST_INCLUDE,
+        "exclude" => libc::MCAST_EXCLUDE,
+        _ => return None,
+    };
+    let mut payload = Vec::with_capacity(16 + 4 * sources.len());
+    payload.extend_from_slice(&multiaddr);
+    payload.extend_from_slice(&interface);
+    payload.extend_from_slice(&(mode as u32).to_ne_bytes());
+    payload.extend_from_slice(&(sources.len() as u32).to_ne_bytes());
+    for source in &sources {
+        payload.extend_from_slice(&in_addr_bytes(source)?);
+    }
+    Some(payload)
+}
 
 /// Decode an `ipv6_mreq()` map `#{multiaddr := ip6_address(), interface := N}`
 /// into a `(group, interface_index)` pair.
@@ -8494,12 +8832,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
             })
         }
         (Some("ipv6"), Some("mtu_discover")) => {
-            let Some(mode) = atom_name(&value).and_then(|name| {
-                IPV6_MTU_DISCOVER_MODES
-                    .iter()
-                    .find(|(candidate, _)| *candidate == name)
-                    .map(|(_, mode)| *mode)
-            }) else {
+            let Some(mode) = socket_option_pmtudisc(IPV6_MTU_DISCOVER_MODES, &value) else {
                 return returned(invalid_value());
             };
             let state = slot.state.lock().expect("slot");
@@ -8510,6 +8843,70 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 Ok(()) => ok(),
                 Err(error) => io_err(&error),
             })
+        }
+        (Some("ip"), Some("mtu_discover")) => {
+            let Some(mode) = socket_option_pmtudisc(IP_MTU_DISCOVER_MODES, &value) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                write_int_sockopt(&**socket, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, mode)
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(error) => io_err(&error),
+            })
+        }
+        // The IPv4 memberships and source filters differ only in the option
+        // number and the struct their value decodes to, so they share one arm
+        // each, as OTP's `esock_setopt_in_update_membership` and
+        // `esock_setopt_in_update_source` do.
+        (Some("ip"), Some(op @ ("add_membership" | "drop_membership"))) => {
+            let Some(payload) = socket_option_ip_mreq(&value) else {
+                return returned(invalid_value());
+            };
+            let sys_opt = if op == "add_membership" {
+                libc::IP_ADD_MEMBERSHIP
+            } else {
+                libc::IP_DROP_MEMBERSHIP
+            };
+            returned(set_structured_ip_option(&slot, sys_opt, &payload))
+        }
+        (
+            Some("ip"),
+            Some(
+                op @ ("add_source_membership"
+                | "drop_source_membership"
+                | "block_source"
+                | "unblock_source"),
+            ),
+        ) => {
+            let Some(payload) = socket_option_ip_mreq_source(&value) else {
+                return returned(invalid_value());
+            };
+            let sys_opt = match op {
+                "add_source_membership" => libc::IP_ADD_SOURCE_MEMBERSHIP,
+                "drop_source_membership" => libc::IP_DROP_SOURCE_MEMBERSHIP,
+                "block_source" => libc::IP_BLOCK_SOURCE,
+                _ => libc::IP_UNBLOCK_SOURCE,
+            };
+            returned(set_structured_ip_option(&slot, sys_opt, &payload))
+        }
+        (Some("ip"), Some("msfilter")) => {
+            let Some(payload) = socket_option_ip_msfilter(&value) else {
+                return returned(invalid_value());
+            };
+            returned(set_structured_ip_option(&slot, libc::IP_MSFILTER, &payload))
+        }
+        (Some("ip"), Some("multicast_if")) => {
+            let Some(payload) = in_addr_bytes(&value) else {
+                return returned(invalid_value());
+            };
+            returned(set_structured_ip_option(
+                &slot,
+                libc::IP_MULTICAST_IF,
+                &payload,
+            ))
         }
         (Some("ipv6"), Some("addrform")) => {
             // Write-only, and only `inet`: `IPV6_ADDRFORM` demotes a connected
@@ -8648,12 +9045,55 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                 read_int_sockopt(&**socket, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)
             });
             Ok(match result {
-                Ok(value) => ok_tuple(
-                    IPV6_MTU_DISCOVER_MODES
-                        .iter()
-                        .find(|(_, mode)| *mode == value)
-                        .map_or_else(|| Term::from(i64::from(value)), |(name, _)| atom(name)),
-                ),
+                Ok(value) => ok_tuple(socket_option_pmtudisc_term(IPV6_MTU_DISCOVER_MODES, value)),
+                Err(error) => io_err(&error),
+            })
+        }
+        (Some("ip"), Some("mtu_discover")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                read_int_sockopt(&**socket, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
+            });
+            Ok(match result {
+                Ok(value) => ok_tuple(socket_option_pmtudisc_term(IP_MTU_DISCOVER_MODES, value)),
+                Err(error) => io_err(&error),
+            })
+        }
+        (Some("ip"), Some("multicast_if")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                crate::raw_sockopt::raw_getsockopt(
+                    socket.as_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_MULTICAST_IF,
+                    size_of::<[u8; 4]>(),
+                )
+            });
+            Ok(match result {
+                Ok(bytes) => match <[u8; 4]>::try_from(bytes.as_slice()) {
+                    Ok(octets) => ok_tuple(ipv4_octets_term(Ipv4Addr::from(octets))),
+                    // `esock_getopt_multicast_if` zeroes its `struct in_addr`
+                    // before the call, so a short answer reads as `any`.
+                    Err(_) => ok_tuple(ipv4_octets_term(Ipv4Addr::UNSPECIFIED)),
+                },
+                Err(error) => io_err(&error),
+            })
+        }
+        (Some("ip"), Some("pktoptions")) => {
+            let size = slot.recv_ctrl_buffer_size();
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                let mut buffer = vec![0u8; size];
+                crate::raw_sockopt::raw_getsockopt_into(
+                    socket.as_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_PKTOPTIONS,
+                    &mut buffer,
+                )?;
+                Ok(buffer)
+            });
+            Ok(match result {
+                Ok(buffer) => ok_tuple(term_list(pktoptions_ctrl(&buffer))),
                 Err(error) => io_err(&error),
             })
         }
