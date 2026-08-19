@@ -100,11 +100,15 @@ operation the semantic surface does not have.
 
 Where a body is expressible entirely on the seam it is a default method and
 both owners run it, which is stronger than comparing two implementations: the
-immediate protocol DOWN and the busy-distribution-port park and resume are
-written once, and the standalone table's inherent methods forward to them
-rather than keeping a second copy. The park needed one narrow addition to the
-state half, the port-keyed reverse index, because the sender's own hold set and
-its suspended status are resident state written through a visit.
+immediate protocol DOWN, the busy-distribution-port park and resume, the whole
+timer wheel's resident half, and both inbound distributed-spawn appliers are
+written once, and the standalone table's inherent methods forward to them rather
+than keeping a second copy. Each needed a narrow addition to the state half and
+no more: a port-keyed reverse park index, one payload-free resident deadline,
+and moving the spawn-option grammar to the half whose fields it already read.
+In every case the reason is the same, that the sender's hold set, the retained
+timer ref and the child's relationships are resident state written through a
+visit while the index, the wheel and the option defaults are not.
 
 One seam operation carries an owner the reference implementation does not
 need. A custom monitor DOWN tag belongs to the resident that established the

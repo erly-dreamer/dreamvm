@@ -298,6 +298,304 @@ pub trait ResidentOwner {
         }
     }
 
+    /// Admit one BEAM child that has NO local parent.
+    ///
+    /// The child is seated pending its spawn intent and off every run queue.
+    /// The caller owes it the wake nomination; this operation makes none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when `+P` admission or resident
+    /// publication capacity is exhausted.
+    fn admit_boundary_beam_child(
+        &mut self,
+        opts: crate::SpawnOpts,
+        intent: crate::SpawnIntent,
+    ) -> Result<Pid, crate::SpawnLimitError>;
+
+    /// Apply one inbound `DOP_SPAWN_REQUEST` from a peer node.
+    ///
+    /// Written once for both owners. The requester is on the REMOTE node, so
+    /// there is no local parent: OTP creates the child unconditionally and
+    /// records an external link to the remote pid rather than refusing the
+    /// spawn, and this mirrors that. The wire-supplied group leader is applied
+    /// exactly as a local spawn inherits its parent's.
+    ///
+    /// Options are parsed BEFORE anything is spawned, because OTP answers
+    /// `badopt` without creating a child.
+    ///
+    /// The link and monitor entries recorded here are the local halves. Their
+    /// per-connection counterparts, which turn the child's exit into a
+    /// `DOP_EXIT` or `DOP_MONITOR_P_EXIT` on the wire, live in the
+    /// distribution layer and are the caller's to insert.
+    ///
+    /// OTP: `dist.c case DOP_SPAWN_REQUEST` calling `erl_create_process` with
+    /// `so.parent_id` set to the remote pid, plus
+    /// `erts_link_external_create(ERTS_LNK_TYPE_DIST_PROC, ..)` and
+    /// `erts_monitor_create(ERTS_MON_TYPE_DIST_PROC, spawn_ref, ..)`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_dist_spawn_request(
+        &mut self,
+        remote_parent: &Pid,
+        request_ref: &DreamRef,
+        group_leader: Pid,
+        module: AtomIndex,
+        function: AtomIndex,
+        args: Vec<Term>,
+        options: &Term,
+    ) -> crate::DistSpawnOutcome {
+        let Ok(parsed) = self.state().parse_dist_spawn_opts(options) else {
+            return crate::DistSpawnOutcome::BadOpt;
+        };
+        let crate::DistSpawnOptions {
+            link,
+            monitor,
+            spawn_opts,
+        } = parsed;
+        let intent = crate::SpawnIntent::mfa(module, function, args);
+        let Ok(child) = self.admit_boundary_beam_child(spawn_opts, intent) else {
+            return crate::DistSpawnOutcome::Failed;
+        };
+        self.with_resident_mut(&child, |process| {
+            process.group_leader = Some(group_leader);
+            if link {
+                process.rare_mut().links.insert(remote_parent.clone());
+            }
+            if monitor {
+                process
+                    .rare_mut()
+                    .monitors_in
+                    .insert(request_ref.clone(), remote_parent.clone());
+            }
+        });
+        self.queue_wakeup(child.clone());
+        let child = self
+            .resident_pid(&child)
+            .expect("a new distributed child remains resident");
+        crate::DistSpawnOutcome::Spawned {
+            child,
+            link_setup: link,
+            monitor_setup: monitor,
+        }
+    }
+
+    /// Retain a custom DOWN tag for one monitor established by `observer`.
+    ///
+    /// The mirror of [`Self::take_monitor_tag`], and it names the observer for
+    /// the same reason: a store owner keeps tags in the observing resident's
+    /// own body, and a boundary drain installing a tag has no leased resident
+    /// at all. The standalone table keeps one scheduler-global map and ignores
+    /// the observer.
+    fn insert_monitor_tag_of(&mut self, observer: &Pid, monitor_ref: DreamRef, tag: OffHeapTerm);
+
+    /// Deliver one system message to a local resident and wake it if parked.
+    ///
+    /// A SYSTEM delivery preserves the receiver's active seq-trace token.
+    fn deliver_external(&mut self, target: &Pid, msg: Term) -> bool;
+
+    /// Consume one requester's pending distributed-spawn reply state.
+    ///
+    /// A plain resident write: the state lives on the requesting process, put
+    /// there when its request went out.
+    fn take_dist_spawn_reply_state(
+        &mut self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+    ) -> Option<crate::DistSpawnReplyState> {
+        self.with_resident_mut(requester, |process| {
+            process
+                .rare_opt_mut()?
+                .dist_spawn_reply_state
+                .remove(request_ref)
+        })
+        .flatten()
+    }
+
+    /// Apply one initiator-side distributed-spawn reply.
+    ///
+    /// Written once for both owners. This is the single owner of pending-state
+    /// consumption, local link and monitor installation, late-requester
+    /// cleanup, reply policy, and wire-to-internal identity normalisation. It
+    /// performs no connection I/O: the caller executes the returned actions on
+    /// the peer that supplied the reply.
+    ///
+    /// The late arm, reached when the requester consumed or lost its reply
+    /// state before the reply arrived, produces teardown actions only. It is
+    /// the arm where a dropped action is silent: the requester never learns
+    /// the child exists, so an uncancelled remote monitor or link leaks until
+    /// the connection goes down.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice. `abandoned` is a fixed valid atom literal, and every
+    /// cleanup record carries an exit reason exactly when it is not abandoned,
+    /// which is the only branch that reads one.
+    fn apply_dist_spawn_reply(
+        &mut self,
+        reply: crate::DistSpawnReplyInput,
+    ) -> crate::DistSpawnReplyOutcome {
+        use crate::{
+            DistMonitorTarget, DistSpawnLinkOutcome, DistSpawnReplyAction, DistSpawnReplyOutcome,
+            DistSpawnReplyResult, OutgoingMonitorTarget, PendingDistDemonitor,
+            PendingDistSpawnLink, PendingDistSpawnMonitor,
+        };
+        let crate::DistSpawnReplyInput {
+            requester: exact_requester,
+            request_ref: exact_request_ref,
+            result,
+            link_confirmed,
+            monitor_confirmed,
+        } = reply;
+        let mut outcome = DistSpawnReplyOutcome::default();
+        let accepted_child = match &result {
+            DistSpawnReplyResult::Accepted(child) => Some(child),
+            DistSpawnReplyResult::Refused(_) => None,
+        };
+
+        let Some(reply_state) =
+            self.take_dist_spawn_reply_state(&exact_requester, &exact_request_ref)
+        else {
+            let Some(cleanup) = self
+                .state()
+                .take_dist_spawn_cleanup(&exact_requester, &exact_request_ref)
+            else {
+                return outcome;
+            };
+            if let Some(exact_child) = accepted_child
+                && monitor_confirmed
+                && cleanup.monitor
+            {
+                outcome
+                    .actions
+                    .push(DistSpawnReplyAction::Demonitor(PendingDistDemonitor {
+                        watcher: exact_requester.clone(),
+                        target: DistMonitorTarget::Pid(exact_child.clone()),
+                        ref_: exact_request_ref.clone(),
+                    }));
+            }
+            if let Some(exact_child) = accepted_child
+                && link_confirmed
+                && cleanup.link
+            {
+                let reason = if cleanup.abandoned {
+                    OffHeapTerm::detach(&Term::atom(
+                        erly_symbols::Atom::from_utf8(b"abandoned")
+                            .expect("abandoned is a valid atom"),
+                    ))
+                } else {
+                    cleanup
+                        .exit_reason
+                        .expect("requester-exit cleanup carries its exit reason")
+                };
+                outcome
+                    .actions
+                    .push(DistSpawnReplyAction::Link(PendingDistSpawnLink {
+                        peer_node: cleanup.peer_node,
+                        requester: exact_requester,
+                        child: exact_child.clone(),
+                        outcome: DistSpawnLinkOutcome::Exit(reason),
+                    }));
+            }
+            return outcome;
+        };
+
+        if let Some(exact_child) = accepted_child
+            && link_confirmed
+            && reply_state.link
+            && self
+                .with_resident_mut(&exact_requester, |process| {
+                    process.rare_mut().links.insert(exact_child.clone());
+                })
+                .is_some()
+        {
+            outcome
+                .actions
+                .push(DistSpawnReplyAction::Link(PendingDistSpawnLink {
+                    peer_node: reply_state.peer_node.clone(),
+                    requester: exact_requester.clone(),
+                    child: exact_child.clone(),
+                    outcome: DistSpawnLinkOutcome::Bind,
+                }));
+        }
+
+        if let Some(exact_child) = accepted_child
+            && monitor_confirmed
+            && reply_state.monitor
+            && self
+                .with_resident_mut(&exact_requester, |process| {
+                    process.rare_mut().monitors_out.insert(
+                        exact_request_ref.clone(),
+                        OutgoingMonitorTarget::Pid(exact_child.clone()),
+                    );
+                })
+                .is_some()
+        {
+            // The process-owned half alone is not enough. Node-down teardown
+            // reads the CONNECTION's local-origin monitor table, and this
+            // monitor never sent a `DOP_MONITOR_P` that would have recorded it
+            // there, because the peer installed its half before replying. So it
+            // is recorded explicitly, exactly as the link arm above does.
+            // Without it the requester never receives the `noconnection` DOWN
+            // and an `erpc:call` to a node that dies mid-call waits forever.
+            outcome
+                .actions
+                .push(DistSpawnReplyAction::Monitor(PendingDistSpawnMonitor {
+                    peer_node: reply_state.peer_node.clone(),
+                    watcher: exact_requester.clone(),
+                    child: exact_child.clone(),
+                    ref_: exact_request_ref.clone(),
+                }));
+        }
+        if accepted_child.is_some()
+            && monitor_confirmed
+            && reply_state.monitor
+            && let Some(tag) = reply_state.monitor_tag
+        {
+            self.insert_monitor_tag_of(&exact_requester, exact_request_ref.clone(), tag);
+        }
+
+        let suppressed = match &result {
+            DistSpawnReplyResult::Accepted(_) => reply_state.no_smsg,
+            DistSpawnReplyResult::Refused(_) => reply_state.no_emsg,
+        };
+        if suppressed {
+            return outcome;
+        }
+
+        let (Ok(ok_atom), Ok(error_atom)) = (
+            self.state().atom_table().intern("ok"),
+            self.state().atom_table().intern("error"),
+        ) else {
+            return outcome;
+        };
+        let reply_tag = reply_state.reply_tag.into_term();
+        let message = match result {
+            DistSpawnReplyResult::Accepted(exact_child) => Term::tuple(vec![
+                reply_tag,
+                Term::reference(exact_request_ref.clone()),
+                Term::atom_indexed(ok_atom),
+                Term::pid(exact_child),
+            ]),
+            DistSpawnReplyResult::Refused(error_reason) => {
+                let reason = self
+                    .state()
+                    .atom_table()
+                    .intern(&error_reason)
+                    .unwrap_or_else(|_| error_atom.clone());
+                Term::tuple(vec![
+                    reply_tag,
+                    Term::reference(exact_request_ref.clone()),
+                    Term::atom_indexed(error_atom),
+                    Term::atom_indexed(reason),
+                ])
+            }
+        };
+        if self.deliver_external(&exact_requester, message) {
+            outcome.delivered_to = Some(exact_requester);
+        }
+        outcome
+    }
+
     /// Fire every timer due at `now`, answering how many fired.
     ///
     /// Written once for both owners. Four kinds, and only one of them delivers

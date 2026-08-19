@@ -1135,6 +1135,52 @@ impl ResidentStore {
     }
 
     /// Join one exact private process candidate to its concrete execution seat.
+    /// Admit one BEAM child that has NO local parent at all.
+    ///
+    /// An inbound `SPAWN_REQUEST` names its requester on a peer node, so there
+    /// is no local parent to inherit from and no slice for the admission to
+    /// run in: the child is created at a scheduler boundary, from a drain.
+    ///
+    /// This is deliberately a separate operation rather than a parentless arm
+    /// of [`RunLease::admit_beam_child`]. That one requires the parent's own
+    /// lease and is right to refuse without it -- a LOCAL spawn genuinely does
+    /// run in the parent's slice, and a caller reaching it unleased genuinely
+    /// is a scheduler bug. Widening it would delete a real check to serve a
+    /// case that is not the same case.
+    ///
+    /// The child is seated `PendingSpawn` and PARKED, matching the standalone
+    /// table, whose parentless spawn leaves the child `Created` and off every
+    /// run queue. The caller owes it the wake nomination the table's own
+    /// boundary spawn makes, and the pool's drain owns the translation from
+    /// that nomination to a run-queue entry.
+    #[cfg(feature = "beam")]
+    pub(crate) fn admit_boundary_beam_child(
+        &mut self,
+        state: &mut ProcessState,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+    ) -> Result<Pid, SpawnLimitError> {
+        let reserved = state.reserve_child_process(opts, self.home())?;
+        let (candidate, mut publication) = reserved
+            .into_runtime_admission()
+            .map_err(|_| SpawnLimitError)?;
+        let child = candidate.pid().clone();
+        let seat = self
+            .prepare_runtime_seat(
+                candidate,
+                &publication,
+                ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
+                InitialMembership::Parked,
+            )
+            .map_err(|_| SpawnLimitError)?;
+        let resident = seat.install();
+        if !publication.try_publish() {
+            return Err(SpawnLimitError);
+        }
+        let _ = resident.commit();
+        Ok(child)
+    }
+
     pub(crate) fn prepare_runtime_seat<'store, 'publication>(
         &'store mut self,
         candidate: RuntimeResidentCandidate,
@@ -3395,6 +3441,23 @@ impl<'store> RunLease<'store> {
         let _ = resident.commit();
         applied_parent.commit();
         Ok(Some(child))
+    }
+
+    /// Admit one BEAM child with no local parent while this lease is armed.
+    ///
+    /// The lease revalidates itself first and then hands the admission to the
+    /// store, exactly as the parent-slice admission does: seating a new
+    /// resident does not touch the withdrawn body.
+    #[cfg(feature = "beam")]
+    pub(crate) fn admit_boundary_beam_child(
+        &mut self,
+        state: &mut ProcessState,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+    ) -> Result<Pid, SpawnLimitError> {
+        self.prevalidate();
+        self.store_mut()
+            .admit_boundary_beam_child(state, opts, intent)
     }
 
     fn addresses_pid(&self, pid: &Pid) -> bool {

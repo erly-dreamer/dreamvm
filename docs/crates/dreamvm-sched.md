@@ -288,19 +288,33 @@ surface's similarly named operation: a protocol DOWN for a monitor that
 resolved while it was being established nominates a wake and consumes no custom
 tag, where `ResidentOps::deliver_immediate_process_down` does the opposite.
 
-Within that group three shapes are distinguished, and the distinction is what
+Within that group two shapes are distinguished, and the distinction is what
 bounds how much can go wrong. An operation whose whole body is expressible on
 the seam is written ONCE and both owners run it, so they cannot answer
-differently: the immediate protocol DOWN and both halves of the busy
-distribution port back-pressure are in that class, and the standalone table's
-inherent methods now forward to the shared body rather than keeping a copy.
-The port back-pressure needed only a narrow addition to the state half, the
-reverse park index, because the sender's own hold set and its suspended status
-are resident state that the owner writes through a visit. An operation that
-bottoms out in each owner's own delivery machinery keeps two implementations
-compared by the backend differential: the off-VM send, the staged token send,
-and both inbound-distribution deliveries. The two inbound spawn appliers keep
-two implementations for a different reason, recorded with them.
+differently: the immediate protocol DOWN, both halves of the busy distribution
+port back-pressure, and both inbound distributed-spawn appliers are in that
+class, and the standalone table's inherent methods now forward to the shared
+body rather than keeping a copy. The port back-pressure needed only a narrow
+addition to the state half, the reverse park index, because the sender's own
+hold set and its suspended status are resident state that the owner writes
+through a visit. An operation that bottoms out in each owner's own delivery
+machinery keeps two implementations compared by the backend differential: the
+off-VM send, the staged token send, both inbound-distribution deliveries, and
+the registered-name monitor.
+
+The inbound spawn request needed the one store primitive this group did not
+already have. Its requester is on a PEER node, so the child has no local parent
+and no slice to be admitted in, and the parent-slice admission requires the
+parent's own lease and is right to refuse without it: a local spawn genuinely
+does run in the spawning process's slice. So boundary admission is a separate
+operation with its own name rather than a parentless arm of that one, and the
+check the parent-slice admission makes stays real for the case it was written
+for. The child is seated pending its spawn intent and PARKED, which is the only
+membership a pending-spawn seat accepts at all, and the caller owes it the wake
+nomination the standalone table's own boundary spawn makes. Retaining a custom
+DOWN tag likewise needed an observer-naming form, for the same reason taking one
+did: tags live in the observing resident's body and a boundary drain installing
+one holds no lease.
 
 What still names the storage outside the kernel is the run slice's own current
 resident, plus the two task seats that hold a resident borrow for as long as the

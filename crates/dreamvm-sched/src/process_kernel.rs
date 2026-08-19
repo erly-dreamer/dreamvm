@@ -224,11 +224,17 @@ impl ResidentAccess<'_> {
         }
     }
 
-    /// Admit one BEAM child of `parent` into this owner.
+    /// Admit one BEAM child OF A LOCAL PARENT into this owner.
     ///
-    /// A BEAM spawn always runs in the parent's own slice, so the child is
-    /// seated beneath a live parent lease. An unleased boundary context has no
-    /// parent to seat it under.
+    /// A spawn from local BEAM code runs in the spawning process's own slice,
+    /// so the child is seated beneath a live parent lease, and an unleased
+    /// context reaching this has lost its parent on the way in.
+    ///
+    /// Not every BEAM child has a local parent: an inbound `SPAWN_REQUEST`
+    /// names its requester on a peer node and is admitted at a boundary with
+    /// no slice at all. That is a different admission with its own name,
+    /// [`Self::admit_boundary_beam_child`], rather than a parentless arm of
+    /// this one -- the check here is real for the case it was written for.
     #[cfg(feature = "beam")]
     fn admit_beam_child(
         &mut self,
@@ -240,7 +246,27 @@ impl ResidentAccess<'_> {
     ) -> Result<Option<DreamPid>, dreamvm_process::SpawnLimitError> {
         match self {
             Self::Current(lease) => lease.admit_beam_child(state, parent, opts, intent, linked),
-            Self::Unleased(_) => Self::no_leased_owner("admitting a BEAM child"),
+            Self::Unleased(_) => Self::no_leased_owner("admitting a BEAM child of a local parent"),
+        }
+    }
+
+    /// Admit one BEAM child that has no local parent at all.
+    ///
+    /// Reached from a boundary drain applying an inbound `SPAWN_REQUEST`, so
+    /// the unleased arm is the production one. The leased arm exists because
+    /// the same drain can run while a resident holds its slice, and seating a
+    /// new resident beneath a live lease is what the parent-slice admission
+    /// already does.
+    #[cfg(feature = "beam")]
+    fn admit_boundary_beam_child(
+        &mut self,
+        state: &mut ProcessState,
+        opts: dreamvm_process::SpawnOpts,
+        intent: dreamvm_process::SpawnIntent,
+    ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
+        match self {
+            Self::Current(lease) => lease.admit_boundary_beam_child(state, opts, intent),
+            Self::Unleased(store) => store.admit_boundary_beam_child(state, opts, intent),
         }
     }
 
@@ -406,6 +432,30 @@ impl ResidentAccess<'_> {
             Self::Current(lease) => lease.take_monitor_tag(monitor_ref),
             Self::Unleased(_) => Self::no_leased_owner("taking a custom monitor tag"),
         }
+    }
+
+    /// Retain a custom DOWN tag in the body of the resident that established
+    /// the monitor.
+    ///
+    /// The mirror of [`Self::take_monitor_tag_of`], and it exists for the same
+    /// reason: tags live in the observing resident's body, and a boundary
+    /// drain installing one has no leased resident at all, so the self-only
+    /// insert cannot serve it.
+    fn insert_monitor_tag_of(
+        &mut self,
+        observer: &DreamPid,
+        monitor_ref: DreamRef,
+        tag: OffHeapTerm,
+    ) {
+        if self.is_current_pid(observer) {
+            self.insert_monitor_tag(monitor_ref, tag);
+            return;
+        }
+        self.with_noncurrent_body_mut(observer, |_, observer| {
+            observer.monitor_tags.insert(monitor_ref, tag);
+            ((), PeerDisposition::Restore)
+        })
+        .expect("a monitor tag insert observes a coherent resident address");
     }
 
     /// Take the custom DOWN tag one exact observer retained for a monitor.
@@ -3038,6 +3088,41 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
 
     fn publish_pending_trap(&mut self, pid: &DreamPid) -> bool {
         Self::publish_pending_trap(self, pid)
+    }
+
+    fn admit_boundary_beam_child(
+        &mut self,
+        opts: SpawnOpts,
+        intent: dreamvm_process::SpawnIntent,
+    ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
+        #[cfg(feature = "beam")]
+        {
+            let Self {
+                state, residents, ..
+            } = self;
+            residents.admit_boundary_beam_child(state, opts, intent)
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            // A native-only kernel runs no BEAM code and terminates no
+            // distribution, so no inbound spawn request can reach it.
+            let _ = (opts, intent);
+            Err(dreamvm_process::SpawnLimitError)
+        }
+    }
+
+    fn insert_monitor_tag_of(
+        &mut self,
+        observer: &DreamPid,
+        monitor_ref: DreamRef,
+        tag: OffHeapTerm,
+    ) {
+        self.residents
+            .insert_monitor_tag_of(observer, monitor_ref, tag);
+    }
+
+    fn deliver_external(&mut self, target: &DreamPid, msg: Term) -> bool {
+        Self::deliver_external(self, target, msg)
     }
 
     fn send_msg_token_prio(
@@ -7163,15 +7248,17 @@ impl ProcessKernel {
         args: Vec<Term>,
         options: &Term,
     ) -> dreamvm_process::DistSpawnOutcome {
-        self.table.apply_dist_spawn_request(
-            remote_parent,
-            request_ref,
-            group_leader,
-            module,
-            function,
-            args,
-            options,
-        )
+        self.with_resident_owner(|owner| {
+            owner.apply_dist_spawn_request(
+                remote_parent,
+                request_ref,
+                group_leader,
+                module,
+                function,
+                args,
+                options,
+            )
+        })
     }
 
     /// Apply one inbound `SPAWN_REPLY` to its local requester.
@@ -7179,7 +7266,7 @@ impl ProcessKernel {
         &mut self,
         reply: dreamvm_process::DistSpawnReplyInput,
     ) -> dreamvm_process::DistSpawnReplyOutcome {
-        self.table.apply_dist_spawn_reply(reply)
+        self.with_resident_owner(|owner| owner.apply_dist_spawn_reply(reply))
     }
 
     /// Suspend one sender on a busy distribution port.
@@ -9447,6 +9534,189 @@ mod tests {
                 )]
             },
             &DeadlineCycle,
+        );
+    }
+
+    /// Inbound distributed spawn, both directions.
+    ///
+    /// The request arm is the one that needed a store primitive that did not
+    /// exist: the requester is on a PEER node, so the child has no local
+    /// parent and no slice to be admitted in. The reply arm's late branch is
+    /// the silent one -- with the requester's reply state already consumed,
+    /// a dropped teardown action leaks a remote monitor or link until the
+    /// connection goes down, and nothing local ever notices.
+    #[test]
+    fn backends_agree_on_inbound_dist_spawn_requests_and_replies() {
+        struct DistSpawnCycle;
+
+        fn atom(name: &str) -> Term {
+            Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static atom"))
+        }
+
+        fn list(elems: Vec<Term>) -> Term {
+            elems
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |acc, e| Term::cons(e, acc))
+        }
+
+        impl OwnerProbe for DistSpawnCycle {
+            fn probe<O: ResidentOwner>(
+                &self,
+                owner: &mut O,
+                pids: &[DreamPid],
+                refs: &[DreamRef],
+            ) -> Vec<String> {
+                let module = owner
+                    .state()
+                    .atom_table()
+                    .intern("mod")
+                    .expect("the fixture atom table has room");
+                let function = owner
+                    .state()
+                    .atom_table()
+                    .intern("fun")
+                    .expect("the fixture atom table has room");
+                let mut out = Vec::new();
+
+                // Options the receiver rejects create NO child at all: OTP
+                // parses before `erl_create_process`.
+                out.push(format!(
+                    "badopt={:?}",
+                    owner.apply_dist_spawn_request(
+                        &pids[1],
+                        &refs[0],
+                        pids[2].clone(),
+                        module.clone(),
+                        function.clone(),
+                        Vec::new(),
+                        &list(vec![Term::tuple(vec![atom("reply"), atom("yes")])]),
+                    )
+                ));
+
+                let spawned = owner.apply_dist_spawn_request(
+                    &pids[1],
+                    &refs[0],
+                    pids[2].clone(),
+                    module,
+                    function,
+                    Vec::new(),
+                    &list(vec![atom("link"), atom("monitor")]),
+                );
+                let dreamvm_process::DistSpawnOutcome::Spawned {
+                    child,
+                    link_setup,
+                    monitor_setup,
+                } = spawned
+                else {
+                    out.push(format!("spawned={spawned:?}"));
+                    return out;
+                };
+                out.push(format!(
+                    "link_setup={link_setup} monitor_setup={monitor_setup}"
+                ));
+                // The child is not a fixture resident, so the row comparison
+                // never sees it. Render it here or nothing checks it at all.
+                out.push(
+                    owner
+                        .with_resident(&child, |process| {
+                            format!(
+                                "child status={:?} gl={:?} links={} monitors_in={}",
+                                process.status,
+                                process.group_leader.as_ref().and_then(|gl| pids
+                                    .iter()
+                                    .position(|candidate| candidate == gl)),
+                                process.rare_opt().map_or(0, |rare| rare.links.len()),
+                                process.rare_opt().map_or(0, |rare| rare.monitors_in.len()),
+                            )
+                        })
+                        .unwrap_or_else(|| "child gone".to_owned()),
+                );
+
+                // The reply's ORDINARY arm: the requester still owns its reply
+                // state, so the local link and monitor halves are installed
+                // and the reply message is delivered.
+                let outcome = owner.apply_dist_spawn_reply(dreamvm_process::DistSpawnReplyInput {
+                    requester: pids[1].clone(),
+                    request_ref: refs[1].clone(),
+                    result: dreamvm_process::DistSpawnReplyResult::Accepted(child.clone()),
+                    link_confirmed: true,
+                    monitor_confirmed: true,
+                });
+                out.push(format!(
+                    "reply delivered={:?} actions={}",
+                    outcome
+                        .delivered_to
+                        .as_ref()
+                        .and_then(|pid| pids.iter().position(|candidate| candidate == pid)),
+                    outcome.actions.len()
+                ));
+
+                // The LATE arm: the same ref again, with the reply state now
+                // consumed and no retained cleanup either, is a silent no-op.
+                let late = owner.apply_dist_spawn_reply(dreamvm_process::DistSpawnReplyInput {
+                    requester: pids[1].clone(),
+                    request_ref: refs[1].clone(),
+                    result: dreamvm_process::DistSpawnReplyResult::Accepted(child),
+                    link_confirmed: true,
+                    monitor_confirmed: true,
+                });
+                out.push(format!(
+                    "late delivered={:?} actions={}",
+                    late.delivered_to.is_some(),
+                    late.actions.len()
+                ));
+
+                // A refused reply for a requester with no state at all.
+                let refused = owner.apply_dist_spawn_reply(dreamvm_process::DistSpawnReplyInput {
+                    requester: pids[2].clone(),
+                    request_ref: refs[0].clone(),
+                    result: dreamvm_process::DistSpawnReplyResult::Refused(
+                        "system_limit".to_owned(),
+                    ),
+                    link_confirmed: false,
+                    monitor_confirmed: false,
+                });
+                out.push(format!(
+                    "refused delivered={:?} actions={}",
+                    refused.delivered_to.is_some(),
+                    refused.actions.len()
+                ));
+                out
+            }
+        }
+
+        assert_backends_agree_probed(
+            3,
+            2,
+            |at, process| {
+                if at == 1 {
+                    process.status = ProcessStatus::Waiting;
+                }
+            },
+            |ops, pids, refs| {
+                let peer =
+                    erly_symbols::NodeName::parse("peer@host").expect("valid fixture node name");
+                vec![format!(
+                    "state={}",
+                    ops.record_dist_spawn_reply_state(
+                        &pids[1],
+                        refs[1].clone(),
+                        dreamvm_process::DistSpawnReplyState {
+                            peer_node: peer,
+                            reply_tag: dreamvm_term::OffHeapTerm::detach(&Term::atom(
+                                erly_symbols::Atom::known("spawn_reply")
+                            )),
+                            no_smsg: false,
+                            no_emsg: false,
+                            link: true,
+                            monitor: true,
+                            monitor_tag: None,
+                        },
+                    )
+                )]
+            },
+            &DistSpawnCycle,
         );
     }
 

@@ -697,7 +697,9 @@ impl ResidentSemanticBackend for ProcessTable {
         request_ref: DreamRef,
         state: DistSpawnCleanupState,
     ) -> bool {
-        ProcessTable::record_dist_spawn_cleanup(self, requester, request_ref, state)
+        // The table keeps no copy of this: the cleanup registry is state, and
+        // the qualified path would retarget to THIS trait method and recurse.
+        (**self).record_dist_spawn_cleanup(requester, request_ref, state)
     }
 
     fn inbox_directory_installed(&self) -> bool {

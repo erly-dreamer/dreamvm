@@ -125,7 +125,7 @@ use dreamvm_term::{
     Ref as DreamRef, ReprView, Term, VmIdentityDomain,
 };
 use dreamvm_timer::{TimerRootAuthority, TimerWheel};
-use erly_symbols::{Atom as ErlAtom, NodeName};
+use erly_symbols::NodeName;
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
@@ -219,7 +219,7 @@ impl std::error::Error for BadSpawnOpt {}
 
 /// A validated `DOP_SPAWN_REQUEST` option list.
 ///
-/// Produced by [`ProcessTable::parse_dist_spawn_opts`]. `link` and `monitor`
+/// Produced by [`ProcessState::parse_dist_spawn_opts`]. `link` and `monitor`
 /// drive the relationship bookkeeping and the reply flag word; `spawn_opts`
 /// carries the process-creation options the child is spawned with.
 #[derive(Debug, Clone, Default)]
@@ -4714,6 +4714,206 @@ impl ProcessState {
         self.message_observation.record_receive_timer_cancellation();
     }
 
+    /// The VM's scheduler count, as `{scheduler, N}` is range-checked against.
+    ///
+    /// OTP compares against the global `erts_no_schedulers`. DREAM's equivalent
+    /// is the number of sibling scheduler inboxes wired into this table; a
+    /// one-scheduler runtime installs no cross-scheduler outbox at all, which
+    /// is exactly `erts_no_schedulers == 1`.
+    fn scheduler_count(&self) -> usize {
+        self.cross_sched.as_ref().map_or(1, |o| o.senders.len())
+    }
+    /// Parse and validate the `Opts` list of an inbound `DOP_SPAWN_REQUEST`.
+    ///
+    /// The receiver accepts a CLOSED set and rejects everything else -- it does
+    /// not skip options it does not understand. The accepted forms are the bare
+    /// atoms `link` and `monitor`, and the two-tuples `{priority, _}`,
+    /// `{async_dist, _}`, `{message_queue_data, _}`, `{min_heap_size, _}`,
+    /// `{max_heap_size, _}`, `{min_bin_vheap_size, _}`, `{fullsweep_after, _}`,
+    /// `{scheduler, _}`, `{link, LinkOpts}` and `{monitor, MonOpts}`, each with
+    /// its own value grammar.
+    ///
+    /// `{reply, _}` and `{reply_tag, _}` are deliberately NOT accepted: they
+    /// govern what the *initiator* delivers to itself locally and have no
+    /// meaning at the target. OTP calls the shared parser from `dist.c` with
+    /// `tag = NULL, message_opt = 0` precisely so both are rejected
+    /// (`erl_process.c:12370-12395`), which is why the sender strips them from
+    /// the list before it reaches the wire.
+    ///
+    /// An improper list is a bad option, not a framing fault: the parser
+    /// returns `1` (`erl_process.c:12425-12427`) and `dist.c` folds every
+    /// non-zero return into `am_badopt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BadSpawnOpt`] when the list is improper or contains an element
+    /// outside the accepted set, including an accepted key carrying a value
+    /// outside its own grammar (`{priority, sideways}`, `{scheduler, 99}` on a
+    /// VM with fewer schedulers, `{min_heap_size, -1}`).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts_parse_spawn_opts` (`erts/emulator/beam/erl_process.c:12222-12434`),
+    /// called from `dist.c:2930`.
+    pub fn parse_dist_spawn_opts(&self, opts: &Term) -> Result<DistSpawnOptions, BadSpawnOpt> {
+        let mut out = DistSpawnOptions::default();
+        let mut cur = opts;
+        loop {
+            let (head, tail) = match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(head, tail) => (head, tail),
+                // Improper list: `erts_parse_spawn_opts` returns 1, which
+                // `dist.c` maps to `badopt` like every other non-zero return.
+                _ => return Err(BadSpawnOpt),
+            };
+            self.read_one_dist_spawn_opt(head, &mut out)?;
+            cur = tail;
+        }
+
+        // Post-loop consistency check (`erl_process.c:12429-12431`): a finite
+        // max_heap_size below the effective min_heap_size is a bad option. OTP
+        // compares against the *clamped* min, so a `{min_heap_size, N}` below
+        // `H_MIN_SIZE` still floors at `H_MIN_SIZE`.
+        let effective_min = out
+            .spawn_opts
+            .min_heap_size
+            .unwrap_or(0)
+            .max(self.spawn_defaults.get().min_heap_size);
+        if let Some(max) = out.spawn_opts.max_heap_size
+            && max < effective_min
+        {
+            return Err(BadSpawnOpt);
+        }
+        Ok(out)
+    }
+    /// Read one element of a `DOP_SPAWN_REQUEST` option list into `out`.
+    fn read_one_dist_spawn_opt(
+        &self,
+        opt: &Term,
+        out: &mut DistSpawnOptions,
+    ) -> Result<(), BadSpawnOpt> {
+        if term_is_atom(opt, "link") {
+            out.link = true;
+            return Ok(());
+        }
+        if term_is_atom(opt, "monitor") {
+            out.monitor = true;
+            return Ok(());
+        }
+        // Everything else must be a two-tuple: OTP rejects a tuple of any other
+        // arity (`*tp2 != make_arityval(2)` -> `result = -1`) and every
+        // non-tuple, non-`link`/`monitor` term through the final `else` arm.
+        let ReprView::Tuple(elems) = opt.view() else {
+            return Err(BadSpawnOpt);
+        };
+        if elems.len() != 2 {
+            return Err(BadSpawnOpt);
+        }
+        let (key, val) = (&elems[0], &elems[1]);
+        let so = &mut out.spawn_opts;
+
+        if term_is_atom(key, "priority") {
+            so.priority = Some(if term_is_atom(val, "max") {
+                ProcessPriority::Max
+            } else if term_is_atom(val, "high") {
+                ProcessPriority::High
+            } else if term_is_atom(val, "normal") {
+                ProcessPriority::Normal
+            } else if term_is_atom(val, "low") {
+                ProcessPriority::Low
+            } else {
+                return Err(BadSpawnOpt);
+            });
+        } else if term_is_atom(key, "async_dist") {
+            so.async_dist = Some(if term_is_atom(val, "true") {
+                true
+            } else if term_is_atom(val, "false") {
+                false
+            } else {
+                return Err(BadSpawnOpt);
+            });
+        } else if term_is_atom(key, "message_queue_data") {
+            so.message_queue_data_off_heap = Some(if term_is_atom(val, "off_heap") {
+                true
+            } else if term_is_atom(val, "on_heap") {
+                false
+            } else {
+                return Err(BadSpawnOpt);
+            });
+        } else if term_is_atom(key, "min_heap_size") {
+            // OTP guards this arm on `is_small(val)`, so a bignum or non-integer
+            // falls through to the final reject rather than being clamped.
+            let ReprView::Int(n) = val.view() else {
+                return Err(BadSpawnOpt);
+            };
+            if n < 0 {
+                return Err(BadSpawnOpt);
+            }
+            so.min_heap_size = Some(n as usize);
+        } else if term_is_atom(key, "max_heap_size") {
+            read_max_heap_size(val, so)?;
+        } else if term_is_atom(key, "min_bin_vheap_size") {
+            let ReprView::Int(n) = val.view() else {
+                return Err(BadSpawnOpt);
+            };
+            if n < 0 {
+                return Err(BadSpawnOpt);
+            }
+            so.min_bin_vheap_size = Some(n as usize);
+        } else if term_is_atom(key, "fullsweep_after") {
+            let ReprView::Int(n) = val.view() else {
+                return Err(BadSpawnOpt);
+            };
+            if n < 0 {
+                return Err(BadSpawnOpt);
+            }
+            so.fullsweep_after = Some(n as u32);
+        } else if term_is_atom(key, "scheduler") {
+            // `scheduler < 0 || erts_no_schedulers < scheduler` is a bad option;
+            // `0` means "no binding". DREAM applies scheduler placement above
+            // this layer, so the id is validated and dropped -- the same
+            // treatment `erlang:spawn_opt/4` already gives it locally.
+            let ReprView::Int(n) = val.view() else {
+                return Err(BadSpawnOpt);
+            };
+            let n = usize::try_from(n).map_err(|_| BadSpawnOpt)?;
+            if n > self.scheduler_count() {
+                return Err(BadSpawnOpt);
+            }
+        } else if term_is_atom(key, "link") {
+            validate_link_opts(val)?;
+            out.link = true;
+        } else if term_is_atom(key, "monitor") {
+            validate_monitor_opts(val)?;
+            out.monitor = true;
+        } else {
+            // Includes `{reply, _}` and `{reply_tag, _}`, which are initiator-
+            // local and rejected over distribution.
+            return Err(BadSpawnOpt);
+        }
+        Ok(())
+    }
+
+    /// Atomically claim retained cleanup for a late reply.
+    pub fn take_dist_spawn_cleanup(
+        &self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+    ) -> Option<DistSpawnCleanupState> {
+        requester.local_parts(&self.identity_domain)?;
+        request_ref.local_parts(&self.identity_domain)?;
+        let key = (
+            requester.exact_local_identity_key()?,
+            request_ref.exact_local_identity_key()?,
+        );
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .remove(&key)
+    }
+
     /// Record that `sender` is parked on the busy distribution port.
     ///
     /// The reverse index only. The sender's own forward set and its suspended
@@ -5016,6 +5216,25 @@ impl crate::ResidentOwner for ProcessTable {
         }
         Self::publish_pending_trap(self, pid);
         true
+    }
+
+    fn admit_boundary_beam_child(
+        &mut self,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+    ) -> Result<Pid, SpawnLimitError> {
+        Self::try_spawn_beam(self, opts, intent)
+    }
+
+    fn insert_monitor_tag_of(&mut self, observer: &Pid, monitor_ref: DreamRef, tag: OffHeapTerm) {
+        // One scheduler-global map: the ref alone identifies the tag, so the
+        // observer is only the owner a resident-store owner needs.
+        let _ = observer;
+        self.monitor_tags.insert(monitor_ref, tag);
+    }
+
+    fn deliver_external(&mut self, target: &Pid, msg: Term) -> bool {
+        Self::deliver_external(self, target, msg)
     }
 
     fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool {
@@ -7073,238 +7292,17 @@ impl ProcessTable {
         self.dist_spawn_cleanup.limit()
     }
 
-    /// Retain cleanup for a request that no longer has live process-owned state.
-    ///
-    /// Returns `false` when the VM budget is full or this peer is already
-    /// quarantined. In that case no existing cleanup is evicted; the peer is
-    /// queued for connection teardown so node-down processing resolves every
-    /// target-side relationship.
-    pub fn record_dist_spawn_cleanup(
-        &self,
-        requester: Pid,
-        request_ref: DreamRef,
-        state: DistSpawnCleanupState,
-    ) -> bool {
-        if requester.local_parts(&self.identity_domain).is_none()
-            || request_ref.local_parts(&self.identity_domain).is_none()
-        {
-            return false;
-        }
-        let Some(requester_key) = requester.exact_local_identity_key() else {
-            return false;
-        };
-        let Some(request_ref_key) = request_ref.exact_local_identity_key() else {
-            return false;
-        };
-        let mut registry = self
-            .dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (requester_key, request_ref_key);
-        if let Some(existing) = registry.entries.get_mut(&key) {
-            *existing = state;
-            return true;
-        }
-        if registry.quarantined_peers.contains_key(&state.peer_node)
-            || registry.entries.len() >= self.dist_spawn_cleanup.limit().get() as usize
-        {
-            registry
-                .quarantined_peers
-                .entry(state.peer_node.clone())
-                .or_default();
-            registry.pending_quarantines.insert(state.peer_node);
-            return false;
-        }
-        registry.entries.insert(key, state);
-        true
-    }
-
-    /// Atomically claim retained cleanup for a late reply.
-    pub fn take_dist_spawn_cleanup(
-        &self,
-        requester: &Pid,
-        request_ref: &DreamRef,
-    ) -> Option<DistSpawnCleanupState> {
-        requester.local_parts(&self.identity_domain)?;
-        request_ref.local_parts(&self.identity_domain)?;
-        let key = (
-            requester.exact_local_identity_key()?,
-            request_ref.exact_local_identity_key()?,
-        );
-        self.dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .remove(&key)
-    }
-
     /// Apply one initiator-side distributed-spawn reply.
     ///
-    /// This is the single owner of pending-state consumption, local
-    /// link/monitor installation, late requester cleanup, reply policy, and
-    /// wire-to-internal identity normalization. It performs no connection I/O;
-    /// the caller executes the returned actions on the peer that supplied the
-    /// reply.
+    /// See [`crate::ResidentOwner::apply_dist_spawn_reply`], which owns the
+    /// body and documents its arms.
     ///
     /// # Panics
     ///
-    /// Never in practice: two internal invariants back the `expect`s in the
-    /// late-cleanup branch. `ErlAtom::from_utf8(b"abandoned")` cannot fail
-    /// because `"abandoned"` is a fixed, valid UTF-8 literal. And
-    /// `cleanup.exit_reason.expect(..)` cannot fail because every
-    /// [`DistSpawnCleanupState`] this table constructs sets `exit_reason` to
-    /// `Some` exactly when `abandoned` is `false` (and to `None` only when
-    /// `abandoned` is `true`), and this call site is reached only on the
-    /// `abandoned == false` branch.
+    /// Never in practice; the seam's documentation carries the two invariants.
     pub fn apply_dist_spawn_reply(&mut self, reply: DistSpawnReplyInput) -> DistSpawnReplyOutcome {
-        let DistSpawnReplyInput {
-            requester: exact_requester,
-            request_ref: exact_request_ref,
-            result,
-            link_confirmed,
-            monitor_confirmed,
-        } = reply;
-        let mut outcome = DistSpawnReplyOutcome::default();
-        let accepted_child = match &result {
-            DistSpawnReplyResult::Accepted(child) => Some(child),
-            DistSpawnReplyResult::Refused(_) => None,
-        };
-
-        let Some(reply_state) =
-            self.take_dist_spawn_reply_state(&exact_requester, &exact_request_ref)
-        else {
-            let Some(cleanup) = self.take_dist_spawn_cleanup(&exact_requester, &exact_request_ref)
-            else {
-                return outcome;
-            };
-            if let Some(exact_child) = accepted_child
-                && monitor_confirmed
-                && cleanup.monitor
-            {
-                outcome
-                    .actions
-                    .push(DistSpawnReplyAction::Demonitor(PendingDistDemonitor {
-                        watcher: exact_requester.clone(),
-                        target: DistMonitorTarget::Pid(exact_child.clone()),
-                        ref_: exact_request_ref.clone(),
-                    }));
-            }
-            if let Some(exact_child) = accepted_child
-                && link_confirmed
-                && cleanup.link
-            {
-                let reason = if cleanup.abandoned {
-                    dreamvm_term::OffHeapTerm::detach(&Term::atom(
-                        ErlAtom::from_utf8(b"abandoned").expect("abandoned is a valid atom"),
-                    ))
-                } else {
-                    cleanup
-                        .exit_reason
-                        .expect("requester-exit cleanup carries its exit reason")
-                };
-                outcome
-                    .actions
-                    .push(DistSpawnReplyAction::Link(PendingDistSpawnLink {
-                        peer_node: cleanup.peer_node,
-                        requester: exact_requester,
-                        child: exact_child.clone(),
-                        outcome: DistSpawnLinkOutcome::Exit(reason),
-                    }));
-            }
-            return outcome;
-        };
-
-        if let Some(exact_child) = accepted_child
-            && link_confirmed
-            && reply_state.link
-            && let Some(process) = self.get_mut(&exact_requester)
-        {
-            process.rare_mut().links.insert(exact_child.clone());
-            outcome
-                .actions
-                .push(DistSpawnReplyAction::Link(PendingDistSpawnLink {
-                    peer_node: reply_state.peer_node.clone(),
-                    requester: exact_requester.clone(),
-                    child: exact_child.clone(),
-                    outcome: DistSpawnLinkOutcome::Bind,
-                }));
-        }
-
-        if let Some(exact_child) = accepted_child
-            && monitor_confirmed
-            && reply_state.monitor
-            && let Some(process) = self.get_mut(&exact_requester)
-        {
-            process.rare_mut().monitors_out.insert(
-                exact_request_ref.clone(),
-                OutgoingMonitorTarget::Pid(exact_child.clone()),
-            );
-            // The process-owned half alone is not enough. Node-down teardown
-            // reads the CONNECTION's local-origin monitor table, and this
-            // monitor never sent a `DOP_MONITOR_P` that would have recorded it
-            // there (the peer installed its half before replying), so it has
-            // to be recorded explicitly -- exactly as the link arm above does
-            // through `DistSpawnLinkOutcome::Bind`. Without it the requester
-            // never receives the `noconnection` DOWN and an `erpc:call` to a
-            // node that dies mid-call waits forever.
-            outcome
-                .actions
-                .push(DistSpawnReplyAction::Monitor(PendingDistSpawnMonitor {
-                    peer_node: reply_state.peer_node.clone(),
-                    watcher: exact_requester.clone(),
-                    child: exact_child.clone(),
-                    ref_: exact_request_ref.clone(),
-                }));
-        }
-        if accepted_child.is_some()
-            && monitor_confirmed
-            && reply_state.monitor
-            && let Some(tag) = reply_state.monitor_tag
-        {
-            self.monitor_tags.insert(exact_request_ref.clone(), tag);
-        }
-
-        let suppressed = match &result {
-            DistSpawnReplyResult::Accepted(_) => reply_state.no_smsg,
-            DistSpawnReplyResult::Refused(_) => reply_state.no_emsg,
-        };
-        if suppressed {
-            return outcome;
-        }
-
-        let (Ok(ok_atom), Ok(error_atom)) = (
-            self.atom_table.intern("ok"),
-            self.atom_table.intern("error"),
-        ) else {
-            return outcome;
-        };
-        let reply_tag = reply_state.reply_tag.into_term();
-        let message = match result {
-            DistSpawnReplyResult::Accepted(exact_child) => Term::tuple(vec![
-                reply_tag,
-                Term::reference(exact_request_ref.clone()),
-                Term::atom_indexed(ok_atom),
-                Term::pid(exact_child),
-            ]),
-            DistSpawnReplyResult::Refused(error_reason) => {
-                let reason = self
-                    .atom_table
-                    .intern(&error_reason)
-                    .unwrap_or_else(|_| error_atom.clone());
-                Term::tuple(vec![
-                    reply_tag,
-                    Term::reference(exact_request_ref.clone()),
-                    Term::atom_indexed(error_atom),
-                    Term::atom_indexed(reason),
-                ])
-            }
-        };
-        if self.deliver_external(&exact_requester, message) {
-            outcome.delivered_to = Some(exact_requester);
-        }
-        outcome
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::apply_dist_spawn_reply(self, reply)
     }
 
     /// Retire cleanup owned by a connection that went down before replying.
@@ -9680,188 +9678,6 @@ impl ProcessTable {
         Ok(Some(child_pid))
     }
 
-    /// The VM's scheduler count, as `{scheduler, N}` is range-checked against.
-    ///
-    /// OTP compares against the global `erts_no_schedulers`. DREAM's equivalent
-    /// is the number of sibling scheduler inboxes wired into this table; a
-    /// one-scheduler runtime installs no cross-scheduler outbox at all, which
-    /// is exactly `erts_no_schedulers == 1`.
-    fn scheduler_count(&self) -> usize {
-        self.cross_sched.as_ref().map_or(1, |o| o.senders.len())
-    }
-
-    /// Parse and validate the `Opts` list of an inbound `DOP_SPAWN_REQUEST`.
-    ///
-    /// The receiver accepts a CLOSED set and rejects everything else -- it does
-    /// not skip options it does not understand. The accepted forms are the bare
-    /// atoms `link` and `monitor`, and the two-tuples `{priority, _}`,
-    /// `{async_dist, _}`, `{message_queue_data, _}`, `{min_heap_size, _}`,
-    /// `{max_heap_size, _}`, `{min_bin_vheap_size, _}`, `{fullsweep_after, _}`,
-    /// `{scheduler, _}`, `{link, LinkOpts}` and `{monitor, MonOpts}`, each with
-    /// its own value grammar.
-    ///
-    /// `{reply, _}` and `{reply_tag, _}` are deliberately NOT accepted: they
-    /// govern what the *initiator* delivers to itself locally and have no
-    /// meaning at the target. OTP calls the shared parser from `dist.c` with
-    /// `tag = NULL, message_opt = 0` precisely so both are rejected
-    /// (`erl_process.c:12370-12395`), which is why the sender strips them from
-    /// the list before it reaches the wire.
-    ///
-    /// An improper list is a bad option, not a framing fault: the parser
-    /// returns `1` (`erl_process.c:12425-12427`) and `dist.c` folds every
-    /// non-zero return into `am_badopt`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BadSpawnOpt`] when the list is improper or contains an element
-    /// outside the accepted set, including an accepted key carrying a value
-    /// outside its own grammar (`{priority, sideways}`, `{scheduler, 99}` on a
-    /// VM with fewer schedulers, `{min_heap_size, -1}`).
-    ///
-    /// # OTP citation
-    ///
-    /// `erts_parse_spawn_opts` (`erts/emulator/beam/erl_process.c:12222-12434`),
-    /// called from `dist.c:2930`.
-    pub fn parse_dist_spawn_opts(&self, opts: &Term) -> Result<DistSpawnOptions, BadSpawnOpt> {
-        let mut out = DistSpawnOptions::default();
-        let mut cur = opts;
-        loop {
-            let (head, tail) = match cur.view() {
-                ReprView::Nil => break,
-                ReprView::Cons(head, tail) => (head, tail),
-                // Improper list: `erts_parse_spawn_opts` returns 1, which
-                // `dist.c` maps to `badopt` like every other non-zero return.
-                _ => return Err(BadSpawnOpt),
-            };
-            self.read_one_dist_spawn_opt(head, &mut out)?;
-            cur = tail;
-        }
-
-        // Post-loop consistency check (`erl_process.c:12429-12431`): a finite
-        // max_heap_size below the effective min_heap_size is a bad option. OTP
-        // compares against the *clamped* min, so a `{min_heap_size, N}` below
-        // `H_MIN_SIZE` still floors at `H_MIN_SIZE`.
-        let effective_min = out
-            .spawn_opts
-            .min_heap_size
-            .unwrap_or(0)
-            .max(self.spawn_defaults.get().min_heap_size);
-        if let Some(max) = out.spawn_opts.max_heap_size
-            && max < effective_min
-        {
-            return Err(BadSpawnOpt);
-        }
-        Ok(out)
-    }
-
-    /// Read one element of a `DOP_SPAWN_REQUEST` option list into `out`.
-    fn read_one_dist_spawn_opt(
-        &self,
-        opt: &Term,
-        out: &mut DistSpawnOptions,
-    ) -> Result<(), BadSpawnOpt> {
-        if term_is_atom(opt, "link") {
-            out.link = true;
-            return Ok(());
-        }
-        if term_is_atom(opt, "monitor") {
-            out.monitor = true;
-            return Ok(());
-        }
-        // Everything else must be a two-tuple: OTP rejects a tuple of any other
-        // arity (`*tp2 != make_arityval(2)` -> `result = -1`) and every
-        // non-tuple, non-`link`/`monitor` term through the final `else` arm.
-        let ReprView::Tuple(elems) = opt.view() else {
-            return Err(BadSpawnOpt);
-        };
-        if elems.len() != 2 {
-            return Err(BadSpawnOpt);
-        }
-        let (key, val) = (&elems[0], &elems[1]);
-        let so = &mut out.spawn_opts;
-
-        if term_is_atom(key, "priority") {
-            so.priority = Some(if term_is_atom(val, "max") {
-                ProcessPriority::Max
-            } else if term_is_atom(val, "high") {
-                ProcessPriority::High
-            } else if term_is_atom(val, "normal") {
-                ProcessPriority::Normal
-            } else if term_is_atom(val, "low") {
-                ProcessPriority::Low
-            } else {
-                return Err(BadSpawnOpt);
-            });
-        } else if term_is_atom(key, "async_dist") {
-            so.async_dist = Some(if term_is_atom(val, "true") {
-                true
-            } else if term_is_atom(val, "false") {
-                false
-            } else {
-                return Err(BadSpawnOpt);
-            });
-        } else if term_is_atom(key, "message_queue_data") {
-            so.message_queue_data_off_heap = Some(if term_is_atom(val, "off_heap") {
-                true
-            } else if term_is_atom(val, "on_heap") {
-                false
-            } else {
-                return Err(BadSpawnOpt);
-            });
-        } else if term_is_atom(key, "min_heap_size") {
-            // OTP guards this arm on `is_small(val)`, so a bignum or non-integer
-            // falls through to the final reject rather than being clamped.
-            let ReprView::Int(n) = val.view() else {
-                return Err(BadSpawnOpt);
-            };
-            if n < 0 {
-                return Err(BadSpawnOpt);
-            }
-            so.min_heap_size = Some(n as usize);
-        } else if term_is_atom(key, "max_heap_size") {
-            read_max_heap_size(val, so)?;
-        } else if term_is_atom(key, "min_bin_vheap_size") {
-            let ReprView::Int(n) = val.view() else {
-                return Err(BadSpawnOpt);
-            };
-            if n < 0 {
-                return Err(BadSpawnOpt);
-            }
-            so.min_bin_vheap_size = Some(n as usize);
-        } else if term_is_atom(key, "fullsweep_after") {
-            let ReprView::Int(n) = val.view() else {
-                return Err(BadSpawnOpt);
-            };
-            if n < 0 {
-                return Err(BadSpawnOpt);
-            }
-            so.fullsweep_after = Some(n as u32);
-        } else if term_is_atom(key, "scheduler") {
-            // `scheduler < 0 || erts_no_schedulers < scheduler` is a bad option;
-            // `0` means "no binding". DREAM applies scheduler placement above
-            // this layer, so the id is validated and dropped -- the same
-            // treatment `erlang:spawn_opt/4` already gives it locally.
-            let ReprView::Int(n) = val.view() else {
-                return Err(BadSpawnOpt);
-            };
-            let n = usize::try_from(n).map_err(|_| BadSpawnOpt)?;
-            if n > self.scheduler_count() {
-                return Err(BadSpawnOpt);
-            }
-        } else if term_is_atom(key, "link") {
-            validate_link_opts(val)?;
-            out.link = true;
-        } else if term_is_atom(key, "monitor") {
-            validate_monitor_opts(val)?;
-            out.monitor = true;
-        } else {
-            // Includes `{reply, _}` and `{reply_tag, _}`, which are initiator-
-            // local and rejected over distribution.
-            return Err(BadSpawnOpt);
-        }
-        Ok(())
-    }
-
     /// Apply an inbound `DOP_SPAWN_REQUEST` from a remote node: spawn the child
     /// locally, record the MFA spawn intent + the wire-supplied group leader,
     /// and -- when the request carried the link option -- record the remote
@@ -9912,7 +9728,7 @@ impl ProcessTable {
     /// # Option validation
     ///
     /// `options` is the wire `Opts` list, validated here by
-    /// [`Self::parse_dist_spawn_opts`] BEFORE any child is created. A list
+    /// [`ProcessState::parse_dist_spawn_opts`] BEFORE any child is created. A list
     /// outside the accepted set returns [`DistSpawnOutcome::BadOpt`] and
     /// spawns nothing; the caller answers `badopt` and keeps the connection.
     ///
@@ -9922,6 +9738,7 @@ impl ProcessTable {
     /// canonical pid) runs synchronously right after this same call spawned
     /// it, with no intervening yield or exit path that could remove it from
     /// this table.
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub fn apply_dist_spawn_request(
         &mut self,
@@ -9933,65 +9750,17 @@ impl ProcessTable {
         args: Vec<Term>,
         options: &Term,
     ) -> DistSpawnOutcome {
-        // Parse before spawning: OTP calls `erts_parse_spawn_opts` ahead of
-        // `erl_create_process` and answers `badopt` without creating a child
-        // (`dist.c:2930`).
-        let Ok(parsed) = self.parse_dist_spawn_opts(options) else {
-            return DistSpawnOutcome::BadOpt;
-        };
-        let DistSpawnOptions {
-            link,
-            monitor,
-            spawn_opts,
-        } = parsed;
-        let intent = SpawnIntent::mfa(module, function, args);
-        let child = match self.try_spawn_beam(spawn_opts, intent) {
-            Ok(pid) => pid,
-            Err(SpawnLimitError) => return DistSpawnOutcome::Failed,
-        };
-
-        if let Some(proc) = self.get_mut(&child) {
-            // The wire frame carries the requester's group leader; the child
-            // runs under it, same as a local spawn inheriting the parent's GL.
-            // OTP: `dist.c` SPAWN_REQUEST sets `so.group_leader = gl`;
-            // `erl_create_process` applies it.
-            proc.group_leader = Some(group_leader);
-            // Record the remote parent in the child's link set so a link-exit
-            // from the child propagates back across dist. The reverse
-            // DOP_EXIT is driven by the per-connection `dist_links` table,
-            // which the caller populates; this local entry mirrors OTP's
-            // insertion into the child's `ERTS_P_LINKS` tree and lets the
-            // child observe a `Signal::Exit` if the remote parent later dies
-            // (delivered via the inbound DistEvent::Exit path).
-            if link {
-                proc.rare_mut().links.insert(remote_parent.clone());
-            }
-            // Record the remote requester as a watcher of the child, keyed on
-            // the spawn ref. The child's exit walk over `monitors_in` produces
-            // a DOWN for the remote watcher; the per-connection `dist_monitors`
-            // entry the caller inserts (parallel to `dist_links`) is what fires
-            // the DOP_MONITOR_P_EXIT on the wire. OTP:
-            // `erts_monitor_create(ERTS_MON_TYPE_DIST_PROC, spawn_ref,
-            // parent_id, p->common.id, ...)` inserted into the child's
-            // `ERTS_P_MONITORS` (`erl_process.c:13071-13083`).
-            if monitor {
-                proc.rare_mut()
-                    .monitors_in
-                    .insert(request_ref.clone(), remote_parent.clone());
-            }
-        }
-        self.pending_wakeups.push(child.clone());
-
-        let child = self
-            .get(&child)
-            .expect("new distributed child remains resident")
-            .pid
-            .clone();
-        DistSpawnOutcome::Spawned {
-            child,
-            link_setup: link,
-            monitor_setup: monitor,
-        }
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::apply_dist_spawn_request(
+            self,
+            remote_parent,
+            request_ref,
+            group_leader,
+            module,
+            function,
+            args,
+            options,
+        )
     }
 
     /// Internal spawn: issues PID, creates process, optionally links to parent.
