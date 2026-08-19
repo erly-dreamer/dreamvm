@@ -3005,6 +3005,10 @@ impl FileDeviceServiceContext<'_> {
     }
 
     /// Classify whether this scheduler still owns the device mailbox.
+    ///
+    /// This context borrows the table directly rather than a kernel, so it has
+    /// no scoped visitor to reach. The file-device service is nonresident and
+    /// converts with the rest of its own boundary.
     pub fn mailbox_is_resident(&self, pid: &DreamPid) -> bool {
         self.table.get(pid).is_some()
     }
@@ -4785,7 +4789,7 @@ impl ProcessKernel {
     pub(crate) fn rust_host_pids(&self) -> Vec<DreamPid> {
         self.host_attachments
             .pids()
-            .filter_map(|pid| self.table.get(pid).map(|process| process.pid.clone()))
+            .filter_map(|pid| self.resident_pid(pid))
             .collect()
     }
 
@@ -4798,7 +4802,7 @@ impl ProcessKernel {
     pub(crate) fn fiber_pids(&self) -> Vec<DreamPid> {
         self.fibers
             .keys()
-            .filter_map(|pid| self.table.get(pid).map(|process| process.pid.clone()))
+            .filter_map(|pid| self.resident_pid(pid))
             .collect()
     }
 
@@ -4809,7 +4813,7 @@ impl ProcessKernel {
             .filter_map(|pid| {
                 self.host_attachments
                     .contains(&pid)
-                    .then(|| self.table.get(&pid).map(|process| process.pid.clone()))
+                    .then(|| self.resident_pid(&pid))
                     .flatten()
             })
             .collect()
@@ -4827,11 +4831,14 @@ impl ProcessKernel {
         if !self.host_attachments.contains(pid) {
             return false;
         }
-        if let Some(process) = self.table.get_mut(&pid_key) {
-            process.transition_to_exiting(ExitStatusReason {
-                is_normal: reason.is_normal(),
-            });
-        } else {
+        if self
+            .with_resident_mut(&pid_key, |process| {
+                process.transition_to_exiting(ExitStatusReason {
+                    is_normal: reason.is_normal(),
+                });
+            })
+            .is_none()
+        {
             return false;
         }
         let reason_term = reason.term_clone(self.table.atom_table());
@@ -4844,11 +4851,11 @@ impl ProcessKernel {
     /// effects. The drive task is already running `terminate`, so this path
     /// does not send a second terminal event.
     pub(crate) fn mark_hosted_exit(&mut self, pid: &DreamPid, reason: &ExitReason) {
-        if let Some(process) = self.table.get_mut(pid) {
+        self.with_resident_mut(pid, |process| {
             process.transition_to_exiting(ExitStatusReason {
                 is_normal: reason.is_normal(),
             });
-        }
+        });
     }
 
     /// Notify a native host of process exit and release closed host drivers.
@@ -4863,14 +4870,12 @@ impl ProcessKernel {
         opts.message_queue_data_off_heap = Some(true);
         let pid = self.table.spawn(opts);
         let resident_pid = self
-            .table
-            .get(&pid)
-            .map(|process| process.pid.clone())
+            .resident_pid(&pid)
             .expect("a freshly spawned fiber has a resident VM identity");
-        if let Some(process) = self.table.get_mut(&pid) {
+        self.with_rescheduled_resident_mut(&pid, |process| {
             process.flags.is_fiber = true;
             process.status = ProcessStatus::TrapWaiting;
-        }
+        });
         let directory = self
             .table
             .pid_directory_handle()
@@ -4893,16 +4898,15 @@ impl ProcessKernel {
     pub(crate) fn install_reserved_fiber(&mut self, pid: DreamPid, future: FiberFuture) {
         let install_identity_domain = future.identity_domain_setter();
         install_identity_domain(self.table.identity_domain().clone());
-        let process = self
-            .table
-            .get_mut(&pid)
-            .expect("a reserved child is resident before its fiber is installed");
-        assert_eq!(
-            process.status,
-            ProcessStatus::Created,
-            "a reserved fiber remains PendingSpawn until its execution owner is seated"
-        );
-        process.flags.is_fiber = true;
+        self.with_rescheduled_resident_mut(&pid, |process| {
+            assert_eq!(
+                process.status,
+                ProcessStatus::Created,
+                "a reserved fiber remains PendingSpawn until its execution owner is seated"
+            );
+            process.flags.is_fiber = true;
+        })
+        .expect("a reserved child is resident before its fiber is installed");
         let directory = self
             .table
             .pid_directory_handle()
@@ -5311,10 +5315,10 @@ impl ProcessKernel {
                 if pid.local_parts(self.table.identity_domain()).is_none() {
                     return;
                 }
-                if !matches!(
-                    self.table.get(&pid).map(|process| &process.status),
-                    Some(ProcessStatus::Exiting(_))
-                ) {
+                if self.with_resident(&pid, |process| {
+                    matches!(process.status, ProcessStatus::Exiting(_))
+                }) != Some(true)
+                {
                     return;
                 }
                 let reason = ExitReason::from_exit_term(reason.into_term());
@@ -5428,9 +5432,10 @@ impl ProcessKernel {
                     return;
                 }
                 let target = self
-                    .table
-                    .get(&from_key)
-                    .and_then(|process| process.rare_opt()?.monitors_out.get(&ref_).cloned());
+                    .with_resident(&from_key, |process| {
+                        process.rare_opt()?.monitors_out.get(&ref_).cloned()
+                    })
+                    .flatten();
                 let active = target.is_some();
                 if let Some(target) = target {
                     self.table.demonitor_target(
@@ -5468,10 +5473,12 @@ impl ProcessKernel {
                     if self.table.is_alive_observed(&to) {
                         let commit = from != to
                             && self
-                                .table
-                                .get(&from_key)
-                                .and_then(|process| process.rare_opt())
-                                .is_none_or(|rare| !rare.links.contains(&to));
+                                .with_resident(&from_key, |process| {
+                                    process
+                                        .rare_opt()
+                                        .is_none_or(|rare| !rare.links.contains(&to))
+                                })
+                                .unwrap_or(true);
                         Ok(ProcessEffectOutcome::LinkPrepared { commit })
                     } else {
                         Err(ProcessEffectError::NoProcess)
@@ -5503,7 +5510,7 @@ impl ProcessKernel {
                 // Mirror OTP's link race: publish the source half, then deliver
                 // a linked noproc exit. The link-active gate consumes that half
                 // when the signal drains.
-                if let Some(process) = self.table.get_mut(&from_key) {
+                self.with_resident_mut(&from_key, |process| {
                     process.rare_mut().links.insert(to.clone());
                     process.push_signal(Signal::Exit {
                         from: to,
@@ -5515,7 +5522,7 @@ impl ProcessKernel {
                         trace_token: None,
                         priority: false,
                     });
-                }
+                });
             }
             HostOp::Unlink { from, to, ack } => {
                 if from.local_parts(self.table.identity_domain()).is_none() {
@@ -5542,14 +5549,15 @@ impl ProcessKernel {
             }
             HostOp::MonitorNodes { subscriber, ack } => {
                 let subscriber = self.local_pid_key(&subscriber);
-                if let Some(process) = subscriber
-                    .as_ref()
-                    .and_then(|subscriber| self.table.get_mut(subscriber))
-                {
-                    process
-                        .flags
-                        .monitor_nodes_subscribe(dreamvm_process::MonitorNodesOpts::NATIVE_FULL);
-                    process.flags.arm_kernel(dreamvm_process::KernelMask::NODES);
+                let subscribed = subscriber.as_ref().and_then(|subscriber| {
+                    self.with_resident_mut(subscriber, |process| {
+                        process.flags.monitor_nodes_subscribe(
+                            dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
+                        );
+                        process.flags.arm_kernel(dreamvm_process::KernelMask::NODES);
+                    })
+                });
+                if subscribed.is_some() {
                     ack.complete(Ok(ProcessEffectOutcome::NodeSnapshot(Vec::new())));
                 } else {
                     ack.complete(Err(ProcessEffectError::ProcessGone));
@@ -5579,18 +5587,21 @@ impl ProcessKernel {
                 let outcome = if ack.is_some() && !self.table.is_alive(&from) {
                     Err(ProcessEffectError::ProcessGone)
                 } else {
+                    let normal_kills = from == to;
                     if self.table.is_alive(&to)
-                        && let Some(process) = self.table.get_mut(&to_key)
+                        && self
+                            .with_resident_mut(&to_key, |process| {
+                                process.push_signal(Signal::Exit {
+                                    from,
+                                    reason: ExitReason::from_exit_term(reason.into_term()),
+                                    link_exit: false,
+                                    normal_kills,
+                                    trace_token: None,
+                                    priority: false,
+                                });
+                            })
+                            .is_some()
                     {
-                        let normal_kills = from == to;
-                        process.push_signal(Signal::Exit {
-                            from,
-                            reason: ExitReason::from_exit_term(reason.into_term()),
-                            link_exit: false,
-                            normal_kills,
-                            trace_token: None,
-                            priority: false,
-                        });
                         self.table.pending_wakeups.push(to.clone());
                     }
                     Ok(ProcessEffectOutcome::Done)
@@ -5802,9 +5813,9 @@ impl ProcessKernel {
         self.table
             .iter_pids()
             .filter_map(|pid| {
-                self.table
-                    .get(&pid)
-                    .map(|process| (process.pid.clone(), process.memory_bytes()))
+                self.with_resident(&pid, |process| {
+                    (process.pid.clone(), process.memory_bytes())
+                })
             })
             .max_by(|(left_pid, left_bytes), (right_pid, right_bytes)| {
                 left_bytes.cmp(right_bytes).then_with(|| {
@@ -5926,10 +5937,8 @@ impl ProcessKernel {
                         aggregation.unavailable();
                         continue;
                     };
-                    let bytes = self
-                        .table
-                        .get(&pid_key)
-                        .map(|process| process.memory_bytes());
+                    let bytes =
+                        self.with_resident(&pid_key, dreamvm_process::Process::memory_bytes);
                     aggregation.contribute(pid, bytes);
                 }
                 SubstrateQuery::KillProcess { pid, reply } => {
@@ -6231,13 +6240,14 @@ impl ProcessKernel {
         let overloaded: Vec<_> = candidates
             .into_iter()
             .filter_map(|pid| {
-                self.table.get(&pid).and_then(|process| {
+                self.with_resident(&pid, |process| {
                     let limit = defaults
                         .tightened_with(process.pending_work_limits())
                         .pending_messages()?;
                     (process.pending_message_len() as u64 >= limit.get())
                         .then_some((process.pid.clone(), limit))
                 })
+                .flatten()
             })
             .collect();
         for (pid, limit) in overloaded {
@@ -6263,6 +6273,11 @@ impl ProcessKernel {
             return false;
         };
         let pid = &pid_key;
+        // One handle for the whole drain: the exit-signal and port-exit arms
+        // need the atom table inside a scoped resident visit, and a visit holds
+        // the owner for its duration. One refcount bump per drain call, not per
+        // signal.
+        let atom_table = Arc::clone(&self.atom_table);
         let mut progressed = false;
         loop {
             // A socket can be handed to a Rust host, lifecycle-only process, or
@@ -6271,33 +6286,33 @@ impl ProcessKernel {
             // performs at most one bounded slice; the scheduler wrapper
             // re-publishes a wake while construction remains.
             let deferred = self
-                .table
-                .get_mut(pid)
-                .and_then(|process| process.inbox.take_next_deferred_message_signal());
+                .with_resident_mut(pid, |process| {
+                    process.inbox.take_next_deferred_message_signal()
+                })
+                .flatten();
             if let Some((index, id)) = deferred {
                 progressed = true;
                 #[cfg(feature = "unsafe-arena")]
                 #[allow(unsafe_code)]
-                let arena_guard = self.table.get_mut(pid).map(|process| {
+                let arena_guard = self.with_resident_mut(pid, |process| {
                     // SAFETY: this owner-thread drain exclusively owns the
                     // parked process for the duration of the builder slice.
                     unsafe { process.heap.install_arena() }
                 });
                 let step = self
-                    .table
-                    .get_mut(pid)
-                    .and_then(|process| process.resume_deferred_message_builder(id));
+                    .with_resident_mut(pid, |process| process.resume_deferred_message_builder(id))
+                    .flatten();
                 #[cfg(feature = "unsafe-arena")]
                 drop(arena_guard);
                 match step {
                     Some(dreamvm_error::DeferredMessageBuildStep::Yielded { reductions }) => {
-                        if let Some(process) = self.table.get_mut(pid) {
+                        self.with_resident_mut(pid, |process| {
                             process.reductions =
                                 process.reductions.saturating_add(u64::from(reductions));
                             process
                                 .inbox
                                 .restore_signal_in_place(index, Signal::DeferredMessage { id });
-                        }
+                        });
                         break;
                     }
                     Some(dreamvm_error::DeferredMessageBuildStep::Complete {
@@ -6306,14 +6321,14 @@ impl ProcessKernel {
                         off_heap,
                     }) => {
                         let traces = messages.clone();
-                        if let Some(process) = self.table.get_mut(pid) {
+                        self.with_resident_mut(pid, |process| {
                             process.reductions =
                                 process.reductions.saturating_add(u64::from(reductions));
                             process.finish_deferred_message_builder(id);
                             process
                                 .inbox
                                 .convert_signal_in_place_many(index, messages, off_heap);
-                        }
+                        });
                         for message in &traces {
                             self.table.trace_message_enqueued(pid, message);
                         }
@@ -6323,17 +6338,16 @@ impl ProcessKernel {
                         continue;
                     }
                     None => {
-                        if let Some(process) = self.table.get_mut(pid) {
+                        self.with_resident_mut(pid, |process| {
                             process.discard_signal_slot(index);
-                        }
+                        });
                         continue;
                     }
                 }
             }
             let signal = self
-                .table
-                .get_mut(pid)
-                .and_then(dreamvm_process::Process::next_signal);
+                .with_resident_mut(pid, dreamvm_process::Process::next_signal)
+                .flatten();
             let Some(signal) = signal else { break };
             progressed = true;
             match signal {
@@ -6342,11 +6356,13 @@ impl ProcessKernel {
                     object,
                     reason,
                 } => {
-                    let still_subscribed = self.table.get(pid).is_some_and(|process| {
-                        process
-                            .rare_opt()
-                            .is_some_and(|rare| rare.monitors_out.contains_key(&ref_id))
-                    });
+                    let still_subscribed = self
+                        .with_resident(pid, |process| {
+                            process
+                                .rare_opt()
+                                .is_some_and(|rare| rare.monitors_out.contains_key(&ref_id))
+                        })
+                        .unwrap_or(false);
                     if still_subscribed {
                         let message = down_message_with_object(
                             &ref_id,
@@ -6354,27 +6370,30 @@ impl ProcessKernel {
                             reason,
                             &self.atom_table,
                         );
-                        let mut deactivate_alias = false;
-                        if let Some(process) = self.table.get_mut(pid) {
-                            let rare = process.rare_mut();
-                            // DOWN is one-shot: the monitor and its EEP-76
-                            // priority mark leave together. `monitor(Target,
-                            // [priority])` puts the mark on the observer's own
-                            // half, and the DOWN it produces is inserted into
-                            // the priority prefix rather than at the mailbox
-                            // tail (OTP `erts_proc_sig_handle_monitor_down`).
-                            rare.monitors_out.remove(&ref_id);
-                            let priority = rare.priority_monitors_out.remove(&ref_id);
-                            deactivate_alias = rare.alias_monitors_out.remove(&ref_id).is_some();
-                            if priority {
-                                process.push_priority_msg_token(
-                                    message.clone(),
-                                    dreamvm_process::MsgToken::Undefined,
-                                );
-                            } else {
-                                process.push_with_token(message.clone(), None);
-                            }
-                        }
+                        let deactivate_alias = self
+                            .with_resident_mut(pid, |process| {
+                                let rare = process.rare_mut();
+                                // DOWN is one-shot: the monitor and its EEP-76
+                                // priority mark leave together. `monitor(Target,
+                                // [priority])` puts the mark on the observer's own
+                                // half, and the DOWN it produces is inserted into
+                                // the priority prefix rather than at the mailbox
+                                // tail (OTP `erts_proc_sig_handle_monitor_down`).
+                                rare.monitors_out.remove(&ref_id);
+                                let priority = rare.priority_monitors_out.remove(&ref_id);
+                                let deactivate_alias =
+                                    rare.alias_monitors_out.remove(&ref_id).is_some();
+                                if priority {
+                                    process.push_priority_msg_token(
+                                        message.clone(),
+                                        dreamvm_process::MsgToken::Undefined,
+                                    );
+                                } else {
+                                    process.push_with_token(message.clone(), None);
+                                }
+                                deactivate_alias
+                            })
+                            .unwrap_or(false);
                         if deactivate_alias {
                             self.table.remove_alias(&ref_id);
                         }
@@ -6419,36 +6438,45 @@ impl ProcessKernel {
                             // the unlink-before-kill invariant, without which a
                             // `kill` walking back over a severed link kills the
                             // unlinker and cascades onto its other links.
-                            let Some(process) = self.table.get_mut(pid) else {
+                            let gate = self.with_resident_mut(pid, |process| {
+                                let rare = process.rare_mut();
+                                let unlinking = rare.links_unlinking.contains_key(&from);
+                                let had_link = rare.links.remove(&from);
+                                let priority = rare.priority_links.remove(&from);
+                                if !had_link || unlinking {
+                                    // The peer is dead, so no UnlinkAck can ever
+                                    // arrive; drop the in-flight bookkeeping too.
+                                    rare.links_unlinking.remove(&from);
+                                    return (false, priority);
+                                }
+                                (true, priority)
+                            });
+                            let Some((active, priority)) = gate else {
                                 continue;
                             };
-                            let rare = process.rare_mut();
-                            let unlinking = rare.links_unlinking.contains_key(&from);
-                            let had_link = rare.links.remove(&from);
-                            link_priority = rare.priority_links.remove(&from);
-                            if !had_link || unlinking {
-                                // The peer is dead, so no UnlinkAck can ever
-                                // arrive; drop the in-flight bookkeeping too.
-                                rare.links_unlinking.remove(&from);
+                            link_priority = priority;
+                            if !active {
                                 continue;
                             }
                         }
                         let priority = link_priority || alias_priority;
-                        let Some(process) = self.table.get_mut(pid) else {
+                        let Some(died) = self.with_resident_mut(pid, |process| {
+                            SignalDispatch::deliver_exit_signal_with_token(
+                                process,
+                                &from,
+                                reason,
+                                link_exit,
+                                normal_kills,
+                                &atom_table,
+                                dreamvm_process::ExitEnvelope {
+                                    trace_token,
+                                    priority,
+                                },
+                            )
+                        }) else {
                             break;
                         };
-                        SignalDispatch::deliver_exit_signal_with_token(
-                            process,
-                            &from,
-                            reason,
-                            link_exit,
-                            normal_kills,
-                            &self.atom_table,
-                            dreamvm_process::ExitEnvelope {
-                                trace_token,
-                                priority,
-                            },
-                        )
+                        died
                     };
                     if died {
                         if !cascade_reason.is_kill()
@@ -6464,9 +6492,8 @@ impl ProcessKernel {
                 Signal::PortExit { from, reason } => {
                     let reason_term = reason.term_clone(&self.atom_table);
                     let trapping = self
-                        .table
-                        .get(pid)
-                        .is_some_and(|process| process.flags.trap_exit);
+                        .with_resident(pid, |process| process.flags.trap_exit)
+                        .unwrap_or(false);
                     if trapping {
                         let message = Term::tuple(vec![
                             Term::atom_indexed(
@@ -6475,9 +6502,9 @@ impl ProcessKernel {
                             Term::port(from),
                             reason_term,
                         ]);
-                        if let Some(process) = self.table.get_mut(pid) {
+                        self.with_resident_mut(pid, |process| {
                             process.push_with_nil_token(message.clone());
-                        }
+                        });
                         self.table.trace_message_enqueued(pid, &message);
                     } else if !reason.is_normal() {
                         if !reason.is_kill() && self.begin_hosted_exit(&resident_pid, &reason) {
@@ -6491,32 +6518,36 @@ impl ProcessKernel {
                     // Distribution ingress has already classified remote
                     // relationship sources. Retain that external provenance;
                     // only the resident target needs this kernel's authority.
-                    if let Some(process) = self.table.get_mut(pid) {
+                    self.with_resident_mut(pid, |process| {
                         process.rare_mut().monitors_in.insert(ref_id, by);
-                    }
+                    });
                 }
                 Signal::Demonitor { ref_id } => {
-                    if let Some(process) = self.table.get_mut(pid) {
+                    self.with_resident_mut(pid, |process| {
                         process
                             .rare_opt_mut()
                             .map(|rare| rare.monitors_in.remove(&ref_id));
-                    }
+                    });
                 }
                 Signal::Link { from } => {
-                    if let Some(process) = self.table.get_mut(pid) {
+                    self.with_resident_mut(pid, |process| {
                         process.rare_mut().links.insert(from);
-                    }
+                    });
                 }
                 Signal::Unlink { from, id } => {
-                    let unlinking_back = self.table.get(pid).is_some_and(|process| {
-                        process
-                            .rare_opt()
-                            .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
-                    });
-                    if !unlinking_back && let Some(process) = self.table.get_mut(pid) {
-                        let rare = process.rare_mut();
-                        rare.links.remove(&from);
-                        rare.priority_links.remove(&from);
+                    let unlinking_back = self
+                        .with_resident(pid, |process| {
+                            process
+                                .rare_opt()
+                                .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
+                        })
+                        .unwrap_or(false);
+                    if !unlinking_back {
+                        self.with_resident_mut(pid, |process| {
+                            let rare = process.rare_mut();
+                            rare.links.remove(&from);
+                            rare.priority_links.remove(&from);
+                        });
                     }
 
                     let ack = dreamvm_resources::cross_sched::CrossSchedSignal::UnlinkAck {
@@ -6528,21 +6559,21 @@ impl ProcessKernel {
                         continue;
                     }
                     let from_key = from.clone();
-                    let should_wake = if let Some(process) = self.table.get_mut(&from_key) {
-                        process.push_signal(Signal::UnlinkAck {
-                            from: resident_pid.clone(),
-                            id,
-                        });
-                        process.status == ProcessStatus::Waiting
-                    } else {
-                        false
-                    };
+                    let should_wake = self
+                        .with_resident_mut(&from_key, |process| {
+                            process.push_signal(Signal::UnlinkAck {
+                                from: resident_pid.clone(),
+                                id,
+                            });
+                            process.status == ProcessStatus::Waiting
+                        })
+                        .unwrap_or(false);
                     if should_wake {
                         self.table.pending_wakeups.push(from.clone());
                     }
                 }
                 Signal::UnlinkAck { from, id } => {
-                    if let Some(process) = self.table.get_mut(pid) {
+                    self.with_resident_mut(pid, |process| {
                         let pending_id = process
                             .rare_opt()
                             .and_then(|rare| rare.links_unlinking.get(&from).copied());
@@ -6552,7 +6583,7 @@ impl ProcessKernel {
                             rare.links_unlinking.remove(&from);
                             rare.priority_links.remove(&from);
                         }
-                    }
+                    });
                 }
                 #[cfg(feature = "beam")]
                 Signal::SystemTask {
@@ -6847,9 +6878,11 @@ impl ProcessKernel {
                 continue;
             }
             if self
-                .table
-                .get(&pid_key)
-                .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
+                .with_resident(
+                    &pid_key,
+                    dreamvm_process::Process::has_deferred_message_builders,
+                )
+                .unwrap_or(false)
             {
                 continue;
             }
@@ -6904,20 +6937,20 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::ArmPgMask => {
-                            if let Some(process) = self.table.get_mut(&pid_key) {
+                            self.with_resident_mut(&pid_key, |process| {
                                 process.flags.arm_kernel(dreamvm_process::KernelMask::PG);
-                            }
+                            });
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::EffectDone;
                             NativeFiberPark::Ready
                         }
                         Desire::MonitorNodes => {
-                            if let Some(process) = self.table.get_mut(&pid_key) {
+                            self.with_resident_mut(&pid_key, |process| {
                                 process.flags.monitor_nodes_subscribe(
                                     dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
                                 );
                                 process.flags.arm_kernel(dreamvm_process::KernelMask::NODES);
-                            }
+                            });
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::NodeSnapshot(Vec::new());
                             NativeFiberPark::Ready
@@ -6975,17 +7008,21 @@ impl ProcessKernel {
                         }
                         Desire::Exit { target, reason } => {
                             let resume = if let Some(target_key) = self.local_pid_key(&target) {
+                                let normal_kills = pid == target;
                                 if self.table.is_alive(&target)
-                                    && let Some(process) = self.table.get_mut(&target_key)
+                                    && self
+                                        .with_resident_mut(&target_key, |process| {
+                                            process.push_signal(Signal::Exit {
+                                                from: pid.clone(),
+                                                reason: ExitReason::from_exit_term(reason),
+                                                link_exit: false,
+                                                normal_kills,
+                                                trace_token: None,
+                                                priority: false,
+                                            });
+                                        })
+                                        .is_some()
                                 {
-                                    process.push_signal(Signal::Exit {
-                                        from: pid.clone(),
-                                        reason: ExitReason::from_exit_term(reason),
-                                        link_exit: false,
-                                        normal_kills: pid == target,
-                                        trace_token: None,
-                                        priority: false,
-                                    });
                                     self.table.pending_wakeups.push(target.clone());
                                 }
                                 Resume::EffectDone
@@ -7020,11 +7057,13 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Demonitor { ref_ } => {
-                            let target = self.table.get(&pid_key).and_then(|process| {
-                                process
-                                    .rare_opt()
-                                    .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
-                            });
+                            let target = self
+                                .with_resident(&pid_key, |process| {
+                                    process
+                                        .rare_opt()
+                                        .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
+                                })
+                                .flatten();
                             let active = target.is_some();
                             if let Some(target) = target {
                                 self.table.demonitor_target(
@@ -7278,7 +7317,7 @@ impl ProcessKernel {
         let deadline = deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms));
         let timeout_ref =
             deadline.and_then(|deadline| self.table.arm_await_timeout(&pid_key, deadline));
-        if let Some(process) = self.table.get_mut(&pid_key) {
+        self.with_resident_mut(&pid_key, |process| {
             process.mailbox_await = Some(Box::new(MailboxAwaitState {
                 spec: MailboxAwait::new(refs, deadline_ms),
                 watermark: 0,
@@ -7286,12 +7325,12 @@ impl ProcessKernel {
                 timed_out: false,
                 timeout_ref,
             }));
-        }
+        });
     }
 
     fn resolve_fiber_ref_await(&mut self, pid: &DreamPid) -> Option<Resume> {
         let pid = self.local_pid_key(pid)?;
-        match self.table.get_mut(&pid)?.resolve_mailbox_await() {
+        match self.with_resident_mut(&pid, dreamvm_process::Process::resolve_mailbox_await)? {
             Some(MailboxAwaitResolution::Matched { reply, .. }) => {
                 Some(Resume::Message(unwrap_ok_reply(reply)))
             }

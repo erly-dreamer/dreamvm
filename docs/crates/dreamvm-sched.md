@@ -176,10 +176,11 @@ store-backed owner leases the resident out of its arena for the visit and no
 borrowed resident state may outlive the call. A write that changes scheduling
 state names a separate entry, so the store can derive the resident's new
 run-lane membership from the status transition instead of republishing stale
-membership around a flip. Two shapes cannot become a scoped visit yet, and both
-belong to later slices: a resident whose task seat holds a `&mut Process` for
-as long as the seated task lives, and the semantic operations that reach the
-resident half through `ResidentOps`.
+membership around a flip. Three shapes cannot become a scoped visit yet, and
+each belongs to a later slice: a task seat, which holds a `&mut Process` for as
+long as the seated task lives; the nonresident file-device service, which
+borrows a table rather than a kernel and converts with its own boundary; and
+the semantic operations that reach the resident half through `ResidentOps`.
 
 The production switch still must prove VM, PID, directory, route, lifecycle,
 resident, slot, and lease generations, attachment recovery, and final-thread
