@@ -5629,10 +5629,11 @@ mod hibernate_lifecycle_tests {
         task.interp.x_regs[1] = Term::int(41);
         task.interp.x_regs[7] = Term::int(99);
         scheduler
-            .kernel.table.get_mut(&pid)
-            .expect("spawned process remains resident")
-            .inbox
-            .push_message(Term::int(1), MsgToken::Undefined);
+            .kernel
+            .with_resident_mut(&pid, |process| {
+                process.inbox.push_message(Term::int(1), MsgToken::Undefined);
+            })
+            .expect("spawned process remains resident");
 
         let result =
             scheduler.hibernate_park(&pid, HibernateContinuation::ResumeCaller { resume_ip: 1 });
@@ -6159,13 +6160,17 @@ mod same_process_continuation_tests {
         let pid = spawn_spinner(&mut sched, "park_race");
 
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&pid));
-        let process = sched.kernel.table.get_mut(&pid).expect("process is live");
-        process.status = ProcessStatus::Running;
-        process.push_with_token(Term::from(42i64), None);
+        sched
+            .kernel
+            .with_rescheduled_resident_mut(&pid, |process| {
+                process.status = ProcessStatus::Running;
+                process.push_with_token(Term::from(42i64), None);
 
-        // This is the slot-tail ordering: the delivery could not wake a
-        // Running process, then the receive result commits the park.
-        process.status = ProcessStatus::Waiting;
+                // This is the slot-tail ordering: the delivery could not wake a
+                // Running process, then the receive result commits the park.
+                process.status = ProcessStatus::Waiting;
+            })
+            .expect("process is live");
         sched.pool.park(&pid);
 
         assert!(
@@ -6185,12 +6190,16 @@ mod same_process_continuation_tests {
         let pid = spawn_spinner(&mut sched, "selective_receive");
 
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&pid));
-        let process = sched.kernel.table.get_mut(&pid).expect("process is live");
-        process.status = ProcessStatus::Running;
-        process.push_with_token(Term::from(42i64), None);
-        process.inbox.advance_save();
+        sched
+            .kernel
+            .with_rescheduled_resident_mut(&pid, |process| {
+                process.status = ProcessStatus::Running;
+                process.push_with_token(Term::from(42i64), None);
+                process.inbox.advance_save();
 
-        process.status = ProcessStatus::Waiting;
+                process.status = ProcessStatus::Waiting;
+            })
+            .expect("process is live");
         sched.pool.park(&pid);
 
         assert!(
@@ -6678,9 +6687,11 @@ mod same_process_continuation_tests {
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&spinner));
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&ticker));
         sched.pool.reenqueue(spinner.clone());
-        if let Some(proc) = sched.kernel.table.get_mut(&ticker) {
-            proc.status = ProcessStatus::Waiting;
-        }
+        sched
+            .kernel
+            .with_rescheduled_resident_mut(&ticker, |proc| {
+                proc.status = ProcessStatus::Waiting;
+            });
         let due = dreamvm_timer::now_ms().saturating_sub(1);
         sched.kernel.arm_receive_timer(&ticker, due, 0);
 
@@ -6721,9 +6732,11 @@ mod same_process_continuation_tests {
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&spinner));
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&waiter));
         sched.pool.reenqueue(spinner.clone());
-        if let Some(proc) = sched.kernel.table.get_mut(&waiter) {
-            proc.status = ProcessStatus::Waiting;
-        }
+        sched
+            .kernel
+            .with_rescheduled_resident_mut(&waiter, |proc| {
+                proc.status = ProcessStatus::Waiting;
+            });
         // A 5s timeout, as gen_server:call arms -- far from due during the test.
         let far = dreamvm_timer::now_ms().saturating_add(5_000);
         sched.kernel.arm_receive_timer(&waiter, far, 0);
@@ -6763,9 +6776,11 @@ mod same_process_continuation_tests {
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&spinner));
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&waiter));
         sched.pool.reenqueue(spinner.clone());
-        if let Some(proc) = sched.kernel.table.get_mut(&waiter) {
-            proc.status = ProcessStatus::Waiting;
-        }
+        sched
+            .kernel
+            .with_rescheduled_resident_mut(&waiter, |proc| {
+                proc.status = ProcessStatus::Waiting;
+            });
         const AFTER_MS: u64 = 20;
         let armed_at = Instant::now();
         sched
@@ -7208,14 +7223,16 @@ mod suspended_signal_service_tests {
         assert_eq!(sched.kernel.with_resident_ops(|residents| residents.suspend_target(&suspender, &target)), 1);
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
 
-        let queued = ResidentOps::bind(&mut sched.kernel.table, None).queue_system_task(
-            &target,
-            requester.clone(),
-            Term::from(42_i64),
-            SystemTaskKind::GarbageCollect {
-                mode: GcRequest::Major,
-            },
-        );
+        let queued = sched.kernel.with_resident_ops(|residents| {
+            residents.queue_system_task(
+                &target,
+                requester.clone(),
+                Term::from(42_i64),
+                SystemTaskKind::GarbageCollect {
+                    mode: GcRequest::Major,
+                },
+            )
+        });
         assert!(queued, "a live suspended target accepts the system task");
         let reds_before = reductions_of(&sched, &target);
 
@@ -7232,21 +7249,24 @@ mod suspended_signal_service_tests {
             !sched.kernel.has_pending_self_system_task(),
             "the parked serve must consume the system-task one-shot it armed"
         );
-        let target_proc = sched.kernel.table.get(&target).expect("target is live");
-        assert!(
-            target_proc.flags.gc_request.is_none(),
-            "the served GC request must be cleared"
-        );
+        sched
+            .kernel
+            .with_resident(&target, |target_proc| {
+                assert!(
+                    target_proc.flags.gc_request.is_none(),
+                    "the served GC request must be cleared"
+                );
+            })
+            .expect("target is live");
         let expected_reply = Term::tuple(vec![
             Term::atom(Atom::known("garbage_collect")),
             Term::from(42_i64),
             Term::atom(Atom::known("true")),
         ]);
         let replies = sched
-            .kernel.table.get(&requester)
-            .expect("requester is live")
-            .inbox
-            .peek_all();
+            .kernel
+            .with_resident(&requester, |requester| requester.inbox.peek_all())
+            .expect("requester is live");
         assert_eq!(replies, vec![expected_reply.clone()]);
         assert!(
             reductions_of(&sched, &target) > reds_before,
@@ -7256,10 +7276,9 @@ mod suspended_signal_service_tests {
         // A second pass over the same resident must find nothing to serve.
         sched.service_suspended_process_signals(&target);
         let replies = sched
-            .kernel.table.get(&requester)
-            .expect("requester is live")
-            .inbox
-            .peek_all();
+            .kernel
+            .with_resident(&requester, |requester| requester.inbox.peek_all())
+            .expect("requester is live");
         assert_eq!(replies, vec![expected_reply], "no double service");
     }
 
@@ -7275,16 +7294,18 @@ mod suspended_signal_service_tests {
         let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
         let from = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 999, 0, 0));
         sched
-            .kernel.table.get_mut(&target)
-            .expect("target is live")
-            .push_signal(Signal::Exit {
-                from,
-                reason: ExitReason::Kill,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
+            .kernel
+            .with_resident_mut(&target, |target| {
+                target.push_signal(Signal::Exit {
+                    from,
+                    reason: ExitReason::Kill,
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+            })
+            .expect("target is live");
         sched.kernel.queue_wakeup(target.clone());
         sched.drain_table_signal_wakeups();
 
@@ -7316,31 +7337,32 @@ mod suspended_signal_service_tests {
             .with_resident_ops(|residents| residents.monitor(&target, &peer, mref.clone()))
             .expect("place target's monitor on the peer");
         sched
-            .kernel.table.get_mut(&target)
-            .expect("target is live")
-            .flags
-            .trap_exit = true;
+            .kernel
+            .with_resident_mut(&target, |target| target.flags.trap_exit = true)
+            .expect("target is live");
         assert_eq!(sched.kernel.with_resident_ops(|residents| residents.suspend_target(&suspender, &target)), 1);
 
         let die = Term::atom_indexed(sched.atom_table().intern("die").expect("intern"));
         let bye = Term::atom_indexed(sched.atom_table().intern("bye").expect("intern"));
-        {
-            let proc = sched.kernel.table.get_mut(&target).expect("target is live");
-            proc.push_signal(Signal::Exit {
-                from: peer.clone(),
-                reason: ExitReason::Abnormal(die.clone()),
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-            proc.push_with_token(Term::from(7_i64), None);
-            proc.push_signal(Signal::Down {
-                ref_id: mref,
-                object: MonitorObject::Pid(peer.clone()),
-                reason: bye,
-            });
-        }
+        sched
+            .kernel
+            .with_resident_mut(&target, |proc| {
+                proc.push_signal(Signal::Exit {
+                    from: peer.clone(),
+                    reason: ExitReason::Abnormal(die.clone()),
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+                proc.push_with_token(Term::from(7_i64), None);
+                proc.push_signal(Signal::Down {
+                    ref_id: mref,
+                    object: MonitorObject::Pid(peer.clone()),
+                    reason: bye,
+                });
+            })
+            .expect("target is live");
         sched.kernel.queue_wakeup(target.clone());
         sched.drain_table_signal_wakeups();
 
@@ -7351,10 +7373,9 @@ mod suspended_signal_service_tests {
             "converting signals for a held process publishes no wake"
         );
         let mailbox = sched
-            .kernel.table.get(&target)
-            .expect("target is live")
-            .inbox
-            .peek_all();
+            .kernel
+            .with_resident(&target, |target| target.inbox.peek_all())
+            .expect("target is live");
         assert_eq!(mailbox.len(), 3, "all three arrivals are mailbox entries");
         assert_eq!(tuple_tag(&mailbox[0]).as_deref(), Some("EXIT"));
         assert_eq!(mailbox[1], Term::from(7_i64));

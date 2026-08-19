@@ -980,21 +980,21 @@ mod tests {
         assert!(store.pending_matches(&pid, directory, key, &gate));
         assert!(!store.release(&pid, directory, key, &gate));
         assert!(
-            !store
-                .drive_with(drive_through(&mut kernel.table), |_, _, _| {})
+            !kernel
+                .with_resident_owner(|owner| store.drive_with(drive_through(owner), |_, _, _| {}))
                 .0
         );
         store.mark_active_gated(&pid, key, &gate);
         assert!(
-            !store
-                .drive_with(drive_through(&mut kernel.table), |_, _, _| {})
+            !kernel
+                .with_resident_owner(|owner| store.drive_with(drive_through(owner), |_, _, _| {}))
                 .0
         );
         gate.release();
         assert!(store.release(&pid, directory, key, &gate));
         assert!(
-            store
-                .drive_with(drive_through(&mut kernel.table), |_, _, _| {})
+            kernel
+                .with_resident_owner(|owner| store.drive_with(drive_through(owner), |_, _, _| {}))
                 .0
         );
         assert_eq!(*order.lock().expect("drive order lock"), vec!["pending"]);
@@ -1022,7 +1022,8 @@ mod tests {
             second_generation,
         );
 
-        let (progressed, fatal) = store.drive_with(drive_through(&mut kernel.table), |_, _, _| {});
+        let (progressed, fatal) = kernel
+            .with_resident_owner(|owner| store.drive_with(drive_through(owner), |_, _, _| {}));
         assert!(progressed);
         assert!(fatal.is_empty());
         assert_eq!(

@@ -2123,12 +2123,17 @@ mod tests {
             x_extent: usize,
             y_extent: usize,
         ) -> RootReport {
-            let plan = RootCountPlan::running_with_admission::<HEAP_BEARING_ONLY>(
-                self.kernel.table.get(&self.pid).expect("resident process"),
-                &self.pool.get_task(&self.pid).expect("resident task").interp,
-                x_extent,
-                y_extent,
-            );
+            let plan = self
+                .kernel
+                .with_resident(&self.pid, |process| {
+                    RootCountPlan::running_with_admission::<HEAP_BEARING_ONLY>(
+                        process,
+                        &self.pool.get_task(&self.pid).expect("resident task").interp,
+                        x_extent,
+                        y_extent,
+                    )
+                })
+                .expect("resident process");
             let TaskGcOwnerParts {
                 table,
                 table_authorities,
@@ -2156,12 +2161,16 @@ mod tests {
         }
 
         fn running_prediction(&self, x_extent: usize, y_extent: usize) -> RootCountPlan {
-            RootCountPlan::running_with_admission::<false>(
-                self.kernel.table.get(&self.pid).expect("resident process"),
-                &self.pool.get_task(&self.pid).expect("resident task").interp,
-                x_extent,
-                y_extent,
-            )
+            self.kernel
+                .with_resident(&self.pid, |process| {
+                    RootCountPlan::running_with_admission::<false>(
+                        process,
+                        &self.pool.get_task(&self.pid).expect("resident task").interp,
+                        x_extent,
+                        y_extent,
+                    )
+                })
+                .expect("resident process")
         }
 
         fn hibernate_report(&mut self, continuation: HibernateContinuation) -> RootReport {
@@ -2176,11 +2185,16 @@ mod tests {
             &mut self,
             continuation: HibernateContinuation,
         ) -> RootReport {
-            let plan = RootCountPlan::hibernate_with_admission::<HEAP_BEARING_ONLY>(
-                self.kernel.table.get(&self.pid).expect("resident process"),
-                &self.pool.get_task(&self.pid).expect("resident task").interp,
-                continuation,
-            );
+            let plan = self
+                .kernel
+                .with_resident(&self.pid, |process| {
+                    RootCountPlan::hibernate_with_admission::<HEAP_BEARING_ONLY>(
+                        process,
+                        &self.pool.get_task(&self.pid).expect("resident task").interp,
+                        continuation,
+                    )
+                })
+                .expect("resident process");
             let TaskGcOwnerParts {
                 table,
                 table_authorities,
@@ -2950,11 +2964,10 @@ mod tests {
             task.interp.yielding_bif = Some(Box::new(OneRootYield(heap_term(10))));
         }
         {
-            let process = harness
+            let pid = harness.pid.clone();
+            harness
                 .kernel
-                .table
-                .get_mut(&harness.pid)
-                .expect("resident process");
+                .with_resident_mut(&pid, |process| {
             process.flags.seq_trace_token = Some(SeqTraceToken::default());
             process.inbox.push_message(
                 heap_term(11),
@@ -2966,6 +2979,8 @@ mod tests {
             rare.io_opts.insert(io_key, heap_term(14));
             rare.deferred_message_builders
                 .insert(1, Box::new(OneRootBuilder(heap_term(15))));
+                })
+                .expect("resident process");
         }
 
         let safe_report = harness.running_report_with_admission::<false>(2, 2);
@@ -3382,27 +3397,25 @@ mod tests {
             .expect("resident task")
             .interp
             .yielding_bif = Some(Box::new(BadRootCountYield(heap_term(50))));
-        let plan = RootCountPlan::running(
-            harness
-                .kernel
-                .table
-                .get(&harness.pid)
-                .expect("resident process"),
-            &harness
-                .pool
-                .get_task(&harness.pid)
-                .expect("resident task")
-                .interp,
-            0,
-            0,
-        );
+        let plan = harness
+            .kernel
+            .with_resident(&harness.pid, |process| {
+                RootCountPlan::running(
+                    process,
+                    &harness
+                        .pool
+                        .get_task(&harness.pid)
+                        .expect("resident task")
+                        .interp,
+                    0,
+                    0,
+                )
+            })
+            .expect("resident process");
         let young_before = harness
             .kernel
-            .table
-            .get(&harness.pid)
-            .expect("resident process")
-            .heap
-            .young_len();
+            .with_resident(&harness.pid, |process| process.heap.young_len())
+            .expect("resident process");
         let TaskGcOwnerParts {
             table,
             table_authorities,
@@ -3436,11 +3449,8 @@ mod tests {
         assert_eq!(
             harness
                 .kernel
-                .table
-                .get(&harness.pid)
-                .expect("resident process")
-                .heap
-                .young_len(),
+                .with_resident(&harness.pid, |process| process.heap.young_len())
+                .expect("resident process"),
             young_before,
             "a rejected inventory never reaches the moving collector"
         );
@@ -3511,11 +3521,10 @@ mod tests {
             )));
         }
         {
-            let process = harness
+            let pid = harness.pid.clone();
+            harness
                 .kernel
-                .table
-                .get_mut(&harness.pid)
-                .expect("resident process");
+                .with_resident_mut(&pid, |process| {
             for index in 0..ROOTS {
                 process.inbox.push_message(
                     heap_term((10_000 + index) as i64),
@@ -3546,22 +3555,25 @@ mod tests {
                 rare.io_opts
                     .insert(key, heap_term((15_000 + index) as i64));
             }
+                })
+                .expect("resident process");
         }
 
-        let plan = RootCountPlan::running(
-            harness
-                .kernel
-                .table
-                .get(&harness.pid)
-                .expect("resident process"),
-            &harness
-                .pool
-                .get_task(&harness.pid)
-                .expect("resident task")
-                .interp,
-            X_ROOTS,
-            ROOTS,
-        );
+        let plan = harness
+            .kernel
+            .with_resident(&harness.pid, |process| {
+                RootCountPlan::running(
+                    process,
+                    &harness
+                        .pool
+                        .get_task(&harness.pid)
+                        .expect("resident task")
+                        .interp,
+                    X_ROOTS,
+                    ROOTS,
+                )
+            })
+            .expect("resident process");
         let capacity = plan.capacity();
         assert!(capacity > ROOTS * 10, "fixture must be root dense");
         let TaskGcOwnerParts {
@@ -3675,13 +3687,15 @@ mod tests {
     fn safe_prediction_refreshes_after_intervening_inbox_mutation() {
         let mut harness = Harness::new();
         let before = harness.running_prediction(0, 0);
+        let pid = harness.pid.clone();
         harness
             .kernel
-            .table
-            .get_mut(&harness.pid)
-            .expect("resident process")
-            .inbox
-            .push_message(heap_term(46), MsgToken::Undefined);
+            .with_resident_mut(&pid, |process| {
+                process
+                    .inbox
+                    .push_message(heap_term(46), MsgToken::Undefined);
+            })
+            .expect("resident process");
         let refreshed = harness.running_prediction(0, 0);
         let collected = harness.running_report_with_admission::<false>(0, 0);
 

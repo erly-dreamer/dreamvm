@@ -338,8 +338,8 @@ pinned to the storage, so it neither follows the owner when the backend changes
 nor proves anything about the owner the production path uses. Reading and
 writing residents through the same entries production uses makes the test tier
 carry over with the owner instead of being rewritten beside it. Three entries
-exist only for that tier -- bare resident admission with and without the `+P`
-limit, and the resident count -- because production admission always reserves,
+exist only for that tier (bare resident admission with and without the `+P`
+limit, and the resident count), because production admission always reserves,
 places and seats in one transaction and has no use for a resident on its own.
 Two more observe what the scheduler's own readers consume: a wake nomination
 and the self-directed system-task one-shot both have to be readable without

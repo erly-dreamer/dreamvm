@@ -10632,8 +10632,7 @@ mod tests {
             .intern("occupied_root")
             .expect("atom capacity");
         kernel
-            .table
-            .register_name(name.clone(), holder.clone())
+            .with_resident_ops(|residents| residents.register_name(name.clone(), holder.clone()))
             .expect("first holder registers");
         #[cfg(feature = "beam")]
         let placement = install_nondefault_static_placement(&mut kernel);
@@ -10710,8 +10709,7 @@ mod tests {
             .intern("occupied_drop_root")
             .expect("atom capacity");
         kernel
-            .table
-            .register_name(name.clone(), holder.clone())
+            .with_resident_ops(|residents| residents.register_name(name.clone(), holder.clone()))
             .expect("first holder registers");
         let (mut probe, tracker, exits, drops) = root_admission_probe(true);
         probe.panic_on_drop = true;
@@ -10776,34 +10774,33 @@ mod tests {
             kernel.state().whereis_name(&name),
             Some(RegName::Pid(pid.clone()))
         );
-        let process = kernel.table.get(&pid).expect("published root process");
-        assert!(process.flags.message_queue_data_off_heap);
-        assert!(process.flags.trap_exit);
-        let (module, function, arity) = process
-            .initial_call
-            .as_ref()
-            .expect("native initial call is stamped privately");
-        assert_eq!(module.atom().as_str(), "dreamvm_native");
-        assert_eq!(function.atom().as_str(), "visible_probe");
-        assert_eq!(*arity, 0);
+        kernel
+            .with_resident(&pid, |process| {
+                assert!(process.flags.message_queue_data_off_heap);
+                assert!(process.flags.trap_exit);
+                let (module, function, arity) = process
+                    .initial_call
+                    .as_ref()
+                    .expect("native initial call is stamped privately");
+                assert_eq!(module.atom().as_str(), "dreamvm_native");
+                assert_eq!(function.atom().as_str(), "visible_probe");
+                assert_eq!(*arity, 0);
+            })
+            .expect("published root process");
 
         let pending = tracker.track(());
         assert_eq!(
             kernel
-                .table
-                .get(&pid)
-                .expect("published root process")
-                .pending_message_len(),
+                .with_resident(&pid, |process| process.pending_message_len())
+                .expect("published root process"),
             1,
             "the exact host tracker is installed before first visibility"
         );
         drop(pending);
         assert_eq!(
             kernel
-                .table
-                .get(&pid)
-                .expect("published root process")
-                .pending_message_len(),
+                .with_resident(&pid, |process| process.pending_message_len())
+                .expect("published root process"),
             0
         );
     }
@@ -10883,8 +10880,9 @@ mod tests {
     fn taskless_scope_requires_and_reports_absent_native_owners() {
         let mut kernel = ProcessKernel::new();
         let pid = kernel.spawn_resident(SpawnOpts::default());
-        let root_plan =
-            RootCountPlan::taskless(kernel.table.get(&pid).expect("resident taskless process"));
+        let root_plan = kernel
+            .with_resident(&pid, RootCountPlan::taskless)
+            .expect("resident taskless process");
         let TasklessGcOwnerParts {
             table,
             table_authorities,
@@ -11064,7 +11062,7 @@ mod tests {
                 RootRustHostConfig::new(SpawnOpts::default(), "resident-ops-drive-test"),
             )
             .expect("test process capacity");
-        assert!(kernel.table.send(&pid, Term::int(1)));
+        assert!(kernel.with_resident_ops(|residents| residents.send(&pid, Term::int(1))));
         assert!(kernel.drive_hosts());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
@@ -11148,52 +11146,56 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let host = kernel.spawn_resident(SpawnOpts::default());
         let peer = kernel.spawn_resident(SpawnOpts::default());
-        kernel.table.get_mut(&host).expect("host").flags.trap_exit = true;
+        kernel
+            .with_resident_mut(&host, |host| host.flags.trap_exit = true)
+            .expect("host");
 
         // An ordinary message is already queued, so a tail enqueue is visibly
         // wrong: the priority entries must land in front of it.
         kernel
-            .table
-            .get_mut(&host)
-            .expect("host")
-            .push_with_nil_token(Term::int(1));
+            .with_resident_mut(&host, |host| host.push_with_nil_token(Term::int(1)))
+            .expect("host");
 
         // A `[priority]` link and a `[priority]` monitor, both marked on the
         // receiver's own half exactly as `link/2` and `monitor/3` do.
-        assert!(kernel.table.link(&host, &peer));
-        kernel.table.mark_link_priority(&host, &peer);
+        assert!(kernel.with_resident_ops(|residents| residents.link(&host, &peer)));
+        kernel.with_resident_ops(|residents| residents.mark_link_priority(&host, &peer));
         let mref = kernel.services.mint_ref();
         kernel
-            .table
-            .monitor(&host, &peer, mref.clone())
+            .with_resident_ops(|residents| residents.monitor(&host, &peer, mref.clone()))
             .expect("monitor the peer");
-        kernel.table.mark_monitor_priority(&host, &mref);
+        kernel.with_resident_ops(|residents| residents.mark_monitor_priority(&host, &mref));
 
-        let peer_snapshot = kernel.table.get(&peer).expect("peer").pid.clone();
-        let host_proc = kernel.table.get_mut(&host).expect("host");
-        host_proc.push_signal(dreamvm_process::Signal::Exit {
-            from: peer_snapshot.clone(),
-            reason: ExitReason::Abnormal(Term::int(7)),
-            link_exit: true,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
-        host_proc.push_signal(dreamvm_process::Signal::Down {
-            ref_id: mref.clone(),
-            object: dreamvm_process::MonitorObject::Pid(peer_snapshot),
-            reason: Term::int(8),
-        });
+        let peer_snapshot = kernel
+            .with_resident(&peer, |peer| peer.pid.clone())
+            .expect("peer");
+        kernel
+            .with_resident_mut(&host, |host_proc| {
+                host_proc.push_signal(dreamvm_process::Signal::Exit {
+                    from: peer_snapshot.clone(),
+                    reason: ExitReason::Abnormal(Term::int(7)),
+                    link_exit: true,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+                host_proc.push_signal(dreamvm_process::Signal::Down {
+                    ref_id: mref.clone(),
+                    object: dreamvm_process::MonitorObject::Pid(peer_snapshot),
+                    reason: Term::int(8),
+                });
+            })
+            .expect("host");
 
         assert!(kernel.drain_native_process_signals(&host));
 
-        let host_proc = kernel
-            .table
-            .get_mut(&host)
+        let messages: Vec<Term> = kernel
+            .with_resident_mut(&host, |host_proc| {
+                std::mem::take(&mut host_proc.inbox)
+                    .drain_messages()
+                    .collect()
+            })
             .expect("host survives a trapped exit");
-        let messages: Vec<Term> = std::mem::take(&mut host_proc.inbox)
-            .drain_messages()
-            .collect();
         assert_eq!(messages.len(), 3);
         assert!(
             matches!(messages[0].view(), ReprView::Tuple(t)
@@ -11214,14 +11216,13 @@ mod tests {
 
         // The marks leave with their relationships, keeping `priority_links` a
         // subset of `links` and `priority_monitors_out` of `monitors_out`.
-        let rare = kernel
-            .table
-            .get(&host)
-            .expect("host")
-            .rare_opt()
-            .expect("host has rare state");
-        assert!(rare.priority_links.is_empty());
-        assert!(!rare.priority_monitors_out.contains(&mref));
+        kernel
+            .with_resident(&host, |host| {
+                let rare = host.rare_opt().expect("host has rare state");
+                assert!(rare.priority_links.is_empty());
+                assert!(!rare.priority_monitors_out.contains(&mref));
+            })
+            .expect("host");
     }
 
     /// A link-propagated exit arriving after this process called `unlink` and
@@ -11238,62 +11239,79 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let host = kernel.spawn_resident(SpawnOpts::default());
         let peer = kernel.spawn_resident(SpawnOpts::default());
-        assert!(kernel.table.link(&host, &peer));
+        assert!(kernel.with_resident_ops(|residents| residents.link(&host, &peer)));
 
-        let peer_snapshot = kernel.table.get(&peer).expect("peer").pid.clone();
-        let host_proc = kernel.table.get_mut(&host).expect("host");
-        // `unlink/1` severs the caller's half from its own view immediately and
-        // records the in-flight ack.
-        host_proc
-            .rare_mut()
-            .links_unlinking
-            .insert(peer_snapshot.clone(), 1);
-        host_proc.push_signal(dreamvm_process::Signal::Exit {
-            from: peer_snapshot,
-            reason: ExitReason::Kill,
-            link_exit: true,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        let peer_snapshot = kernel
+            .with_resident(&peer, |peer| peer.pid.clone())
+            .expect("peer");
+        kernel
+            .with_resident_mut(&host, |host_proc| {
+                // `unlink/1` severs the caller's half from its own view
+                // immediately and records the in-flight ack.
+                host_proc
+                    .rare_mut()
+                    .links_unlinking
+                    .insert(peer_snapshot.clone(), 1);
+                host_proc.push_signal(dreamvm_process::Signal::Exit {
+                    from: peer_snapshot,
+                    reason: ExitReason::Kill,
+                    link_exit: true,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+            })
+            .expect("host");
 
         assert!(kernel.drain_native_process_signals(&host));
 
-        let host_proc = kernel.table.get(&host).expect("the unlinker must survive");
-        assert_eq!(host_proc.inbox.message_len(), 0, "no EXIT message either");
-        let rare = host_proc.rare_opt().expect("host has rare state");
-        assert!(
-            rare.links_unlinking.is_empty(),
-            "the peer is dead, so the pending unlink ack can never arrive"
-        );
-        assert!(rare.links.is_empty());
+        kernel
+            .with_resident(&host, |host_proc| {
+                assert_eq!(host_proc.inbox.message_len(), 0, "no EXIT message either");
+                let rare = host_proc.rare_opt().expect("host has rare state");
+                assert!(
+                    rare.links_unlinking.is_empty(),
+                    "the peer is dead, so the pending unlink ack can never arrive"
+                );
+                assert!(rare.links.is_empty());
+            })
+            .expect("the unlinker must survive");
     }
 
     #[test]
     fn taskless_signal_drain_builds_deferred_message_in_bounded_turns() {
         let mut kernel = ProcessKernel::new();
         let pid = kernel.spawn_resident(SpawnOpts::default());
-        let process = kernel.table.get_mut(&pid).expect("spawned process");
-        process.push_with_nil_token(Term::int(1));
-        process.push_deferred_message_builder(Box::new(TwoSliceDeferredBuilder(false)));
-        process.push_with_nil_token(Term::int(2));
+        kernel
+            .with_resident_mut(&pid, |process| {
+                process.push_with_nil_token(Term::int(1));
+                process.push_deferred_message_builder(Box::new(TwoSliceDeferredBuilder(false)));
+                process.push_with_nil_token(Term::int(2));
+            })
+            .expect("spawned process");
 
         assert!(kernel.drain_native_process_signals(&pid));
-        let process = kernel.table.get(&pid).expect("live process");
-        assert!(process.has_deferred_message_builders());
-        assert_eq!(process.reductions, 256);
+        kernel
+            .with_resident(&pid, |process| {
+                assert!(process.has_deferred_message_builders());
+                assert_eq!(process.reductions, 256);
+            })
+            .expect("live process");
 
         assert!(kernel.drain_native_process_signals(&pid));
-        let process = kernel.table.get_mut(&pid).expect("live process");
-        assert!(!process.has_deferred_message_builders());
-        assert_eq!(process.reductions, 257);
-        assert_eq!(
-            std::mem::take(&mut process.inbox)
-                .drain_messages()
-                .collect::<Vec<_>>(),
-            vec![Term::int(1), Term::int(100), Term::int(101), Term::int(2)],
-            "taskless DATA and PASSIVE replace the placeholder without overtaking"
-        );
+        kernel
+            .with_resident_mut(&pid, |process| {
+                assert!(!process.has_deferred_message_builders());
+                assert_eq!(process.reductions, 257);
+                assert_eq!(
+                    std::mem::take(&mut process.inbox)
+                        .drain_messages()
+                        .collect::<Vec<_>>(),
+                    vec![Term::int(1), Term::int(100), Term::int(101), Term::int(2)],
+                    "taskless DATA and PASSIVE replace the placeholder without overtaking"
+                );
+            })
+            .expect("live process");
     }
 
     /// Under `unsafe-arena` an off-heap msgq message is built in its own
@@ -11313,50 +11331,60 @@ mod tests {
             message_queue_data_off_heap: Some(true),
             ..SpawnOpts::default()
         });
-        let process = kernel.table.get_mut(&pid).expect("spawned process");
-        let young_before = process.heap.young_len();
-        let off_heap = process.deferred_message_stored_off_heap();
-        #[cfg(feature = "unsafe-arena")]
-        assert!(
-            off_heap,
-            "the production arena collector honours off_heap msgq"
-        );
-        #[cfg(not(feature = "unsafe-arena"))]
-        assert!(
-            !off_heap,
-            "the snapshot collector forces the residency marker off"
-        );
-        process.push_deferred_message_builder(Box::new(
-            dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
-                dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
-                Term::int(55),
-                dreamvm_resources::socket_delivery::SocketKind::Tcp,
-                false,
-                off_heap,
-            ),
-        ));
+        let (young_before, off_heap) = kernel
+            .with_resident_mut(&pid, |process| {
+                let young_before = process.heap.young_len();
+                let off_heap = process.deferred_message_stored_off_heap();
+                #[cfg(feature = "unsafe-arena")]
+                assert!(
+                    off_heap,
+                    "the production arena collector honours off_heap msgq"
+                );
+                #[cfg(not(feature = "unsafe-arena"))]
+                assert!(
+                    !off_heap,
+                    "the snapshot collector forces the residency marker off"
+                );
+                process.push_deferred_message_builder(Box::new(
+                    dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
+                        dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                        Term::int(55),
+                        dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                        false,
+                        off_heap,
+                    ),
+                ));
+                (young_before, off_heap)
+            })
+            .expect("spawned process");
 
         assert!(kernel.drain_native_process_signals(&pid));
-        let process = kernel.table.get_mut(&pid).expect("live process");
-        assert!(process.has_deferred_message_builders());
-        if off_heap {
-            assert_eq!(deferred_builder_root_count(process), 0);
-        } else {
-            assert!(deferred_builder_root_count(process) > 0);
-        }
-        assert_eq!(process.heap.young_len(), young_before);
+        kernel
+            .with_resident_mut(&pid, |process| {
+                assert!(process.has_deferred_message_builders());
+                if off_heap {
+                    assert_eq!(deferred_builder_root_count(process), 0);
+                } else {
+                    assert!(deferred_builder_root_count(process) > 0);
+                }
+                assert_eq!(process.heap.young_len(), young_before);
+            })
+            .expect("live process");
 
         assert!(kernel.drain_native_process_signals(&pid));
-        let process = kernel.table.get_mut(&pid).expect("live process");
-        assert!(!process.has_deferred_message_builders());
-        assert_eq!(process.heap.young_len(), young_before);
-        assert_eq!(
-            inbox_root_count(process),
-            usize::from(!off_heap),
-            "off-heap DATA sits outside the rootset; a snapshot-collector \
-             message stays rooted"
-        );
-        assert_eq!(process.inbox.message_len(), 1);
+        kernel
+            .with_resident_mut(&pid, |process| {
+                assert!(!process.has_deferred_message_builders());
+                assert_eq!(process.heap.young_len(), young_before);
+                assert_eq!(
+                    inbox_root_count(process),
+                    usize::from(!off_heap),
+                    "off-heap DATA sits outside the rootset; a snapshot-collector \
+                     message stays rooted"
+                );
+                assert_eq!(process.inbox.message_len(), 1);
+            })
+            .expect("live process");
     }
 
     /// Under `unsafe-arena` the on-heap builder bump-allocates its owner
@@ -11372,38 +11400,48 @@ mod tests {
     fn on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy() {
         let mut kernel = ProcessKernel::new();
         let pid = kernel.spawn_resident(SpawnOpts::default());
-        let process = kernel.table.get_mut(&pid).expect("spawned process");
-        let young_before = process.heap.young_len();
-        process.push_deferred_message_builder(Box::new(
-            dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
-                dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
-                Term::int(55),
-                dreamvm_resources::socket_delivery::SocketKind::Tcp,
-                false,
-                false,
-            ),
-        ));
+        let young_before = kernel
+            .with_resident_mut(&pid, |process| {
+                let young_before = process.heap.young_len();
+                process.push_deferred_message_builder(Box::new(
+                    dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
+                        dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                        Term::int(55),
+                        dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                        false,
+                        false,
+                    ),
+                ));
+                young_before
+            })
+            .expect("spawned process");
 
         assert!(kernel.drain_native_process_signals(&pid));
-        let process = kernel.table.get_mut(&pid).expect("live process");
-        #[cfg(feature = "unsafe-arena")]
-        assert_eq!(process.heap.young_len() - young_before, 512);
-        #[cfg(not(feature = "unsafe-arena"))]
-        assert_eq!(process.heap.young_len(), young_before);
-        assert!(deferred_builder_root_count(process) > 0);
+        kernel
+            .with_resident_mut(&pid, |process| {
+                #[cfg(feature = "unsafe-arena")]
+                assert_eq!(process.heap.young_len() - young_before, 512);
+                #[cfg(not(feature = "unsafe-arena"))]
+                assert_eq!(process.heap.young_len(), young_before);
+                assert!(deferred_builder_root_count(process) > 0);
+            })
+            .expect("live process");
 
         assert!(kernel.drain_native_process_signals(&pid));
-        let process = kernel.table.get_mut(&pid).expect("live process");
-        #[cfg(feature = "unsafe-arena")]
-        assert_eq!(
-            process.heap.young_len() - young_before,
-            607,
-            "completion adds only its 7 tuple words and reuses the 300 owner cons cells"
-        );
-        #[cfg(not(feature = "unsafe-arena"))]
-        assert_eq!(process.heap.young_len(), young_before);
-        assert_eq!(inbox_root_count(process), 1);
-        assert_eq!(process.inbox.message_len(), 1);
+        kernel
+            .with_resident_mut(&pid, |process| {
+                #[cfg(feature = "unsafe-arena")]
+                assert_eq!(
+                    process.heap.young_len() - young_before,
+                    607,
+                    "completion adds only its 7 tuple words and reuses the 300 owner cons cells"
+                );
+                #[cfg(not(feature = "unsafe-arena"))]
+                assert_eq!(process.heap.young_len(), young_before);
+                assert_eq!(inbox_root_count(process), 1);
+                assert_eq!(process.inbox.message_len(), 1);
+            })
+            .expect("live process");
     }
 
     #[test]
@@ -11542,22 +11580,19 @@ mod tests {
     fn ownership_graph_survives_exclusive_thread_move() {
         let mut kernel = ProcessKernel::new();
         let pid = kernel.spawn_resident(SpawnOpts::default());
-        assert!(kernel.table.send(
+        assert!(kernel.with_resident_ops(|residents| residents.send(
             &pid,
             Term::tuple2(
                 Term::atom(erly_symbols::Atom::known("message")),
                 Term::int(42)
             ),
-        ));
+        )));
 
         let (kernel, pid) = std::thread::spawn(move || {
             assert_eq!(
                 kernel
-                    .table
-                    .get(&pid)
-                    .expect("process moves with the kernel")
-                    .inbox
-                    .message_len(),
+                    .with_resident(&pid, |process| process.inbox.message_len())
+                    .expect("process moves with the kernel"),
                 1,
             );
             (kernel, pid)
@@ -11565,7 +11600,7 @@ mod tests {
         .join()
         .expect("kernel thread must not panic");
 
-        assert!(kernel.table.get(&pid).is_some());
+        assert!(kernel.contains_resident(&pid));
     }
 
     #[test]
@@ -11579,32 +11614,32 @@ mod tests {
             .mint_ref([1, 0, 0])
             .expect("valid local monitor reference");
         let monitor = kernel
-            .table
-            .monitor(&observer, &target, monitor_ref.clone())
+            .with_resident_ops(|residents| {
+                residents.monitor(&observer, &target, monitor_ref.clone())
+            })
             .expect("both processes are alive");
         let target_pid = kernel
             .resident_pid(&target)
             .expect("target remains resident");
 
-        assert!(kernel.table.demonitor(&observer, &target, &monitor, false));
+        assert!(kernel.with_resident_ops(|residents| {
+            residents.demonitor(&observer, &target, &monitor, false)
+        }));
         kernel
-            .table
-            .get_mut(&observer)
-            .expect("observer is alive")
-            .push_signal(Signal::Down {
-                ref_id: monitor_ref,
-                object: MonitorObject::Pid(target_pid),
-                reason: Term::atom(erly_symbols::Atom::known("normal")),
-            });
+            .with_resident_mut(&observer, |observer| {
+                observer.push_signal(Signal::Down {
+                    ref_id: monitor_ref,
+                    object: MonitorObject::Pid(target_pid),
+                    reason: Term::atom(erly_symbols::Atom::known("normal")),
+                });
+            })
+            .expect("observer is alive");
 
         assert!(kernel.drain_native_process_signals(&observer));
         assert_eq!(
             kernel
-                .table
-                .get(&observer)
-                .expect("observer remains alive")
-                .inbox
-                .message_len(),
+                .with_resident(&observer, |observer| observer.inbox.message_len())
+                .expect("observer remains alive"),
             0,
             "a cancelled monitor must not deliver a stale DOWN"
         );
@@ -11638,14 +11673,17 @@ mod tests {
             ack_rx.blocking_recv().expect("monitor prepare ack"),
             Ok(ProcessEffectOutcome::Done)
         );
-        let observer_process = kernel.table.get(&observer).expect("observer remains alive");
-        assert!(observer_process.inbox.message_is_empty());
-        assert!(
-            observer_process
-                .rare_opt()
-                .is_none_or(|rare| !rare.monitors_out.contains_key(&monitor_ref)),
-            "preparation does not publish an unreachable monitor"
-        );
+        kernel
+            .with_resident(&observer, |observer_process| {
+                assert!(observer_process.inbox.message_is_empty());
+                assert!(
+                    observer_process
+                        .rare_opt()
+                        .is_none_or(|rare| !rare.monitors_out.contains_key(&monitor_ref)),
+                    "preparation does not publish an unreachable monitor"
+                );
+            })
+            .expect("observer remains alive");
 
         kernel.apply_host_op(HostOp::CommitMonitor {
             from: observer_pid,
@@ -11654,11 +11692,8 @@ mod tests {
         });
         assert_eq!(
             kernel
-                .table
-                .get(&observer)
-                .expect("observer remains alive")
-                .inbox
-                .message_len(),
+                .with_resident(&observer, |observer| observer.inbox.message_len())
+                .expect("observer remains alive"),
             1,
             "a completed monitor retains BEAM's immediate noproc DOWN"
         );
@@ -11742,20 +11777,23 @@ mod tests {
             kernel.resident_is_alive(&replacement),
             "a stale lifecycle effect cannot terminate the current resident"
         );
-        let replacement_process = kernel
-            .table
-            .get(&replacement)
+        kernel
+            .with_resident(&replacement, |replacement_process| {
+                assert!(replacement_process.rare_opt().is_none_or(|rare| {
+                    !rare.links.contains(&peer) && !rare.monitors_out.contains_key(&monitor_ref)
+                }));
+            })
             .expect("the replacement remains resident");
-        assert!(replacement_process.rare_opt().is_none_or(|rare| {
-            !rare.links.contains(&peer) && !rare.monitors_out.contains_key(&monitor_ref)
-        }));
-        let peer_process = kernel.table.get(&peer).expect("the peer remains live");
-        assert!(
-            peer_process
-                .rare_opt()
-                .is_none_or(|rare| !rare.links.contains(&replacement))
-        );
-        assert!(peer_process.inbox.message_is_empty());
+        kernel
+            .with_resident(&peer, |peer_process| {
+                assert!(
+                    peer_process
+                        .rare_opt()
+                        .is_none_or(|rare| !rare.links.contains(&replacement))
+                );
+                assert!(peer_process.inbox.message_is_empty());
+            })
+            .expect("the peer remains live");
         assert_eq!(
             drops.load(Ordering::SeqCst),
             1,
@@ -11784,10 +11822,12 @@ mod tests {
         );
         assert!(
             kernel
-                .table
-                .get(&source)
-                .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| !rare.links.contains(&target)),
+                .with_resident(&source, |process| {
+                    process
+                        .rare_opt()
+                        .is_none_or(|rare| !rare.links.contains(&target))
+                })
+                .unwrap_or(true),
             "prepare must not publish the source half"
         );
 
@@ -11803,21 +11843,25 @@ mod tests {
             to: target_pid,
         });
 
-        let source_process = kernel.table.get(&source).expect("source remains alive");
-        assert!(
-            source_process
-                .rare_opt()
-                .is_some_and(|rare| rare.links.contains(&target))
-        );
-        assert!(matches!(
-            source_process.inbox.signal_iter().next(),
-            Some(Signal::Exit {
-                from,
-                reason: ExitReason::Abnormal(reason),
-                link_exit: true,
-                ..
-            }) if from == &target && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
-        ));
+        kernel
+            .with_resident(&source, |source_process| {
+                assert!(
+                    source_process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.contains(&target))
+                );
+                assert!(matches!(
+                    source_process.inbox.signal_iter().next(),
+                    Some(Signal::Exit {
+                        from,
+                        reason: ExitReason::Abnormal(reason),
+                        link_exit: true,
+                        ..
+                    }) if from == &target
+                        && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
+                ));
+            })
+            .expect("source remains alive");
     }
 
     #[test]
@@ -11846,7 +11890,7 @@ mod tests {
             ack: None,
         });
         assert!(
-            kernel.table.get(&target).is_some(),
+            kernel.contains_resident(&target),
             "target record is still resident"
         );
         assert!(!kernel.resident_is_alive_observed(&target));
@@ -11856,22 +11900,28 @@ mod tests {
             to: target_pid,
         });
 
-        let source_process = kernel.table.get(&source).expect("source remains alive");
-        assert!(matches!(
-            source_process.inbox.signal_iter().next(),
-            Some(Signal::Exit {
-                from,
-                reason: ExitReason::Abnormal(reason),
-                link_exit: true,
-                ..
-            }) if from == &target && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
-        ));
+        kernel
+            .with_resident(&source, |source_process| {
+                assert!(matches!(
+                    source_process.inbox.signal_iter().next(),
+                    Some(Signal::Exit {
+                        from,
+                        reason: ExitReason::Abnormal(reason),
+                        link_exit: true,
+                        ..
+                    }) if from == &target
+                        && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
+                ));
+            })
+            .expect("source remains alive");
         assert!(
             kernel
-                .table
-                .get(&target)
-                .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| !rare.links.contains(&source)),
+                .with_resident(&target, |process| {
+                    process
+                        .rare_opt()
+                        .is_none_or(|rare| !rare.links.contains(&source))
+                })
+                .unwrap_or(true),
             "commit must not install a target half behind the fatal exit"
         );
     }
@@ -11915,7 +11965,7 @@ mod tests {
             ack: None,
         });
         assert!(
-            kernel.table.get(&target).is_some(),
+            kernel.contains_resident(&target),
             "target record is still resident"
         );
         assert!(!kernel.resident_is_alive_observed(&target));
@@ -11975,32 +12025,31 @@ mod tests {
             .mint_ref([2, 0, 0])
             .expect("valid local monitor reference");
         kernel
-            .table
-            .monitor(&observer, &target, monitor_ref)
+            .with_resident_ops(|residents| residents.monitor(&observer, &target, monitor_ref))
             .expect("both processes are alive");
         let queued_link_source_pid = kernel
             .resident_pid(&queued_link_source)
             .expect("queued link source remains resident");
         kernel
-            .table
-            .get_mut(&target)
-            .expect("target remains alive")
-            .push_signal(Signal::Link {
-                // Keep the backlog producer distinct from the monitor observer.
-                // Exit cleanup resolves this not-yet-established link with an
-                // earlier `noproc` signal to its source; the observer should
-                // receive only the overflow `DOWN` this test is asserting.
-                from: queued_link_source_pid,
-            });
+            .with_resident_mut(&target, |target| {
+                target.push_signal(Signal::Link {
+                    // Keep the backlog producer distinct from the monitor
+                    // observer. Exit cleanup resolves this not-yet-established
+                    // link with an earlier `noproc` signal to its source; the
+                    // observer should receive only the overflow `DOWN` this
+                    // test is asserting.
+                    from: queued_link_source_pid,
+                });
+            })
+            .expect("target remains alive");
 
         assert!(kernel.enforce_pending_limits());
         assert!(!kernel.resident_is_alive(&target));
         let (_, signal) = kernel
-            .table
-            .get_mut(&observer)
+            .with_resident_mut(&observer, |observer| {
+                observer.inbox.take_next_queued_signal()
+            })
             .expect("observer remains alive")
-            .inbox
-            .take_next_queued_signal()
             .expect("monitor receives DOWN");
         let Signal::Down { reason, .. } = signal else {
             panic!("expected monitor DOWN");
@@ -12052,7 +12101,7 @@ mod tests {
             vec![pid.clone()],
             "unbounded VM defaults inspect only the explicitly limited process"
         );
-        assert!(kernel.table.send(&pid, Term::from(1i64)));
+        assert!(kernel.with_resident_ops(|residents| residents.send(&pid, Term::from(1i64))));
         assert!(kernel.enforce_pending_limits());
         assert!(!kernel.resident_is_alive(&pid));
     }
@@ -12062,53 +12111,56 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let observer = kernel.spawn_resident(SpawnOpts::default());
         let target = kernel.spawn_resident(SpawnOpts::default());
-        assert!(kernel.table.link(&observer, &target));
+        assert!(kernel.with_resident_ops(|residents| residents.link(&observer, &target)));
         let unlink_id = kernel
-            .table
-            .get(&observer)
-            .expect("observer is alive")
-            .next_unlink_id();
+            .with_resident(&observer, |observer| observer.next_unlink_id())
+            .expect("observer is alive");
         kernel
-            .table
-            .get_mut(&observer)
-            .expect("observer is alive")
-            .rare_mut()
-            .links_unlinking
-            .insert(target.clone(), unlink_id);
+            .with_resident_mut(&observer, |observer| {
+                observer
+                    .rare_mut()
+                    .links_unlinking
+                    .insert(target.clone(), unlink_id);
+            })
+            .expect("observer is alive");
         let observer_pid = kernel
             .resident_pid(&observer)
             .expect("observer remains resident");
         kernel
-            .table
-            .get_mut(&target)
-            .expect("target is alive")
-            .push_signal(Signal::Unlink {
-                from: observer_pid,
-                id: unlink_id,
-            });
+            .with_resident_mut(&target, |target| {
+                target.push_signal(Signal::Unlink {
+                    from: observer_pid,
+                    id: unlink_id,
+                });
+            })
+            .expect("target is alive");
 
         assert!(kernel.drain_native_process_signals(&target));
         assert!(
             !kernel
-                .table
-                .get(&target)
-                .expect("target is alive")
-                .rare_opt()
-                .is_some_and(|rare| rare.links.contains(&observer)),
+                .with_resident(&target, |target| {
+                    target
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.contains(&observer))
+                })
+                .expect("target is alive"),
             "the target removes its link before acknowledging the unlink"
         );
         assert!(kernel.drain_native_process_signals(&observer));
-        let observer = kernel.table.get(&observer).expect("observer is alive");
-        assert!(
-            !observer
-                .rare_opt()
-                .is_some_and(|rare| rare.links.contains(&target))
-        );
-        assert!(
-            !observer
-                .rare_opt()
-                .is_some_and(|rare| rare.links_unlinking.contains_key(&target))
-        );
+        kernel
+            .with_resident(&observer, |observer| {
+                assert!(
+                    !observer
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.contains(&target))
+                );
+                assert!(
+                    !observer
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links_unlinking.contains_key(&target))
+                );
+            })
+            .expect("observer is alive");
     }
 
     #[test]
@@ -12134,38 +12186,43 @@ mod tests {
         );
 
         kernel
-            .table
-            .get_mut(&target)
-            .expect("target is alive")
-            .push_signal(Signal::Monitor {
-                ref_id: monitor_ref.clone(),
-                by: watcher.clone(),
-            });
+            .with_resident_mut(&target, |target| {
+                target.push_signal(Signal::Monitor {
+                    ref_id: monitor_ref.clone(),
+                    by: watcher.clone(),
+                });
+            })
+            .expect("target is alive");
         assert!(kernel.drain_native_process_signals(&target));
         assert_eq!(
             kernel
-                .table
-                .get(&target)
-                .and_then(|process| process.rare_opt())
-                .and_then(|rare| rare.monitors_in.get(&monitor_ref)),
-            Some(&watcher),
+                .with_resident(&target, |process| {
+                    process
+                        .rare_opt()
+                        .and_then(|rare| rare.monitors_in.get(&monitor_ref))
+                        .cloned()
+                })
+                .flatten(),
+            Some(watcher.clone()),
             "the hosted target retains the exact external watcher"
         );
 
         kernel
-            .table
-            .get_mut(&target)
-            .expect("target remains alive")
-            .push_signal(Signal::Demonitor {
-                ref_id: monitor_ref.clone(),
-            });
+            .with_resident_mut(&target, |target| {
+                target.push_signal(Signal::Demonitor {
+                    ref_id: monitor_ref.clone(),
+                });
+            })
+            .expect("target remains alive");
         assert!(kernel.drain_native_process_signals(&target));
         assert!(
             !kernel
-                .table
-                .get(&target)
-                .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.monitors_in.contains_key(&monitor_ref)),
+                .with_resident(&target, |process| {
+                    process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.monitors_in.contains_key(&monitor_ref))
+                })
+                .unwrap_or(false),
             "the later exact demonitor removes the external relationship"
         );
     }
@@ -12188,58 +12245,65 @@ mod tests {
         );
 
         kernel
-            .table
-            .get_mut(&target)
-            .expect("target is alive")
-            .push_signal(Signal::Link {
-                from: remote.clone(),
-            });
+            .with_resident_mut(&target, |target| {
+                target.push_signal(Signal::Link {
+                    from: remote.clone(),
+                });
+            })
+            .expect("target is alive");
         assert!(kernel.drain_native_process_signals(&target));
         assert!(
             kernel
-                .table
-                .get(&target)
-                .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.links.contains(&remote)),
+                .with_resident(&target, |process| {
+                    process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.contains(&remote))
+                })
+                .unwrap_or(false),
             "the hosted target retains the exact external linker"
         );
 
         kernel
-            .table
-            .get_mut(&target)
-            .expect("target remains alive")
-            .push_signal(Signal::Unlink {
-                from: remote.clone(),
-                id: 71,
-            });
+            .with_resident_mut(&target, |target| {
+                target.push_signal(Signal::Unlink {
+                    from: remote.clone(),
+                    id: 71,
+                });
+            })
+            .expect("target remains alive");
         assert!(kernel.drain_native_process_signals(&target));
         assert!(
             !kernel
-                .table
-                .get(&target)
-                .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.links.contains(&remote)),
+                .with_resident(&target, |process| {
+                    process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.contains(&remote))
+                })
+                .unwrap_or(false),
             "the later external unlink removes the relationship"
         );
 
-        {
-            let process = kernel.table.get_mut(&target).expect("target remains alive");
-            let rare = process.rare_mut();
-            rare.links.insert(remote.clone());
-            rare.links_unlinking.insert(remote.clone(), 72);
-            process.push_signal(Signal::UnlinkAck {
-                from: remote.clone(),
-                id: 72,
-            });
-        }
+        kernel
+            .with_resident_mut(&target, |process| {
+                let rare = process.rare_mut();
+                rare.links.insert(remote.clone());
+                rare.links_unlinking.insert(remote.clone(), 72);
+                process.push_signal(Signal::UnlinkAck {
+                    from: remote.clone(),
+                    id: 72,
+                });
+            })
+            .expect("target remains alive");
         assert!(kernel.drain_native_process_signals(&target));
-        let rare = kernel
-            .table
-            .get(&target)
-            .and_then(|process| process.rare_opt())
-            .expect("relationship state remains materialized");
-        assert!(!rare.links.contains(&remote));
-        assert!(!rare.links_unlinking.contains_key(&remote));
+        kernel
+            .with_resident(&target, |process| {
+                let rare = process
+                    .rare_opt()
+                    .expect("relationship state remains materialized");
+                assert!(!rare.links.contains(&remote));
+                assert!(!rare.links_unlinking.contains_key(&remote));
+            })
+            .expect("target remains alive");
     }
 
     #[test]
@@ -12247,15 +12311,13 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let pid = kernel.spawn_resident(SpawnOpts::default());
         let resident = kernel
-            .table
-            .get(&pid)
-            .expect("spawned worker must remain resident")
-            .pid
-            .clone();
+            .with_resident(&pid, |worker| worker.pid.clone())
+            .expect("spawned worker must remain resident");
         let name = erly_symbols::Atom::known("worker");
         kernel
-            .table
-            .register_name(AtomIndex::pack(name.clone(), 17, 0), resident.clone())
+            .with_resident_ops(|residents| {
+                residents.register_name(AtomIndex::pack(name.clone(), 17, 0), resident.clone())
+            })
             .expect("register worker");
         let destination = Term::tuple2(Term::atom(name), Term::atom(kernel.local_node()));
 
@@ -12278,7 +12340,9 @@ mod tests {
     fn native_process_kernel_rejects_remote_lifecycle_effects() {
         let mut kernel = ProcessKernel::new();
         let from = kernel.spawn_resident(SpawnOpts::default());
-        let from_pid = kernel.table.get(&from).expect("live source").pid.clone();
+        let from_pid = kernel
+            .with_resident(&from, |from| from.pid.clone())
+            .expect("live source");
         let remote = DreamPid::external(ErlPid::new(
             erly_symbols::Atom::known("peer@host"),
             42,
@@ -12321,7 +12385,9 @@ mod tests {
     fn ackless_remote_monitor_without_distribution_delivers_noconnection_down() {
         let mut kernel = ProcessKernel::new();
         let from = kernel.spawn_resident(SpawnOpts::default());
-        let from_pid = kernel.table.get(&from).expect("live source").pid.clone();
+        let from_pid = kernel
+            .with_resident(&from, |from| from.pid.clone())
+            .expect("live source");
         let remote = DreamPid::external(ErlPid::new(
             erly_symbols::Atom::known("peer@host"),
             42,
@@ -12342,7 +12408,9 @@ mod tests {
             ack: None,
         });
 
-        let messages = kernel.table.get(&from).unwrap().inbox.peek_all();
+        let messages = kernel
+            .with_resident(&from, |from| from.inbox.peek_all())
+            .unwrap();
         assert_eq!(messages.len(), 1, "push-only monitor must resolve locally");
         let ReprView::Tuple(elements) = messages[0].view() else {
             panic!("DOWN must be a tuple, got {:?}", messages[0]);
@@ -12433,11 +12501,8 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let local_key = kernel.spawn_resident(SpawnOpts::default());
         let local_pid = kernel
-            .table
-            .get(&local_key)
-            .expect("spawned process remains resident")
-            .pid
-            .clone();
+            .with_resident(&local_key, |process| process.pid.clone())
+            .expect("spawned process remains resident");
         let foreign_domain = dreamvm_term::VmIdentityDomain::new();
         let foreign_pid = foreign_domain
             .mint_pid(local_pid.id(), local_pid.serial())
@@ -12500,17 +12565,17 @@ mod tests {
         let module = kernel.atom_table.intern("summary_module").unwrap();
         let function = kernel.atom_table.intern("summary_function").unwrap();
         kernel
-            .table
-            .register_name(name.clone(), pid.clone())
+            .with_resident_ops(|residents| residents.register_name(name.clone(), pid.clone()))
             .expect("the summary fixture name is available");
-        let heap_words = {
-            let process = kernel.table.get_mut(&pid).expect("live summary target");
-            process.status = ProcessStatus::Waiting;
-            process.reductions = 41;
-            process.initial_call = Some((module.clone(), function.clone(), 2));
-            process.flags.trap_exit = true;
-            process.heap.young_len() + process.heap.old_len()
-        };
+        let heap_words = kernel
+            .with_rescheduled_resident_mut(&pid, |process| {
+                process.status = ProcessStatus::Waiting;
+                process.reductions = 41;
+                process.initial_call = Some((module.clone(), function.clone(), 2));
+                process.flags.trap_exit = true;
+                process.heap.young_len() + process.heap.old_len()
+            })
+            .expect("live summary target");
         let stale_pid = kernel
             .state()
             .identity_domain()

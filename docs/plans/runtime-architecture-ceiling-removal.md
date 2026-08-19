@@ -876,6 +876,28 @@ join to the selected resident store without a parallel ingress owner.
   lifecycle, identity, VM-service, resident-inspection, and fanout operations.
   Bind each accepted request to an exact query generation and one terminal
   reply across movement, cancellation, close, and teardown.
+- [ ] Replace the two `Scheduler` accessors that hand out the resident storage
+  by reference. `process_table` and `process_table_mut` return
+  `&ProcessTable`, which nothing can return once the kernel holds a resident
+  store and a state, so every caller stops compiling at the field cut. Measured
+  by renaming both and iterating the resulting method-resolution failures
+  outward until each crate's units actually compiled: 34 in `dreamvm-sched`
+  production, 1212 across its test and bench targets, 44 in `dreamvm-node`
+  production, 1 in `dreamvm-test` production, and 322 in the test targets of
+  `dreamvm-host-runtime`, `dreamvm-node-substrate`, `dreamvm-rustler-shim` and
+  `dreamvm-bif-pg`. That is a floor: `dreamvm`, `dreamvm-cli`,
+  `dreamvm-acceptance`, `dreamvm-bif-erlang` and `xtask` sit downstream of a
+  crate whose lib failed, so the compiler never reached them.
+
+  The 45 cross-crate PRODUCTION callers are the part that needs design rather
+  than a rewrite, because the accessor is `pub` and has no in-crate context to
+  fall back on. They cluster: roughly thirty are `take_pending_dist_*` outbox
+  drains reached from the node driver and runtime, and the rest are
+  channel-alias, node-monitor, liveness and name-registration calls. One drain
+  surface plus a few named reads covers nearly all of them. Do that before the
+  cut, so the cut is not doing public API design under borrowck pressure. The
+  remaining test-side callers are mechanical and can converge at any time,
+  the same way the kernel's own test tier already has.
 - [ ] Make `RunLease` the exclusive borrow for interpreter execution, GC,
   yielding BIFs, native activation, inspection, close, and transfer
   quiescence. It owns the extracted box and borrows the whole resident store;
