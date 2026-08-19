@@ -4192,7 +4192,6 @@ impl Scheduler {
             return false;
         }
         self.kernel
-            .table
             .resident_pid(pid)
             .is_some_and(|pid| self.pool.has_task(&pid))
     }

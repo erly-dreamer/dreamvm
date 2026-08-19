@@ -6066,6 +6066,22 @@ impl ProcessKernel {
         self.table.pending_wakeups.push(pid);
     }
 
+    /// Whether any resident has been nominated for a wake.
+    pub(crate) fn has_pending_wakeups(&self) -> bool {
+        !self.table.pending_wakeups.is_empty()
+    }
+
+    /// Take every nominated wake.
+    pub(crate) fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
+        self.table.take_pending_wakeups()
+    }
+
+    /// Hand the drained wake buffer back so the steady state reuses one
+    /// allocation.
+    pub(crate) fn restore_wakeups_buffer(&mut self, buffer: Vec<DreamPid>) {
+        self.table.restore_wakeups_buffer(buffer);
+    }
+
     /// Aggregate memory across this owner's residents.
     pub(crate) fn resident_memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
         self.table.memory_stats()

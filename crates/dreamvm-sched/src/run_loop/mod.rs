@@ -1052,7 +1052,7 @@ impl Scheduler {
         // owned by a process on a sibling scheduler is on the sibling's wheel and
         // is the sibling's gate's concern).
         if self.kernel.state().has_due_timer()
-            || !self.kernel.table.pending_wakeups.is_empty()
+            || !!self.kernel.has_pending_wakeups()
             || self.kernel.table.has_pending_trap_candidates()
             // A native `Env::trap_signal` subscription needs its OS watcher armed
             // by the next normal slot's signal drain; block fast-resume
@@ -1174,7 +1174,7 @@ impl Scheduler {
                 .record_decline(FastResumeDeclineReason::DueTimer);
             return false;
         }
-        if !self.kernel.table.pending_wakeups.is_empty() {
+        if !!self.kernel.has_pending_wakeups() {
             #[cfg(feature = "test-observability")]
             self.fast_resume_observation
                 .record_decline(FastResumeDeclineReason::StagedWakeup);
@@ -1367,7 +1367,7 @@ impl Scheduler {
                 // The sender already changed Waiting -> Runnable and captured
                 // priority under the resident table borrow.
                 woken_count += 1;
-                if let Some(pid) = self.kernel.table.resident_pid(&wake.pid) {
+                if let Some(pid) = self.kernel.resident_pid(&wake.pid) {
                     self.pool
                         .wake_preflipped(pid, Priority::from_process_priority(prio));
                 }
@@ -1375,7 +1375,7 @@ impl Scheduler {
             }
 
             let wake_pid = wake.pid;
-            let resident_wake_pid = self.kernel.table.resident_pid(&wake_pid);
+            let resident_wake_pid = self.kernel.resident_pid(&wake_pid);
             let mut should_wake = false;
             let mut prio = dreamvm_process::ProcessPriority::Normal;
             if let Some(proc) = self.kernel.table.get_mut(&wake_pid)
@@ -1437,7 +1437,7 @@ impl Scheduler {
                     }
                     self.sync_task_priority(&wake_pid);
                     signal_woke_any = true;
-                    if let Some(pid) = self.kernel.table.resident_pid(&wake_pid) {
+                    if let Some(pid) = self.kernel.resident_pid(&wake_pid) {
                         self.pool.wake(pid);
                     }
                 }
@@ -1458,7 +1458,6 @@ impl Scheduler {
                 Some(_)
                     if self
                         .kernel
-                        .table
                         .resident_pid(&wake_pid)
                         .is_none_or(|pid| self.pool.get_task(&pid).is_none()) =>
                 {
@@ -1468,7 +1467,7 @@ impl Scheduler {
                     self.resume_after_timeout(&wake_pid);
                     self.sync_task_priority(&wake_pid);
                     signal_woke_any = true;
-                    if let Some(pid) = self.kernel.table.resident_pid(&wake_pid) {
+                    if let Some(pid) = self.kernel.resident_pid(&wake_pid) {
                         self.pool.wake(pid);
                     }
                 }
@@ -6255,7 +6254,7 @@ mod same_process_continuation_tests {
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Runnable));
         assert!(!sched.pool.is_in_queue(&target));
 
-        sched.signal_wakeups_scratch = sched.kernel.table.take_pending_wakeups();
+        sched.signal_wakeups_scratch = sched.kernel.take_pending_wakeups();
         assert_eq!(
             sched.signal_wakeups_scratch.as_slice(),
             std::slice::from_ref(&target)
@@ -7329,7 +7328,7 @@ mod suspended_signal_service_tests {
                 trace_token: None,
                 priority: false,
             });
-        sched.kernel.table.pending_wakeups.push(target.clone());
+        sched.kernel.queue_wakeup(target.clone());
         sched.drain_table_signal_wakeups();
 
         assert!(
@@ -7388,7 +7387,7 @@ mod suspended_signal_service_tests {
                 reason: bye,
             });
         }
-        sched.kernel.table.pending_wakeups.push(target.clone());
+        sched.kernel.queue_wakeup(target.clone());
         sched.drain_table_signal_wakeups();
 
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
@@ -7423,7 +7422,7 @@ mod suspended_signal_service_tests {
         assert!(sched.kernel.table.send(&target, Term::from(1_i64)));
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
         assert!(
-            sched.kernel.table.pending_wakeups.is_empty(),
+            !sched.kernel.has_pending_wakeups(),
             "delivery under the hold must not queue a wake"
         );
 
