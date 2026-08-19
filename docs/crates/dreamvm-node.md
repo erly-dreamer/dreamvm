@@ -131,6 +131,19 @@ primary-owned. The distribution foundation service starts before application
 services and finishes after them, so worker operations queued during graceful
 shutdown still reach the peer.
 
+A send is one of the things that establishes a connection. Before the drive
+cycle dials, it reads the sends parked for this cycle and requests an outbound
+connection for every target node absent from the peer pool, so a message
+addressed to a node that has never been contacted rides the link it just
+brought up rather than being dropped for want of a peer. Requests are deduped
+against the pending set, so a burst to one cold node produces one dial. This
+runs at the driver rather than at each send site because every producer of a
+remote send parks on the same queue: the `!` operator, `erlang:send/2,3`, a
+native host send, and an alias reply. `erlang:send/3` with `[noconnect]`
+resolves in the BIF and parks nothing, so it is unaffected. A dial that fails
+leaves the peer out of the pool and the message is dropped, which is BEAM's
+fire-and-forget behaviour for a send to an unreachable node.
+
 The primary drive cycle also drains the VM-shared distributed-spawn cleanup
 quarantine. An over-budget peer is removed before more outbound work or inbound
 polling, and its ordinary node-down event retires retained cleanup and resolves

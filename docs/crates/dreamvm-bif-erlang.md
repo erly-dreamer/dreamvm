@@ -199,6 +199,15 @@ OTP's file layout exactly:
   intentionally distinct from
   `monitor(process, {Name, RemoteNode})`, which raises `badarg` until
   distribution is started, matching the separate guards in OTP's `bif.c`.
+- A remote spawn to a node that is not connected requests the connection and
+  queues the request, rather than resolving `{error, noconnection}` on the
+  spot. The driver dials before it flushes spawn requests, so a reachable peer
+  is connected by the time the request goes out, and an unreachable one still
+  gets the same local error reply, delivered by the driver once the dial has
+  been tried.
+  A VM with no distribution identity keeps the immediate answer, because
+  nothing would ever drain a queued request there and the requester would block
+  in its `receive` forever.
 - `lifecycle`, `dist_ctrl`, and `dreamvm_mod` expose the BIF-facing node and VM
   lifecycle seams. They queue distribution work for the owning runtime driver;
   this crate does not run EPMD or distribution sockets. The native-child BIF

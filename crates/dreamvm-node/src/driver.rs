@@ -296,6 +296,10 @@ impl DreamNode {
             let _ = request.reply.send(reply);
         }
         self.advance_net_ticktime_change(&net_ticktime_state, &inbox);
+        // Ask for the connections this cycle's parked sends need BEFORE the
+        // dial drain runs, so a send to a cold node rides the link it just
+        // brought up instead of waiting a cycle for it.
+        request_autoconnect_for_pending_dist_sends(self, scheduler);
         drain_beam_connect_requests(self, scheduler).await;
 
         // A link must reach the wire before a same-batch send or RPC reply.
@@ -646,6 +650,90 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
 async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Scheduler) {
     node.flush_dist_send_batch(PendingDistSendBatch::take_from(scheduler))
         .await;
+}
+
+/// Request an outbound connection for every not-yet-connected node this
+/// cycle's parked sends are addressed to -- BEAM's auto-connect-on-send.
+///
+/// In OTP a send is what BRINGS THE CONNECTION UP. `erl_send` (the `!`
+/// operator and `erlang:send/2`) calls `do_send` with `connect = 1`
+/// unconditionally, and `send_3` passes `1` unless the caller wrote
+/// `[noconnect]` (`erts/emulator/beam/bif.c`). That flag reaches
+/// `erts_dsig_prepare`, which on an `ERTS_DE_STATE_IDLE` dist entry calls
+/// `erts_auto_connect` -- marking the entry PENDING and posting
+/// `{auto_connect, Node, DHandle}` to `net_kernel` -- and then retries, so the
+/// send lands on `ERTS_DSIG_PREP_PENDING` and is buffered onto the forming
+/// connection rather than failing with `ERTS_DSIG_PREP_NOT_CONNECTED`
+/// (`erts/emulator/beam/dist.c`).
+///
+/// DREAM's equivalent of that IDLE dist entry is a node absent from the peer
+/// pool, and its equivalent of `erts_auto_connect` is a queued
+/// [`ConnectReq`](dreamvm_bif_erlang::ConnectReq). Without this step a remote
+/// send to a cold node was parked on `pending_dist_sends`, found no peer at
+/// flush time, and was dropped with nothing having dialled -- so
+/// `{Name, Node} ! Msg`, `gen_server:cast/2` and every `pg` / `global`
+/// broadcast to a not-yet-meshed node silently went nowhere, while OTP
+/// connected and delivered.
+///
+/// Running here rather than at send time is what makes the connection
+/// same-cycle: [`drain_beam_connect_requests`] dials immediately below, and
+/// [`flush_pending_dist_sends`] then finds the peer in the pool. It also makes
+/// the trigger uniform across every producer of a remote send -- the `!`
+/// operator, `erlang:send/2,3`, a native host's `HostOp::Send`, and an alias
+/// reply all park on the same queue, so none of them needs its own hook.
+///
+/// `[noconnect]` is unaffected: `erlang:send/3` resolves that option in the BIF
+/// and returns the atom `noconnect` without ever parking a send, so there is
+/// nothing here to dial for. The one case it does park -- a `[noconnect]` send
+/// riding an ALREADY-pending connection -- is deduped by `mark_pending`.
+///
+/// A dial that fails leaves the peer out of the pool, and the flush then drops
+/// the message. That is BEAM's `!`-on-an-unreachable-node semantics: fire and
+/// forget, never an error to the sender.
+///
+/// The request is queued against the scheduler's OWN connect state rather than
+/// through `dreamvm_bif_erlang::lifecycle::enqueue_auto_connect`, which reads
+/// the thread-local VM: this driver runs off-slot, so the thread-local would
+/// name unrelated default state and the dial would never be drained. That is
+/// the same explicit-state discipline `drain_connect_requests_on` and
+/// `clear_connect_pending_on` already use.
+fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Scheduler) {
+    use dreamvm_process::DistSendTarget;
+
+    let table = scheduler.process_table();
+    if table.pending_dist_sends().is_empty() {
+        return;
+    }
+    let connect_state = scheduler.connect_state();
+    for send in table.pending_dist_sends() {
+        // Every target shape carries its node's canonical `erly_symbols::Atom`:
+        // `AtomIndex` wraps that identity rather than replacing it (ADR 0004),
+        // so the name is readable without consulting the atom table the flush
+        // uses to rebuild the wire form.
+        let peer = match &send.target {
+            DistSendTarget::Pid(pid) => pid.node_atom(),
+            DistSendTarget::AliasRef { alias, .. } => alias.node_atom(),
+            DistSendTarget::RegName { node: node_idx, .. } => node_idx.atom().clone(),
+        };
+        // An unparseable node name cannot name a peer; the flush drops it too.
+        let Ok(peer) = NodeName::parse(peer.as_str()) else {
+            continue;
+        };
+        // A send addressed to this node's own name is delivered locally, and an
+        // already-pooled peer needs no dial.
+        if peer == *node.local_name() || node.is_connected(&peer) {
+            continue;
+        }
+        // `mark_pending` is the dedupe: it returns false when an auto-connect
+        // to this node is already in flight, so a burst of sends to one cold
+        // node produces one dial, not one per message.
+        if connect_state.mark_pending(&peer) {
+            connect_state.push(dreamvm_bif_erlang::ConnectReq {
+                node: peer,
+                reply: None,
+            });
+        }
+    }
 }
 
 /// Send a detached batch collected from any scheduler worker.

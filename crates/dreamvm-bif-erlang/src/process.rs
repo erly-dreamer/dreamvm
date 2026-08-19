@@ -7808,24 +7808,47 @@ fn bif_erts_internal_dist_spawn_request_4(
         .chain(add_link.then(|| cached_atom!("link")))
         .fold(Term::nil(), |acc, o| Term::cons(o, acc));
 
-    // Resolve the no-connection case synchronously, mirroring OTP's
-    // `erts_internal_dist_spawn_request_4` `send_error:` path: when
-    // `erts_dsig_prepare` reports `NOT_ALIVE` / `NOT_CONNECTED` the emulator does
-    // NOT queue anything -- it delivers a LOCAL `{Tag, Ref, error, noconnection}`
-    // spawn-reply to the requester immediately (gated by `!SPAWN_NO_EMSG`) and
-    // creates no origin monitor. A target node that is not in this VM's
-    // connection pool (the daemon's eventually-consistent snapshot, which is
-    // always empty on a non-distributed / escript VM) can never produce a reply
-    // via the daemon flush, so without this the requesting process blocks forever
-    // in its `receive {spawn_reply, Ref, ...}`. The pool snapshot is the same
-    // store `erlang:nodes/1` and `disconnect_node/1` read. A node that IS in the
-    // pool is queued for the daemon, which owns the live send + its own
-    // unreachable-peer noconnection synthesis (covering the snapshot race).
+    // A remote spawn to a node this VM is not connected to must BRING THE
+    // CONNECTION UP, not answer as though the attempt had already failed.
+    // `erts_internal_dist_spawn_request_4` resolves its target with
+    // `erts_find_or_insert_dist_entry` -- so an unknown node yields an
+    // `ERTS_DE_STATE_IDLE` entry, never a null one -- and then calls
+    // `erts_dsig_prepare(..., connect = 1)` with no option to turn that off
+    // (`erts/emulator/beam/dist.c`). On an IDLE entry with `connect` set,
+    // `erts_dsig_prepare` runs `erts_auto_connect` (marking the entry PENDING
+    // and posting `{auto_connect, Node, DHandle}` to `net_kernel`) and retries,
+    // so the request lands on `ERTS_DSIG_PREP_PENDING` -- which shares its arm
+    // with `ERTS_DSIG_PREP_CONNECTED` -- and is buffered onto the forming
+    // connection. Only `NOT_ALIVE` / `NOT_CONNECTED` reach the `noconnection:`
+    // -> `send_error:` arm.
     //
-    // OTP source: `erts/emulator/beam/dist.c:6195` (`noconnection:` ->
-    // `send_error:`) + `erts/emulator/beam/erl_process.c:13146`
+    // DREAM's equivalent of that IDLE entry is a node absent from the daemon's
+    // connection-pool snapshot (the same store `erlang:nodes/1` and
+    // `disconnect_node/1` read). Enqueue the dial and let the request queue
+    // normally: `drain_beam_connect_requests` runs BEFORE
+    // `flush_pending_dist_spawn_requests` in the same driver cycle, so a
+    // reachable peer is connected by the time the request flushes. An
+    // unreachable one leaves `send_spawn_request` answering `Ok(false)`, and
+    // the driver delivers exactly the local `{Tag, Ref, error, noconnection}`
+    // reply this arm used to synthesise -- so `spawn_request/4` on a genuinely
+    // dead node still answers, it just answers after the dial has been tried
+    // rather than instead of trying it.
+    //
+    // A VM with no distribution identity is OTP's `ERTS_DSIG_PREP_NOT_ALIVE`
+    // and keeps the synchronous answer: there is no daemon to dial or to drain
+    // the queue, so a queued request would leave the requester blocked forever
+    // in its `receive {spawn_reply, Ref, ...}`.
+    //
+    // OTP source: `erts/emulator/beam/dist.c` (`erts_internal_dist_spawn_request_4`'s
+    // `erts_dsig_prepare` call and its `noconnection:` -> `send_error:` arm),
+    // `erts/emulator/beam/erl_process.c`
     // (`erts_send_local_spawn_reply(..., tag, ref, am_noconnection, ...)`).
-    if !crate::lifecycle::is_node_connected_bif(node_str.as_str()) {
+    let connected = crate::lifecycle::is_node_connected_bif(node_str.as_str());
+    let dist_alive = crate::lifecycle::is_alive_override();
+    if !connected && dist_alive {
+        crate::lifecycle::enqueue_auto_connect(node_str.as_str());
+    }
+    if !connected && !dist_alive {
         // Honour `{reply, success_only | no}` -> SPAWN_NO_EMSG: suppress the
         // error reply entirely (the requester relies on the monitor DOWN / never
         // expects an error message).

@@ -11,6 +11,23 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+Sending to a destination on a node DREAM is not connected to now brings the
+connection up and delivers, instead of silently going nowhere, and the same is
+true of a remote spawn. In BEAM a send is one of the things that ESTABLISHES a
+connection: `!` and `erlang:send/2` always ask for one, `erlang:send/3` asks
+unless you write `[noconnect]`, and `spawn/4` and `spawn_request/4` ask with no
+way to turn it off. DREAM answered as though the attempt had already failed.
+A remote send was parked and then dropped because no peer was in the pool, and
+a remote spawn returned `{error, noconnection}` without ever dialling. So
+`{Name, Node} ! Msg`, `gen_server:cast/2`, and every `pg` or `global` broadcast
+to a node that had not already been meshed by some other means went nowhere,
+and a first contact that OTP makes routinely could only be made by pinging the
+peer first. `[noconnect]` is unchanged and still refuses to connect;
+`spawn_request/4` to a genuinely unreachable node still answers
+`{error, noconnection}`, now after the dial has been tried rather than instead
+of trying it. A node with no distribution identity is unaffected: it has no
+dialler, so it keeps answering immediately.
+
 `erlang:trace_pattern(on_load, How, FlagList)` now covers the modules loaded
 after it, instead of being accepted and ignored. It is the only mechanism BEAM
 offers for reaching code that is not loaded yet (an ordinary pattern covers the
