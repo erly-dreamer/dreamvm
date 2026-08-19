@@ -120,7 +120,8 @@ pub use vm_config::{
     DistTlsVerify, DreamToml, EnvOverrides, EpmdMode, FilenameEncoding, FilenameWarningMode,
     HealthConfig, HealthTable, LoggingConfig, LoggingTable, NodeNameMode, PrintableRange,
     SchedulerBindType, SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable,
-    SyncNodesConfig, TimeWarpMode, VmConfig, VmFlags, WarningMap, resolve, substitute_env_vars,
+    SyncNodesConfig, TimeWarpMode, VmConfig, VmFlags, WarningMap, node_name_contradicts_domain,
+    resolve, substitute_env_vars,
 };
 
 #[cfg(test)]

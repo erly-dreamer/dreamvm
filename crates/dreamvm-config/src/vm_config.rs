@@ -276,6 +276,38 @@ fn name_domain_forced_by(node: &str) -> Option<NodeNameMode> {
     host.contains('.').then_some(NodeNameMode::Long)
 }
 
+/// Whether a node name and an explicitly selected domain contradict each other,
+/// the way `net_kernel:create_hostpart/2` refuses the pair.
+///
+/// `name_domain_forced_by` describes the domain a name can run under;
+/// selecting the OTHER one is not a preference OTP tolerates. Its `shortnames`
+/// clause answers `{error, short}` for a dotted host, `create_name/3` turns that
+/// into `{error, badarg}` after logging
+///
+/// ```text
+/// Can't set short node name!
+/// Please check your configuration
+/// ```
+///
+/// and the `net_kernel` child's start error takes `net_sup` down with
+/// `{'EXIT', nodistribution}`. The VM was started `clean_halt => true`, so the
+/// node does not come up at all: `erl -sname n@127.0.0.1` exits 1 having run no
+/// user code.
+///
+/// Nothing here fires on a derived domain -- a source that named no OTP flag
+/// form has its domain taken FROM the name by `name_domain_forced_by`, and a
+/// derived domain agrees with its name by construction. Only an explicit
+/// `-sname` / `--sname` / `RELEASE_DISTRIBUTION=sname` over a dotted host
+/// reaches this, which is exactly the pair OTP refuses.
+///
+/// The converse pair is deliberately absent, because OTP accepts it: under
+/// `longnames` a dotless explicit host takes the `{[$@,_|_], longnames}` clause
+/// straight to `validate_hostname/1`, so `erl -name n@bare` boots a long node
+/// called `n@bare`. Verified against the pinned OTP, not inferred.
+pub fn node_name_contradicts_domain(node: &str, mode: NodeNameMode) -> bool {
+    !mode.is_long() && name_domain_forced_by(node) == Some(NodeNameMode::Long)
+}
+
 /// The fully-resolved VM configuration: every field concrete, defaults filled.
 ///
 /// This is the post-precedence view the rest of the VM consumes. Use
@@ -3082,7 +3114,9 @@ mod tests {
     /// Every source that DOES select a domain keeps winning over the
     /// derivation, including when it selects the domain the name cannot run
     /// under -- reproducing a configuration OTP would also reject beats
-    /// silently repairing it.
+    /// silently repairing it. The pair it produces is the one
+    /// [`node_name_contradicts_domain`] then refuses, so the reproduction
+    /// carries the rejection with it.
     #[test]
     fn an_explicitly_selected_domain_still_wins_over_a_dotted_name() {
         // `-sname` / `--sname` through the CLI rung.
@@ -3126,6 +3160,46 @@ mod tests {
             &VmFlags::default(),
         );
         assert_eq!(cfg.node_name_mode, NodeNameMode::Long);
+        assert!(
+            !node_name_contradicts_domain("n@myhost", NodeNameMode::Long),
+            "a dotless host under longnames is what `erl -name n@bare` boots"
+        );
+        assert!(node_name_contradicts_domain(
+            "n@127.0.0.1",
+            NodeNameMode::Short
+        ));
+    }
+
+    /// The rejection side of the derivation, against the pinned OTP's answers.
+    ///
+    /// `erl -sname n@127.0.0.1` and `erl -sname n@example.com` both print
+    /// `Can't set short node name!` and exit 1 with `{'EXIT', nodistribution}`;
+    /// `erl -sname n@bare`, `erl -name n@bare` and `erl -name n@127.0.0.1` all
+    /// boot. So the refusal is exactly "dotted host, short domain" -- it is not
+    /// symmetric, and a dotless host is never refused under either domain.
+    #[test]
+    fn only_a_dotted_host_under_the_short_domain_is_refused() {
+        for name in ["n@127.0.0.1", "n@example.com", "n@a.b.c.d"] {
+            assert!(
+                node_name_contradicts_domain(name, NodeNameMode::Short),
+                "{name} is the pair net_kernel:create_hostpart/2 answers {{error, short}} for"
+            );
+            assert!(
+                !node_name_contradicts_domain(name, NodeNameMode::Long),
+                "{name} is exactly what the long domain is for"
+            );
+        }
+        for name in ["n@bare", "bare_name", "n@"] {
+            for mode in [NodeNameMode::Short, NodeNameMode::Long] {
+                assert!(
+                    !node_name_contradicts_domain(name, mode),
+                    "{name} boots on OTP under both domains"
+                );
+            }
+        }
+        // `split_node/1` splits at the FIRST `@`, so a dot after a later `@` is
+        // still inside the host part and still decides.
+        assert!(node_name_contradicts_domain("n@a@b.c", NodeNameMode::Short));
     }
 
     #[test]

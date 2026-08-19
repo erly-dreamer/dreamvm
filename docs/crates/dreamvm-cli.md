@@ -478,10 +478,15 @@ The executable also answers to its own name as an emulator. OTP starts a child
 node by resolving `init:get_argument(progname)` on `PATH` and running it with
 emulator flags, which `peer:exec/1` and `slave:mk_cmd/5` both do, so the
 launcher's own basename joins the compatibility entries on the BEAM-owned
-`PATH` and an argument list that leads with a `-` flag enters the `erl`
-launcher rather than Clap. Subcommands are bare words, so only `--help`,
+`PATH` and an argument list that leads with a `-` or `+` flag enters the `erl`
+launcher rather than Clap. Both sigils are required: `erlexec.c`'s argument
+switch reads `-` as the init and user flags and `+` as the emulator's own, and
+an unnamed `peer:start/1` puts the caller's `args` first, so a `+` flag can lead
+the child's command line. Subcommands are bare words, so only `--help`,
 `-h`, `--version`, and `-V` remain the launcher's own; every other leading
-flag belongs to the emulator. A marker-flag whitelist does not work here,
+flag of either sigil belongs to the emulator. A leading bare word stays a
+subcommand; that is the one place the two grammars overlap, and no upstream
+re-exec produces such an argv. A marker-flag whitelist does not work here,
 because the upstream callers do not agree on one: `peer` appends `-user peer`
 and `slave` emits no `-user` flag at all.
 
@@ -568,7 +573,11 @@ short-hostname qualification regardless of source order, matching OTP;
 repeated flags of the selected form use their first value. Native distribution
 withholds the selected flag from OTP's boot supervisor but retains the resolved
 typed mode separately, so `net_kernel:longnames/0` still returns `true` for a
-long name and `false` for a short name. Only an explicit
+long name and `false` for a short name. A selected mode the name cannot run
+under is refused before the node is built, reproducing
+`net_kernel:create_hostpart/2`: a dotted host under short names exits 1 with
+`Can't set short node name!`. The long-domain arm of the same OTP function is
+not reproduced yet and carries a parity-register row. Only an explicit
 command-line `-S` is terminal; the same token in an environment source or args
 file remains an init flag because erlexec places a separator after it. Known
 unsupported options in an environment source go through the same loud

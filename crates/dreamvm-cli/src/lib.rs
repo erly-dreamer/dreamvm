@@ -1243,12 +1243,34 @@ const LAUNCHER_OWN_OPTIONS: &[&str] = &["-h", "--help", "-V", "--version"];
 ///   literal `"erl "` instead of reading `progname`, so it arrives through the
 ///   `erl` compat basename and never reaches this gate.
 ///
-/// So the gate is the leading `-`, not a flag whitelist. That single condition
-/// is already a complete discriminator against DREAM's own CLI, because a
-/// subcommand is always a bare word: `dreamvm daemon ... -name X`,
-/// `dreamvm ct_run -sname ct`, and `dreamvm run ...` all lead with the
-/// subcommand. The one class of `-`-leading argv that is genuinely the
-/// launcher's own is [`LAUNCHER_OWN_OPTIONS`], which stays with clap.
+/// So the gate is the argv's leading character, not a flag whitelist. OTP's own
+/// launcher recognises exactly two flag sigils, and `erlexec.c`'s argument loop
+/// (`erts/etc/common/erlexec.c`, `switch (argv[i][0])`) spells them out:
+/// `case '-'` are the init and user flags, `case '+'` are the emulator flags
+/// (rewritten to `-option` and appended to the emulator's own `Eargs`), and the
+/// `default:` arm passes anything else through as a plain argument.
+///
+/// Both sigils must route. `peer:command_line/2` assembles
+/// `PreArgs ++ NameArg ++ CmdOpts ++ StartCmd`, and `name_arg(error, error, _)`
+/// returns `[]` when the caller named no node, so the caller's own `args` lead
+/// the child argv: `peer:start(#{connection => standard_io, args => ["+S1:1"]})`
+/// re-execs this launcher as `["+S1:1", "-user", "peer"]`. Keying on `-` alone
+/// dropped that into clap and the child died in argument parsing -- the same
+/// failure this gate exists to prevent.
+///
+/// Against DREAM's own CLI both sigils are safe, because every DREAM subcommand
+/// is a bare word: `dreamvm daemon ... -name X`, `dreamvm ct_run -sname ct`, and
+/// `dreamvm run ...` all lead with the subcommand, and clap generates no
+/// `+`-leading options at all. The one class of sigil-leading argv that is
+/// genuinely the launcher's own is [`LAUNCHER_OWN_OPTIONS`], which stays with
+/// clap.
+///
+/// The bare word is the one place the two grammars genuinely overlap, and it is
+/// not resolvable here: OTP hands a leading bare word to `init` as a plain
+/// argument, DREAM reads it as a subcommand, and nothing in the token says
+/// which was meant. DREAM keeps reading it as a subcommand. No upstream
+/// re-exec builds such an argv -- all three callers below lead with a flag --
+/// so the ambiguity has no live caller.
 ///
 /// A whitelist of marker flags was the previous shape (`-user peer`) and it is
 /// what left `slave:start/1,2,3` broken while `peer:start/1` worked: any
@@ -1256,7 +1278,7 @@ const LAUNCHER_OWN_OPTIONS: &[&str] = &["-h", "--help", "-V", "--version"];
 /// mode when it is not is a silent child-boot timeout.
 fn is_emulator_self_exec(args: &[String]) -> bool {
     args.first().is_some_and(|first| {
-        first.starts_with('-') && !LAUNCHER_OWN_OPTIONS.contains(&first.as_str())
+        first.starts_with(['-', '+']) && !LAUNCHER_OWN_OPTIONS.contains(&first.as_str())
     })
 }
 
@@ -3178,6 +3200,33 @@ mod unit_tests {
     }
 
     #[test]
+    fn peer_self_spawn_leading_emulator_flag_routes() {
+        // `peer:command_line/2` is `PreArgs ++ NameArg ++ CmdOpts ++ StartCmd`,
+        // and `name_arg(error, error, _) -> []` (lib/stdlib/src/peer.erl), so an
+        // unnamed peer puts the caller's own `args` FIRST. Emulator flags carry
+        // OTP's other sigil: `erlexec.c`'s `switch (argv[i][0])` has a `case '+'`
+        // beside its `case '-'`. Keying on `-` alone left
+        // `peer:start(#{connection => standard_io, args => ["+S1:1"]})` dying in
+        // clap with `unrecognized subcommand '+S1:1'`, which peer reports as
+        // `{boot_failed, {exit_status, 2}}` (and as a plain timeout on the
+        // connection modes that cannot observe the child's status).
+        assert!(is_emulator_self_exec(&v(&["+S1:1", "-user", "peer"])));
+    }
+
+    #[test]
+    fn leading_emulator_flags_of_every_shape_route() {
+        // The `+` family spans single-letter valued flags, clustered forms, and
+        // the `++S` escape erlexec spells out; all are emulator argv, none is a
+        // DREAM subcommand.
+        for first in ["+S", "+P", "+K", "+A", "+t", "+MBas", "++S"] {
+            assert!(
+                is_emulator_self_exec(&v(&[first, "true"])),
+                "{first} is an emulator flag and must route to the erl tool"
+            );
+        }
+    }
+
+    #[test]
     fn daemon_forward_compat_name_does_not_route() {
         // `dreamvm daemon --name X -- -name Y` carries bare `-name` flags but
         // leads with the `daemon` subcommand word.
@@ -3211,8 +3260,8 @@ mod unit_tests {
     #[test]
     fn launcher_own_options_do_not_route() {
         // `Cli` declares `version` and clap supplies `help`, so these four are
-        // the launcher's own `-`-leading tokens and must reach clap. Everything
-        // else that leads with `-` is an emulator flag.
+        // the launcher's own sigil-leading tokens and must reach clap.
+        // Everything else that leads with `-` or `+` is an emulator flag.
         for own in LAUNCHER_OWN_OPTIONS {
             assert!(
                 !is_emulator_self_exec(&v(&[own])),
@@ -3233,6 +3282,16 @@ mod unit_tests {
     #[test]
     fn empty_args_do_not_route() {
         assert!(!is_emulator_self_exec(&[]));
+    }
+
+    #[test]
+    fn a_leading_bare_word_stays_a_subcommand() {
+        // The deliberate residual: `erlexec.c`'s `default:` arm hands a leading
+        // bare word to `init` as a plain argument, while DREAM reads it as a
+        // subcommand, and the token itself cannot say which was meant. DREAM
+        // keeps the subcommand reading; no upstream re-exec builds this argv.
+        assert!(!is_emulator_self_exec(&v(&["daemon"])));
+        assert!(!is_emulator_self_exec(&v(&["not_a_subcommand"])));
     }
 
     // Cluster probe parser.

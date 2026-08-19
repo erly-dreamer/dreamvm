@@ -104,7 +104,9 @@ is valid under both domains, and a bare name is qualified from the local
 hostname under both, so both keep the short default. Every source that does
 select a domain keeps winning, including when it selects the one the name cannot
 run under, because reproducing a configuration OTP would also reject beats
-silently repairing it.
+silently repairing it. `node_name_contradicts_domain` names that pair so the
+launcher can refuse it the way `create_hostpart` does, which is what makes the
+reproduction complete rather than a node OTP would never have booted.
 
 `parse_vm_flags` recognizes DREAM's supported `+` flags, including split and
 glued numeric forms. It retains signed `+S` values so the daemon can resolve

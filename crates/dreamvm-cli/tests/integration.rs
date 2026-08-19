@@ -2853,6 +2853,136 @@ fn peer_start_standard_io_round_trip_matches_otp() {
         .stdout(predicate::str::contains("match=true"));
 }
 
+/// The re-exec gate must recognise BOTH of OTP's flag sigils, not just `-`.
+///
+/// `peer:command_line/2` is `PreArgs ++ NameArg ++ CmdOpts ++ StartCmd`, and
+/// `name_arg(error, error, _) -> []` (`lib/stdlib/src/peer.erl`), so an unnamed
+/// peer puts the CALLER's `args` first in the child argv. Emulator flags carry
+/// `+`: `erlexec.c`'s `switch (argv[i][0])` has a `case '+'` beside its
+/// `case '-'`, rewriting `+X` to `-X` for the emulator's own `Eargs`.
+///
+/// So this call re-execs the launcher as `["+S1:1", "-user", "peer"]`. Keying
+/// the gate on `-` alone dropped that into clap, which answered `unrecognized
+/// subcommand '+S1:1'` and exited 2; `peer` reported
+/// `{'EXIT', {boot_failed, {exit_status, 2}}}`, and on the connection modes
+/// that cannot observe a child's status it reported nothing at all until the
+/// boot timeout -- the exact silent failure the gate exists to prevent.
+///
+/// `+S1:1` is load-bearing as the probe: it asks the child for one scheduler,
+/// so the reply proves the flag reached the emulator rather than being
+/// swallowed. OTP answers `PEER_OK 1`.
+/// Reap the unnamed `+S1:1` peer child on any exit, including a panic or a
+/// regression that wedges the round-trip. `+S1:1 -user peer` is an argv no
+/// other test in the workspace produces.
+#[cfg(unix)]
+struct PlusFlagPeerChildReaper;
+
+#[cfg(unix)]
+impl Drop for PlusFlagPeerChildReaper {
+    fn drop(&mut self) {
+        // The pattern omits the leading `+` for the same reason
+        // `PeerChildReaper` omits the leading `-`: `pkill` must not read the
+        // pattern as a flag.
+        let _ = std::process::Command::new("pkill")
+            .args(["-9", "-f", "S1:1 -user peer"])
+            .status();
+    }
+}
+
+#[test]
+fn peer_start_with_a_leading_emulator_flag_matches_otp() {
+    // The child must be UNNAMED: `NameArg` precedes `CmdOpts`, so naming it
+    // would put `-sname <name>` first and the `+` flag mid-argv, where the gate
+    // never looks. That leaves nothing for `PeerChildReaper` to key on, so the
+    // reaper here matches the argv this test alone produces.
+    #[cfg(unix)]
+    let _reaper = PlusFlagPeerChildReaper;
+
+    let eval = "R = (catch peer:start(#{connection => standard_io, \
+         args => [\"+S1:1\"], wait_boot => 20000})), \
+         case R of {ok, Pid, _} -> \
+         io:format(\"PEER_OK schedulers=~p~n\", \
+                   [peer:call(Pid, erlang, system_info, [schedulers])]), \
+         peer:stop(Pid); \
+         Other -> io:format(\"PEER_FAIL ~p~n\", [Other]) end, halt().";
+
+    dreamvm_cli()
+        .args(["erl", "-noshell", "-eval", eval])
+        // Same env-fragile cap class as the round-trip test above: this boots a
+        // whole child node (20s internal boot budget) and calls it.
+        .timeout(std::time::Duration::from_secs(120))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PEER_OK"))
+        .stdout(predicate::str::contains("schedulers=1"));
+}
+
+/// A node name whose host part the selected domain cannot run under must be
+/// refused before the node boots, the way OTP refuses it.
+///
+/// `net_kernel:create_hostpart/2` answers `{error, short}` for a dotted host
+/// under `shortnames`; `create_name/3` logs `Can't set short node name!` and
+/// returns `{error, badarg}`, `net_sup` reports `{'EXIT', nodistribution}`, and
+/// `clean_halt => true` takes the VM down. Verified against the pinned OTP:
+/// `erl -sname n@127.0.0.1 -noshell -eval 'halt(0).'` exits 1 having run no
+/// user code, while `erl -sname n@bare`, `erl -name n@bare` and
+/// `erl -name n@127.0.0.1` all boot and print their node name.
+///
+/// DREAM used to boot the refused pair, and what it booted was
+/// self-contradictory: `node() = 'n@127.0.0.1'` with
+/// `net_kernel:longnames() = false`.
+#[test]
+fn a_dotted_host_under_short_names_is_refused_like_otp() {
+    // The refused pair: dotted host, short domain, explicitly selected.
+    dreamvm_cli()
+        .args([
+            "erl",
+            "-sname",
+            "n@127.0.0.1",
+            "-noshell",
+            "-eval",
+            "io:format(\"BOOTED ~p~n\", [node()]), halt(0).",
+        ])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("BOOTED").not())
+        .stderr(predicate::str::contains("Can't set short node name!"));
+
+    // The three neighbouring shapes OTP accepts must keep booting. A dotless
+    // host is valid under BOTH domains, and a dotted host is exactly what the
+    // long domain is for -- the refusal is not symmetric.
+    //
+    // Each name is process-unique because these DO register with EPMD, and a
+    // fixed name would collide with a concurrent run in another worktree and
+    // fail as `duplicate_name` rather than as the thing under test.
+    //
+    // A BARE `-name` is deliberately absent: OTP refuses that too when the host
+    // has no resolver domain, and DREAM does not reproduce that arm yet. It has
+    // a parity-register row rather than an assertion here, so closing it does
+    // not have to come back and edit this test.
+    let pid = std::process::id();
+    for (flag, name) in [
+        ("-sname", format!("dream_short_bare_{pid}")),
+        ("-name", format!("dream_long_dotless_{pid}@localhost")),
+        ("-name", format!("dream_long_dotted_{pid}@127.0.0.1")),
+    ] {
+        dreamvm_cli()
+            .args([
+                "erl",
+                flag,
+                &name,
+                "-noshell",
+                "-eval",
+                "io:format(\"BOOTED ~p~n\", [node()]), halt(0).",
+            ])
+            .timeout(std::time::Duration::from_secs(60))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("BOOTED"));
+    }
+}
+
 /// PEER-2: a `peer:start(#{connection => standard_io})` child must self-halt
 /// when its origin dies *uncleanly* (no `peer:stop`).
 ///

@@ -124,6 +124,16 @@ The full command also covers release discovery, code paths, distribution
 ports, logging, crashdumps, and shell startup. See `dreamvm daemon --help` and
 the [`dream.toml` reference](dream-toml-schema.md).
 
+A node name and its name domain have to agree. Short names cannot carry a
+dotted host, so `-sname n@127.0.0.1` is refused at startup with `Can't set short
+node name!` and exit status 1, the same way Erlang refuses it. Use `-name` for a
+dotted host.
+A host without a dot is valid under either domain. A name supplied without
+choosing a domain (`node` in `dream.toml`, or `DREAM_NODE`) takes its domain
+from the name itself, so a dotted host there selects long names rather than
+being refused. `dreamvm daemon --name` always selects long names, which accept
+both.
+
 Arguments after `--` use the usual Erlang runtime spelling. This lets a
 release wrapper pass its existing VM arguments without translating them:
 
@@ -301,6 +311,29 @@ $ PATH="$PWD/bin:$PATH" erl -version
 
 Use `--list` to preview the entries. `--force` replaces stale entries only when
 DREAM can verify that it created them; unrelated files are never overwritten.
+
+### Bare runtime flags
+
+`dreamvm` also accepts an Erlang runtime command line directly, with no
+subcommand word. Any first argument beginning with `-` or `+`, apart from
+`--help`/`-h` and `--version`/`-V`, runs as though it had been written
+`dreamvm erl ...`:
+
+```console
+$ dreamvm -noshell -eval 'io:format("~p~n", [node()]), halt().'
+```
+
+This is required for compatibility. When OTP starts a peer, slave, or Common
+Test node it resolves the program to run from `progname`, then appends runtime
+flags with no subcommand word, so a launcher that answered those with a usage
+error could never host a child node.
+
+The consequence is that an unrecognised flag starts a VM instead of failing.
+`dreamvm -v` opens an interactive shell that waits on standard input, where a
+usage error would have exited immediately, and `dreamvm -eval '...'` evaluates
+whatever it is given. Pass an explicit subcommand when the arguments come from
+somewhere you do not control. A first argument that is not a flag is still read
+as a subcommand name.
 
 ## Assemble an executable
 

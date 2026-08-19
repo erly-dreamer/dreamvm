@@ -2842,6 +2842,15 @@ fn resolve_config(
     let mut env =
         EnvOverrides::from_env().map_err(|error| DaemonError::usage(error.to_string()))?;
     if let Some(layout) = release_layout {
+        // A release tree defaults the domain to `sname`, matching the generated
+        // launcher verbatim: Elixir's `mix release` writes
+        // `RELEASE_DISTRIBUTION="${RELEASE_DISTRIBUTION:-"sname"}"` into
+        // `releases/<vsn>/env.sh` (`Mix.Tasks.Release.Init`) and then passes
+        // `--sname "$RELEASE_NODE"`. Keeping the default is what makes a release
+        // whose `RELEASE_NODE` is dotted fail here the way it fails on OTP --
+        // `net_kernel:create_hostpart/2` refuses the pair, and `run_node`
+        // reproduces that refusal. Deriving `name` from the dotted node instead
+        // would boot a node the upstream launcher never could.
         env.release_distribution
             .get_or_insert_with(|| "sname".to_owned());
         if env.node.is_none() && file.node.is_none() {
@@ -3932,6 +3941,27 @@ async fn run_node(
         .vm_args
         .as_deref()
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
+
+    // Refuse a name whose host part the selected domain cannot run under,
+    // before anything is built for it. OTP's `net_kernel:create_hostpart/2`
+    // answers `{error, short}` for a dotted host under `shortnames`, which
+    // takes `net_sup` down with `{'EXIT', nodistribution}` and, under
+    // `clean_halt => true`, exits the whole VM with status 1 having run no user
+    // code. DREAM used to boot such a node instead, and the node it booted was
+    // self-contradictory: `dreamvm erl -sname n@127.0.0.1` reported
+    // `node() = 'n@127.0.0.1'` with `net_kernel:longnames() = false`, which is
+    // precisely the pair the name-domain derivation exists to prevent -- and
+    // `peer:name_arg/3` reads `longnames()` to decide the flag it gives a child.
+    // Reproducing a configuration OTP rejects has to include the rejection.
+    if let Some(name) = config.node.as_deref()
+        && dreamvm_config::node_name_contradicts_domain(name, config.node_name_mode)
+    {
+        return Err(DaemonError::exception(format!(
+            "Can't set short node name!\nPlease check your configuration\n\
+             (the host part of {name} contains a dot, which only the long name \
+             domain accepts; use -name instead of -sname)"
+        )));
+    }
 
     // Qualify a bare node name before constructing the distribution
     // coordinator. The scheduler begins node-neutral; DreamNode atomically

@@ -11,6 +11,38 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`peer:start/1` and `slave:start/1,2,3` now boot a child whose first argument is
+an emulator `+` flag. OTP recognises two flag sigils, not one: `-` introduces
+the init and user flags, `+` introduces the emulator's own (`+S`, `+P`, `+K`).
+An unnamed peer puts the caller's `args` first in the child's command line, so
+`peer:start(#{connection => standard_io, args => ["+S1:1"]})` handed `dreamvm`
+an argv leading with `+S1:1`, which the launcher answered with a usage error
+instead of booting. The child died in argument parsing and the caller saw
+`{boot_failed, {exit_status, 2}}`, or nothing at all until its boot timeout on
+the connection modes that cannot observe a child's exit status.
+
+A node name whose host part the selected name domain cannot run under is now
+refused at startup rather than booted. `dreamvm erl -sname n@127.0.0.1`, and a
+release whose `RELEASE_NODE` is dotted while `RELEASE_DISTRIBUTION` is `sname`,
+print `Can't set short node name!` and exit 1 without running user code, which
+is what the same configuration does on OTP. Previously DREAM booted such a node,
+and the node it booted contradicted itself: `node()` reported the dotted name
+while `net_kernel:longnames()` reported `false`, which is the answer OTP library
+code reads to decide how to name a child. A dotless host is unaffected under
+either domain, and `-name` with a dotted host is unaffected: OTP accepts both.
+
+Passing bare Erlang runtime flags to `dreamvm` now starts the VM. Any first
+argument beginning with `-` or `+`, other than `--help`/`-h` and
+`--version`/`-V`, is read as an emulator command line and runs as though it had
+been written `dreamvm erl ...`. This is what lets OTP re-execute the launcher as
+the emulator when it starts a peer, slave, or CT node, which resolves the
+program to run from `progname` and appends flags with no subcommand word. The
+consequence for a non-emulator invocation is that an unrecognised flag now boots
+a VM where it used to exit 2 with a usage error: `dreamvm -eval '...'` evaluates
+its argument, and a mistyped flag such as `-v` opens an interactive shell that
+waits on standard input rather than failing fast. Scripts that pass unvalidated
+arguments to `dreamvm` should use an explicit subcommand.
+
 `open_port/2` now accepts the whole legal `busy_limits_port` /
 `busy_limits_msgq` watermark band. OTP takes any integer from `1` to
 `16#FFFFFFFFFFFFFFFE` (one below the `disabled` sentinel) for each of `Low` and
