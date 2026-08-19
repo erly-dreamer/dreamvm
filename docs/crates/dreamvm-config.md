@@ -89,8 +89,9 @@ CLI precedence rung. When a file contains both `-sname` and `-name`, the first
 `-sname` value wins regardless of source order, matching OTP's distribution
 mode selection. The selected `NodeNameMode` stays paired with the node through
 configuration resolution so the launcher qualifies a bare short name with the
-short hostname and a bare long name with the full hostname. An explicit CLI
-option can be layered over that result with `CliOverrides::merge_over`.
+short hostname and a bare long name with that hostname plus the resolver's
+domain. An explicit CLI option can be layered over that result with
+`CliOverrides::merge_over`.
 
 A source that names a node without choosing a flag form (`dream.toml`'s `node`,
 `DREAM_NODE`) leaves the domain unselected, and the resolved name then decides
@@ -107,6 +108,15 @@ run under, because reproducing a configuration OTP would also reject beats
 silently repairing it. `node_name_contradicts_domain` names that pair so the
 launcher can refuse it the way `create_hostpart` does, which is what makes the
 reproduction complete rather than a node OTP would never have booted.
+
+`bare_name_host_part` carries the same OTP function's other half, for a name
+with no host at all. The short arm needs only a hostname; the long arm needs a
+hostname AND a resolver domain, and never falls back to the bare hostname, so a
+box whose `resolv.conf` carries `search` but no `domain` gets no long node name
+at all. Both halves live here because they are one OTP function, and splitting
+them is how the long arm went missing while the short arm was enforced. The
+rules stay pure: the launcher supplies the hostname and domain it read from the
+system, mirroring OTP's own split between `net_kernel` and `inet_db`.
 
 `parse_vm_flags` recognizes DREAM's supported `+` flags, including split and
 glued numeric forms. It retains signed `+S` values so the daemon can resolve

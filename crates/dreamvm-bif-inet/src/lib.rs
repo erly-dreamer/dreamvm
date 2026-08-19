@@ -138,6 +138,12 @@ pub use monitor::{
     InetMonitorRegistry, clear_current_monitor_registry, set_current_monitor_registry,
 };
 pub use resource::{ListenerState, SocketState};
+// Pre-boot view of what `inet_config` will derive about this box. The launcher
+// must name the node before the VM (and therefore `inet_db`) exists, so it
+// reads the hostname and resolver domain here rather than inventing its own
+// rule; `net_kernel:create_hostpart/2` builds the host part from exactly this
+// pair.
+pub use resolve::{ResolverIdentity, resolver_identity};
 pub use socket_nif::{
     PrimSocketRegistry, clear_current_prim_socket_registry, set_current_prim_socket_registry,
 };

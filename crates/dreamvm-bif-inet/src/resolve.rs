@@ -40,6 +40,7 @@
 //! `getaddrinfo` FFI where its richer per-socktype result requires it.
 
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
@@ -526,6 +527,136 @@ fn os_hostname_full() -> Option<String> {
     Some(trimmed.to_string())
 }
 
+// ---------------------------------------------------------------------------
+// inet_config's host / domain derivation
+// ---------------------------------------------------------------------------
+
+/// What `inet_config` derives about this box: the hostname and resolver domain
+/// that `inet_db:gethostname/0` and `inet_db:res_option(domain)` report once the
+/// kernel application has started.
+///
+/// `net_kernel:create_hostpart/2` builds a node's host part from exactly this
+/// pair, so a launcher that must name the node *before* the VM exists has to
+/// derive the same two values from the same inputs. This type is that
+/// derivation, kept in the crate that already owns DREAM's OS-resolver access
+/// and the `inet:gethostname/0,1` intercepts feeding `inet_config:set_hostname/0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolverIdentity {
+    /// The hostname as `inet_db:gethostname/0` reports it: the OS hostname up
+    /// to the first `.`.
+    pub hostname: String,
+    /// The resolver domain as `inet_db:res_option(domain)` reports it. Empty
+    /// when the resolver has none, which is the state OTP refuses a long node
+    /// name in.
+    pub domain: String,
+}
+
+/// The directory `inet_config` reads `resolv.conf` from: `$ERL_INET_ETC_DIR`
+/// when set, `/etc` otherwise.
+///
+/// OTP reads this variable in both `inet_config:init/0` and
+/// `inet_config:do_load_resolv/2` ("The Etc variable enables us to run tests
+/// with other configuration files than the normal ones"). Honouring it keeps
+/// the launcher's answer and `inet_db`'s answer derived from the same file
+/// under test, instead of only on the default path.
+fn resolver_etc_dir() -> PathBuf {
+    std::env::var_os("ERL_INET_ETC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc"))
+}
+
+/// Derive [`ResolverIdentity`] from this box, in `inet_config:init/0`'s order.
+pub fn resolver_identity() -> ResolverIdentity {
+    resolver_identity_from(&resolver_etc_dir(), os_hostname_full, canonical_hostname_of)
+}
+
+/// Indirection so the derivation order can be tested without depending on the
+/// host's own hostname, `/etc/resolv.conf`, or DNS.
+fn resolver_identity_from(
+    etc_dir: &Path,
+    os_hostname: impl Fn() -> Option<String>,
+    canonical: impl Fn(&str) -> Option<String>,
+) -> ResolverIdentity {
+    // 1. `inet_config:set_hostname/0`: the OS hostname, split at the first dot.
+    //    An unreadable hostname takes OTP's `set_hostname({ok,[]})` path, which
+    //    is `"nohost"` + `"nodomain"` -- the same fallback string the
+    //    `inet:gethostname/0,1` intercepts above use.
+    let (mut hostname, mut domain) =
+        split_hostname(&os_hostname().unwrap_or_else(|| "nohost.nodomain".to_string()));
+
+    // 2. `inet_config:do_load_resolv/2`: a `domain` line in `resolv.conf`
+    //    replaces whatever the hostname implied. A `search` line does NOT --
+    //    it feeds `res_search` alone, and `create_hostpart/2` never reads it.
+    //    That asymmetry is the whole behaviour: a box carrying only `search`
+    //    has no domain, and OTP refuses to name a long node on it.
+    if let Some(from_file) = resolv_conf_domain(&etc_dir.join("resolv.conf")) {
+        domain = from_file;
+    }
+
+    // 3. `inet_config:init/0`'s Linux recovery: with the domain still empty,
+    //    resolve the hostname and adopt the canonical name. `set_hostname/1`
+    //    re-splits it, so a canonical name without a dot replaces the hostname
+    //    and leaves the domain empty (`set_search_dom([])` is a no-op).
+    if domain.is_empty()
+        && let Some(canonical_name) = canonical(&hostname)
+    {
+        let (canonical_host, canonical_domain) = split_hostname(&canonical_name);
+        hostname = canonical_host;
+        if !canonical_domain.is_empty() {
+            domain = canonical_domain;
+        }
+    }
+
+    ResolverIdentity { hostname, domain }
+}
+
+/// `inet_config:set_hostname/1`'s split: everything before the first `.` is the
+/// host, everything after is the domain (empty when there is no dot).
+fn split_hostname(name: &str) -> (String, String) {
+    match name.split_once('.') {
+        Some((host, domain)) => (host.to_owned(), domain.to_owned()),
+        None => (name.to_owned(), String::new()),
+    }
+}
+
+/// The `domain` option a `resolv.conf` sets, or `None` when it sets none.
+///
+/// Mirrors `inet_parse:resolv/2` over `inet_parse:split_line/1`: `#` ends a
+/// line, space and tab separate tokens, and the `domain` clause matches
+/// `["domain", Domain]` -- EXACTLY two tokens, so `domain a b` is skipped by the
+/// catch-all rather than read as `a`. `search` is a different clause producing a
+/// different option and is deliberately not consulted here.
+///
+/// The last `domain` line wins: `inet_db:add_rc_list/1` applies the parsed
+/// options in file order and `{res_set, domain, D}` replaces rather than
+/// accumulates.
+fn resolv_conf_domain(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut domain = None;
+    for line in text.lines() {
+        let body = line.split('#').next().unwrap_or_default();
+        let tokens: Vec<&str> = body.split([' ', '\t']).filter(|t| !t.is_empty()).collect();
+        if let ["domain", value] = tokens.as_slice() {
+            domain = Some((*value).to_owned());
+        }
+    }
+    domain
+}
+
+/// `getaddrinfo(3)`'s canonical name for `host`, or `None` off Unix where the
+/// `inet_config` recovery step this serves is Linux-only anyway.
+fn canonical_hostname_of(host: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        crate::net_nif::canonical_hostname(host)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = host;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Every expected value here was captured live from OTP 29.0.5
@@ -973,5 +1104,130 @@ mod tests {
             b"localhost"
         );
         assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet"));
+    }
+
+    // -- inet_config's host / domain derivation --------------------------------
+
+    /// `resolv.conf`'s `domain` line is the only thing that sets the resolver
+    /// domain. `search` sets `res_search` through a different `inet_parse`
+    /// clause and a different `inet_db` request (`{listop,search,add,D}` versus
+    /// `{res_set,domain,D}`), and `create_hostpart/2` never reads it. That is
+    /// the whole reason `erl -name n` fails on a search-only host.
+    #[test]
+    fn only_a_domain_line_supplies_the_resolver_domain() {
+        let dir = tempdir();
+        let write = |body: &str| std::fs::write(dir.join("resolv.conf"), body).unwrap();
+        let read = || resolv_conf_domain(&dir.join("resolv.conf"));
+
+        write("search lincracy.internal\nnameserver 10.74.0.1\n");
+        assert_eq!(read(), None, "a search list is not a domain");
+
+        write("domain lincracy.internal\nnameserver 10.74.0.1\n");
+        assert_eq!(read(), Some("lincracy.internal".to_owned()));
+
+        // `inet_parse:resolv/2`'s clause is `["domain", Domain]` -- exactly two
+        // tokens. Anything else falls to the `_ -> skip` catch-all.
+        write("domain a b\n");
+        assert_eq!(read(), None, "a three-token domain line is skipped");
+        write("domain\n");
+        assert_eq!(read(), None);
+
+        // `split_line/1` ends a line at `#`, including mid-token.
+        write("# domain commented.out\ndomain kept.example\t# trailing\n");
+        assert_eq!(read(), Some("kept.example".to_owned()));
+        write("domain cut#here\n");
+        assert_eq!(read(), Some("cut".to_owned()));
+
+        // `add_rc_list/1` applies options in file order and `res_set` replaces,
+        // so the last `domain` line wins.
+        write("domain first.example\ndomain second.example\n");
+        assert_eq!(read(), Some("second.example".to_owned()));
+
+        // A missing file is `warning("file not found")` in `load_resolv/2`, not
+        // an error, and leaves the domain untouched.
+        std::fs::remove_file(dir.join("resolv.conf")).unwrap();
+        assert_eq!(read(), None);
+    }
+
+    /// `inet_config:init/0`'s order: the hostname split, then `resolv.conf`,
+    /// then the Linux canonical-name recovery -- each later step overriding the
+    /// earlier one, and the recovery running only while the domain is empty.
+    #[test]
+    fn the_derivation_follows_inet_configs_order() {
+        let dir = tempdir();
+        let no_canonical = |_: &str| None;
+
+        // 1. An FQDN kernel hostname supplies both halves on its own.
+        let id =
+            resolver_identity_from(&dir, || Some("host.example.test".to_owned()), no_canonical);
+        assert_eq!(id.hostname, "host");
+        assert_eq!(id.domain, "example.test");
+
+        // 2. `resolv.conf`'s domain replaces the one the hostname implied.
+        std::fs::write(dir.join("resolv.conf"), "domain resolv.example\n").unwrap();
+        let id =
+            resolver_identity_from(&dir, || Some("host.example.test".to_owned()), no_canonical);
+        assert_eq!(id.domain, "resolv.example");
+
+        // A search-only file leaves the short hostname with no domain: the
+        // state OTP refuses a long node name in.
+        std::fs::write(dir.join("resolv.conf"), "search resolv.example\n").unwrap();
+        let id = resolver_identity_from(&dir, || Some("mizu".to_owned()), no_canonical);
+        assert_eq!(id.hostname, "mizu");
+        assert_eq!(id.domain, "", "search does not qualify a long node name");
+
+        // 3. The canonical-name recovery fires only with the domain still
+        // empty. This is the mainstream Linux layout (Debian's
+        // `127.0.1.1 host.example.com host`), where the kernel hostname is
+        // short and the FQDN lives only in the hosts file.
+        let id = resolver_identity_from(
+            &dir,
+            || Some("mizu".to_owned()),
+            |host| {
+                assert_eq!(host, "mizu", "the recovery resolves gethostname()");
+                Some("mizu.canonical.test".to_owned())
+            },
+        );
+        assert_eq!(id.hostname, "mizu");
+        assert_eq!(id.domain, "canonical.test");
+
+        // ... and not once `resolv.conf` has answered.
+        std::fs::write(dir.join("resolv.conf"), "domain resolv.example\n").unwrap();
+        let id = resolver_identity_from(
+            &dir,
+            || Some("mizu".to_owned()),
+            |_| panic!("the recovery must not run with a domain already set"),
+        );
+        assert_eq!(id.domain, "resolv.example");
+
+        // A canonical name without a dot replaces the hostname and leaves the
+        // domain empty: `set_search_dom([])` is a no-op, not a clear.
+        std::fs::remove_file(dir.join("resolv.conf")).unwrap();
+        let id = resolver_identity_from(
+            &dir,
+            || Some("mizu".to_owned()),
+            |_| Some("Mizu".to_owned()),
+        );
+        assert_eq!(id.hostname, "Mizu");
+        assert_eq!(id.domain, "");
+
+        // An unreadable kernel hostname takes `set_hostname({ok,[]})`'s
+        // "nohost"/"nodomain" pair, the same fallback the `inet:gethostname/0,1`
+        // intercepts use.
+        let id = resolver_identity_from(&dir, || None, no_canonical);
+        assert_eq!(id.hostname, "nohost");
+        assert_eq!(id.domain, "nodomain");
+    }
+
+    /// A process-unique scratch directory; these tests write `resolv.conf`
+    /// files and must not collide with a sibling worktree's run.
+    fn tempdir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dream-resolv-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

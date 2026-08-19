@@ -576,8 +576,14 @@ typed mode separately, so `net_kernel:longnames/0` still returns `true` for a
 long name and `false` for a short name. A selected mode the name cannot run
 under is refused before the node is built, reproducing
 `net_kernel:create_hostpart/2`: a dotted host under short names exits 1 with
-`Can't set short node name!`. The long-domain arm of the same OTP function is
-not reproduced yet and carries a parity-register row. Only an explicit
+`Can't set short node name!`. A bare name is qualified from the same OTP
+function's other clauses: the short arm appends the hostname, and the long arm
+appends the hostname AND the resolver's domain, refusing with `Can't set long
+node name!` when there is no domain to append. The hostname and domain come
+from `dreamvm_bif_inet::resolver_identity`, which replicates `inet_config`'s
+own derivation (the hostname split, a `domain` line in `resolv.conf` where a
+`search` line supplies nothing, then the Linux canonical-name recovery),
+honouring `ERL_INET_ETC_DIR` the way `inet_config` does. Only an explicit
 command-line `-S` is terminal; the same token in an environment source or args
 file remains an init flag because erlexec places a separator after it. Known
 unsupported options in an environment source go through the same loud

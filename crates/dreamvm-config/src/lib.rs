@@ -115,13 +115,13 @@ pub use vm_args::{
 };
 pub use vm_args_include::{VmArgsIncludeError, load_vm_args};
 pub use vm_config::{
-    BootConfig, BootMode, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CookieMode,
-    CrashdumpConfig, CrashdumpFormat, CrashdumpTable, DistConfig, DistTable, DistTlsParams,
-    DistTlsVerify, DreamToml, EnvOverrides, EpmdMode, FilenameEncoding, FilenameWarningMode,
-    HealthConfig, HealthTable, LoggingConfig, LoggingTable, NodeNameMode, PrintableRange,
-    SchedulerBindType, SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable,
-    SyncNodesConfig, TimeWarpMode, VmConfig, VmFlags, WarningMap, node_name_contradicts_domain,
-    resolve, substitute_env_vars,
+    BareNameHostError, BootConfig, BootMode, BootTable, BreakMode, CliOverrides, CodeTable,
+    ConfigError, CookieMode, CrashdumpConfig, CrashdumpFormat, CrashdumpTable, DistConfig,
+    DistTable, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EpmdMode, FilenameEncoding,
+    FilenameWarningMode, HealthConfig, HealthTable, LoggingConfig, LoggingTable, NodeNameMode,
+    PrintableRange, SchedulerBindType, SchedulerConfig, SchedulerTable, SecurityConfig,
+    SecurityTable, SyncNodesConfig, TimeWarpMode, VmConfig, VmFlags, WarningMap,
+    bare_name_host_part, node_name_contradicts_domain, resolve, substitute_env_vars,
 };
 
 #[cfg(test)]

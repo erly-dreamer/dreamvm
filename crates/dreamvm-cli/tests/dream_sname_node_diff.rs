@@ -398,3 +398,157 @@ fn args_file_preserves_name_and_sname_values_matching_otp() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A bare `-name` under `net_kernel:create_hostpart/2`'s long arm
+// ---------------------------------------------------------------------------
+
+/// The long arm of `create_hostpart/2` requires a resolver domain:
+///
+/// ```erlang
+/// {_,longnames} ->
+///     case {inet_db:gethostname(),inet_db:res_option(domain)} of
+///         {H,D} when is_list(D), is_list(H), length(D)> 0, length(H)>0 ->
+///             {ok,"@" ++ H ++ "." ++ D};
+///         _ ->
+///             {error,long}
+///     end
+/// ```
+///
+/// It never falls back to the bare hostname, so a box with no domain gets no
+/// long node name at all -- `create_name/3` logs `Can't set long node name!`,
+/// `net_sup` reports `{'EXIT', nodistribution}`, and `clean_halt => true` takes
+/// the VM down having run no user code.
+///
+/// The domain comes from `resolv.conf`'s `domain` line and NOT from its
+/// `search` line: `inet_parse:resolv/2` produces `{domain, D}` and
+/// `{search, List}` from different clauses, and `inet_db:add_rc_list/1` routes
+/// them to `{res_set, domain, D}` and `{listop, search, add, D}` respectively.
+/// `create_hostpart/2` reads `res_option(domain)` alone.
+///
+/// DREAM qualified a bare long name from `/proc/sys/kernel/hostname` alone, so
+/// on a host whose `resolv.conf` carries `search` but no `domain` it booted
+/// `n@mizu` where OTP exits 1 -- and `mizu` is not even a qualified name, so it
+/// was a SHORT host part under the long domain. Both halves are asserted here.
+///
+/// `ERL_INET_ETC_DIR` is the hook `inet_config` itself reads ("The Etc variable
+/// enables us to run tests with other configuration files than the normal
+/// ones"), so both engines are driven off the same synthetic `resolv.conf`
+/// rather than off whatever the build host happens to have. The launcher
+/// honours it for the same reason `inet_db` does: one file, one answer.
+#[test]
+fn a_bare_long_name_follows_otp_on_whether_the_resolver_has_a_domain() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+
+    let scratch = scratch_dir("bare-long-name");
+    let with_domain = scratch.join("with-domain");
+    let search_only = scratch.join("search-only");
+    for (dir, body) in [
+        (&with_domain, "domain dream.example\nnameserver 127.0.0.1\n"),
+        (&search_only, "search dream.example\nnameserver 127.0.0.1\n"),
+    ] {
+        std::fs::create_dir_all(dir).expect("scratch etc dir");
+        std::fs::write(dir.join("resolv.conf"), body).expect("write resolv.conf");
+    }
+
+    // A `domain` line qualifies the bare name. Both engines must produce the
+    // SAME node, which is the half that proves DREAM appends the resolver
+    // domain rather than stopping at the kernel hostname.
+    let name = format!("dream_bare_long_{}", std::process::id());
+    let (otp_code, otp_node) = bare_name_outcome(&otp_root, &with_domain, &name, Engine::Otp);
+    let (dream_code, dream_node) = bare_name_outcome(&otp_root, &with_domain, &name, Engine::Dream);
+    assert_eq!(otp_code, Some(0), "pinned OTP reference changed");
+    assert_eq!(
+        otp_node.as_deref(),
+        dream_node.as_deref(),
+        "a bare -name must qualify to the same node on both engines"
+    );
+    let node = otp_node.expect("OTP printed a node name");
+    assert!(
+        node.ends_with(".dream.example'"),
+        "the resolver domain must be appended, not just the hostname: {node}"
+    );
+    assert_eq!(dream_code, Some(0));
+
+    // A `search` line supplies no domain, so OTP refuses. Assert PARITY rather
+    // than a hardcoded refusal: on a host whose canonical name carries a domain
+    // (`inet_config:init/0`'s Linux recovery, e.g. Debian's
+    // `127.0.1.1 host.example.com host`) OTP finds one and boots, and DREAM
+    // must then boot the same node. Either way the two engines agree.
+    let name = format!("dream_bare_nodomain_{}", std::process::id());
+    let (otp_code, otp_node) = bare_name_outcome(&otp_root, &search_only, &name, Engine::Otp);
+    let (dream_code, dream_node) = bare_name_outcome(&otp_root, &search_only, &name, Engine::Dream);
+    assert_eq!(
+        otp_code, dream_code,
+        "exit status must match with no resolver domain \
+         (OTP {otp_code:?} / DREAM {dream_code:?}, node OTP {otp_node:?} / DREAM {dream_node:?})"
+    );
+    assert_eq!(
+        otp_node, dream_node,
+        "node name must match with no resolver domain"
+    );
+    if otp_code == Some(1) {
+        assert_eq!(
+            otp_node, None,
+            "a refused node runs no user code, so nothing prints node()"
+        );
+    }
+}
+
+enum Engine {
+    Otp,
+    Dream,
+}
+
+/// Boot `-name <name>` under `etc_dir` and report `(exit code, node())`.
+///
+/// `node()` is read as the single `NODE ...` line rather than by comparing raw
+/// stdout: OTP writes its `Can't set long node name!` info report and the
+/// `net_sup` crash reports to stdout, while DREAM refuses on stderr before any
+/// of that machinery exists. The observable under test is whether a node came
+/// up and what it was called.
+fn bare_name_outcome(
+    otp_root: &Path,
+    etc_dir: &Path,
+    name: &str,
+    engine: Engine,
+) -> (Option<i32>, Option<String>) {
+    let mut cmd = match engine {
+        Engine::Otp => Command::new(otp_bin(otp_root, "erl")),
+        Engine::Dream => {
+            let mut cmd = Command::new(dream_bin());
+            cmd.arg("erl");
+            cmd
+        }
+    };
+    cmd.args([
+        "-name",
+        name,
+        "-noshell",
+        "-eval",
+        "io:format(\"NODE ~p~n\",[node()]),halt(0).",
+    ])
+    .env("ERL_INET_ETC_DIR", etc_dir)
+    // A refused boot writes `erl_crash.dump` into the CWD; keep it out of the
+    // worktree.
+    .current_dir(etc_dir)
+    .env("DREAM_OTP_ROOT", otp_root)
+    .stderr(Stdio::null());
+    let out = cmd.output().expect("spawn failed");
+    let node = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("NODE ").map(str::to_owned));
+    (out.status.code(), node)
+}
+
+/// A worktree- and process-unique scratch directory. Sibling agent worktrees
+/// run this suite concurrently, so a shared fixed path would have one run
+/// rewriting another's `resolv.conf` mid-boot.
+fn scratch_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dream-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}

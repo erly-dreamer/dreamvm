@@ -365,6 +365,19 @@ remain visible without a stale cache. That read and the loopback hostname
 fallback run off the scheduler; the resumed process constructs the `hostent`
 term.
 
+`resolver_identity` reports the hostname and resolver domain that
+`inet_db:gethostname/0` and `inet_db:res_option(domain)` will answer once the
+kernel application has started. It is the crate's one pre-boot surface: a
+launcher has to name a node before `inet_db` exists, and
+`net_kernel:create_hostpart/2` builds the host part from exactly that pair. The
+derivation follows `inet_config:init/0` in order: the OS hostname split at the
+first dot, then a `domain` line in `resolv.conf`, then the Linux canonical-name
+recovery for a host whose FQDN lives only in the hosts file. A `search` line
+supplies nothing: it feeds `res_search` through a different `inet_db` request
+and `create_hostpart/2` never reads it. `ERL_INET_ETC_DIR` is honoured because
+`inet_config` honours it, so the pre-boot answer and the in-VM one come from one
+file.
+
 ### Modern `socket`
 
 - A failed descriptor conversion leaves the slot `Closed`. The

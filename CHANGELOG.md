@@ -31,6 +31,21 @@ while `net_kernel:longnames()` reported `false`, which is the answer OTP library
 code reads to decide how to name a child. A dotless host is unaffected under
 either domain, and `-name` with a dotted host is unaffected: OTP accepts both.
 
+A bare `-name` now derives its host part from the resolver, and is refused when
+the resolver has no domain. `net_kernel:create_hostpart/2`'s long-name clause
+requires both a hostname and a domain and never falls back to the bare
+hostname, so `erl -name n` on a host whose `/etc/resolv.conf` carries a `search`
+line but no `domain` line prints `Can't set long node name!` and exits 1 without
+running user code. DREAM qualified such a name from the kernel hostname alone
+and booted, and what it booted was not a long node name at all: `n@myhost`
+carries a short host part under the long name domain. Where a domain does exist
+the node is now named `n@myhost.example.com` rather than `n@myhost`. The domain
+is read the way `inet_config` reads it: from the hostname when the hostname is
+fully qualified, then from a `domain` line in `resolv.conf`, then from the
+host's canonical name (which is where a Debian-style `/etc/hosts` supplies it).
+A `search` line does not supply a domain, on DREAM or on OTP. `-sname` and an
+explicit `name@host` are unaffected.
+
 Passing bare Erlang runtime flags to `dreamvm` now starts the VM. Any first
 argument beginning with `-` or `+`, other than `--help`/`-h` and
 `--version`/`-V`, is read as an emulator command line and runs as though it had

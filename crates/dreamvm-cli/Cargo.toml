@@ -27,6 +27,12 @@ dreamvm-error = { path = "../dreamvm-error" }
 # Filename-encoding override (+fnl/+fnu/+fna): the boot path installs the
 # resolved encoding so file:native_name_encoding/0 reports it.
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
+# `inet_config`'s host/domain derivation, read before the VM exists. The
+# launcher must name the node before `inet_db` is running, so it takes the
+# hostname and resolver domain from the crate that already owns DREAM's
+# OS-resolver access rather than inventing a second rule for them. Layer 6 dep,
+# downward from the CLI at layer 9.
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 # Runtime code search path: -pa/-pz/ERL_LIBS resolve a module name to a .beam
 # on disk (ADR 0010). Layer 7 dep, downward from the CLI at layer 9.
 dreamvm-code-server = { path = "../dreamvm-code-server" }

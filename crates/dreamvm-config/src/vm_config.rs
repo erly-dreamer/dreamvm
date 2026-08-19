@@ -308,6 +308,94 @@ pub fn node_name_contradicts_domain(node: &str, mode: NodeNameMode) -> bool {
     !mode.is_long() && name_domain_forced_by(node) == Some(NodeNameMode::Long)
 }
 
+/// Why `net_kernel:create_hostpart/2` refused to build a host part for a bare
+/// node name.
+///
+/// The two variants are OTP's own `{error, short}` and `{error, long}`, which
+/// `create_name/3` renders as `Can't set short node name!` / `Can't set long
+/// node name!` before answering `{error, badarg}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BareNameHostError {
+    /// `{error, short}`: no hostname at all.
+    Short,
+    /// `{error, long}`: no hostname, or no resolver domain to qualify it with.
+    Long,
+}
+
+impl BareNameHostError {
+    /// The word OTP splices into `Can't set ~s node name!`
+    /// (`lists:concat(["Can't set ", Type, " node name!\n" ...])`).
+    pub const fn otp_name_domain_word(self) -> &'static str {
+        match self {
+            Self::Short => "short",
+            Self::Long => "long",
+        }
+    }
+}
+
+/// The host part OTP builds for a node name that carries no `@`, or the error
+/// it refuses with.
+///
+/// This is the other half of `net_kernel:create_hostpart/2` from
+/// [`node_name_contradicts_domain`]: that function covers the clauses for a
+/// name with an explicit host, this one covers the clauses for a bare name.
+/// They are one OTP function and belong in one place -- splitting them is how
+/// the long arm went missing while the short arm was enforced.
+///
+/// ```erlang
+/// {_,shortnames} ->
+///     case inet_db:gethostname() of
+///         H when is_list(H), length(H)>0 -> {ok,"@" ++ H};
+///         _ -> {error,short}
+///     end;
+/// {_,longnames} ->
+///     case {inet_db:gethostname(),inet_db:res_option(domain)} of
+///         {H,D} when is_list(D), is_list(H), length(D)> 0, length(H)>0 ->
+///             {ok,"@" ++ H ++ "." ++ D};
+///         _ -> {error,long}
+///     end
+/// ```
+///
+/// Note what the long clause does NOT do: it never falls back to the bare
+/// hostname. Both `inet_db:gethostname()` and `inet_db:res_option(domain)` must
+/// be non-empty, and a box with no resolver domain gets no long node name at
+/// all. On a host whose `/etc/resolv.conf` carries `search` but no `domain`,
+/// `erl -name n` therefore exits 1 having run no user code.
+///
+/// `hostname` is the SHORT hostname (`inet_db:gethostname/0` reports the OS
+/// hostname up to the first dot), so the long arm rebuilds the fully-qualified
+/// name as `Host ++ "." ++ Domain` rather than reusing an FQDN verbatim. The
+/// two agree whenever the domain came from the hostname itself, and the
+/// resolver's `domain` wins when it disagrees -- which is OTP's precedence, not
+/// a choice made here.
+///
+/// The returned host part omits the leading `@` that OTP's string carries;
+/// callers join it to the name themselves.
+///
+/// # Errors
+///
+/// [`BareNameHostError::Short`] when short names were selected and there is no
+/// hostname, and [`BareNameHostError::Long`] when long names were selected and
+/// either the hostname or the resolver domain is empty. These are OTP's own
+/// `{error, short}` and `{error, long}`, which `create_name/3` turns into
+/// `{error, badarg}` after logging `Can't set <type> node name!`.
+pub fn bare_name_host_part(
+    hostname: &str,
+    resolver_domain: &str,
+    mode: NodeNameMode,
+) -> Result<String, BareNameHostError> {
+    if mode.is_long() {
+        if hostname.is_empty() || resolver_domain.is_empty() {
+            return Err(BareNameHostError::Long);
+        }
+        return Ok(format!("{hostname}.{resolver_domain}"));
+    }
+    if hostname.is_empty() {
+        return Err(BareNameHostError::Short);
+    }
+    Ok(hostname.to_owned())
+}
+
 /// The fully-resolved VM configuration: every field concrete, defaults filled.
 ///
 /// This is the post-precedence view the rest of the VM consumes. Use
@@ -3200,6 +3288,51 @@ mod tests {
         // `split_node/1` splits at the FIRST `@`, so a dot after a later `@` is
         // still inside the host part and still decides.
         assert!(node_name_contradicts_domain("n@a@b.c", NodeNameMode::Short));
+    }
+
+    /// The bare-name clauses of the same OTP function. The long arm needs a
+    /// resolver domain and never falls back to the bare hostname, which is what
+    /// makes `erl -name n` exit 1 on a box whose `resolv.conf` carries `search`
+    /// but no `domain`.
+    ///
+    /// Verified against the pinned OTP (29.0.5) with `ERL_INET_ETC_DIR` pointed
+    /// at each shape: with `domain lincracy.internal`, `erl -name n` boots
+    /// `n@mizu.lincracy.internal`; with `search lincracy.internal` alone it
+    /// exits 1 with `{'EXIT', nodistribution}` having run no user code.
+    #[test]
+    fn a_bare_long_name_needs_a_resolver_domain_and_a_short_one_does_not() {
+        assert_eq!(
+            bare_name_host_part("mizu", "lincracy.internal", NodeNameMode::Long).unwrap(),
+            "mizu.lincracy.internal"
+        );
+        assert_eq!(
+            bare_name_host_part("mizu", "lincracy.internal", NodeNameMode::Short).unwrap(),
+            "mizu",
+            "the short arm reads gethostname() alone and never appends the domain"
+        );
+
+        // No domain: the long arm refuses, the short arm does not care.
+        assert_eq!(
+            bare_name_host_part("mizu", "", NodeNameMode::Long),
+            Err(BareNameHostError::Long)
+        );
+        assert_eq!(
+            bare_name_host_part("mizu", "", NodeNameMode::Short).unwrap(),
+            "mizu"
+        );
+
+        // No hostname: both arms refuse, each with its own word, because
+        // `create_name/3` splices the error type into the logged message.
+        assert_eq!(
+            bare_name_host_part("", "lincracy.internal", NodeNameMode::Long),
+            Err(BareNameHostError::Long)
+        );
+        assert_eq!(
+            bare_name_host_part("", "", NodeNameMode::Short),
+            Err(BareNameHostError::Short)
+        );
+        assert_eq!(BareNameHostError::Long.otp_name_domain_word(), "long");
+        assert_eq!(BareNameHostError::Short.otp_name_domain_word(), "short");
     }
 
     #[test]

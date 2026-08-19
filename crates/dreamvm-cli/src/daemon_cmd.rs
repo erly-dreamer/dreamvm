@@ -3980,7 +3980,28 @@ async fn run_node(
     let config = if let Some(ref name) = config.node
         && !name.contains('@')
     {
-        let host = local_hostname_for_node(config.node_name_mode);
+        // The long arm is not a formality. `create_hostpart/2` requires BOTH
+        // `inet_db:gethostname()` and `inet_db:res_option(domain)` to be
+        // non-empty and never falls back to the bare hostname, so a box whose
+        // `/etc/resolv.conf` carries `search` but no `domain` gets no long node
+        // name at all: `erl -name n` exits 1 having run no user code. DREAM
+        // qualified from the kernel hostname alone and booted `n@mizu`, which
+        // is not even a qualified name -- a short host part under the long
+        // domain.
+        let host = match host_part_for_bare_name(config.node_name_mode) {
+            Ok(host) => host,
+            Err(refusal) => {
+                let word = refusal.otp_name_domain_word();
+                return Err(DaemonError::exception(format!(
+                    "Can't set {word} node name!\nPlease check your configuration\n\
+                     (no resolver domain for {name}; a long node name needs one, and \
+                     this host's resolver has none. A `search` line does not supply it \
+                     -- `create_hostpart/2` reads `domain` alone. Set `domain` in \
+                     resolv.conf, give the host an FQDN, or pass an explicit \
+                     {name}@host.)"
+                )));
+            }
+        };
         let qualified = format!("{name}@{host}");
         daemon_note!("dreamvm daemon: qualified node name {name} -> {qualified}");
         VmConfig {
@@ -6501,29 +6522,74 @@ fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf> {
 ///    `name@host` rather than failing to start.
 ///
 /// The leading whitespace/newline `/proc` appends is trimmed.
-fn local_hostname_for_node(mode: NodeNameMode) -> String {
-    let from_proc = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let hostname = from_proc
-        .or_else(|| {
-            std::env::var_os("HOSTNAME")
-                .map(|hostname| hostname.to_string_lossy().trim().to_string())
-                .filter(|hostname| !hostname.is_empty())
-        })
-        .unwrap_or_else(|| "localhost".to_owned());
-    hostname_for_name_mode(hostname, mode.is_long())
+/// The host part for a bare node name, or the error OTP refuses it with.
+///
+/// `net_kernel:create_hostpart/2` builds this from `inet_db:gethostname()` and,
+/// under long names, `inet_db:res_option(domain)`. DREAM has to answer before
+/// the VM exists -- the native `DreamNode` is constructed with a fully
+/// qualified name -- so the resolver view comes from
+/// `dreamvm_bif_inet::resolver_identity`, which replicates `inet_config`'s own
+/// derivation (hostname split, `resolv.conf`'s `domain` line, then the Linux
+/// canonical-name recovery) from the same inputs and the same
+/// `ERL_INET_ETC_DIR` override.
+///
+/// The rules themselves live in `dreamvm-config` beside the explicit-host
+/// clauses of the same OTP function, so both halves of `create_hostpart/2` stay
+/// together.
+///
+/// `"localhost"` remains the last-resort hostname for a box whose kernel
+/// hostname is unreadable, matching what this path has always done; it does not
+/// invent a domain, so the long arm still refuses there exactly as OTP does.
+fn host_part_for_bare_name(
+    mode: NodeNameMode,
+) -> Result<String, dreamvm_config::BareNameHostError> {
+    let identity = dreamvm_bif_inet::resolver_identity();
+    let hostname = shell_hostname_fallback(identity.hostname);
+    dreamvm_config::bare_name_host_part(&hostname, &identity.domain, mode)
 }
 
-fn hostname_for_name_mode(hostname: String, long_names: bool) -> String {
-    if long_names {
+/// `$HOSTNAME` then `"localhost"`, for a box whose kernel hostname is
+/// unreadable. `inet_config` has no such fallback -- it takes `"nohost"` and
+/// refuses -- but DREAM has always preferred naming the node over failing to
+/// start, and a hostname this path invents is still subject to the long arm's
+/// domain requirement.
+fn shell_hostname_fallback(hostname: String) -> String {
+    let shell = std::env::var_os("HOSTNAME")
+        .map(|hostname| hostname.to_string_lossy().trim().to_string())
+        .filter(|hostname| !hostname.is_empty());
+    hostname_or_fallback(hostname, shell)
+}
+
+/// The pure half of [`shell_hostname_fallback`], so the precedence is testable
+/// without mutating the process environment.
+///
+/// `$HOSTNAME` is shortened at the first dot the way `inet_db:gethostname/0`
+/// reports the kernel hostname, because that variable commonly carries an FQDN
+/// and the long arm appends the resolver domain to whatever it is given.
+fn hostname_or_fallback(hostname: String, shell_hostname: Option<String>) -> String {
+    if !hostname.is_empty() && hostname != "nohost" {
         return hostname;
     }
-    match hostname.split_once('.') {
-        Some((short, _)) => short.to_owned(),
-        None => hostname,
-    }
+    shell_hostname
+        .map(|hostname| match hostname.split_once('.') {
+            Some((short, _)) => short.to_owned(),
+            None => hostname,
+        })
+        .unwrap_or_else(|| "localhost".to_owned())
+}
+
+/// The infallible host part used to qualify a REMSH TARGET and the runtime
+/// `net_kernel:start/1` name, neither of which is this node's own boot-time
+/// name and neither of which OTP refuses through `create_hostpart/2`.
+///
+/// A long-name box with no resolver domain has no qualified host to offer, so
+/// this keeps the bare hostname there rather than failing a remote-shell
+/// address the operator can always spell out in full.
+fn local_hostname_for_node(mode: NodeNameMode) -> String {
+    let identity = dreamvm_bif_inet::resolver_identity();
+    let hostname = shell_hostname_fallback(identity.hostname);
+    let host_part = dreamvm_config::bare_name_host_part(&hostname, &identity.domain, mode);
+    host_part.unwrap_or(hostname)
 }
 
 /// Reference: `lib/kernel/src/heart.erl::check_start_heart/0`.
@@ -16176,20 +16242,19 @@ mod tests {
         tokens.iter().map(|t| t.to_string()).collect()
     }
 
+    /// The resolver already reports the hostname short (`inet_db:gethostname/0`
+    /// splits at the first dot), so the fallback only fires when there is no
+    /// hostname at all -- and it must shorten `$HOSTNAME` the same way, since
+    /// that variable commonly carries an FQDN.
     #[test]
-    fn short_name_hostname_drops_the_domain_suffix() {
-        assert_eq!(
-            hostname_for_name_mode("host.example.test".to_owned(), false),
-            "host"
-        );
-    }
-
-    #[test]
-    fn long_name_hostname_preserves_the_domain_suffix() {
-        assert_eq!(
-            hostname_for_name_mode("host.example.test".to_owned(), true),
-            "host.example.test"
-        );
+    fn the_shell_hostname_fallback_only_fires_without_a_resolver_hostname() {
+        let shell = || Some("shell.example.test".to_owned());
+        assert_eq!(hostname_or_fallback("host".to_owned(), shell()), "host");
+        // `inet_config:set_hostname({ok,[]})` names an unreadable hostname
+        // "nohost"; that is the sentinel, not a real host to name a node after.
+        assert_eq!(hostname_or_fallback("nohost".to_owned(), shell()), "shell");
+        assert_eq!(hostname_or_fallback(String::new(), shell()), "shell");
+        assert_eq!(hostname_or_fallback(String::new(), None), "localhost");
     }
 
     #[test]

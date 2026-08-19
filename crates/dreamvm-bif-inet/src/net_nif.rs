@@ -892,6 +892,72 @@ fn pkttype_term(pkttype: u8) -> Term {
     atom(name)
 }
 
+// ---------------------------------------------------------------------------
+// Canonical name lookup (inet_config's Linux domain fallback)
+// ---------------------------------------------------------------------------
+
+/// The canonical name `getaddrinfo(3)` reports for `host`, or `None` when the
+/// lookup fails or reports no canonical name.
+///
+/// This is the Rust side of `inet_config:init/0`'s Linux-only recovery step:
+///
+/// ```erlang
+/// case inet_db:res_option(domain) of
+///     "" ->
+///         case inet:gethostbyname(inet_db:gethostname()) of
+///             {ok,#hostent{h_name = []}} -> ok;
+///             {ok,#hostent{h_name = HostName}} -> set_hostname({ok,HostName});
+///             _ -> ok
+///         end;
+///     _ -> ok
+/// end
+/// ```
+///
+/// `inet:gethostbyname/1` under the default `lookup` of `[native]` resolves
+/// through the OS resolver and reports `h_name` as the canonical name, which is
+/// what `AI_CANONNAME` returns here. This is the step that gives a domain to
+/// the mainstream Linux layout where the kernel hostname is short and the FQDN
+/// lives only in `/etc/hosts` (Debian's `127.0.1.1 host.example.com host`), so
+/// skipping it would refuse `-name` on hosts where OTP boots it.
+///
+/// `ai_socktype` is pinned to `SOCK_STREAM` so a host with several service
+/// entries yields one node per address rather than one per socket type; only
+/// the first node's `ai_canonname` is read, and `getaddrinfo` sets it on the
+/// first node alone.
+pub(crate) fn canonical_hostname(host: &str) -> Option<String> {
+    let host_c = CString::new(host).ok()?;
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_flags = libc::AI_CANONNAME;
+    hints.ai_family = libc::AF_UNSPEC;
+    hints.ai_socktype = libc::SOCK_STREAM;
+    let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: `host_c` is a valid NUL-terminated C string that outlives the
+    // call, `hints` is a fully-initialised `addrinfo` owned by this frame, and
+    // the list allocated into `res` is freed with `freeaddrinfo` below. No
+    // pointer escapes: the canonical name is copied into an owned `String`.
+    let rc = unsafe { libc::getaddrinfo(host_c.as_ptr(), std::ptr::null(), &hints, &mut res) };
+    if rc != 0 || res.is_null() {
+        return None;
+    }
+    // SAFETY: `res` is a non-null node `getaddrinfo` returned, valid until the
+    // `freeaddrinfo` below. `ai_canonname` is either NULL or a NUL-terminated
+    // string owned by the same allocation, so it is copied out before the free.
+    let canonical = unsafe {
+        let node = &*res;
+        if node.ai_canonname.is_null() {
+            None
+        } else {
+            std::ffi::CStr::from_ptr(node.ai_canonname)
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        }
+    };
+    // SAFETY: `res` is the head `getaddrinfo` returned and has not been freed.
+    unsafe { libc::freeaddrinfo(res) };
+    canonical.filter(|name| !name.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
