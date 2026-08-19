@@ -5646,7 +5646,7 @@ impl ProcessKernel {
                 ack,
             } => {
                 let outcome = if deferred {
-                    self.table.prepare_native_timer_with_ref(
+                    self.state_mut().prepare_native_timer_with_ref(
                         ref_,
                         &dest,
                         after_ms,
@@ -5654,7 +5654,7 @@ impl ProcessKernel {
                         wrapped,
                     )
                 } else {
-                    self.table.arm_native_timer_with_ref(
+                    self.state_mut().arm_native_timer_with_ref(
                         ref_,
                         &dest,
                         after_ms,
@@ -5669,7 +5669,7 @@ impl ProcessKernel {
                 }
             }
             HostOp::CommitNativeTimer { ref_ } => {
-                self.table.commit_prepared_native_timer(&ref_);
+                self.state_mut().commit_prepared_native_timer(&ref_);
             }
             HostOp::ArmSubstrateTimer {
                 owner: _,

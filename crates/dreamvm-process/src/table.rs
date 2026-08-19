@@ -3853,7 +3853,9 @@ impl ProcessState {
         true
     }
 
-    /// Return whether a local alias carries priority authority.
+    /// Whether `alias` is a live *priority alias* (EEP-76). Consulted on the
+    /// `erlang:send/3 [priority]` path: a message is delivered with priority only
+    /// when the option is set AND the destination is an active priority alias.
     #[doc(hidden)]
     pub fn is_priority_alias(&self, alias: &DreamRef) -> bool {
         alias.local_parts(&self.identity_domain).is_some()
@@ -4452,7 +4454,25 @@ impl ProcessState {
         ))
     }
 
-    /// Arm one native timer with an exact caller-supplied reference.
+    /// Arm a native one-shot timer keyed by a **caller-supplied** `timer_ref`,
+    /// rather than a freshly-minted one. This is the scheduler-side operation
+    /// used by Rust process timers and scheduler-owned fibers.
+    ///
+    /// Identical validation, off-heap detach, and wheel semantics as
+    /// [`Self::arm_native_timer`], except that the wheel is keyed by the exact
+    /// `timer_ref` the caller already retained. A later
+    /// [`Self::access_native_timer`] call uses the same key for read or
+    /// cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
+    /// term that is neither a local pid nor an atom, so the caller can raise
+    /// `badarg`. Also returns it when `timer_ref` does not carry this VM's
+    /// identity-domain local parts
+    /// ([`TimerRefError::ForeignIdentity`](dreamvm_timer::TimerRefError::ForeignIdentity)
+    /// from the wheel), collapsed into the same opaque `SendError` rather
+    /// than widening this function's error type for that one case.
     #[doc(hidden)]
     pub fn arm_native_timer_with_ref(
         &mut self,
@@ -4480,7 +4500,11 @@ impl ProcessState {
             .map_err(|_| SendError::BadTarget)
     }
 
-    /// Retain one caller-keyed timer without making it live.
+    /// Validate and retain a caller-keyed timer without making it live.
+    ///
+    /// Async process homes use this as the prepare half of handle ownership
+    /// transfer. [`Self::commit_prepared_native_timer`] publishes it only after
+    /// the caller resumes and is ready to return the ref.
     #[doc(hidden)]
     pub fn prepare_native_timer_with_ref(
         &mut self,
@@ -4511,7 +4535,7 @@ impl ProcessState {
         Ok(())
     }
 
-    /// Publish one retained caller-keyed timer.
+    /// Publish a prepared async timer to the live wheel.
     #[doc(hidden)]
     pub fn commit_prepared_native_timer(&mut self, timer_ref: &DreamRef) -> bool {
         if timer_ref.local_parts(&self.identity_domain).is_none() {
@@ -12234,19 +12258,6 @@ impl ProcessTable {
         true
     }
 
-    /// Whether `alias` is a live *priority alias* (EEP-76). Consulted on the
-    /// `erlang:send/3 [priority]` path: a message is delivered with priority only
-    /// when the option is set AND the destination is an active priority alias.
-    pub fn is_priority_alias(&self, alias: &DreamRef) -> bool {
-        if alias.local_parts(&self.identity_domain).is_none() {
-            return false;
-        }
-        self.alias_table
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_priority(alias)
-    }
-
     /// Resolve an alias ref to its owner pid via the node-global alias table.
     pub fn resolve_alias(&self, alias: &DreamRef) -> Option<Pid> {
         alias.local_parts(&self.identity_domain)?;
@@ -12590,120 +12601,8 @@ impl ProcessTable {
         ))
     }
 
-    /// Arm a native one-shot timer keyed by a **caller-supplied** `timer_ref`,
-    /// rather than a freshly-minted one. This is the scheduler-side operation
-    /// used by Rust process timers and scheduler-owned fibers.
-    ///
-    /// Identical validation, off-heap detach, and wheel semantics as
-    /// [`Self::arm_native_timer`], except the wheel is keyed by `timer_ref`: a
-    /// The caller retains the ref before the scheduler applies the operation,
-    /// so this method installs that exact ref in the wheel. A later
-    /// [`Self::access_native_timer`] call uses the same key for read or
-    /// cancellation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
-    /// term that is neither a local pid nor an atom, so the caller can raise
-    /// `badarg`. Also returns it when `timer_ref` does not carry this VM's
-    /// identity-domain local parts
-    /// ([`TimerRefError::ForeignIdentity`](dreamvm_timer::TimerRefError::ForeignIdentity)
-    /// from the wheel), collapsed into the same opaque `SendError` rather
-    /// than widening this function's error type for that one case.
-    pub fn arm_native_timer_with_ref(
-        &mut self,
-        timer_ref: DreamRef,
-        dest: &Term,
-        delay_ms: u64,
-        msg: Term,
-        wrapped: bool,
-    ) -> Result<(), SendError> {
-        match dest.view() {
-            ReprView::Pid(p) if p.local_parts(&self.identity_domain).is_some() => {}
-            ReprView::Atom(_) => {}
-            _ => return Err(SendError::BadTarget),
-        }
-        let kind = if wrapped {
-            dreamvm_timer::DeliveryKind::Wrapped
-        } else {
-            dreamvm_timer::DeliveryKind::Bare
-        };
-        let now = dreamvm_timer::now_ms();
-        self.timers
-            .start_with_ref(
-                timer_ref,
-                now,
-                delay_ms,
-                dreamvm_term::OffHeapTerm::detach(dest),
-                dreamvm_term::OffHeapTerm::detach(&msg),
-                kind,
-            )
-            .map_err(|_| SendError::BadTarget)?;
-        Ok(())
-    }
-
-    /// Validate and retain a caller-keyed timer without making it live.
-    ///
-    /// Async process homes use this as the prepare half of handle ownership
-    /// transfer. [`Self::commit_prepared_native_timer`] publishes it only after
-    /// the caller resumes and is ready to return the ref.
-    #[doc(hidden)]
-    pub fn prepare_native_timer_with_ref(
-        &mut self,
-        timer_ref: DreamRef,
-        dest: &Term,
-        delay_ms: u64,
-        msg: Term,
-        wrapped: bool,
-    ) -> Result<(), SendError> {
-        if timer_ref.local_parts(&self.identity_domain).is_none() {
-            return Err(SendError::BadTarget);
-        }
-        match dest.view() {
-            ReprView::Pid(p) if p.local_parts(&self.identity_domain).is_some() => {}
-            ReprView::Atom(_) => {}
-            _ => return Err(SendError::BadTarget),
-        }
-        let kind = if wrapped {
-            dreamvm_timer::DeliveryKind::Wrapped
-        } else {
-            dreamvm_timer::DeliveryKind::Bare
-        };
-        self.prepared_native_timers.insert(
-            timer_ref,
-            PreparedNativeTimer {
-                dest: OffHeapTerm::detach(dest),
-                msg: OffHeapTerm::detach(&msg),
-                deadline: dreamvm_timer::now_ms().saturating_add(delay_ms),
-                kind,
-            },
-        );
-        Ok(())
-    }
-
-    /// Publish a prepared async timer to the live wheel.
-    #[doc(hidden)]
-    pub fn commit_prepared_native_timer(&mut self, timer_ref: &DreamRef) -> bool {
-        if timer_ref.local_parts(&self.identity_domain).is_none() {
-            return false;
-        }
-        let Some(prepared) = self.prepared_native_timers.remove(timer_ref) else {
-            return false;
-        };
-        let now = dreamvm_timer::now_ms();
-        let installed = self.timers.start_with_ref(
-            timer_ref.clone(),
-            now,
-            prepared.deadline.saturating_sub(now),
-            prepared.dest,
-            prepared.msg,
-            prepared.kind,
-        );
-        installed.is_ok()
-    }
-
     /// Cancel (`cancel = true`) or read (`cancel = false`) a native timer armed
-    /// by [`Self::arm_native_timer`] or [`Self::arm_native_timer_with_ref`] in
+    /// by [`Self::arm_native_timer`] or [`ProcessState::arm_native_timer_with_ref`] in
     /// this scheduler's wheel. Returns the
     /// milliseconds remaining until it would fire, or `None` if it already
     /// fired / was cancelled / is not a live timer of this scheduler. Reading is

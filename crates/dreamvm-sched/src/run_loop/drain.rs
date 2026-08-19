@@ -3409,7 +3409,7 @@ impl Scheduler {
                 ack,
             } => {
                 let outcome = if deferred {
-                    self.kernel.table.prepare_native_timer_with_ref(
+                    self.kernel.state_mut().prepare_native_timer_with_ref(
                         ref_,
                         dest.as_term(),
                         after_ms,
@@ -3417,7 +3417,7 @@ impl Scheduler {
                         wrapped,
                     )
                 } else {
-                    self.kernel.table.arm_native_timer_with_ref(
+                    self.kernel.state_mut().arm_native_timer_with_ref(
                         ref_,
                         dest.as_term(),
                         after_ms,
@@ -3433,7 +3433,7 @@ impl Scheduler {
             }
 
             HostOp::CommitNativeTimer { ref_ } => {
-                self.kernel.table.commit_prepared_native_timer(&ref_);
+                self.kernel.state_mut().commit_prepared_native_timer(&ref_);
             }
 
             HostOp::ArmSubstrateTimer {
@@ -5625,7 +5625,7 @@ impl Scheduler {
                     // `prio & ERTS_ML_FLG_PRIO_ALIAS` gate,
                     // `erl_proc_sig_queue.c:4670`) -- the exit-signal twin of the
                     // AliasSend priority gate below.
-                    let is_prio = priority && self.kernel.table.is_priority_alias(&alias);
+                    let is_prio = priority && self.kernel.state().is_priority_alias(&alias);
                     let exit_reason = term_to_exit_reason_sched(reason_term.into_term());
                     // Same opcode-level token the pid- and name-targeted arms
                     // install; `erts_proc_sig_send_dist_exit` receives it for

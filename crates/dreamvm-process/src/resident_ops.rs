@@ -674,7 +674,10 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn is_priority_alias(&self, alias: &DreamRef) -> bool {
-        ProcessTable::is_priority_alias(self, alias)
+        // Naming `ProcessTable` here would resolve to THIS method: the inherent
+        // duplicate is gone, so the qualified path finds the trait impl and
+        // recurses forever. The state half owns the single body.
+        crate::ProcessState::is_priority_alias(self, alias)
     }
 
     fn stage_prepared_nif_send_trace(
