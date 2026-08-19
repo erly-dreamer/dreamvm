@@ -244,6 +244,38 @@ impl NodeNameMode {
     }
 }
 
+/// The name domain a node name can actually run under, when the name alone
+/// decides it.
+///
+/// OTP does not treat this as a free choice. `net_kernel:create_hostpart/2`
+/// (`lib/kernel/src/net_kernel.erl`) matches the host part against the selected
+/// domain, and under `shortnames` a host containing a `.` is rejected outright:
+///
+/// ```erlang
+/// {[$@,_|_],shortnames} ->
+///     case lists:member($., Host) of
+///         true -> {error,short};
+///         _ -> validate_hostname(Host)
+///     end;
+/// ```
+///
+/// which surfaces as `Can't set short node name!` and `{error, badarg}`. So a
+/// name whose explicit host part is dotted has exactly one valid domain, and a
+/// source that supplies such a name has decided the domain whether or not it
+/// also named a flag.
+///
+/// The converse is NOT decisive and deliberately returns `None`: a dotless
+/// explicit host (`foo@myhost`) is accepted under both domains, and a bare name
+/// with no host at all is qualified from the local hostname under both. Only
+/// the dotted case is forced.
+///
+/// `Host` is everything from the FIRST `@` onward, matching OTP's
+/// `split_node/1` (`lists:splitwith(fun(C) -> C =/= $@ end, ...)`).
+fn name_domain_forced_by(node: &str) -> Option<NodeNameMode> {
+    let host = node.split_once('@')?.1;
+    host.contains('.').then_some(NodeNameMode::Long)
+}
+
 /// The fully-resolved VM configuration: every field concrete, defaults filled.
 ///
 /// This is the post-precedence view the rest of the VM consumes. Use
@@ -2161,21 +2193,37 @@ pub fn resolve(
     // qualification applied when the resolved node name is bare.
     let cli_node = subst_opt(cli.node.clone());
     let file_node = subst_opt(file.node.clone());
-    let (node, node_name_mode) = match (&cli_node, env.release_distribution.as_deref()) {
-        (Some(node), _) => (
-            Some(node.clone()),
-            cli.node_name_mode.unwrap_or(defaults.node_name_mode),
-        ),
-        (None, Some("none")) => (None, defaults.node_name_mode),
+    // Each arm resolves the node and the domain its SOURCE selected, if any.
+    // `None` means the source named a node without choosing an OTP flag form
+    // (`dream.toml`'s `node`, `DREAM_NODE`, or a CLI node that carried no
+    // `-name`/`-sname`); the name itself then gets to decide before the default
+    // applies. Sources that DID choose keep winning, unchanged.
+    let (node, selected_mode) = match (&cli_node, env.release_distribution.as_deref()) {
+        (Some(node), _) => (Some(node.clone()), cli.node_name_mode),
+        (None, Some("none")) => (None, Some(defaults.node_name_mode)),
         (None, release_distribution) => (
             env.node.clone().or(file_node).or(defaults.node),
             match release_distribution {
-                Some("name") => NodeNameMode::Long,
-                Some("sname") | None => NodeNameMode::Short,
-                Some(_) => defaults.node_name_mode,
+                Some("name") => Some(NodeNameMode::Long),
+                Some("sname") => Some(NodeNameMode::Short),
+                None => None,
+                Some(_) => Some(defaults.node_name_mode),
             },
         ),
     };
+    // An unselected domain is derived from the resolved name, because a dotted
+    // host part has only one domain OTP will run it under (see
+    // `name_domain_forced_by`). Without this, `node = "n@127.0.0.1"` in
+    // `dream.toml` resolved to `shortnames` while the node ran a long name, and
+    // `net_kernel:longnames/0` then contradicted the name in use -- which OTP
+    // code reads and acts on. `peer:start/1` is the sharpest case: `name_arg/3`
+    // (`lib/stdlib/src/peer.erl`) takes `net_kernel:longnames()` when the caller
+    // passes no `longnames` option and emits `-sname` for `false`, so the child
+    // was launched with a short name on a dotted host and could never connect
+    // back to its long-named origin.
+    let node_name_mode = selected_mode
+        .or_else(|| node.as_deref().and_then(name_domain_forced_by))
+        .unwrap_or(defaults.node_name_mode);
     let cookie = first_some([&cli.cookie, &env.cookie, &file.cookie]).or(defaults.cookie);
 
     // Code paths come only from dream.toml (the file-level rung of ADR 0010);
@@ -2960,6 +3008,124 @@ mod tests {
             assert_eq!(cfg.node.as_deref(), Some("release_node"));
             assert_eq!(cfg.node_name_mode, expected);
         }
+    }
+
+    /// A node name whose host part is dotted has exactly ONE domain OTP will
+    /// run it under, so a source that supplies such a name has decided the
+    /// domain even without naming a flag.
+    ///
+    /// `net_kernel:create_hostpart/2` rejects a dotted host under `shortnames`
+    /// outright (`lists:member($., Host) -> {error,short}`), which surfaces as
+    /// `Can't set short node name!` and `{error, badarg}`.
+    ///
+    /// Before this, `node = "n@127.0.0.1"` in `dream.toml` resolved to
+    /// `shortnames` while the node ran a long name, so `net_kernel:longnames/0`
+    /// contradicted the name actually in use. OTP code reads that answer and
+    /// acts on it: `peer:start/1`'s `name_arg/3` takes it when the caller passes
+    /// no `longnames` option and emits `-sname` for `false`, launching a child
+    /// that can never connect back to its long-named origin.
+    #[test]
+    fn an_unflagged_dotted_node_name_resolves_to_longnames() {
+        for source in ["file", "env"] {
+            let (env, file) = match source {
+                "env" => (
+                    EnvOverrides {
+                        node: Some("n@127.0.0.1".into()),
+                        ..EnvOverrides::default()
+                    },
+                    DreamToml::default(),
+                ),
+                _ => (
+                    EnvOverrides::default(),
+                    DreamToml {
+                        node: Some("n@127.0.0.1".into()),
+                        ..DreamToml::default()
+                    },
+                ),
+            };
+            let cfg = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
+            assert_eq!(cfg.node.as_deref(), Some("n@127.0.0.1"));
+            assert_eq!(
+                cfg.node_name_mode,
+                NodeNameMode::Long,
+                "a dotted host part from the {source} rung cannot be a shortnames node"
+            );
+        }
+    }
+
+    /// The converse is NOT decisive, so nothing else moves.
+    ///
+    /// A dotless explicit host is valid under both domains, and a bare name is
+    /// qualified from the local hostname under both, so both keep the
+    /// established `Short` default.
+    #[test]
+    fn an_unflagged_dotless_or_bare_node_name_keeps_the_short_default() {
+        for name in ["n@myhost", "bare_name"] {
+            let file = DreamToml {
+                node: Some(name.into()),
+                ..DreamToml::default()
+            };
+            let cfg = resolve(
+                &CliOverrides::default(),
+                &EnvOverrides::default(),
+                &file,
+                &VmFlags::default(),
+            );
+            assert_eq!(
+                cfg.node_name_mode,
+                NodeNameMode::Short,
+                "{name} is valid under both domains and must keep the default"
+            );
+        }
+    }
+
+    /// Every source that DOES select a domain keeps winning over the
+    /// derivation, including when it selects the domain the name cannot run
+    /// under -- reproducing a configuration OTP would also reject beats
+    /// silently repairing it.
+    #[test]
+    fn an_explicitly_selected_domain_still_wins_over_a_dotted_name() {
+        // `-sname` / `--sname` through the CLI rung.
+        let cli = CliOverrides {
+            node: Some("n@127.0.0.1".into()),
+            node_name_mode: Some(NodeNameMode::Short),
+            ..CliOverrides::default()
+        };
+        let cfg = resolve(
+            &cli,
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.node_name_mode, NodeNameMode::Short);
+
+        // `RELEASE_DISTRIBUTION=sname` through the environment rung.
+        let env = EnvOverrides {
+            node: Some("n@127.0.0.1".into()),
+            release_distribution: Some("sname".into()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.node_name_mode, NodeNameMode::Short);
+
+        // `--name` still selects long names for a name the rule would not force.
+        let cli = CliOverrides {
+            node: Some("n@myhost".into()),
+            node_name_mode: Some(NodeNameMode::Long),
+            ..CliOverrides::default()
+        };
+        let cfg = resolve(
+            &cli,
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.node_name_mode, NodeNameMode::Long);
     }
 
     #[test]

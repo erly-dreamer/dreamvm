@@ -92,6 +92,20 @@ configuration resolution so the launcher qualifies a bare short name with the
 short hostname and a bare long name with the full hostname. An explicit CLI
 option can be layered over that result with `CliOverrides::merge_over`.
 
+A source that names a node without choosing a flag form (`dream.toml`'s `node`,
+`DREAM_NODE`) leaves the domain unselected, and the resolved name then decides
+it before the default applies. This is not a preference: OTP's
+`net_kernel:create_hostpart/2` rejects a host part containing a `.` under
+`shortnames` outright, so a dotted name has exactly one domain it can run under.
+Resolving such a name to short names left `net_kernel:longnames/0` contradicting
+the name the node was actually running, and OTP code reads that answer and acts
+on it. The converse is not decisive and is left alone: a dotless explicit host
+is valid under both domains, and a bare name is qualified from the local
+hostname under both, so both keep the short default. Every source that does
+select a domain keeps winning, including when it selects the one the name cannot
+run under, because reproducing a configuration OTP would also reject beats
+silently repairing it.
+
 `parse_vm_flags` recognizes DREAM's supported `+` flags, including split and
 glued numeric forms. It retains signed `+S` values so the daemon can resolve
 zero and negative counts against host parallelism. `+P`, `+Q`, and `+zdbbl`

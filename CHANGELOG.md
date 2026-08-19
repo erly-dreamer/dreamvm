@@ -44,6 +44,17 @@ socket drained, which for a peer that never reads is never. All of them now use
 the accumulating producer, control signals parking no sender because they have
 none to park, which is what OTP does with them.
 
+`net_kernel:longnames/0` no longer contradicts the node name in use. A node
+named in `dream.toml` or `DREAM_NODE` resolved to short names whatever its
+host part looked like, so a node running `n@127.0.0.1` reported short names for
+a name OTP will only run under long names: `net_kernel:create_hostpart/2`
+rejects a dotted host under `shortnames` outright. The domain is now derived
+from the resolved name when the source named no flag form, and every source
+that does name one still wins. OTP code reads this answer and acts on it, so
+the effect is not cosmetic: `peer:start/1` takes it when the caller passes no
+`longnames` option and was launching peer children with `-sname` on a dotted
+host, where they could never connect back to their long-named origin.
+
 A boot-eval expression that sleeps longer than the drive loop's liveness budget
 no longer reports a spurious wedge. `erl -noshell -eval 'timer:sleep(35000)'`
 was called wedged after 30 seconds because a pending `receive ... after`
