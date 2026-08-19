@@ -317,14 +317,10 @@ fn plan_running_gc_roots(
     x_root_extent: usize,
     y_gc_extent: usize,
 ) -> Option<RootCountPlan> {
-    let process = kernel.table.get(pid)?;
     let task = pool.get_task(pid)?;
-    Some(RootCountPlan::running(
-        process,
-        &task.interp,
-        x_root_extent,
-        y_gc_extent,
-    ))
+    kernel.with_resident(pid, |process| {
+        RootCountPlan::running(process, &task.interp, x_root_extent, y_gc_extent)
+    })
 }
 
 /// RAII guard that clears all VM-global thread-local registries on drop.
@@ -1378,11 +1374,16 @@ impl Scheduler {
             let resident_wake_pid = self.kernel.resident_pid(&wake_pid);
             let mut should_wake = false;
             let mut prio = dreamvm_process::ProcessPriority::Normal;
-            if let Some(proc) = self.kernel.table.get_mut(&wake_pid)
-                && proc.wake_eligible()
+            if let Some((true, priority)) =
+                self.kernel.with_rescheduled_resident_mut(&wake_pid, |proc| {
+                    let eligible = proc.wake_eligible();
+                    if eligible {
+                        proc.status = ProcessStatus::Runnable;
+                    }
+                    (eligible, proc.flags.priority)
+                })
             {
-                proc.status = ProcessStatus::Runnable;
-                prio = proc.flags.priority;
+                prio = priority;
                 should_wake = true;
             }
             if should_wake {
@@ -1426,9 +1427,9 @@ impl Scheduler {
                 .unwrap_or((None, false));
             match status {
                 Some(_) if wake_eligible => {
-                    if let Some(proc) = self.kernel.table.get_mut(&wake_pid) {
+                    self.kernel.with_rescheduled_resident_mut(&wake_pid, |proc| {
                         proc.status = ProcessStatus::Runnable;
-                    }
+                    });
                     self.sync_task_priority(&wake_pid);
                     signal_woke_any = true;
                     if let Some(pid) = self.kernel.resident_pid(&wake_pid) {
@@ -2760,9 +2761,9 @@ impl Scheduler {
                             .kernel.with_resident(&mon_pid_clone, |p| p.wake_eligible())
                             .unwrap_or(false)
                         {
-                            if let Some(proc) = self.kernel.table.get_mut(&mon_pid_clone) {
+                            self.kernel.with_rescheduled_resident_mut(&mon_pid_clone, |proc| {
                                 proc.status = ProcessStatus::Runnable;
-                            }
+                            });
                             self.pool.wake(mon_pid_clone);
                         }
                     }
@@ -2792,15 +2793,23 @@ impl Scheduler {
                 let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
                     &self.env.vm_registries,
                 );
+                // The atom-table handle is taken before the visit because the
+                // watermark check needs it inside the resident borrow, and a
+                // scoped visit holds the owner for its duration. It costs a
+                // refcount bump only when `long_message_queue` is actually
+                // armed, which the enclosing flag check already established.
+                let atom_table = Arc::clone(&self.env.atom_table);
                 if let Some(mon_pid) = snap.pid.as_ref()
-                    && let Some(proc) = self.kernel.table.get_mut(&erl_pid)
-                    && let Some((_, msg)) = check_long_msgq(
-                        proc,
-                        &erl_pid,
-                        snap.long_msgq_on,
-                        snap.long_msgq_off,
-                        &self.env.atom_table,
-                    )
+                    && let Some(Some((_, msg))) =
+                        self.kernel.with_resident_mut(&erl_pid, |proc| {
+                            check_long_msgq(
+                                proc,
+                                &erl_pid,
+                                snap.long_msgq_on,
+                                snap.long_msgq_off,
+                                &atom_table,
+                            )
+                        })
                 {
                     let mon_pid_clone = mon_pid.clone();
                     self.kernel.table.send(&mon_pid_clone, msg);
@@ -2809,9 +2818,9 @@ impl Scheduler {
                         .kernel.with_resident(&mon_pid_clone, |p| p.wake_eligible())
                         .unwrap_or(false)
                     {
-                        if let Some(proc) = self.kernel.table.get_mut(&mon_pid_clone) {
+                        self.kernel.with_rescheduled_resident_mut(&mon_pid_clone, |proc| {
                             proc.status = ProcessStatus::Runnable;
-                        }
+                        });
                         self.pool.wake(mon_pid_clone);
                     }
                 }
@@ -2864,9 +2873,9 @@ impl Scheduler {
                             .kernel.with_resident(&mon_pid, |p| p.wake_eligible())
                             .unwrap_or(false)
                         {
-                            if let Some(proc) = self.kernel.table.get_mut(&mon_pid) {
+                            self.kernel.with_rescheduled_resident_mut(&mon_pid, |proc| {
                                 proc.status = ProcessStatus::Runnable;
-                            }
+                            });
                             self.pool.wake(mon_pid);
                         }
                     }
@@ -3955,9 +3964,9 @@ impl Scheduler {
                             .kernel.with_resident(&mon_pid_clone, |p| p.wake_eligible())
                             .unwrap_or(false)
                         {
-                            if let Some(proc) = self.kernel.table.get_mut(&mon_pid_clone) {
+                            self.kernel.with_rescheduled_resident_mut(&mon_pid_clone, |proc| {
                                 proc.status = ProcessStatus::Runnable;
-                            }
+                            });
                             self.pool.wake(mon_pid_clone);
                         }
                     }
@@ -4286,7 +4295,7 @@ impl Scheduler {
                     let deadline = absolute_deadline(dreamvm_timer::now_ms(), spec.deadline_ms);
                     let timeout_ref =
                         deadline.and_then(|d| self.kernel.table.arm_await_timeout(&erl_pid, d));
-                    if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                    self.kernel.with_rescheduled_resident_mut(&erl_pid, |proc| {
                         let removals_snapshot = proc.inbox.removals();
                         proc.mailbox_await = Some(Box::new(dreamvm_process::MailboxAwaitState {
                             spec: *spec,
@@ -4297,7 +4306,7 @@ impl Scheduler {
                         }));
                         proc.trap_wants_mailbox = true;
                         proc.status = ProcessStatus::Runnable;
-                    }
+                    });
                     if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                         task.interp.ip = resume_ip;
                     }
@@ -4310,9 +4319,9 @@ impl Scheduler {
                     // installed; re-park `TrapWaiting` WITHOUT re-arming the timer.
                     // The shipped `wake_eligible` sites (mailbox / signal / monitor
                     // / link / `AwaitTimeout` fire) wake it again on the next event.
-                    if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                    self.kernel.with_rescheduled_resident_mut(&erl_pid, |proc| {
                         proc.status = ProcessStatus::TrapWaiting;
-                    }
+                    });
                     self.pool.park(&erl_pid);
                     RunResult::Waiting(erl_pid)
                 }
@@ -4542,9 +4551,9 @@ impl Scheduler {
                             if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                                 task.interp.failed_autoload = None;
                             }
-                            if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                            self.kernel.with_rescheduled_resident_mut(&erl_pid, |proc| {
                                 proc.status = ProcessStatus::Runnable;
-                            }
+                            });
                             self.pool.reenqueue(erl_pid.clone());
                             RunResult::Yielded(erl_pid)
                         }
@@ -4571,16 +4580,16 @@ impl Scheduler {
                                     }
                                 }
                             }
-                            if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                            self.kernel.with_rescheduled_resident_mut(&erl_pid, |proc| {
                                 proc.status = ProcessStatus::Runnable;
-                            }
+                            });
                             self.pool.reenqueue(erl_pid.clone());
                             RunResult::Yielded(erl_pid)
                         }
                         AutoloadRequest::Parked => {
-                            if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                            self.kernel.with_rescheduled_resident_mut(&erl_pid, |proc| {
                                 proc.status = ProcessStatus::Waiting;
-                            }
+                            });
                             self.pool.park(&erl_pid);
                             RunResult::Waiting(erl_pid)
                         }
@@ -4621,10 +4630,10 @@ impl Scheduler {
                     // `ApplyFunRequested` arm of the pre-GC escape detach), so
                     // no collection can relocate or reclaim them out from
                     // under the parked HO BIF.
-                    if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                    self.kernel.with_rescheduled_resident_mut(&erl_pid, |proc| {
                         // The closure hasn't run yet -- it will run on the next slot.
                         proc.status = ProcessStatus::Runnable;
-                    }
+                    });
                     // Point the interpreter at the closure entry and install the
                     // sole continuation owner in `pending_apply_fun` so that
                     // handle_sentinel_with_pending_apply_fun can find it during the
@@ -4766,20 +4775,22 @@ impl Scheduler {
                 // caches to already match its process flags (the same guard the
                 // same-process path uses) and set it Running here before
                 // re-entering.
-                let cache_current = self
-                    .pool
-                    .get_task(&receiver)
-                    .zip(
-                        receiver
-                            .local_parts(self.kernel.state().identity_domain())
-                            .and_then(|_| self.kernel.table.get(&receiver)),
-                    )
-                    .map(|(task, proc)| Self::entry_cache_matches_process(task, proc))
-                    .unwrap_or(false);
+                let local = receiver
+                    .local_parts(self.kernel.state().identity_domain())
+                    .is_some();
+                let cache_current = match self.pool.get_task(&receiver) {
+                    Some(task) if local => self
+                        .kernel
+                        .with_resident(&receiver, |proc| {
+                            Self::entry_cache_matches_process(task, proc)
+                        })
+                        .unwrap_or(false),
+                    _ => false,
+                };
                 if cache_current {
-                    if let Some(proc) = self.kernel.table.get_mut(&receiver) {
+                    self.kernel.with_rescheduled_resident_mut(&receiver, |proc| {
                         proc.status = ProcessStatus::Running;
-                    }
+                    });
                     continuation_pid = Some(receiver);
                     continuation_slots = continuation_slots.saturating_add(1);
                     continue;
@@ -4912,9 +4923,9 @@ impl Scheduler {
             .kernel.with_resident(erl_pid, |p| !p.inbox.message_is_empty() || p.has_pending_signals())
             .unwrap_or(false);
         if has_work {
-            if let Some(proc) = self.kernel.table.get_mut(erl_pid) {
+            self.kernel.with_rescheduled_resident_mut(erl_pid, |proc| {
                 proc.status = ProcessStatus::Runnable;
-            }
+            });
             self.sync_task_priority(erl_pid);
             self.pool.reenqueue(erl_pid.clone());
             return RunResult::Yielded(erl_pid.clone());

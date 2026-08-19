@@ -4484,9 +4484,9 @@ impl Scheduler {
         {
             return;
         }
-        if let Some(proc) = self.kernel.table.get_mut(pid) {
+        self.kernel.with_rescheduled_resident_mut(pid, |proc| {
             proc.flags.priority = prio;
-        }
+        });
         self.sync_task_priority(pid);
     }
 
@@ -4532,9 +4532,9 @@ impl Scheduler {
             .kernel.with_resident(&pid_key, |p| p.wake_eligible())
             .unwrap_or(false)
         {
-            if let Some(proc) = self.kernel.table.get_mut(&pid_key) {
+            self.kernel.with_rescheduled_resident_mut(&pid_key, |proc| {
                 proc.status = ProcessStatus::Runnable;
-            }
+            });
             self.sync_task_priority(&pid_key);
             self.pool.wake(pid);
             return;

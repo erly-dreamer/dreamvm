@@ -235,6 +235,9 @@ impl Scheduler {
             .pool
             .prepare_pending_spawn_task_admission()
             .map_err(|_| crate::ChildAdmissionError::ActivationFailed)?;
+        // The seat holds a `&mut Process` for as long as the seated task
+        // lives, so this one borrow cannot become a scoped visit until the task
+        // map moves into the resident body. It is the pool-task-map slice's.
         let process = self
             .kernel
             .table
@@ -258,13 +261,16 @@ impl Scheduler {
         {
             return false;
         }
-        let Some(process) = self.kernel.table.get_mut(pid) else {
-            return false;
-        };
-        if process.status != ProcessStatus::TrapWaiting {
+        let released = self.kernel.with_rescheduled_resident_mut(pid, |process| {
+            if process.status != ProcessStatus::TrapWaiting {
+                return false;
+            }
+            process.status = ProcessStatus::Runnable;
+            true
+        });
+        if released != Some(true) {
             return false;
         }
-        process.status = ProcessStatus::Runnable;
         self.pool.wake(pid.clone());
         true
     }

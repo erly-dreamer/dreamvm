@@ -137,9 +137,9 @@ impl Scheduler {
             {
                 // A status change publishes membership, so it stays on the
                 // scheduling path rather than the field-write path.
-                if let Some(proc) = self.kernel.table.get_mut(&observer) {
+                self.kernel.with_rescheduled_resident_mut(&observer, |proc| {
                     proc.status = ProcessStatus::Runnable;
-                }
+                });
                 self.pool.wake(observer);
             }
         }
@@ -386,7 +386,9 @@ impl Scheduler {
             if self.kernel.try_route_cross_sched(routed_exit) {
                 continue;
             }
-            if let Some(master_proc) = self.kernel.table.get_mut(&master) {
+            // Wake the (parked, in its main_loop receive) master so it
+            // drains the shutdown signal and tears its tree down.
+            let woke = self.kernel.with_rescheduled_resident_mut(&master, |master_proc| {
                 master_proc.push_signal(dreamvm_process::Signal::Exit {
                     from: from.clone(),
                     reason: ExitReason::Abnormal(shutdown.clone()),
@@ -395,12 +397,14 @@ impl Scheduler {
                     trace_token: None,
                     priority: false,
                 });
-                // Wake the (parked, in its main_loop receive) master so it
-                // drains the shutdown signal and tears its tree down.
                 if master_proc.wake_eligible() {
                     master_proc.status = ProcessStatus::Runnable;
-                    self.pool.wake(master);
+                    return true;
                 }
+                false
+            });
+            if woke == Some(true) {
+                self.pool.wake(master);
             }
         }
     }
