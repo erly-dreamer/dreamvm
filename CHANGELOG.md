@@ -11,6 +11,27 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`socket:bind/2`, `connect/2,3`, `sendto/3,4,5`, `sendmsg/2,3,4`, and
+`sendmmsg/4` now validate a `sockaddr()` map the way OTP does, instead of
+accepting addresses it refuses. A map with no `family` key was read as IPv4, so
+`socket:sendto(S, Data, #{addr => loopback, port => 9})` reported `ok` after
+sending to `0.0.0.0:0`, and `socket:bind(S, {1,2,3})` reported `ok` after
+binding `0.0.0.0:0`. IPv4 and IPv6 maps also took any key at all, including the
+IPv6-only `flowinfo` on an IPv4 address. Each family now admits only the keys
+its defaults define, a non-map raises as `enc_sockaddr/1` does, and the error
+carries OTP's shape: the rejected keys in OTP's order, the encoder's reason
+answered verbatim by `bind`, `connect`, `sendto`, and `sendmsg` alike, and
+`sendmmsg`'s uncaught throw. One deliberate deviation: `socket:connect/2,3` on
+a *malformed address value* reports the structured error where OTP 29.0.5
+reports `einval`, because `nif_connect` overwrites its own error and connects
+with the address a failed decode left behind. That is filed in the upstream
+registers rather than reproduced.
+
+`socket:info/1` reports a real `ctype`. It always said `normal`, so a
+descriptor adopted from a file descriptor was indistinguishable from one the
+runtime created. It is `{fromfd, FD}` when the adoption duplicated the caller's
+descriptor and a bare `fromfd` when it did not, and closing does not erase it.
+
 The modern socket's `otp` option level is hosted. These options never reach
 `setsockopt(2)`: OTP keeps them on the esock descriptor and answers from there.
 DREAM had three of the eleven, so `socket:setopt(S, {otp, rcvbuf},

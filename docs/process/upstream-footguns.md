@@ -128,6 +128,31 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   a single local open/close instead of asserting process-global absolute
   values.
 
+## Modern socket address validation
+
+### `socket:connect/2,3` reports `einval` where every other entry point reports `{invalid, sockaddr}`
+
+- **Audit:** when a `sockaddr()` map is malformed in its *address* rather than
+  in its keys, does the entry point you are matching report the structured
+  error or the syscall's errno? The answer is not the same for all of them.
+- **What bit us:** OTP 29.0.5's `nif_connect` sets the structured error on a
+  decode failure and then overwrites it, connecting with the address the failed
+  decode left behind, so `socket:connect(S, #{family => inet, addr =>
+  not_an_addr, port => 9})` answers `{error, einval}` while `bind/2`,
+  `sendto/4`, and the multi-address `connectx` branch all answer
+  `{error, {invalid, {sockaddr, SockAddr}}}` for the same map. Reading any one
+  of those as the general rule gets the others wrong.
+- **Mitigation:** DREAM reports the structured error from every entry point,
+  including `connect`, which is the shape `prim_socket:do_connect/4` is written
+  to render and the only self-consistent answer. Recorded as a deliberate
+  deviation on a malformed input rather than matched, because the pinned
+  behavior comes from reading an address the decoder did not fill in. See the
+  [upstream issue](upstream-issues.md#otp-nif-connect-sockaddr-decode-fallthrough).
+- **Test:** the sockaddr validation differential asserts the structured error
+  for `bind`, `sendto`, `sendmsg`, and `sendmmsg`, and leaves `connect`'s
+  malformed-address row out of the oracle rather than locking the upstream
+  defect.
+
 ## Receiving an `AF_UNIX` source address through `nix`
 
 ### `nix`'s `SockaddrStorage` silently loses a `recvmsg` `msg_name`

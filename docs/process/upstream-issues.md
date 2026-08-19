@@ -384,3 +384,33 @@ same order-faithful arm the arithmetic mode uses, or to restrict the shortcut to
 `eq_only` callers. DREAM uses one order-faithful map walk for both modes, so its
 `cmp_term/2` agrees with `<` on every pair; see
 [upstream footguns](upstream-footguns.md).
+
+<a id="otp-nif-connect-sockaddr-decode-fallthrough"></a>
+
+### `nif_connect` connects with an undecoded address instead of returning `{invalid, sockaddr}`
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/nifs/common/prim_socket_nif.c`
+- **Found while:** implementing modern `socket` address validation in DREAM.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+`nif_connect`'s single-address branch sets
+`res = esock_make_invalid(env, esock_atom_sockaddr);` when
+`esock_decode_sockaddr` fails, then falls through with no `else` and no early
+return and overwrites `res` with
+`ESOCK_IO_CONNECT(env, descP, sockRef, connRef, &addr, addrLen)`. The `addr`
+and `addrLen` handed to `connect(2)` are the ones the failed decode left
+behind, so the syscall's errno replaces the structured error. Observably,
+`socket:connect(S, #{family => inet, addr => not_an_addr, port => 9})` answers
+`{error, einval}`; the multi-address `connectx` branch beside it, which does
+guard its call with an `else`, answers `{error, {invalid, {sockaddr, _}}}` for
+the same malformed member.
+
+`prim_socket:do_connect/4`'s `{invalid, Reason}` clause is written to render
+exactly that error and is therefore unreachable for a single address, which is
+what makes this look like a missing early return rather than an intended
+result. DREAM returns `{error, {invalid, {sockaddr, SockAddr}}}`, the shape
+`do_connect/4` names and the shape `bind/2` and `sendto/4` already produce for
+the same address. This is a deliberate deviation from the pinned OTP on a
+malformed input; see [upstream footguns](upstream-footguns.md).

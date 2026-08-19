@@ -989,14 +989,53 @@ impl Default for OtpLevel {
     }
 }
 
+/// How a descriptor came into existence, which `socket:info/1` reports as
+/// `ctype`.
+///
+/// OTP: `esock_socket_info_ctype`. `descP->origFD` is `INVALID_SOCKET` for a
+/// socket the emulator created; otherwise `descP->closeOnClose` says whether
+/// the adoption duplicated the caller's descriptor, and `socket:open/1,2`
+/// duplicates unless told `#{dup => false}` (`open_todup`, whose default is
+/// `TRUE`).
+#[derive(Clone, Copy)]
+enum SocketOrigin {
+    /// `socket(2)`, or an `accept(2)` on one: `ctype => normal`. An accepted
+    /// descriptor is normal even when its listener was adopted, because
+    /// `esock_alloc_descriptor` gives it a fresh `origFD`.
+    Created,
+    /// `socket:open(FD)`: a `dup(2)` of the caller's descriptor. `ctype` still
+    /// names the original number, `{fromfd, FD}`.
+    Duplicated(i32),
+    /// `socket:open(FD, #{dup => false})`: the caller's own descriptor, in use
+    /// directly. `ctype => fromfd`, with no number, and `{otp, fd}` keeps
+    /// reporting that same number because it is the one being used.
+    Adopted(i32),
+}
+
+impl SocketOrigin {
+    /// `socket:info/1`'s `ctype` value.
+    fn ctype(self) -> Term {
+        match self {
+            SocketOrigin::Created => atom("normal"),
+            SocketOrigin::Duplicated(fd) => Term::tuple2(atom("fromfd"), Term::from(i64::from(fd))),
+            SocketOrigin::Adopted(_) => atom("fromfd"),
+        }
+    }
+
+    /// The descriptor number `{otp, fd}` reports, when it is not the live one.
+    fn reported_fd(self) -> Option<i32> {
+        match self {
+            SocketOrigin::Adopted(fd) => Some(fd),
+            SocketOrigin::Created | SocketOrigin::Duplicated(_) => None,
+        }
+    }
+}
+
 struct Slot {
     registry: SocketRegistryEntry,
-    /// The descriptor number `{otp, fd}` reports.
-    ///
-    /// `None` for a descriptor DREAM created, whose live fd is the answer.
-    /// `Some(fd)` for a `socket:open(FD, #{dup => false})` adoption, where OTP
-    /// keeps using the caller's own number.
-    reported_fd: Option<i32>,
+    /// How this descriptor was created, which drives `ctype` and the `{otp, fd}`
+    /// answer for an adoption that kept the caller's own number.
+    origin: SocketOrigin,
     domain: SockDomain,
     typ: SockType,
     /// Effective host protocol (`IPPROTO_TCP`, `IPPROTO_UDP`, ...). A default
@@ -1046,7 +1085,7 @@ impl Slot {
     ) -> Self {
         Slot {
             registry,
-            reported_fd: None,
+            origin: SocketOrigin::Created,
             domain,
             typ,
             protocol,
@@ -1177,6 +1216,10 @@ struct ClosedInfo {
     /// the one `otp`-level read with no open check, so it still answers after
     /// `close`.
     use_registry: bool,
+    /// How the descriptor was created. `esock_socket_info_ctype` reads
+    /// `origFD` and `closeOnClose`, neither of which `close` clears, so a
+    /// closed adopted socket still reports `fromfd`.
+    origin: SocketOrigin,
 }
 
 /// Live modern `socket` resources owned by one VM.
@@ -2366,8 +2409,22 @@ pub(crate) enum SocketEndpoint {
     Local(Vec<u8>),
 }
 
+/// Why a `socket:sockaddr()` could not be turned into a host endpoint, split
+/// the way OTP splits it.
+///
+/// `prim_socket.erl` encodes the address in Erlang and then hands it to the
+/// NIF, so a rejection comes from one of two places and the two are reported
+/// differently. `enc_sockaddr/1`'s throws are caught by whichever `prim_socket`
+/// function was called and answered verbatim; the NIF's `{invalid, _}` is
+/// rendered by that function in its own shape, which for `sendmsg` is
+/// `{msg, addr, _}` rather than `{sockaddr, _}`.
 enum SockaddrParseError {
-    Return(Term),
+    /// `enc_sockaddr/1` threw. Every caller answers with this term unchanged.
+    Encode(Term),
+    /// The address encoded, but the host cannot use it. Carries the shape
+    /// `bind`, `connect`, and `sendto` report; `sendmsg` substitutes its own.
+    Host(Term),
+    /// `enc_sockaddr/1`'s `erlang:error` clause, which no caller catches.
     Raise(Exception),
 }
 
@@ -2407,18 +2464,51 @@ fn map_with_path(m: &Term, path: Vec<u8>) -> Term {
     unreachable!("local sockaddr path was present")
 }
 
-fn local_extra_keys(m: &Term) -> Vec<Term> {
-    let mut keys: Vec<Term> = map_pairs(m)
-        .expect("sockaddr is a map")
+/// The key set `merge_sockaddr/2` folds a `sockaddr()` map against, from
+/// `prim_socket.erl`'s `?ESOCK_SOCKADDR_*_DEFAULTS`.
+///
+/// `None` means the family is one `enc_sockaddr/1` passes through untouched
+/// (its last `#{family := _}` clause), so it is not key-checked either. An
+/// *integer* family takes the native defaults, which is why
+/// `#{family => 2, addr => <<>>, port => 1}` reports a key error rather than
+/// reaching the host.
+fn sockaddr_default_keys(m: &Term) -> Option<&'static [&'static str]> {
+    let family = map_get(m, "family")?;
+    match atom_name(&family) {
+        Some("inet") => Some(&["addr", "family", "port"]),
+        Some("inet6") => Some(&["addr", "family", "flowinfo", "port", "scope_id"]),
+        Some("local") => Some(&["family", "path"]),
+        Some("unspec") => Some(&["addr", "family"]),
+        Some(_) => None,
+        None => matches!(family.view(), ReprView::Int(_) | ReprView::BigInt(_))
+            .then_some(&["addr", "family"] as &[&str]),
+    }
+}
+
+/// `{sockaddr, {keys, _}, Map}` when the map carries a key its family does not
+/// define, which is the reason `merge_sockaddr/2` throws before the address
+/// can reach the host.
+///
+/// The rejected keys come back in the order OTP reports them: `maps:fold`
+/// prepends, and flat-map iteration is ascending term order, so the visible
+/// list is its reverse.
+fn sockaddr_key_error(m: &Term) -> Option<Term> {
+    let allowed = sockaddr_default_keys(m)?;
+    let mut extra: Vec<Term> = map_pairs(m)?
         .into_iter()
         .map(|(key, _)| key)
-        .filter(|key| !matches!(atom_name(key), Some("family" | "path")))
+        .filter(|key| !atom_name(key).is_some_and(|name| allowed.contains(&name)))
         .collect();
-    // `merge_sockaddr/2` uses `maps:fold` and prepends rejected keys. Flat-map
-    // iteration is term order, so the visible list is the reverse of it.
-    keys.sort();
-    keys.reverse();
-    keys
+    if extra.is_empty() {
+        return None;
+    }
+    extra.sort();
+    extra.reverse();
+    Some(Term::tuple(vec![
+        atom("sockaddr"),
+        Term::tuple(vec![atom("keys"), term_list(extra)]),
+        m.clone(),
+    ]))
 }
 
 fn proper_list_len_at_most(path: &Term, limit: usize) -> bool {
@@ -2524,13 +2614,13 @@ fn parse_local_endpoint(m: &Term, path: &Term) -> Result<SocketEndpoint, Sockadd
     let (bytes, encoded_map) = match path.view() {
         ReprView::Binary(bytes) if bytes.len() <= 255 => (bytes.to_vec(), m.clone()),
         ReprView::Binary(_) => {
-            return Err(SockaddrParseError::Return(invalid_local_path(m.clone())));
+            return Err(SockaddrParseError::Encode(invalid_local_path(m.clone())));
         }
         ReprView::Nil | ReprView::Cons(_, _) if proper_list_len_at_most(path, 255) => {
             let bytes = match encode_local_list_path(path) {
                 Ok(bytes) => bytes,
                 Err(LocalPathEncodingError::Unicode) => {
-                    return Err(SockaddrParseError::Return(err_invalid(Term::tuple(vec![
+                    return Err(SockaddrParseError::Encode(err_invalid(Term::tuple(vec![
                         atom("path"),
                         path.clone(),
                     ]))));
@@ -2541,51 +2631,80 @@ fn parse_local_endpoint(m: &Term, path: &Term) -> Result<SocketEndpoint, Sockadd
             };
             let encoded_map = map_with_path(m, bytes.clone());
             if bytes.len() > 255 {
-                return Err(SockaddrParseError::Return(invalid_local_path(encoded_map)));
+                return Err(SockaddrParseError::Encode(invalid_local_path(encoded_map)));
             }
             (bytes, encoded_map)
         }
-        _ => return Err(SockaddrParseError::Return(invalid_local_path(m.clone()))),
+        _ => return Err(SockaddrParseError::Encode(invalid_local_path(m.clone()))),
     };
 
-    let extra_keys = local_extra_keys(&encoded_map);
-    if !extra_keys.is_empty() {
-        return Err(SockaddrParseError::Return(err_invalid(Term::tuple(vec![
-            atom("sockaddr"),
-            Term::tuple(vec![atom("keys"), term_list(extra_keys)]),
-            encoded_map,
-        ]))));
+    // The key check runs on the *encoded* map, as it does on OTP: a list path
+    // is turned into a binary and `enc_sockaddr/1` recurses, so the map named
+    // in the error carries the binary.
+    if let Some(reason) = sockaddr_key_error(&encoded_map) {
+        return Err(SockaddrParseError::Encode(err_invalid(reason)));
     }
     Ok(SocketEndpoint::Local(bytes))
 }
 
 /// Parse a public `socket:sockaddr()` map without losing Unix path bytes.
+///
+/// This reproduces `prim_socket.erl`'s `enc_sockaddr/1` before the address
+/// reaches the host, in its order: a non-map raises, a map with no `family`
+/// key is refused, and a map whose family defines a key set may carry only
+/// those keys. The key check comes *before* the address is read, which is why
+/// a map that is wrong in both ways reports the key error.
 fn parse_socket_endpoint(m: &Term) -> Result<SocketEndpoint, SockaddrParseError> {
-    let family = map_get(m, "family");
-    match family.as_ref().and_then(atom_name) {
+    // `enc_sockaddr/1`'s last clause is `erlang:error({invalid, {sockaddr,
+    // _}})`, an error rather than the throw `prim_socket.erl` catches, so a
+    // non-map address propagates to the caller instead of becoming `{error, _}`.
+    if !matches!(m.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return Err(SockaddrParseError::Raise(Exception::error(Term::tuple(
+            vec![
+                atom("invalid"),
+                Term::tuple(vec![atom("sockaddr"), m.clone()]),
+            ],
+        ))));
+    }
+    let Some(family) = map_get(m, "family") else {
+        return Err(SockaddrParseError::Encode(err_invalid(Term::tuple(vec![
+            atom("sockaddr"),
+            atom("family"),
+            m.clone(),
+        ]))));
+    };
+    // `local` validates its keys after the path is encoded, so it owns that
+    // step; every other family is checked here, ahead of the address.
+    if atom_name(&family) == Some("local") {
+        return match map_get(m, "path") {
+            Some(path) => parse_local_endpoint(m, &path),
+            None => Err(SockaddrParseError::Encode(invalid_local_path(m.clone()))),
+        };
+    }
+    if let Some(reason) = sockaddr_key_error(m) {
+        return Err(SockaddrParseError::Encode(err_invalid(reason)));
+    }
+    let port = map_get(m, "port").as_ref().and_then(term_u16).unwrap_or(0);
+    let addr = map_get(m, "addr");
+    match atom_name(&family) {
         Some("inet6") => {
-            let port = map_get(m, "port").as_ref().and_then(term_u16).unwrap_or(0);
-            let addr = map_get(m, "addr");
             let ip = parse_v6(addr.as_ref())
-                .ok_or_else(|| SockaddrParseError::Return(invalid_sockaddr(m.clone())))?;
+                .ok_or_else(|| SockaddrParseError::Host(invalid_sockaddr(m.clone())))?;
             Ok(SocketEndpoint::Inet(SocketAddr::V6(SocketAddrV6::new(
                 ip, port, 0, 0,
             ))))
         }
-        Some("local") => match map_get(m, "path") {
-            Some(path) => parse_local_endpoint(m, &path),
-            None => Err(SockaddrParseError::Return(invalid_local_path(m.clone()))),
-        },
-        Some("inet") | None => {
-            let port = map_get(m, "port").as_ref().and_then(term_u16).unwrap_or(0);
-            let addr = map_get(m, "addr");
+        Some("inet") => {
             let ip = parse_v4(addr.as_ref())
-                .ok_or_else(|| SockaddrParseError::Return(invalid_sockaddr(m.clone())))?;
+                .ok_or_else(|| SockaddrParseError::Host(invalid_sockaddr(m.clone())))?;
             Ok(SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(
                 ip, port,
             ))))
         }
-        _ => Err(SockaddrParseError::Return(invalid_sockaddr(m.clone()))),
+        // `unspec` and a native integer family reach the host as a raw
+        // `struct sockaddr` on OTP; this host models neither, so they stay a
+        // structured `invalid` rather than the host's `einval`.
+        _ => Err(SockaddrParseError::Host(invalid_sockaddr(m.clone()))),
     }
 }
 
@@ -3306,9 +3425,11 @@ fn ps_open_2(fd: Term, opts: Term) -> Result<(Term, bool), Exception> {
         owner,
         state,
     );
-    if map_get(&opts, "dup").as_ref().and_then(atom_name) == Some("false") {
-        slot.reported_fd = Some(raw_fd);
-    }
+    slot.origin = if map_get(&opts, "dup").as_ref().and_then(atom_name) == Some("false") {
+        SocketOrigin::Adopted(raw_fd)
+    } else {
+        SocketOrigin::Duplicated(raw_fd)
+    };
     slot.bound.store(bound, Ordering::Release);
     slot.listening.store(listening, Ordering::Release);
     registry.insert(key, Arc::new(slot));
@@ -3366,7 +3487,9 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
     };
     let sa = match parse_socket_endpoint(&addr) {
         Ok(sa) => sa,
-        Err(SockaddrParseError::Return(error)) => return Ok(error),
+        Err(SockaddrParseError::Encode(error) | SockaddrParseError::Host(error)) => {
+            return Ok(error);
+        }
         Err(SockaddrParseError::Raise(exception)) => return Err(exception),
     };
     if !matches!(
@@ -3741,7 +3864,7 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
     };
     let sa = match parse_socket_endpoint(&addr) {
         Ok(sa) => sa,
-        Err(SockaddrParseError::Return(error)) => {
+        Err(SockaddrParseError::Encode(error) | SockaddrParseError::Host(error)) => {
             return Ok(NativeOutcome::Return(error));
         }
         Err(SockaddrParseError::Raise(exception)) => return Err(exception),
@@ -4470,7 +4593,9 @@ fn ps_sendto(
     };
     let dest = match parse_socket_endpoint(to) {
         Ok(sa) => sa,
-        Err(SockaddrParseError::Return(error)) => return Ok(NativeOutcome::Return(error)),
+        Err(SockaddrParseError::Encode(error) | SockaddrParseError::Host(error)) => {
+            return Ok(NativeOutcome::Return(error));
+        }
         Err(SockaddrParseError::Raise(exception)) => return Err(exception),
     };
     let data = match iodata_bytes(bin) {
@@ -4930,13 +5055,20 @@ fn ps_sendmsg(
     }
     // OTP's `addr` is optional; a connected socket may omit it.
     let dest = match map_get(msg, "addr") {
-        Some(addr_term) => match parse_socket_endpoint(&addr_term)
-            .ok()
-            .as_ref()
-            .map(SendAddr::resolve)
-        {
-            Some(Ok(sa)) => Some(sa),
-            _ => return returned(sendmsg_field_invalid("addr", addr_term)),
+        Some(addr_term) => match parse_socket_endpoint(&addr_term) {
+            // `sendmsg/5` runs `enc_msg` inside its `try` expression, so an
+            // `enc_sockaddr/1` throw is caught and answered as the sockaddr
+            // reason itself, before the message map is ever built. Only the
+            // host's own refusal becomes `{invalid, {msg, addr, _}}`.
+            Ok(endpoint) => match SendAddr::resolve(&endpoint) {
+                Ok(address) => Some(address),
+                Err(_) => return returned(sendmsg_field_invalid("addr", addr_term)),
+            },
+            Err(SockaddrParseError::Encode(error)) => return returned(error),
+            Err(SockaddrParseError::Host(_)) => {
+                return returned(sendmsg_field_invalid("addr", addr_term));
+            }
+            Err(SockaddrParseError::Raise(exception)) => return Err(exception),
         },
         None => None,
     };
@@ -5296,6 +5428,12 @@ fn encode_sendmmsg_addr(addr: &Term) -> Result<SendAddr, Exception> {
             atom("invalid"),
             Term::tuple(vec![atom("sockaddr"), atom("family"), addr.clone()]),
         ])));
+    }
+    // `merge_sockaddr/2` throws too, and `sendmmsg/4`'s `catch` guards only the
+    // flag encoding in its `try` expression, not the `of` body that encodes the
+    // messages, so this reaches the caller as a throw as well.
+    if let Some(reason) = sockaddr_key_error(addr) {
+        return Err(Exception::throw(Term::tuple(vec![atom("invalid"), reason])));
     }
     match parse_socket_endpoint(addr)
         .ok()
@@ -6307,6 +6445,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
                     typ: slot.typ,
                     protocol: slot.protocol,
                     use_registry: slot.registry.use_registry.load(Ordering::Acquire),
+                    origin: slot.origin,
                     owner,
                     counters,
                     bound,
@@ -7079,7 +7218,7 @@ fn closed_info_map(info: &ClosedInfo) -> Term {
         (atom("owner"), atom("undefined")),
         (atom("rstates"), rstates),
         (atom("wstates"), atom_list(&["closing", "closed"])),
-        (atom("ctype"), atom("normal")),
+        (atom("ctype"), info.origin.ctype()),
         (atom("counters"), counters_info_term(&info.counters)),
         (atom("num_readers"), Term::from(0i64)),
         (atom("num_writers"), Term::from(0i64)),
@@ -7193,7 +7332,7 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
         (atom("owner"), owner),
         (atom("rstates"), rstates),
         (atom("wstates"), wstates),
-        (atom("ctype"), atom("normal")),
+        (atom("ctype"), slot.origin.ctype()),
         (atom("counters"), counters_info_term(&counters)),
         (atom("num_readers"), Term::from(num_readers)),
         (atom("num_writers"), Term::from(num_writers)),
@@ -8136,7 +8275,7 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             // A `#{dup => false}` adoption keeps reporting the caller's own
             // descriptor number, as OTP's `origFD` does; every other socket
             // reports the descriptor it is actually using.
-            if let Some(fd) = slot.reported_fd {
+            if let Some(fd) = slot.origin.reported_fd() {
                 return Ok(ok_tuple(Term::from(i64::from(fd))));
             }
             let state = slot.state.lock().expect("slot");
@@ -9128,7 +9267,7 @@ mod tests {
     fn local_sockaddr_validates_path_before_map_keys_and_host_limits() {
         let missing = Term::map_from_pairs(vec![(atom("family"), atom("local"))]);
         match parse_socket_endpoint(&missing) {
-            Err(SockaddrParseError::Return(error)) => {
+            Err(SockaddrParseError::Encode(error) | SockaddrParseError::Host(error)) => {
                 assert_eq!(error, invalid_local_path(missing));
             }
             _ => panic!("missing local path did not return the structured error"),
@@ -9141,7 +9280,7 @@ mod tests {
             (atom("extra"), atom("ignored_until_path_is_valid")),
         ]);
         match parse_socket_endpoint(&oversized) {
-            Err(SockaddrParseError::Return(error)) => {
+            Err(SockaddrParseError::Encode(error) | SockaddrParseError::Host(error)) => {
                 assert_eq!(error, invalid_local_path(oversized));
             }
             _ => panic!("top-level path cap did not precede key validation"),
@@ -9158,7 +9297,9 @@ mod tests {
             extra.clone(),
         ]));
         match parse_socket_endpoint(&extra) {
-            Err(SockaddrParseError::Return(error)) => assert_eq!(error, expected),
+            Err(SockaddrParseError::Encode(error) | SockaddrParseError::Host(error)) => {
+                assert_eq!(error, expected)
+            }
             _ => panic!("extra local sockaddr key was accepted"),
         }
     }
@@ -9176,7 +9317,9 @@ mod tests {
             ]);
             let expected = err_invalid(Term::tuple(vec![atom("path"), path]));
             match parse_socket_endpoint(&address) {
-                Err(SockaddrParseError::Return(error)) => assert_eq!(error, expected),
+                Err(SockaddrParseError::Encode(error) | SockaddrParseError::Host(error)) => {
+                    assert_eq!(error, expected)
+                }
                 _ => panic!("bignum character did not return the Unicode path error"),
             }
         }

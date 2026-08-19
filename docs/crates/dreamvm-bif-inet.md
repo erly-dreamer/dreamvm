@@ -414,8 +414,21 @@ compile-time decision, so every protocol the capability queries name has a
 working open behind it. Unix-domain pathname addresses accept
 raw binary paths or proper chardata lists and endpoint queries return binary
 paths. Lists are capped at 255 top-level elements before native-name encoding,
-encoded iteratively so deep nesting cannot exhaust the Rust stack, and maps
-reject every key except `family` and `path` with OTP's structured error. On Linux,
+encoded iteratively so deep nesting cannot exhaust the Rust stack.
+
+Every `sockaddr()` map is validated the way `prim_socket.erl` validates it,
+before the address reaches the host: a non-map raises, a map with no `family`
+key is refused, and a map may carry only the keys that family's defaults
+define (`family`, `port`, and `addr` for `inet`, those plus `flowinfo` and
+`scope_id` for `inet6`, `family` and `path` for `local`, and `family` and
+`addr` for `unspec` and for an integer native family). The key check runs ahead
+of the address, so a map that is wrong in both ways reports the key error, and
+`local` runs it after its path is encoded so the error names the binary path.
+The two failure classes are reported the way OTP reports them: an encoder
+rejection is answered verbatim by every entry point, and the host's own refusal
+of an encoded address is `{sockaddr, Map}` for `bind`, `connect`, and `sendto`
+but `{msg, addr, _}` for `sendmsg`. `sendmmsg` lets the encoder throw reach the
+caller, because its `catch` guards only the flag encoding. On Linux,
 an address binary beginning with NUL selects the abstract namespace; an
 unbound endpoint is reported as `<<>>`, matching OTP. `socket:info/0` reports
 OTP's host-information shape and a consistent
@@ -427,8 +440,13 @@ reports the current per-VM default. Native sockets send OTP's add/delete
 protocol to that VM's real `socket_registry` process, so
 `socket:which_sockets/0,1`, arbitrary function filters, `socket:monitor/1`, and
 `socket:cancel_monitor/1` retain their standard Erlang implementation.
-`socket:info/1` reports the socket's identity, owner, lifecycle state, and
-successful I/O counters. `socket:supports/0,1,2` and
+`socket:info/1` reports the socket's identity, owner, lifecycle state,
+creation type, and successful I/O counters. `ctype` distinguishes the three
+ways a descriptor can exist: `normal` for one the runtime created (including an
+accepted one, whose listener's origin it does not inherit), `{fromfd, FD}` for
+an adoption that duplicated the caller's descriptor, and a bare `fromfd` for
+one using the caller's descriptor directly. Closing clears none of that, so a
+closed adopted socket still reports its origin. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
 actual smaller host surface: IPv6, Unix-domain streams, IP/TCP/UDP and SCTP
 where the kernel provides it, sendfile, socket
@@ -804,6 +822,18 @@ claims that the behavior is permanently out of scope.
   `{sctp, ...}` level. The refusal is loud and the capability query is honest,
   so nothing is accepted and dropped, but a program that sets one of these under
   OTP does not get the same effect under DREAM.
+- A well-formed `sockaddr()` naming `unspec` or an integer native family
+  reaches the host as a raw `struct sockaddr` on OTP, which then reports the
+  syscall's result. DREAM models neither family and answers
+  `{error, {invalid, {sockaddr, Map}}}` where the pinned OTP answers
+  `{error, einval}`. Their *key* validation matches, because that runs first.
+  `socket:connect/2,3` on a map whose address value is malformed is the
+  mirror-image case: DREAM reports the structured error and OTP reports
+  `einval`, there because `nif_connect` connects with the address a failed
+  decode left behind. That one is an upstream defect DREAM deliberately does
+  not reproduce, recorded in the
+  [upstream issue register](../process/upstream-issues.md#otp-nif-connect-sockaddr-decode-fallthrough)
+  and [footguns](../process/upstream-footguns.md).
 - `prim_socket:setopt_native/3`, `getopt_native/3`, `bind/3`, `peeloff/2`,
   `socknames/2`, and `peernames/2` are not intercepted, so they reach
   `prim_socket.erl`'s stubs and raise `error:notsup`. On this host OTP answers
