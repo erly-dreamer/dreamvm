@@ -1589,6 +1589,12 @@ mod tests {
         Scheduler::new(AtomTable::default(), BifTable::new())
     }
 
+    /// Activate one test's own local distribution identity.
+    ///
+    /// The live node/creation registry behind `NodeIdentityReservation` is
+    /// process-global, and `cargo test` runs this module's tests as threads in
+    /// one process. Two tests reserving the same pair therefore collide, so
+    /// every test names its own node rather than sharing one and serialising.
     fn activate_test_identity(scheduler: &Scheduler, node: &str, creation: u32) {
         let token = scheduler
             .vm_identity_domain()
@@ -1635,16 +1641,16 @@ mod tests {
         elements
     }
 
-    async fn monitor_establishment_failure_probe(bytes: &[u8], alias_mode: &str) {
+    async fn monitor_establishment_failure_probe(bytes: &[u8], local_node: &str, alias_mode: &str) {
         use dreamvm_process::SpawnOpts;
         use dreamvm_sched::EntryPoint;
         use dreamvm_term::ReprView;
 
         let mut scheduler = new_test_scheduler();
-        dreamvm_bif_erlang::lifecycle::seed_live_node(&scheduler.vm_registries(), "dream@host");
+        dreamvm_bif_erlang::lifecycle::seed_live_node(&scheduler.vm_registries(), local_node);
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&scheduler.vm_registries(), true);
         dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&scheduler.vm_registries(), true);
-        activate_test_identity(&scheduler, "dream@host", 0);
+        activate_test_identity(&scheduler, local_node, 0);
         let module = lower_monitor_failure_probe(bytes, &scheduler);
         let parent = scheduler.process_table_mut().spawn(SpawnOpts::default());
         let run = scheduler.atom_table().intern("run").expect("run atom");
@@ -1694,7 +1700,7 @@ mod tests {
         );
 
         let mut node = DreamNode::start(
-            NodeName::parse("dream@host").unwrap(),
+            NodeName::parse(local_node).unwrap(),
             "cookie",
             scheduler.arc_atom_table(),
         )
@@ -1777,8 +1783,14 @@ mod tests {
     #[tokio::test]
     async fn failed_remote_name_monitor_uses_the_canonical_down_signal_path() {
         let bytes = dreamvm_test_fixtures::fixture_bytes("dist_monitor_failure_probe");
-        monitor_establishment_failure_probe(bytes, "demonitor").await;
-        monitor_establishment_failure_probe(bytes, "explicit_unalias").await;
+        monitor_establishment_failure_probe(bytes, "driver-demonitor@identity.test", "demonitor")
+            .await;
+        monitor_establishment_failure_probe(
+            bytes,
+            "driver-unalias@identity.test",
+            "explicit_unalias",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1786,7 +1798,7 @@ mod tests {
         use dreamvm_process::{PendingDistLink, ProcessStatus, SpawnOpts, signal_queue::Signal};
 
         let mut scheduler = new_test_scheduler();
-        activate_test_identity(&scheduler, "dream@host", 0);
+        activate_test_identity(&scheduler, "driver-link@identity.test", 0);
         let linker = scheduler.process_table_mut().spawn(SpawnOpts::default());
         let remote = DreamPid::external(erly_symbols::Pid::new(
             "peer@host".parse().unwrap(),
@@ -1808,7 +1820,7 @@ mod tests {
             });
 
         let mut node = DreamNode::start(
-            NodeName::parse("dream@host").unwrap(),
+            NodeName::parse("driver-link@identity.test").unwrap(),
             "cookie",
             scheduler.arc_atom_table(),
         )

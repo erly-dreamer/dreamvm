@@ -1026,6 +1026,12 @@ mod tests {
     use super::DistributionWorkerRuntime;
     use crate::driver::WorkerDistOp;
 
+    /// Activate one test's own local distribution identity.
+    ///
+    /// The live node/creation registry behind `NodeIdentityReservation` is
+    /// process-global, and `cargo test` runs this module's tests as threads in
+    /// one process. Two tests reserving the same pair therefore collide, so
+    /// every test names its own node rather than sharing one and serialising.
     fn activate_test_identity(scheduler: &Scheduler, node: &str, creation: u32) {
         let token = scheduler
             .vm_identity_domain()
@@ -1066,9 +1072,9 @@ mod tests {
     fn watcher_exit_after_publication_queues_ordered_demonitor() {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
-        activate_test_identity(&scheduler, "dream@host", 0);
+        activate_test_identity(&scheduler, "worker-demonitor@identity.test", 0);
         let target = test_pid(&scheduler, "peer@host", 9, 1);
-        let ref_ = test_ref(&scheduler, "dream@host", 0, 71);
+        let ref_ = test_ref(&scheduler, "worker-demonitor@identity.test", 0, 71);
         let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
         scheduler
             .process_table_mut()
@@ -1090,7 +1096,7 @@ mod tests {
         let mut worker = DistributionWorkerRuntime {
             ops,
             coordinator_notify: None,
-            node_name: Some(NodeName::parse("dream@host").unwrap()),
+            node_name: Some(NodeName::parse("worker-demonitor@identity.test").unwrap()),
             identity_installed: true,
         };
         worker.publish_ops(&mut scheduler);
@@ -1126,8 +1132,8 @@ mod tests {
     fn worker_publishes_remote_monitor_setup_failure() {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
-        activate_test_identity(&scheduler, "dream@host", 0);
-        let local = test_pid(&scheduler, "dream@host", 19, 0);
+        activate_test_identity(&scheduler, "worker-noproc@identity.test", 0);
+        let local = test_pid(&scheduler, "worker-noproc@identity.test", 19, 0);
         let watcher = test_pid(&scheduler, "peer@host", 7, 1);
         let ref_ = test_ref(&scheduler, "peer@host", 1, 72);
         scheduler
@@ -1143,7 +1149,7 @@ mod tests {
         let mut worker = DistributionWorkerRuntime {
             ops,
             coordinator_notify: None,
-            node_name: Some(NodeName::parse("dream@host").unwrap()),
+            node_name: Some(NodeName::parse("worker-noproc@identity.test").unwrap()),
             identity_installed: true,
         };
         worker.publish_ops(&mut scheduler);
@@ -1165,11 +1171,11 @@ mod tests {
     fn worker_publishes_spawn_and_noproc_lifecycle_in_coordinator_order() {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
-        activate_test_identity(&scheduler, "dream@host", 0);
+        activate_test_identity(&scheduler, "worker-spawn@identity.test", 0);
         let peer = NodeName::parse("peer@host").unwrap();
-        let requester = test_pid(&scheduler, "dream@host", 19, 0);
+        let requester = test_pid(&scheduler, "worker-spawn@identity.test", 19, 0);
         let child = test_pid(&scheduler, "peer@host", 7, 1);
-        let request_ref = test_ref(&scheduler, "dream@host", 0, 73);
+        let request_ref = test_ref(&scheduler, "worker-spawn@identity.test", 0, 73);
         scheduler
             .process_table_mut()
             .pending_dist_spawn_requests
@@ -1212,7 +1218,7 @@ mod tests {
             });
         scheduler.apply_dist_events(vec![DistEvent::MonitorP {
             peer_node: peer,
-            to: test_pid(&scheduler, "dream@host", 88, 0),
+            to: test_pid(&scheduler, "worker-spawn@identity.test", 88, 0),
             ref_: test_ref(&scheduler, "peer@host", 1, 91),
             by: test_pid(&scheduler, "peer@host", 9, 1),
         }]);
@@ -1221,7 +1227,7 @@ mod tests {
         let mut worker = DistributionWorkerRuntime {
             ops,
             coordinator_notify: None,
-            node_name: Some(NodeName::parse("dream@host").unwrap()),
+            node_name: Some(NodeName::parse("worker-spawn@identity.test").unwrap()),
             identity_installed: true,
         };
         worker.publish_ops(&mut scheduler);
