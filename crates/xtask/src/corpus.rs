@@ -389,7 +389,7 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
                     abort.detail
                 ));
             }
-            compare_to_baseline(&root, &suite, &observed.verdicts)
+            compare_to_baseline(&root, &suite, &observed.log.verdicts)
         }
         Some("regen") => {
             let suite = suite.ok_or("usage: cargo xtask corpus regen <suite>")?;
@@ -400,14 +400,7 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
             // is to catch a hang, not to police a slow host.
             let budget = (otp.took.max(dream.took) * 3).max(MIN_BUDGET);
             let aborts: Vec<Abort> = otp.aborted.into_iter().chain(dream.aborted).collect();
-            write_baseline(
-                &root,
-                &suite,
-                &otp.verdicts,
-                &dream.verdicts,
-                budget,
-                &aborts,
-            )
+            write_baseline(&root, &suite, &otp.log, &dream.log, budget, &aborts)
         }
         _ => Err("usage: cargo xtask corpus <run|regen> <suite>".to_owned()),
     }
@@ -433,11 +426,11 @@ pub(crate) fn recorded_budget(root: &Path, suite: &SuiteId) -> Result<Option<Dur
 /// reason this is a pair rather than an either: a suite killed at case 400 of
 /// 500 is carrying 400 real measurements, and throwing them away to report the
 /// abort loses more than it says.
-type RunOutcome = (BTreeMap<String, Verdict>, Option<Abort>);
+type RunOutcome = (SuiteLog, Option<Abort>);
 
 /// One engine's whole answer for one suite.
 struct EngineRun {
-    verdicts: BTreeMap<String, Verdict>,
+    log: SuiteLog,
     /// Wall time, which is what the recorded hang budget is derived from.
     took: Duration,
     /// `None` when the run reached the end of the suite.
@@ -456,7 +449,7 @@ fn dispatch(
     budget: Duration,
 ) -> Result<EngineRun, String> {
     let started = Instant::now();
-    let (verdicts, aborted) = match suite.corpus.as_str() {
+    let (log, aborted) = match suite.corpus.as_str() {
         "elixir" => run_elixir_suite(root, suite, engine, budget),
         "otp" => run_suite(root, suite, engine, budget),
         // A baselined ecosystem package, verified through the same harness
@@ -464,7 +457,7 @@ fn dispatch(
         package => run_package_suite(root, suite, package, engine),
     }?;
     Ok(EngineRun {
-        verdicts,
+        log,
         took: started.elapsed(),
         aborted,
     })
@@ -519,7 +512,7 @@ fn run_package_suite(
     // where failing here N times would commit N partial baselines.
     if let Err(error) = crate::ecosystem::fetch_package_deps(package, &project, &elixir) {
         return Ok((
-            BTreeMap::new(),
+            SuiteLog::verdicts_only(BTreeMap::new()),
             Some(Abort::new(engine, AbortReason::Harness, error)),
         ));
     }
@@ -537,7 +530,7 @@ fn run_package_suite(
         crate::ecosystem::compile_package(root, package, &project, &elixir, engine_label(engine))
     {
         return Ok((
-            BTreeMap::new(),
+            SuiteLog::verdicts_only(BTreeMap::new()),
             Some(Abort::new(engine, AbortReason::Exit, error)),
         ));
     }
@@ -549,9 +542,9 @@ fn run_package_suite(
         engine_label(engine),
         &suite.path,
     ) {
-        Ok((verdicts, _)) => Ok((verdicts, None)),
+        Ok((verdicts, _)) => Ok((SuiteLog::verdicts_only(verdicts), None)),
         Err(error) => Ok((
-            BTreeMap::new(),
+            SuiteLog::verdicts_only(BTreeMap::new()),
             Some(Abort::new(engine, AbortReason::Harness, error)),
         )),
     }
@@ -799,17 +792,17 @@ fn run_suite(
     // pairs as the suite runs, so the log of a killed run is exactly the prefix
     // that did complete -- which is the whole reason an abort can still be
     // recorded honestly instead of thrown away.
-    let log = match parse_suite_log(&work.join("logs")) {
-        Ok(log) => log,
+    let parsed = match parse_suite_log(&work.join("logs")) {
+        Ok(parsed) => parsed,
         // A run that finished and produced no log at all is the harness being
         // broken, not the suite saying something, so it stays an error.
         Err(error) if aborted.is_none() => return Err(error),
-        Err(_) => return Ok((BTreeMap::new(), aborted)),
+        Err(_) => return Ok((SuiteLog::verdicts_only(BTreeMap::new()), aborted)),
     };
     let CtRunLog {
-        verdicts,
+        log,
         unfinished_tail,
-    } = log;
+    } = parsed;
     // GATE B -- the log's own trailer, and the stronger of the two, because
     // `ct:run_test/1` can return a perfectly ordinary `{Ok,Failed,{US,AS}}`
     // tuple for a run whose controller died under it. Only consulted when
@@ -824,12 +817,12 @@ fn run_suite(
                     "Common Test's suite.log does not end on its `=elapsed_time` trailer, so \
                      the run stopped before the suite did; {} case(s) recovered. The log's \
                      last lines:\n{tail}",
-                    verdicts.len()
+                    log.verdicts.len()
                 ),
             )
         })
     });
-    Ok((verdicts, aborted))
+    Ok((log, aborted))
 }
 
 /// The `ct_result|` line the driver prints, when it says the run did NOT
@@ -1061,8 +1054,8 @@ fn property_tool_ebin(root: &Path, erlc: &Path) -> Result<PathBuf, String> {
 
 /// What one Common Test run's own `suite.log` said.
 struct CtRunLog {
-    /// One verdict per case the run reached.
-    verdicts: BTreeMap<String, Verdict>,
+    /// What each case the run reached did, and what it said about it.
+    log: SuiteLog,
     /// `None` when the log ends on Common Test's `=elapsed_time` trailer,
     /// meaning the run reached the end of the suite. Otherwise the log's last
     /// lines -- which are both the finding and the evidence for it.
@@ -1080,7 +1073,7 @@ fn parse_suite_log(logdir: &Path) -> Result<CtRunLog, String> {
     let text =
         std::fs::read_to_string(&log).map_err(|e| format!("reading {}: {e}", log.display()))?;
     let parsed = parse_suite_log_text(&text);
-    if parsed.verdicts.is_empty() {
+    if parsed.log.verdicts.is_empty() {
         return Err(format!("{} recorded no test cases", log.display()));
     }
     Ok(parsed)
@@ -1089,13 +1082,15 @@ fn parse_suite_log(logdir: &Path) -> Result<CtRunLog, String> {
 /// The whole reading of a `suite.log`, as a pure function of its text.
 ///
 /// Separated from the file handling because every question this module asks of
-/// a run -- which cases it reached, which verdict each got, and whether it
+/// a run -- which cases it reached, which verdict each got, why, and whether it
 /// finished -- is answered by the text alone, and a real log is a string a test
 /// can hold.
 fn parse_suite_log_text(text: &str) -> CtRunLog {
     let mut verdicts = BTreeMap::new();
+    let mut reasons = BTreeMap::new();
     let mut current: Option<String> = None;
-    for line in text.lines() {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
         if let Some(rest) = line.strip_prefix("=case") {
             // `Module:case` -- keep only the case, the suite is the file.
             let name = rest.trim();
@@ -1107,12 +1102,95 @@ fn parse_suite_log_text(text: &str) -> CtRunLog {
         } else if let Some(rest) = line.strip_prefix("=result")
             && let Some(case) = current.take()
         {
-            verdicts.insert(repeat_key(&verdicts, case), Verdict::parse(rest));
+            // The VERDICT comes from the first line alone. A failure reason is
+            // an Erlang term, and one carrying the word `skip` -- a
+            // `{skip_reason, ...}` field, a case named `skip_all` -- would turn
+            // a recorded failure into a recorded skip if the joined text
+            // decided it.
+            let verdict = Verdict::parse(rest);
+            // Common Test pretty-prints a term reason across several lines, and
+            // the continuation carries the part that names the missing thing:
+            // `{require_failed,` on the `=result` line and
+            // `{not_available,test_host_ipv4_only}}` under it. Stopping at the
+            // newline records the shape of the answer and drops the answer.
+            // Every other key in the log starts a line with `=`, so that is
+            // where the term ends.
+            let mut payload = rest.trim().to_owned();
+            while let Some(continuation) = lines.peek() {
+                if continuation.starts_with('=') {
+                    break;
+                }
+                let continuation = continuation.trim();
+                if !continuation.is_empty() {
+                    payload.push(' ');
+                    payload.push_str(continuation);
+                }
+                lines.next();
+            }
+            let key = repeat_key(&verdicts, case);
+            reasons.insert(key.clone(), normalise_reason(&payload));
+            verdicts.insert(key, verdict);
         }
     }
     CtRunLog {
-        verdicts,
+        log: SuiteLog { verdicts, reasons },
         unfinished_tail: unfinished_tail(text),
+    }
+}
+
+/// One engine's per-case answer for one suite: what each case did, and what
+/// the engine said about it.
+///
+/// The two travel together because a verdict alone cannot decide agreement.
+/// Two engines that both fail a case, for two unrelated reasons, are not
+/// agreeing about anything -- and pure verdict equality recorded exactly that
+/// as agreement for every symmetric failure in the corpus.
+pub(crate) struct SuiteLog {
+    /// One verdict per case the run reached.
+    verdicts: BTreeMap<String, Verdict>,
+    /// The normalised `=result` payload for each case, for the runners that
+    /// can say.
+    ///
+    /// Empty for the ExUnit and package runners: ExUnit's trace line carries no
+    /// machine-readable reason, so an absent entry here means "this runner
+    /// cannot say", never "there was no reason".
+    reasons: BTreeMap<String, String>,
+}
+
+impl SuiteLog {
+    /// A run whose runner reports no per-case reasons.
+    pub(crate) fn verdicts_only(verdicts: BTreeMap<String, Verdict>) -> Self {
+        Self {
+            verdicts,
+            reasons: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the two engines agree about one case.
+    ///
+    /// Verdict first, and then -- for a verdict that is not `ok` and that both
+    /// runners explained -- the reason. A case both engines passed needs no
+    /// reason: `ok` is the whole answer. A case whose verdicts differ is
+    /// already divergent. What is left is the symmetric failure and the
+    /// symmetric skip, which are exactly the rows a verdict-only comparison
+    /// filed as agreement without ever looking at why.
+    ///
+    /// An absent reason on either side is NOT a difference. The ExUnit and
+    /// package runners record none at all, so treating absence as
+    /// disagreement would call every Elixir case divergent on the strength of
+    /// a harness limitation.
+    fn agrees_with(&self, other: &Self, case: &str) -> bool {
+        let (mine, theirs) = (self.verdicts.get(case), other.verdicts.get(case));
+        if mine != theirs {
+            return false;
+        }
+        if mine == Some(&Verdict::Ok) {
+            return true;
+        }
+        match (self.reasons.get(case), other.reasons.get(case)) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            _ => true,
+        }
     }
 }
 
@@ -1163,6 +1241,190 @@ fn repeat_key(verdicts: &BTreeMap<String, Verdict>, case: String) -> String {
 /// per-testcase fixtures rather than a test the suite lists in `all/0`.
 fn is_ct_fixture(case: &str) -> bool {
     case.starts_with("init_per_") || case.starts_with("end_per_")
+}
+
+/// One `=result` payload, reduced to the part that is the ENGINE's answer.
+///
+/// Two engines that both fail a case can fail it for the same reason or for
+/// two unrelated ones, and only the second is a divergence. Comparing the two
+/// payloads verbatim cannot tell them apart: a Common Test reason carries pids,
+/// refs, the harness's own work directory and the node name the harness chose,
+/// none of which are the engine speaking. Byte equality on that text calls
+/// every symmetric failure divergent, which is as useless as calling every one
+/// of them agreement.
+///
+/// So the volatile things are replaced by their CLASS, and everything else is
+/// kept:
+///
+/// - Layout whitespace goes. Common Test's `~tkp` wraps a term at a column
+///   that depends on how much of the line the reason has already used, so a
+///   pid one digit longer moves every line break after it. Runs collapse to one
+///   space, and a space touching term punctuation -- which is where a wrap
+///   always lands, since `~p` breaks after a comma or an opening bracket --
+///   goes entirely.
+/// - `<0.123.0>` becomes `<pid>`, `#Ref<...>` `#Ref<>`, `#Port<...>`
+///   `#Port<>`, `#Fun<...>` `#Fun<>`. Identities are per-run by construction.
+/// - A token holding a `/` becomes `<path>`. The two engines run in separate
+///   work directories, under separate Common Test run directories whose names
+///   carry both the engine label and a timestamp, so an absolute path differs
+///   between them even when the failure is identical. The cost is that a
+///   divergence which is ONLY in a path is invisible here; that is the same
+///   trade, and it is bounded, because the file names Common Test puts in a
+///   stack trace (`{file,"application_SUITE.erl"}`) carry no directory and are
+///   left alone.
+/// - A `name@host` token becomes `<node>`. The harness gives the two engines
+///   deliberately different node names, with the engine label inside.
+///
+/// Integers are NOT classed. An integer inside a reason term is usually the
+/// answer -- an errno, an expected value, the line a stack frame names -- and
+/// blanking them would erase exactly the differences this comparison exists to
+/// find. Every quantity that genuinely varies per run has distinctive syntax
+/// and is handled above by name.
+fn normalise_reason(payload: &str) -> String {
+    let mut out = String::with_capacity(payload.len());
+    let mut token = String::new();
+    // A token ends at whitespace or at Erlang term punctuation, so a path or a
+    // node name nested inside a tuple is still a token of its own.
+    let ends_token = |c: char| c.is_whitespace() || "{}[](),".contains(c);
+    let mut chars = payload.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(class) = opaque_class(c, &mut token, &mut chars) {
+            flush_token(&mut out, &mut token);
+            out.push_str(class);
+            continue;
+        }
+        if !ends_token(c) {
+            token.push(c);
+            continue;
+        }
+        flush_token(&mut out, &mut token);
+        if c.is_whitespace() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    flush_token(&mut out, &mut token);
+    drop_layout_spaces(out.trim())
+}
+
+/// The term punctuation a pretty-printer wraps around.
+const TERM_PUNCT: &str = "{}[](),|";
+
+/// Whitespace that only exists because the printer ran out of line, removed.
+///
+/// A space next to term punctuation is a wrap: `~p` emits none of its own
+/// there. A space anywhere else is inside a string or an atom, where it is
+/// content and is kept. The cost is that a string holding `", "` is recorded
+/// and compared as `","`, which is the same on both engines and so cannot make
+/// a difference appear or disappear.
+fn drop_layout_spaces(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (at, &c) in chars.iter().enumerate() {
+        let wrap = c == ' '
+            && (out.chars().last().is_some_and(|c| TERM_PUNCT.contains(c))
+                || chars
+                    .get(at + 1)
+                    .copied()
+                    .is_some_and(|c| TERM_PUNCT.contains(c)));
+        if !wrap {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The class of an opaque `<...>` identity starting at `c`, consuming it and
+/// the tag that introduced it.
+///
+/// `token` is what has accumulated before the `<`, which is how `#Ref`,
+/// `#Port` and `#Fun` are told apart from a bare pid: Common Test writes the
+/// tag immediately before the bracket, so a match takes the tag with it.
+fn opaque_class(
+    c: char,
+    token: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<&'static str> {
+    if c != '<' {
+        return None;
+    }
+    let tagged = matches!(token.as_str(), "#Ref" | "#Port" | "#Fun");
+    let class = match token.as_str() {
+        "#Ref" => "#Ref<>",
+        "#Port" => "#Port<>",
+        "#Fun" => "#Fun<>",
+        // A bare `<...>` is a pid only when it holds nothing but digits and
+        // dots. `<` is also a comparison and the head of `<<...>>`, and a
+        // binary's contents are the engine's answer rather than an identity.
+        _ => "<pid>",
+    };
+    let mut body = String::new();
+    let mut rest = chars.clone();
+    for next in rest.by_ref() {
+        if next == '<' {
+            return None;
+        }
+        if next == '>' {
+            let numeric = !body.is_empty() && body.chars().all(|c| c.is_ascii_digit() || c == '.');
+            if !tagged && !numeric {
+                return None;
+            }
+            *chars = rest;
+            if tagged {
+                token.clear();
+            }
+            return Some(class);
+        }
+        body.push(next);
+    }
+    None
+}
+
+/// How much of a normalised reason a baseline carries per divergence row.
+///
+/// A Common Test failure reason is `{Error, Stacktrace}` followed by the
+/// location, and the stack is mostly `test_server` frames that every case in
+/// every suite shares. The first few hundred characters are the error term and
+/// the frame that raised it, which is what a person classifying the row needs;
+/// the rest is harness plumbing repeated once per row.
+///
+/// The COMPARISON is over the whole normalised reason, never the excerpt, so
+/// nothing is hidden by the cut. Two rows whose excerpts read alike and both
+/// end in the elision marker differ somewhere past it, and the run's own
+/// `suite.log` is where to look.
+const REASON_EXCERPT: usize = 400;
+
+/// One normalised reason, cut to what a baseline row can carry.
+fn reason_excerpt(reason: &str) -> String {
+    match reason.char_indices().nth(REASON_EXCERPT) {
+        None => reason.to_owned(),
+        Some((at, _)) => format!("{} ...", &reason[..at]),
+    }
+}
+
+/// Append one accumulated token, replacing it by its class when it is one of
+/// the things the harness varies rather than the engine.
+fn flush_token(out: &mut String, token: &mut String) {
+    if token.is_empty() {
+        return;
+    }
+    let bare = token.trim_matches(['"', '\'']);
+    // Absolute, or multi-segment relative. One slash and no leading one is
+    // more often an arity (`lists:foo/1`) than a path, and an arity is the
+    // engine's answer.
+    let is_path = bare.starts_with('/') || bare.matches('/').count() > 1;
+    let is_node = bare.split('@').count() == 2 && bare.split('@').all(|part| !part.is_empty());
+    if is_path {
+        out.push_str("<path>");
+    } else if is_node {
+        out.push_str("<node>");
+    } else {
+        out.push_str(token);
+    }
+    token.clear();
 }
 
 /// Common Test's end-of-run trailer, and the last thing a finished run writes
@@ -1331,8 +1593,8 @@ fn corpus_provenance(root: &Path, corpus: &str) -> Result<(String, String, Strin
 pub(crate) fn write_baseline(
     root: &Path,
     suite: &SuiteId,
-    otp: &BTreeMap<String, Verdict>,
-    dream: &BTreeMap<String, Verdict>,
+    otp: &SuiteLog,
+    dream: &SuiteLog,
     budget: Duration,
     aborts: &[Abort],
 ) -> Result<(), String> {
@@ -1363,7 +1625,15 @@ pub(crate) fn write_baseline(
         aborts,
         previous.as_deref(),
     );
-    let divergent = divergent_cases(otp, dream).len();
+    let divergences = divergent_cases(otp, dream);
+    // Named separately because it is the count a verdict-only comparison used
+    // to report as zero: both engines reached the same not-`ok` verdict, and
+    // said two different things about why.
+    let same_verdict = divergences
+        .iter()
+        .filter(|case| otp.verdicts.get(**case) == dream.verdicts.get(**case))
+        .count();
+    let divergent = divergences.len();
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -1372,9 +1642,10 @@ pub(crate) fn write_baseline(
     std::fs::write(&path, body).map_err(|e| format!("writing {}: {e}", path.display()))?;
     if aborts.is_empty() {
         eprintln!(
-            "corpus: recorded {suite} ({} OTP cases, {} DREAM cases, {divergent} divergent)",
-            otp.len(),
-            dream.len(),
+            "corpus: recorded {suite} ({} OTP cases, {} DREAM cases, {divergent} divergent, \
+             {same_verdict} of them same-verdict-different-reason)",
+            otp.verdicts.len(),
+            dream.verdicts.len(),
         );
     } else {
         eprintln!(
@@ -1386,8 +1657,8 @@ pub(crate) fn write_baseline(
                 .map(|abort| format!("{} {}", engine_label(abort.engine), abort.reason.as_str()))
                 .collect::<Vec<_>>()
                 .join(", "),
-            otp.len(),
-            dream.len(),
+            otp.verdicts.len(),
+            dream.verdicts.len(),
         );
     }
     Ok(())
@@ -1409,15 +1680,20 @@ struct BaselineProvenance {
 /// nothing drew attention. Iterating DREAM's keys alone made those invisible:
 /// `base_test.exs` recorded 291 OTP cases against 182 DREAM cases and still
 /// reported "0 divergent".
-fn divergent_cases<'a>(
-    otp: &'a BTreeMap<String, Verdict>,
-    dream: &'a BTreeMap<String, Verdict>,
-) -> Vec<&'a String> {
-    otp.keys()
-        .chain(dream.keys())
+///
+/// Disagreement is [`SuiteLog::agrees_with`], not verdict equality. A case both
+/// engines FAILED, for two completely unrelated reasons, is not agreement, and
+/// counting it as such is how a corpus reports parity it does not have: the
+/// committed baselines held 881 same-verdict-not-`ok` cases, every one of them
+/// filed as DREAM matching C BEAM without either engine's reason ever being
+/// read.
+fn divergent_cases<'a>(otp: &'a SuiteLog, dream: &'a SuiteLog) -> Vec<&'a String> {
+    otp.verdicts
+        .keys()
+        .chain(dream.verdicts.keys())
         .collect::<BTreeSet<&String>>()
         .into_iter()
-        .filter(|case| otp.get(*case) != dream.get(*case))
+        .filter(|case| !otp.agrees_with(dream, case))
         .collect()
 }
 
@@ -1430,8 +1706,8 @@ fn divergent_cases<'a>(
 fn render_baseline(
     suite: &SuiteId,
     provenance: &BaselineProvenance,
-    otp: &BTreeMap<String, Verdict>,
-    dream: &BTreeMap<String, Verdict>,
+    otp: &SuiteLog,
+    dream: &SuiteLog,
     budget: Duration,
     aborts: &[Abort],
     previous: Option<&str>,
@@ -1537,8 +1813,8 @@ fn render_baseline(
         ));
         for abort in aborts {
             let recovered = match abort.engine {
-                Engine::CBeam => otp.len(),
-                Engine::Dream => dream.len(),
+                Engine::CBeam => otp.verdicts.len(),
+                Engine::Dream => dream.verdicts.len(),
             };
             body.push_str(&format!(
                 "\n[[incomplete.abort]]\nengine = \"{}\"\nreason = \"{}\"\n\
@@ -1553,14 +1829,14 @@ fn render_baseline(
     body.push_str(&format!("[[suite]]\nname = \"{}\"\n\n", suite.name()));
 
     body.push_str("[suite.otp]\n");
-    for (case, verdict) in otp {
+    for (case, verdict) in &otp.verdicts {
         // ExUnit case names carry spaces, slashes and parens
         // ("doctest Atom.to_string/1 (1)"), none of which are valid bare TOML
         // keys, so every key is quoted regardless of project.
         body.push_str(&format!("{} = \"{}\"\n", toml_key(case), verdict.as_str()));
     }
     body.push_str("\n[suite.dream]\n");
-    for (case, verdict) in dream {
+    for (case, verdict) in &dream.verdicts {
         body.push_str(&format!("{} = \"{}\"\n", toml_key(case), verdict.as_str()));
     }
 
@@ -1575,7 +1851,21 @@ fn render_baseline(
     if !divergent.is_empty() {
         body.push_str(
             "\n# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.\n\
-             # `absent` means that engine never ran the case at all.\n",
+             # `absent` means that engine never ran the case at all.\n\
+             #\n\
+             # A row whose `otp` and `dream` verdicts READ THE SAME is a case both\n\
+             # engines failed, or both skipped, for two different reasons --\n\
+             # `otp_reason` and `dream_reason` are the two answers. Same verdict is\n\
+             # not agreement: `{undef,...}` where the reference says\n\
+             # `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching\n\
+             # verdict.\n\
+             #\n\
+             # Reasons are normalised before they are compared and recorded: pids,\n\
+             # refs, ports, funs, filesystem paths and node names are replaced by\n\
+             # their class, because the harness varies those between the two runs by\n\
+             # construction. Everything else is the engine speaking and is kept. A\n\
+             # reason ending in ` ...` is cut for length; the comparison used the\n\
+             # whole text.\n",
         );
         // A partial record's divergences are not a review queue: half of them
         // are "the engine that was killed never reached this case", which no
@@ -1596,11 +1886,26 @@ fn render_baseline(
                 .cloned()
                 .unwrap_or_else(|| ("UNCLASSIFIED".to_owned(), String::new()));
             body.push_str(&format!(
-                "\n[[suite.divergence]]\ncase = {}\notp = \"{}\"\ndream = \"{}\"\n\
-                 classification = \"{classification}\"\nnote = \"\"\"\n{}\n\"\"\"\n",
+                "\n[[suite.divergence]]\ncase = {}\notp = \"{}\"\ndream = \"{}\"\n",
                 toml_key(case),
-                otp.get(*case).map_or("absent", |v| v.as_str()),
-                dream.get(*case).map_or("absent", |v| v.as_str()),
+                otp.verdicts.get(*case).map_or("absent", |v| v.as_str()),
+                dream.verdicts.get(*case).map_or("absent", |v| v.as_str()),
+            ));
+            // The two engines' own words, for the rows where the verdicts alone
+            // say nothing -- `otp = "failed"` beside `dream = "failed"` is
+            // otherwise a divergence with no visible difference in it. Written
+            // whenever a reason exists, including on a row whose verdicts do
+            // differ, because "why" is what a classification is made of.
+            for (field, log) in [("otp_reason", otp), ("dream_reason", dream)] {
+                if let Some(reason) = log.reasons.get(*case) {
+                    body.push_str(&format!(
+                        "{field} = \"\"\"\n{}\n\"\"\"\n",
+                        toml_multiline(&reason_excerpt(reason))
+                    ));
+                }
+            }
+            body.push_str(&format!(
+                "classification = \"{classification}\"\nnote = \"\"\"\n{}\n\"\"\"\n",
                 toml_multiline(&note),
             ));
         }
@@ -2335,7 +2640,7 @@ fn run_elixir_suite(
             engine_label(engine)
         ));
     }
-    Ok((verdicts, aborted))
+    Ok((SuiteLog::verdicts_only(verdicts), aborted))
 }
 
 /// Whether an ExUnit run completed and reported zero tests.
@@ -3679,14 +3984,13 @@ fn default_jobs() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use super::{
-        Abort, AbortReason, BaselineProvenance, DRIVER, Engine, SuiteId, SuiteStatus, Verdict,
-        driver_verdict, engine_case_asymmetry, included_headers, incomplete_record,
-        parse_suite_log_text, qualified_modules, render_baseline, render_status, suite_status,
-        toml_multiline, unfinished_tail,
+        Abort, AbortReason, BaselineProvenance, DRIVER, Engine, SuiteId, SuiteLog, SuiteStatus,
+        Verdict, divergent_cases, driver_verdict, engine_case_asymmetry, included_headers,
+        incomplete_record, normalise_reason, parse_suite_log_text, qualified_modules,
+        render_baseline, render_status, suite_status, toml_multiline, unfinished_tail,
     };
 
     fn provenance() -> BaselineProvenance {
@@ -3698,11 +4002,13 @@ mod tests {
         }
     }
 
-    fn verdicts(cases: &[(&str, Verdict)]) -> BTreeMap<String, Verdict> {
-        cases
-            .iter()
-            .map(|(case, verdict)| ((*case).to_owned(), *verdict))
-            .collect()
+    fn verdicts(cases: &[(&str, Verdict)]) -> SuiteLog {
+        SuiteLog::verdicts_only(
+            cases
+                .iter()
+                .map(|(case, verdict)| ((*case).to_owned(), *verdict))
+                .collect(),
+        )
     }
 
     /// A suite killed part way through is the case the whole partial-record
@@ -4137,7 +4443,7 @@ mod tests {
 =result        skipped: no old release here
 =elapsed_time  216980
 ";
-        let verdicts = parse_suite_log_text(log).verdicts;
+        let verdicts = parse_suite_log_text(log).log.verdicts;
 
         // The pass in `alpha` survives, where it used to be overwritten.
         assert_eq!(verdicts.get("shared"), Some(&Verdict::Ok));
@@ -4150,6 +4456,192 @@ mod tests {
         // A case that runs once is untouched, which is what keeps this change
         // off every baseline whose suite has no repeats.
         assert_eq!(verdicts.get("only_alpha"), Some(&Verdict::Ok));
+    }
+
+    /// Both engines FAILED `logger_env_var_SUITE:logger_filters`, and a
+    /// verdict-only comparison called that agreement. They failed for two
+    /// unrelated reasons: the reference could not reach its peer node, and
+    /// DREAM matched a bare `error`.
+    ///
+    /// Real text, from the two `suite.log` files one `corpus regen` of that
+    /// suite produced. Note that the reference's reason WRAPS where DREAM's
+    /// does not -- Common Test breaks the term at whatever column it has left,
+    /// so the layout is a property of the reason's length. That is the
+    /// difference the comparison must ignore; `{badrpc,nodedown}` against
+    /// `error` is the one it must see.
+    const OTP_LOGGER_FILTERS: &str = "\
+=case          logger_env_var_SUITE:logger_filters
+=result        failed: {{badmatch,
+                            {ok,{badrpc,nodedown},
+                                <0.232.0>,
+                                'logger_test_lib-undefined-1539-92006@mizu'}},
+                        [{logger_env_var_SUITE,logger_filters,1,
+                             [{file,\"logger_env_var_SUITE.erl\"},{line,343}]},
+                         {test_server,ts_tc,3,
+                             [{file,\"test_server.erl\"},{line,1799}]}]}, [{logger_env_var_SUITE,
+                                                                          logger_filters,
+                                                                          343},
+                                                                         {test_server,
+                                                                          ts_tc,
+                                                                          1799}]
+=elapsed       0.098536s
+=elapsed_time  216980
+";
+
+    const DREAM_LOGGER_FILTERS: &str = "\
+=case          logger_env_var_SUITE:logger_filters
+=result        failed: {{badmatch,error},
+                        [{logger_env_var_SUITE,logger_filters,1,
+                             [{file,\"logger_env_var_SUITE.erl\"},{line,343}]},
+                         {test_server,ts_tc,3,
+                             [{file,\"test_server.erl\"},{line,1799}]}]}, [{logger_env_var_SUITE,
+                                                                          logger_filters,
+                                                                          343},
+                                                                         {test_server,
+                                                                          ts_tc,
+                                                                          1799}]
+=elapsed       0.010122s
+=elapsed_time  216980
+";
+
+    /// A term reason is pretty-printed across several lines, and the
+    /// continuation carries the part that names the missing thing. Stopping at
+    /// the newline records the shape of the answer and drops the answer, which
+    /// is exactly the half a reason comparison needs.
+    #[test]
+    fn a_reason_printed_across_lines_is_read_whole() {
+        let log = parse_suite_log_text(OTP_LOGGER_FILTERS).log;
+
+        let reason = log.reasons.get("logger_filters").expect("a reason");
+        assert!(
+            reason.contains("{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}}"),
+            "the continuation lines carry the answer: {reason}"
+        );
+        // The identities are per-run and the harness gives the two engines
+        // different ones on purpose, so they are recorded as their class.
+        assert!(!reason.contains("0.232.0"), "{reason}");
+        assert!(!reason.contains("@mizu"), "{reason}");
+        // And the failing frame, which is what says WHERE, survives intact.
+        assert!(reason.contains("{line,343}"), "{reason}");
+    }
+
+    /// The verdict still comes from the `=result` line alone. A failure reason
+    /// is a term too, and one carrying the word `skip` would turn a recorded
+    /// failure into a recorded skip if the joined text decided it.
+    #[test]
+    fn a_failure_reason_that_says_skip_is_still_a_failure() {
+        let log = "\
+=case          m_SUITE:a
+=result        failed: {{badmatch,
+                            {error,skip_all}},
+                        [{m_SUITE,a,1,[{file,\"m_SUITE.erl\"},{line,7}]}]}
+=elapsed_time  1
+";
+        let log = parse_suite_log_text(log).log;
+        assert_eq!(log.verdicts.get("a"), Some(&Verdict::Failed));
+        assert!(
+            log.reasons.get("a").is_some_and(|r| r.contains("skip_all")),
+            "the reason keeps the word the verdict must ignore"
+        );
+    }
+
+    /// The blind spot this comparison exists to close: two engines that reached
+    /// the same not-`ok` verdict for two different reasons were recorded as
+    /// agreeing, because nothing ever read either reason.
+    #[test]
+    fn a_symmetric_failure_for_two_different_reasons_is_a_divergence() {
+        let otp = parse_suite_log_text(OTP_LOGGER_FILTERS).log;
+        let dream = parse_suite_log_text(DREAM_LOGGER_FILTERS).log;
+
+        // Same verdict on both sides -- which is all the old comparison looked
+        // at, and why this row read as agreement.
+        assert_eq!(otp.verdicts, dream.verdicts);
+        assert_eq!(
+            divergent_cases(&otp, &dream),
+            vec![&"logger_filters".to_owned()]
+        );
+    }
+
+    /// The other half, and the one that decides whether the comparison is
+    /// usable at all: the same failure, reported by two engines that the
+    /// harness gave different pids, different node names, different work
+    /// directories and -- because a longer identity moves every line break
+    /// after it -- a different wrap. None of that is the engine speaking, and
+    /// treating any of it as a difference would file every symmetric failure in
+    /// the corpus as divergent.
+    #[test]
+    fn the_same_failure_under_two_runs_is_not_a_divergence() {
+        let cbeam = "\
+=case          m_SUITE:a
+=result        failed: {{badmatch,{error,{shutdown,<0.232.0>}}},
+                        [{m_SUITE,a,1,
+                             [{file,\"/home/x/dream-slot-1-disk/corpus-run/m-cbeam/m_SUITE.erl\"},
+                              {line,7}]}]}
+=elapsed_time  1
+";
+        let dream = "\
+=case          m_SUITE:a
+=result        failed: {{badmatch,
+                            {error,{shutdown,<0.9.0>}}},
+                        [{m_SUITE,a,1,
+                             [{file,
+                                  \"/home/x/dream-slot-1-disk/corpus-run/m-dream/m_SUITE.erl\"},
+                              {line,7}]}]}
+=elapsed_time  1
+";
+        let cbeam = parse_suite_log_text(cbeam).log;
+        let dream = parse_suite_log_text(dream).log;
+        assert_eq!(
+            cbeam.reasons.get("a"),
+            dream.reasons.get("a"),
+            "only the harness varied"
+        );
+        assert!(divergent_cases(&cbeam, &dream).is_empty());
+    }
+
+    /// A runner that cannot report reasons must not turn every symmetric
+    /// failure it records into a divergence. ExUnit's trace line carries no
+    /// machine-readable reason, so the Elixir and Phoenix corpora record
+    /// verdicts alone, and an absent reason is "this runner cannot say" rather
+    /// than "there was no reason".
+    #[test]
+    fn a_runner_that_reports_no_reason_still_agrees() {
+        let otp = verdicts(&[("a", Verdict::Failed), ("b", Verdict::Skipped)]);
+        let dream = verdicts(&[("a", Verdict::Failed), ("b", Verdict::Skipped)]);
+        assert!(divergent_cases(&otp, &dream).is_empty());
+    }
+
+    /// What normalisation must NOT erase. Every quantity the harness varies has
+    /// distinctive syntax and is named explicitly; a bare integer is the
+    /// engine's answer -- an errno, an expected value, the line a frame names
+    /// -- and blanking those would erase the differences this exists to find.
+    #[test]
+    fn normalisation_keeps_the_answer_and_drops_only_the_harness() {
+        // An arity is not a path, however much it looks like one.
+        assert_eq!(
+            normalise_reason("failed: {undef,[{lists,foo/1,[]}]}"),
+            "failed:{undef,[{lists,foo/1,[]}]}"
+        );
+        // Two different errnos are two different answers.
+        assert_ne!(
+            normalise_reason("failed: {error,enoent}"),
+            normalise_reason("failed: {error,eacces}")
+        );
+        // As are two different numbers.
+        assert_ne!(
+            normalise_reason("failed: {badmatch,17}"),
+            normalise_reason("failed: {badmatch,18}")
+        );
+        // A binary is content, not an identity, even though it opens with `<`.
+        assert_eq!(
+            normalise_reason("failed: {badmatch,<<1,2,3>>}"),
+            "failed:{badmatch,<<1,2,3>>}"
+        );
+        // The identities, and only the identities.
+        assert_eq!(
+            normalise_reason("skipped: {busy,<0.1.0>,#Ref<0.1.2.3>,#Port<0.5>,#Fun<m.0.99>}"),
+            "skipped:{busy,<pid>,#Ref<>,#Port<>,#Fun<>}"
+        );
     }
 
     /// A complete record whose two engines reached different TEST CASES is one

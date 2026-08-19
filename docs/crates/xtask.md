@@ -327,6 +327,32 @@ merely CONTAINS one may still be a log that died on its feet. Both
 are Common Test gates and so cover the OTP corpus only; ExUnit writes no
 equivalent trailer and the Elixir and Phoenix corpora are not covered by them.
 
+Agreement is per case AND per reason. Two engines that both fail a case, for
+two unrelated reasons, agree about nothing, and pure verdict equality recorded
+exactly that as DREAM matching C BEAM for every symmetric failure and every
+symmetric skip in the corpus. A case both engines reached the same not-`ok`
+verdict on is therefore divergent unless their reasons match too, and the
+divergence row carries both engines' own words so the row can be classified.
+
+Reasons come from Common Test's `=result` line, joined across the continuation
+lines a pretty-printed term wraps onto, because the continuation is where the
+answer usually is. The VERDICT still comes from the first line alone, so a failure
+term carrying the word `skip` cannot turn a failure into a skip. The comparison
+runs over a normalised form: layout whitespace, pids, refs, ports, funs,
+filesystem paths and node names are replaced by their class, because the
+harness gives the two engines different identities, different work directories
+and different node names by construction, and a longer identity moves every
+line break after it. Everything else is the engine speaking and is kept,
+integers especially, since an errno, an expected value or a frame's line number
+is usually the whole answer. The recorded excerpt is bounded; the comparison is
+over the whole text, so nothing is decided by the cut.
+
+This is a Common Test capability, like the completeness gates: ExUnit's trace
+line carries no machine-readable reason, so the Elixir and Phoenix corpora
+record verdicts alone. An absent reason is never a difference; treating it as
+one would file every Elixir symmetric failure as divergent on the strength of a
+harness limitation.
+
 A case name is not unique within a Common Test suite. A group is expanded
 wherever `all/0` names it, so a case listed in two groups runs twice, and a
 baseline records the second and later runs under `<case> #2`, `<case> #3`.
@@ -388,6 +414,16 @@ baseline without measuring anything more.
 
 ### Deferred (with engineering reason)
 
+- **Per-case reasons in `corpus run`.** Reasons decide agreement when a
+  baseline is RECORDED, and a baseline keeps the two engines' words on its
+  divergence rows. `corpus run` still compares DREAM's observed verdicts
+  against the recorded ones alone, so a case that keeps failing but starts
+  failing for a different reason is not a `run` failure. Closing that needs a
+  reason recorded for every case rather than for the divergent ones, which
+  multiplies a baseline's size and makes every re-record churn rows that carry
+  no judgement. It should land when a change is wanted that `run` provably
+  cannot see, so the table earns the churn.
+
 - **`.gleam` / `.ex` fixture compilation.** The `gen-fixtures` switch has
   reserved arms for both. Current language coverage builds complete Mix and
   Gleam application graphs through the assembly producers instead. A
@@ -414,6 +450,13 @@ baseline without measuring anything more.
   source, OTP-version, or compile-pipeline change. `verify-fixtures-deep`
   byte-compares canonical recompilation when a release or fixture change needs
   the stronger check.
+- A corpus baseline never counts a symmetric failure as agreement. Two engines
+  that reached the same not-`ok` verdict are compared on their reasons too, and
+  the divergence row records both. Focused unit tests over real captured
+  `=result` text pin the multi-line read, the failure reason that says `skip`,
+  the symmetric failure for two different reasons, the same failure under two
+  runs the harness varied, the runner that reports no reason at all, and what
+  normalisation must not erase.
 - A corpus baseline never claims a run finished without evidence. A Common
   Test run is recorded as complete only when the driver reports a finished
   tally AND `suite.log` ends on the `=elapsed_time` trailer; anything else is

@@ -879,8 +879,17 @@ fn record_one_file(
     let budget = (otp_took.max(dream_took) * 3).max(std::time::Duration::from_secs(120));
     let suite = crate::corpus::SuiteId::new(package.name.clone(), file);
     // Both runs above are `?`, so reaching here means both engines completed:
-    // there is no abort to record.
-    crate::corpus::write_baseline(root, &suite, &otp, &dream, budget, &[])
+    // there is no abort to record. ExUnit's trace line carries no
+    // machine-readable reason, so the package runner records verdicts alone
+    // and the reason comparison stands down for these suites.
+    crate::corpus::write_baseline(
+        root,
+        &suite,
+        &crate::corpus::SuiteLog::verdicts_only(otp),
+        &crate::corpus::SuiteLog::verdicts_only(dream),
+        budget,
+        &[],
+    )
 }
 
 #[cfg(test)]
