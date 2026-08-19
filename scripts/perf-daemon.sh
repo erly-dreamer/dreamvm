@@ -50,13 +50,17 @@ S_LEVELS="${S_LEVELS:-1 2 4}"
 PINGPONG_N="${PINGPONG_N:-400000}"
 FIB_N="${FIB_N:-36}"
 
-MISE_OTP="$HOME/.local/share/mise/installs/erlang/29.0.1"
+# Resolve the pinned OTP install through mise so an OTP bump does not require
+# hand-editing this path (mise reads the repo's erlang pin). The hardcoded
+# 29.0.1 path this replaces stayed on disk after the 29.0.5 bump, so the rig
+# kept running and kept reporting a stale-provenance number.
+MISE_OTP="$(mise where erlang 2>/dev/null)"
 ERL="$MISE_OTP/bin/erl"
 
 EVENTS="task-clock:u,cycles:u,instructions:u"
 
 [[ -x "$DREAM_CLI_BIN" ]] || { echo "error: DREAM binary not found at $DREAM_CLI_BIN" >&2; exit 1; }
-[[ -x "$ERL" ]] || { echo "error: mise OTP 29.0.1 erl not found at $ERL" >&2; exit 1; }
+[[ -n "$MISE_OTP" && -x "$ERL" ]] || { echo "error: pinned mise erlang not found (mise where erlang -> '$MISE_OTP'); run 'mise install'" >&2; exit 1; }
 command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
 
 run_counters() {

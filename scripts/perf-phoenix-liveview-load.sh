@@ -214,8 +214,17 @@ LOAD_BIN="$TARGET_DIR/release/ws-load-client"
 PHX_LIB="$ROOT/acceptance/phoenix_app/_build/prod/lib"
 [ -d "$PHX_LIB" ] || fail "acceptance ebins not built. Run: just acceptance-fixtures"
 
-OTP_LIB="$HOME/.local/share/mise/installs/erlang/29.0.1/lib"
-ELIXIR_LIB="$HOME/.local/share/mise/installs/elixir/1.20.2-otp-29/lib"
+# Resolve the pinned installs through mise (see perf-subsystems.sh); a
+# hardcoded version path survives an OTP or Elixir bump and silently mixes
+# stale stdlib ebins into the run. Resolved from $ROOT because, unlike the
+# other perf rigs, this script does not cd there and `mise where` reads the
+# pin of its own working directory.
+MISE_OTP="$(cd "$ROOT" && mise where erlang 2>/dev/null)"
+MISE_ELIXIR="$(cd "$ROOT" && mise where elixir 2>/dev/null)"
+[ -n "$MISE_OTP" ]    || fail "pinned mise erlang not found; run 'mise install'"
+[ -n "$MISE_ELIXIR" ] || fail "pinned mise elixir not found; run 'mise install'"
+OTP_LIB="$MISE_OTP/lib"
+ELIXIR_LIB="$MISE_ELIXIR/lib"
 [ -d "$OTP_LIB" ]    || fail "OTP lib dir missing: $OTP_LIB"
 [ -d "$ELIXIR_LIB" ] || fail "Elixir lib dir missing: $ELIXIR_LIB"
 

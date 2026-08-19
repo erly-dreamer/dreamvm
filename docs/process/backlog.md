@@ -264,25 +264,31 @@ alone.
   admission decision, and wrong when pricing a real feature-off configuration,
   because it understates it. Evidence:
   `docs/perf/runs/jit-less-interval-2026-08-19.md`.
-- **Binary parse costs 2.95x what it did on 2026-08-02, and nobody has bisected
-  it.** The maintained row was 47.174 B instructions and 17.27x OTP after the
-  August 2 bit-match ownership repair landed its checked unique match-context
-  projection. Measured today with `scripts/perf-subsystems.sh` verbatim on the
-  same row definition, it is 139.013 B and 50.74x. The movement is DREAM-side:
-  the same run reproduces the page's OTP column to within 0.33% on this row
-  (2.740 B against 2.731 B), the row sizes are untouched, and the pinned-OTP
-  bump regenerated `subsys_binparse.beam` at an identical byte length. Roughly
-  the size of the repair that landed the row's last improvement, on a row ADR
-  0023 keeps active through v0.8. Evidence:
-  `docs/perf/runs/jit-less-comparator-2026-08-19.md`.
-- **`scripts/perf-daemon.sh` still resolves the retired OTP pin.** It hardcodes
-  `$HOME/.local/share/mise/installs/erlang/29.0.1`, so the maintained daemon rows
-  compare DREAM against 29.0.1 while the project pin is 29.0.5. The install is
-  still on disk, so the rig runs and reports a stale-provenance number rather
-  than failing. Resolve the pin through `mise where erlang` as the subsystem rig
-  already does. The numbers barely move (boot-subtracted, 29.0.5 is 0.26%
-  cheaper on `fib` and 0.72% on `pingpong`), so this is a provenance repair, not
-  a rebaseline.
+- **Recalibrate the JIT slot-demotion heuristic against the corrected reduction
+  model.** `Process::jit_pick_slot` demotes a process to the JIT-less dispatch
+  monomorphization after `JIT_IDLE_SLOTS_TO_DISABLE = 3` consecutive slots with
+  no native run, and keeps it demoted for `JIT_REARM_SLOTS = 64`. Both constants
+  were chosen when a reduction was roughly an instruction. Charging one
+  reduction per call, which is OTP's model and is differential locked, makes a
+  slot cover 6.7x more instructions and occur 6.7x less often, so a loop that
+  interleaves one native-eligible call with a long stretch of BIF and fun work
+  now demotes where it used to stay promoted. Measured on the binary-parse row:
+  the same binary keeps a 2.14x JIT win on the bit-syntax walk alone and only
+  1.09x once a `lists:foldl` leg shares the loop, which is 1.76x of the row. The
+  reduction model is correct and must not move; the constants are the tuning
+  question. Needs its own before-and-after across the maintained rows, not just
+  this one. Evidence:
+  `docs/perf/runs/binparse-regression-bisect-2026-08-19.md`.
+- **Lower `walk/2`-shaped `bs_start_match` as `Resume` where the compiler proves
+  it is one.** Preserving OTP's `BsStartMode` distinction removed a
+  resume-in-place short circuit, so a `bs_start_match` that finds a match
+  context in a non-`Resume` mode now allocates a fresh context at the current
+  cursor. That is about 510 instructions per execution and 52.4 M executions on
+  the binary-parse row, which is 1.55x of it, present with and without the JIT.
+  Recovering it means proving the mode from the compiler's own fact rather than
+  re-inferring it from the register shape, which is what the old short circuit
+  did. Evidence:
+  `docs/perf/runs/binparse-regression-bisect-2026-08-19.md`.
 - **Compiling a real dependency tree: 53x, and now measurable.** The Mix
   compile row had only synthetic inputs behind it. Giving each engine its own
   `_build` root in the ecosystem tier made a real one routine: Phoenix 1.8.9

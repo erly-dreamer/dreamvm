@@ -17,6 +17,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-08
 
+- [Where the binary-parse row's 2.95x went: 2026-08-19](binparse-regression-bisect-2026-08-19.md)
 - [The JIT-less comparator for the subsystem, daemon and application rows: 2026-08-19](jit-less-comparator-2026-08-19.md)
 - [What a JIT-less DREAM costs, the Slice 5b interval priced: 2026-08-19](jit-less-interval-2026-08-19.md)
 - [JIT admission on a compile workload: 2026-08-19](jit-admission-and-invalidation-2026-08-19.md)

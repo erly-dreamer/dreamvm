@@ -36,7 +36,7 @@
 #
 #     mkdir -p ~/.cache/dream-nif-perf/jiffy_build && cd $_
 #     printf '{deps,[{jiffy,"2.0.1"}]}.\n' > rebar.config
-#     PATH="$HOME/.local/share/mise/installs/erlang/29.0.1/bin:$PATH" rebar3 compile
+#     PATH="$(mise where erlang)/bin:$PATH" rebar3 compile
 #
 #   The row auto-detects the build at $JIFFY_EBIN (default below) and SKIPS with
 #   this note if it is absent. jiffy 2.0.1 is the version DREAM's surface
@@ -64,7 +64,9 @@ cd "$ROOT"
 DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
 
-MISE_OTP="$HOME/.local/share/mise/installs/erlang/29.0.1"
+# Resolve the pinned OTP install through mise (see perf-subsystems.sh); a
+# hardcoded version path survives an OTP bump and reports stale provenance.
+MISE_OTP="$(mise where erlang 2>/dev/null)"
 ERL="$MISE_OTP/bin/erl"
 ERLC="$MISE_OTP/bin/erlc"
 
@@ -90,8 +92,8 @@ ZSTD_SIZE="${ZSTD_SIZE:-1048576}"    # zstd payload bytes (compress+decompress)
 ZSTD_ITERS="${ZSTD_ITERS:-800}"
 
 [[ -x "$DREAM_CLI_BIN" ]] || { echo "error: DREAM binary not found at $DREAM_CLI_BIN" >&2; exit 1; }
-[[ -x "$ERL" ]] || { echo "error: mise OTP 29.0.1 erl not found at $ERL" >&2; exit 1; }
-[[ -x "$ERLC" ]] || { echo "error: mise OTP 29.0.1 erlc not found at $ERLC" >&2; exit 1; }
+[[ -n "$MISE_OTP" && -x "$ERL" ]] || { echo "error: pinned mise erlang not found (mise where erlang -> '$MISE_OTP'); run 'mise install'" >&2; exit 1; }
+[[ -x "$ERLC" ]] || { echo "error: pinned mise erlc not found at $ERLC; run 'mise install'" >&2; exit 1; }
 [[ -f "$RIG_SRC" ]] || { echo "error: rig source not found at $RIG_SRC" >&2; exit 1; }
 command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
 

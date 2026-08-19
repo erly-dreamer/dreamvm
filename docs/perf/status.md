@@ -97,12 +97,23 @@ directions.** Re-measured on 2026-08-19 with the same rig and the same row
 definitions, binary parse is 139.013 B instructions and 50.74x OTP, against the
 47.174 B and 17.27x above; socket receive, list is 38.392 B and 5.11x, against
 362.725 B and 48.25x. Both movements are DREAM-side: the same run reproduces
-this table's OTP column to within 0.33% and 0.03% on those two rows. Neither has
-been
-attributed, and the socket-list row's former repeated-GC-evacuation reading no
-longer describes a 5.11x row. Treat the two DREAM cells above as superseded
-until a full rebaseline replaces the table. Evidence:
+this table's OTP column to within 0.33% and 0.03% on those two rows. The
+socket-list row's former repeated-GC-evacuation reading no longer describes a
+5.11x row, and that improvement is still unattributed. Treat the two DREAM cells
+above as superseded until a full rebaseline replaces the table. Evidence:
 [jit-less-comparator-2026-08-19.md](runs/jit-less-comparator-2026-08-19.md).
+
+The binary-parse regression is attributed. It is two deliberate correctness
+commits, not one, and one of them costs nothing by itself. Preserving the BEAM
+compiler's `BsStartMode` distinction removed a resume-in-place short circuit and
+costs 1.552x on this row, with and without the JIT. Charging one reduction per
+call rather than per instruction, which puts the counter 0.25% from OTP's,
+costs another 1.759x, and none of that is interpreter work: built without the
+JIT the two sides of that commit are 1.3% apart. What moved is
+`Process::jit_pick_slot`, whose demotion constants were calibrated when a
+reduction was roughly an instruction. Both follow-ups are queued in the backlog.
+Evidence:
+[binparse-regression-bisect-2026-08-19.md](runs/binparse-regression-bisect-2026-08-19.md).
 
 ### AOT and JIT attribution
 
