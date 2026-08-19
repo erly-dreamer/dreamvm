@@ -109,12 +109,19 @@ impl DistTransport {
     /// `erts_dsig_send` queues on the connection's output queue and never writes
     /// the socket synchronously.
     ///
-    /// Retained for tests that need a write to fail against a dead socket.
+    /// Retained for tests that need a write to fail against a dead socket, and
+    /// `#[cfg(test)]` so that stays true. `PeerConnection::conn` is private and
+    /// nothing else in the workspace holds a `DistTransport`, so the only place
+    /// this can be called from is this crate's own unit tests -- which makes the
+    /// compiler the guard here, rather than a source scan that has to be
+    /// remembered. Reintroducing a blocking write on a production path is then a
+    /// build error naming this method, not a review catch.
     ///
     /// # Errors
     ///
     /// Returns `Err` if the underlying transport write fails (broken pipe,
     /// connection reset, TLS write error).
+    #[cfg(test)]
     pub async fn send(&mut self, msg: DistMessage) -> Result<(), DistError> {
         match self {
             DistTransport::Plain(c, _) => c.send(msg).await.map_err(DistError::from),
