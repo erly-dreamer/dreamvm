@@ -19530,8 +19530,30 @@ enum StaticEntryInstall {
 /// Calls before a leaf is JIT-compiled (the tiered "compile-on-Nth" threshold).
 /// Low enough that a hot loop's leaf warms up in a handful of iterations, high
 /// enough that a function called once or twice is never compiled.
+///
+/// Swept on a compile-plus-load workload (8, 16, 32, 64, 128, 512): raising it
+/// only reduces cost by admitting less, reaches the interpreter floor at 512
+/// with zero functions compiled, and costs 16% on the same workload without the
+/// interleaved load. The counter is per generation and `sync_epoch` clears it on
+/// any VM-global code load, which is what actually bounds amortisation here. See
+/// `docs/perf/runs/jit-admission-and-invalidation-2026-08-19.md`.
 #[cfg(feature = "unsafe-jit")]
 const JIT_HOTNESS_THRESHOLD: u32 = 8;
+
+/// The effective hotness threshold (see [`JIT_HOTNESS_THRESHOLD`]). Read once.
+/// Env-overridable via `DREAM_JIT_HOTNESS` for the perf lab.
+#[cfg(feature = "unsafe-jit")]
+fn jit_hotness_threshold() -> u32 {
+    use std::sync::OnceLock;
+    static T: OnceLock<u32> = OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("DREAM_JIT_HOTNESS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(JIT_HOTNESS_THRESHOLD)
+    })
+}
 
 /// Runtime deopts before a compiled leaf is demoted to `interpreter_only` (the
 /// deopt backstop). A few deopts are tolerated (a mostly-fixnum leaf that hits an
@@ -20375,7 +20397,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         let mut counts = self.call_counts.borrow_mut();
                         let c = counts.entry(key.clone()).or_insert(0);
                         *c += 1;
-                        *c >= JIT_HOTNESS_THRESHOLD
+                        *c >= jit_hotness_threshold()
                     };
                     if !hot {
                         #[cfg(feature = "test-observability")]
@@ -20867,7 +20889,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         let mut counts = self.call_counts.borrow_mut();
                         let c = counts.entry(key.clone()).or_insert(0);
                         *c += 1;
-                        *c >= JIT_HOTNESS_THRESHOLD
+                        *c >= jit_hotness_threshold()
                     };
                     if !hot {
                         #[cfg(feature = "test-observability")]

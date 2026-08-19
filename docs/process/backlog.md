@@ -219,6 +219,44 @@ micro-probes—raw `-eval` expressions mostly measure `erl_eval` overhead—and 
 hardware instruction counters for regression verdicts rather than wall time
 alone.
 
+- **JIT cache invalidation is VM-global on a content-addressed cache.**
+  `CraneliftLeafJit::sync_epoch` clears `compiled`, `static_entries`, both
+  fallback maps, `call_counts` and `deopt_counts` and resets every dispatch slot
+  whenever the VM's `CodeLoadEpoch` moves, and `dreamvm-sched` moves it on every
+  module publication, including a lazy autoload of an unrelated module. The
+  cache key does not need that: `CacheKey` carries `RuntimeModuleIdentity`,
+  which is the SHA-256 of the complete `.beam` input, so an entry cannot be
+  satisfied by any other bytes; cross-module edges are separately protected by
+  the versioned dispatch slot and by `emit_ext_epoch_guard`, which is emitted
+  only at external call sites, not at region entry. Measured on repeated
+  `compile:forms/2`: with one `code:load_binary/3` between compiles the JIT
+  costs **+66.3% instructions** against an admission-off control in the same
+  binary, and without it **+2.1%** for the same admission on the same functions:
+  a 31.7x difference, with 2 334 compiles of 218 functions against 639, and a
+  median amortisation window of 18 native entries. The same clear also
+  suppresses admission: `dreamvm elixir -e` takes 40 clears and compiles 9
+  functions, because nothing can reach the hotness threshold inside a window.
+  The fix is to scope invalidation to the module actually published rather than
+  clearing the VM's whole cache. It is not a small change (retained text
+  interacts with ADR 0042's generation bindings and the dispatch-slot
+  generation) and the runtime arc's 5b switch disables generated routes before a C5
+  product reopens it, so this is carried as the measured input to that product's
+  own policy rather than as interim work. The threshold is explicitly *not* the
+  lever: every setting that improves the churning case does so by admitting
+  less, reaching the interpreter floor at 512 with zero functions compiled, and
+  costs 16.0% on the same workload without the interleaved load. Record and raw
+  censuses:
+  `docs/perf/runs/jit-admission-and-invalidation-2026-08-19.md`.
+- **The `unsafe-jit` build retires 8% fewer instructions than the build without
+  it, with admission disabled.** Measured incidentally alongside the entry
+  above: 1 578.1 M against 1 714.9 M instructions per compile with
+  `DREAM_JIT_HOTNESS` set high enough that nothing compiles, reproducing on both
+  probes and both directions in one session. The feature is supposed to add a
+  seam, not remove work, so either the interpreter's `unsafe-jit` configuration
+  changes something structural or it is codegen luck; until it is attributed,
+  any JIT-versus-interpreter comparison drawn across the two binaries carries an
+  8% offset in the JIT's favour and should use a same-binary admission-off
+  control instead.
 - **Compiling a real dependency tree: 53x, and now measurable.** The Mix
   compile row had only synthetic inputs behind it. Giving each engine its own
   `_build` root in the ecosystem tier made a real one routine: Phoenix 1.8.9

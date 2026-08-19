@@ -254,6 +254,23 @@ cannot jump through a stale native address. Retired callees stay alive until
 the cache is cleared because already-generated callers may still reference
 them.
 
+That epoch is VM-global and every module publication bumps it, including a lazy
+autoload of a module the cache holds nothing for, so the clear is much wider
+than the cache key requires: `CacheKey` already carries the SHA-256 of the
+complete `.beam` input, and cross-module edges are separately protected by the
+versioned dispatch slot and by the `CallExt` epoch guard, which is emitted at
+external call sites rather than at region entry. The measured cost of the width
+is large on any workload that interleaves module loads with execution: 66.3%
+of instructions on repeated `compile:forms/2` against 2.1% for the same
+admission without the interleaved load, and effectively no admission at all
+during boot. Scoping invalidation to the published module is open work; see
+[the measurement](../perf/runs/jit-admission-and-invalidation-2026-08-19.md) and
+the performance-parity section of the backlog.
+
+`JIT_HOTNESS_THRESHOLD` is env-overridable through `DREAM_JIT_HOTNESS`, read
+once, for the perf lab's admission sweeps. Like `DREAM_JIT_PROCESS_OPS` it is an
+implementation and testing control, not a stable application configuration API.
+
 **Recursion call-out ownership (hazard).** A recursion SCC's non-member
 call-outs, helper functions its native body reaches through a baked `FuncId`
 (e.g. an `[t_atom(A) || A <- L]` comprehension calling `t_atom/1`), own

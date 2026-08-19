@@ -331,6 +331,19 @@ Erlang throughput. First-load of the compiler chain out of the embedded archive
 is 2.97x OTP's off the filesystem and pays once. The record is
 [erlang-compile-forms-attribution-2026-08-19.md](runs/erlang-compile-forms-attribution-2026-08-19.md).
 
+About 40% of that compile is the JIT reacting to module loading rather than
+compiling Erlang. Interleaving one `code:load_binary/3` between compiles makes
+the JIT cost 66.3% more instructions than an admission-off control in the same
+binary; without the load, the same admission on the same functions costs 2.1%.
+The difference is that `CraneliftLeafJit::sync_epoch` clears the whole cache
+whenever the VM-global code-load epoch moves, and every module publication moves
+it, so the same 218 compiler functions are recompiled about eleven times each.
+Raising the hotness threshold only reduces the loss by admitting less, and the
+setting that reaches the interpreter floor compiles nothing at all. The
+admission threshold is not the defect; scoped invalidation is the open work. The
+record is
+[jit-admission-and-invalidation-2026-08-19.md](runs/jit-admission-and-invalidation-2026-08-19.md).
+
 The maintained sampler now interleaves DREAM and OTP, retains raw samples,
 pins matching scheduler counts, verifies the exact generated module and
 artifact set, and measures an already-built fresh-VM no-op through the same
@@ -354,9 +367,12 @@ The current measured gaps are:
 - large-message distribution throughput, which is 2.01x slower than OTP;
 - Phoenix fanout latency and its excess reductions;
 - saturated cross-scheduler application delivery, where the assembled host
-  collapses above +S1 despite zero request errors; and
+  collapses above +S1 despite zero request errors;
 - application compiler throughput, including a same-version rebaseline to
-  replace the 15.9% to 17.0% cross-version instruction comparison.
+  replace the 15.9% to 17.0% cross-version instruction comparison; and
+- JIT cache invalidation, which is VM-global on a content-addressed cache and
+  costs 66.3% of instructions on a compile-plus-load loop while suppressing
+  admission entirely during boot.
 
 Implementation work belongs in [the backlog](../process/backlog.md). Experiment
 notes should explain a measured decision; this page should remain a compact

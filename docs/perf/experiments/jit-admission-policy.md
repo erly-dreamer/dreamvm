@@ -11,6 +11,21 @@
 > framing here does not stand; see `benches/live_jit.rs`'s superseded note for
 > the mechanism.
 
+> **ANSWERED (2026-08-19) for the remaining open question, the body-size
+> floor.** The tail of this file says "no body-size floor was needed... if a
+> future workload surfaces it, the floor is the mechanism to add." A workload
+> surfaced: repeated `compile:forms/2` with a `code:load_binary/3` between
+> compiles, where the JIT costs +66.3% instructions against an admission-off
+> control in the same binary. A floor is still not the mechanism. Remove the
+> interleaved load and the identical admission on the identical functions costs
+> +2.1%; the 31.7x difference is `sync_epoch` clearing the whole cache on a
+> VM-global code-load epoch that every module publication bumps. Raising
+> `JIT_HOTNESS_THRESHOLD` reduces the loss only by admitting less, reaching the
+> interpreter floor at 512 with zero functions compiled, and costs 16.0% on the
+> same workload without the load. The admission lever is closed; the open work
+> is scoped invalidation. See
+> [jit-admission-and-invalidation-2026-08-19.md](../runs/jit-admission-and-invalidation-2026-08-19.md).
+
 - **Lever**: make the leaf JIT never SLOWER than the interpreter floor on shapes
   it cannot help (recursion, loops), so `unsafe-jit` is a strict win-or-neutral.
 - **Branch**: `perf/jit-policy`
