@@ -143,7 +143,7 @@ impl Scheduler {
 
     /// Snapshot the fields owned by this scheduler's process table.
     pub(crate) fn break_system_info_process_stats(&self) -> SystemInfoProcessStats {
-        let stats = self.kernel.table.memory_stats();
+        let stats = self.kernel.resident_memory_stats();
         SystemInfoProcessStats {
             process_count: stats.process_count as u64,
             process_heap_words: stats.total_heap_words as u64,
@@ -232,7 +232,7 @@ impl Scheduler {
     /// tracks only established peers, so the `=pending` / `=not_connected`
     /// transient dist-entry states OTP can show do not arise here.
     fn render_break_distribution(&self) -> String {
-        let node = self.kernel.table.local_node();
+        let node = self.kernel.local_node();
         let mut out = String::new();
         let _ = writeln!(out, "=node:{node}");
         if node.as_str() == "nonode@nohost" {
@@ -349,16 +349,16 @@ impl Scheduler {
         use dreamvm_process::ExitReason;
         use dreamvm_process::signal_queue::Signal;
         if pid
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return false;
         }
-        if !self.kernel.table.is_alive(pid) {
+        if !self.kernel.resident_is_alive(pid) {
             return false;
         }
-        if let Some(proc) = self.kernel.table.get_mut(pid) {
-            proc.push_signal(Signal::Exit {
+        let pushed = self.kernel.with_resident_mut(pid, |process| {
+            process.push_signal(Signal::Exit {
                 from: pid.clone(),
                 reason: ExitReason::Kill,
                 link_exit: false,
@@ -366,7 +366,9 @@ impl Scheduler {
                 trace_token: None,
                 priority: false,
             });
-            self.kernel.table.pending_wakeups.push(pid.clone());
+        });
+        if pushed.is_some() {
+            self.kernel.queue_wakeup(pid.clone());
             return true;
         }
         false

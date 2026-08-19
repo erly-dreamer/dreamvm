@@ -1281,7 +1281,7 @@ pub(crate) fn finish_child_ready(
     let kernel = scheduler_kernel_mut(scheduler);
     let prepared = runtime_slot.prepare_ready(|| {
         if kernel
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(&pid)
             != Some(generation)
@@ -1402,7 +1402,7 @@ pub(crate) fn child_close_matches(
     #[cfg(not(feature = "beam"))]
     let kernel = scheduler;
     if kernel
-        .table
+        .state()
         .pid_directory_handle()
         .directory_generation(pid)
         != Some(generation)

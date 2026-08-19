@@ -6013,6 +6013,77 @@ impl ProcessKernel {
         }))
     }
 
+    /// Borrow the resident-independent scheduler state.
+    ///
+    /// This is the half of the kernel that owns no resident: PID directory,
+    /// identity, registries, timers, distribution queues. It is separated so
+    /// that a consumer which needs none of the resident authority does not
+    /// reach through the resident owner to get at it.
+    pub(crate) fn state(&self) -> &ProcessState {
+        &self.table
+    }
+
+    /// Mutably borrow the resident-independent scheduler state.
+    pub(crate) fn state_mut(&mut self) -> &mut ProcessState {
+        &mut self.table
+    }
+
+    /// The exact resident PID this owner holds for `pid`, if it holds one.
+    pub(crate) fn resident_pid(&self, pid: &DreamPid) -> Option<DreamPid> {
+        self.table.resident_pid(pid)
+    }
+
+    /// Whether this owner holds a live resident for `pid`.
+    pub(crate) fn resident_is_alive(&self, pid: &DreamPid) -> bool {
+        self.table.is_alive(pid)
+    }
+
+    /// Read one resident held by this owner.
+    pub(crate) fn with_resident<R>(
+        &self,
+        pid: &DreamPid,
+        read: impl FnOnce(&dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.table.get(pid).map(read)
+    }
+
+    /// Mutate one resident held by this owner without changing its scheduling
+    /// state.
+    ///
+    /// A status or priority change has to name its new run-queue membership
+    /// and therefore has its own path; see
+    /// `ResidentStore::with_resident_mut`, which enforces that.
+    pub(crate) fn with_resident_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        write: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.table.get_mut(pid).map(write)
+    }
+
+    /// Record that `pid` may have become runnable.
+    pub(crate) fn queue_wakeup(&mut self, pid: DreamPid) {
+        self.table.pending_wakeups.push(pid);
+    }
+
+    /// Aggregate memory across this owner's residents.
+    pub(crate) fn resident_memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
+        self.table.memory_stats()
+    }
+
+    /// This VM's local node name.
+    pub(crate) fn local_node(&self) -> erly_symbols::Atom {
+        self.table.local_node().clone()
+    }
+
+    /// Route one cross-scheduler signal to its owning sibling.
+    pub(crate) fn try_route_cross_sched(
+        &self,
+        signal: dreamvm_resources::cross_sched::CrossSchedSignal,
+    ) -> bool {
+        self.table.try_route_cross_sched(signal)
+    }
+
     /// Drive installed Rust hosts and report each host's work to `observe`.
     pub(crate) fn drive_rust_hosts_with(
         &mut self,

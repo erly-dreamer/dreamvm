@@ -1264,7 +1264,7 @@ impl Scheduler {
         let Some(queued) = queued else {
             return;
         };
-        if !self.kernel.table.is_alive(&queued.caller) || queued.reply.is_closed() {
+        if !self.kernel.resident_is_alive(&queued.caller) || queued.reply.is_closed() {
             #[cfg(feature = "test-observability")]
             self.env.code_service_observation.record_terminal(
                 queued.observation,
@@ -2204,7 +2204,7 @@ impl Scheduler {
             SpawnOpts::default(),
         );
         runner
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .expect("on-load runner must belong to this VM");
         if self.pool.get_task(&runner).is_none() {
             let _ = code_server_lock!(
@@ -2351,7 +2351,7 @@ impl Scheduler {
             )
             .abort_staged_module(token);
             runner
-                .local_parts(self.kernel.table.identity_domain())
+                .local_parts(self.kernel.state().identity_domain())
                 .expect("on-load runner must belong to this VM");
             self.terminate_process_immediately(&runner, ExitReason::Abnormal(atom("killed")));
         }

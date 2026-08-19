@@ -346,7 +346,7 @@ impl Scheduler {
             return;
         }
         runner
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .expect("on-load runner must belong to this VM");
         let installed = self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).install_hook(
             &module,
@@ -554,8 +554,8 @@ impl Scheduler {
         let wake = crate::CrossSchedSignal::Wake {
             target: waiter.clone(),
         };
-        if !self.kernel.table.try_route_cross_sched(wake) {
-            self.kernel.table.pending_wakeups.push(waiter);
+        if !self.kernel.try_route_cross_sched(wake) {
+            self.kernel.queue_wakeup(waiter);
         }
     }
 
@@ -564,7 +564,7 @@ impl Scheduler {
         let Some((module, completion)) = completion else {
             return;
         };
-        let Some(pid) = self.kernel.table.resident_pid(pid) else {
+        let Some(pid) = self.kernel.resident_pid(pid) else {
             return;
         };
         let Some(task) = self.pool.get_task_mut(&pid) else {

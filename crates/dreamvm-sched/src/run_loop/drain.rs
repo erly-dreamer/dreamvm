@@ -200,7 +200,7 @@ impl Scheduler {
     /// slot epilogue or the Rust-host registry, so this is their corresponding
     /// scheduler boundary.
     pub(super) fn enforce_fiber_pending_work_limits(&mut self) {
-        let defaults = self.kernel.table.pending_work_defaults().get();
+        let defaults = self.kernel.state().pending_work_defaults().get();
         if defaults.is_empty() && !self.kernel.table.has_pending_work_limited_processes() {
             return;
         }
@@ -935,7 +935,7 @@ impl Scheduler {
         self.drain_dist_inbox();
         let _ = self.drain_scheduler_inbox();
         self.drain_table_signal_wakeups();
-        self.kernel.table.clear_pending_distribution_incarnation();
+        self.kernel.state_mut().clear_pending_distribution_incarnation();
         let _ = self.take_pending_dist_replies();
     }
 
@@ -1216,10 +1216,10 @@ impl Scheduler {
         // Self-owned requester (a co-homed edge): fill its reply slot locally so
         // the trap resumes without an inbox round-trip.
         if requester
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
             || req_ref
-                .local_parts(self.kernel.table.identity_domain())
+                .local_parts(self.kernel.state().identity_domain())
                 .is_none()
         {
             return;
@@ -1458,7 +1458,7 @@ impl Scheduler {
     }
 
     fn apply_routed_pid_signal(&mut self, routed: RoutedPidSignal) {
-        match self.kernel.table.re_resolve_pid_route(routed.route()) {
+        match self.kernel.state().re_resolve_pid_route(routed.route()) {
             PidRouteRelation::Current => {
                 #[cfg(feature = "test-observability")]
                 self.authority_observation.record_routed_wake_current();
@@ -1516,7 +1516,7 @@ impl Scheduler {
                     self.authority_observation.record_routed_wake_unroutable();
                     return;
                 };
-                let posted = self.kernel.table.repost_routed_pid_signal(home, routed);
+                let posted = self.kernel.state().repost_routed_pid_signal(home, routed);
                 self.record_routed_wake_repost_result(posted);
             } else {
                 #[cfg(feature = "test-observability")]
@@ -1526,7 +1526,7 @@ impl Scheduler {
             return;
         }
 
-        let Some(local_home) = self.kernel.table.cross_sched_home() else {
+        let Some(local_home) = self.kernel.state().cross_sched_home() else {
             #[cfg(feature = "test-observability")]
             self.authority_observation.record_routed_wake_unroutable();
             return;
@@ -1539,7 +1539,7 @@ impl Scheduler {
         if observed_home != local_home {
             let posted = self
                 .kernel
-                .table
+                .state()
                 .repost_routed_pid_signal(observed_home, routed);
             self.record_routed_wake_repost_result(posted);
         } else {
@@ -1603,7 +1603,7 @@ impl Scheduler {
             let is_wake = matches!(&signal, CrossSchedSignal::Wake { .. });
             let target_pid = signal.target();
             if target_pid
-                .local_parts(self.kernel.table.identity_domain())
+                .local_parts(self.kernel.state().identity_domain())
                 .is_none()
             {
                 return;
@@ -1640,31 +1640,31 @@ impl Scheduler {
     /// Validate an in-VM pid before using it as a scheduler-local table
     /// identity.
     fn local_pid_key(&self, pid: &DreamPid) -> Option<DreamPid> {
-        pid.local_parts(self.kernel.table.identity_domain())?;
+        pid.local_parts(self.kernel.state().identity_domain())?;
         Some(pid.clone())
     }
 
     /// Whether a reference belongs to this VM.
     fn is_local_ref(&self, ref_: &DreamRef) -> bool {
-        ref_.local_parts(self.kernel.table.identity_domain())
+        ref_.local_parts(self.kernel.state().identity_domain())
             .is_some()
     }
 
     /// Derive a scheduler-local registry key for a VM-owned reference.
     fn local_ref_registry_key(&self, ref_: &DreamRef) -> Option<Vec<u32>> {
-        ref_.local_parts(self.kernel.table.identity_domain())
+        ref_.local_parts(self.kernel.state().identity_domain())
             .map(<[u32]>::to_vec)
     }
 
     /// Whether a port belongs to this VM.
     fn is_local_port(&self, port: &DreamPort) -> bool {
-        port.local_parts(self.kernel.table.identity_domain())
+        port.local_parts(self.kernel.state().identity_domain())
             .is_some()
     }
 
     /// Derive the scheduler-local key for a VM-owned apply runner.
     pub(super) fn apply_result_route_key(&self, pid: &DreamPid) -> Option<(u32, u32)> {
-        pid.local_parts(self.kernel.table.identity_domain())
+        pid.local_parts(self.kernel.state().identity_domain())
     }
 
     /// Apply a cross-scheduler signal whose target is owned by *this* table.
@@ -1783,7 +1783,7 @@ impl Scheduler {
                     // Publish the exact relationship failure through the worker
                     // FIFO so the coordinator emits `MONITOR_P_EXIT(noproc)` on
                     // the owning connection.
-                    if !self.kernel.table.is_local_node(&from.node_atom()) {
+                    if !self.kernel.state().is_local_node(&from.node_atom()) {
                         // A registered-name setup records its selected pid
                         // before routing here. Retire that shared binding now;
                         // otherwise a peer that correctly accepts this noproc
@@ -1811,7 +1811,7 @@ impl Scheduler {
                     // scheduler heap.
                     let noproc = Term::atom_indexed(
                         self.kernel
-                            .table
+                            .state()
                             .atom_table()
                             .intern("noproc")
                             .expect("atom table cap exceeded"),
@@ -2123,7 +2123,7 @@ impl Scheduler {
                     return;
                 };
                 if req_ref
-                    .local_parts(self.kernel.table.identity_domain())
+                    .local_parts(self.kernel.state().identity_domain())
                     .is_none()
                 {
                     return;
@@ -2313,9 +2313,9 @@ impl Scheduler {
                 // `cancel` removes the entry; `read` peeks it. `None` = already
                 // fired / cancelled / never here (OTP `time_left < 0 -> false`).
                 let remaining = if cancel {
-                    self.kernel.table.timers_mut().cancel(&timer_ref, now)
+                    self.kernel.state_mut().timers_mut().cancel(&timer_ref, now)
                 } else {
-                    self.kernel.table.timers_mut().read(&timer_ref, now)
+                    self.kernel.state_mut().timers_mut().read(&timer_ref, now)
                 };
                 // OTP `return_info` / `send_async_info`: remaining ms, or `false`.
                 let remaining_term = match remaining {
@@ -2419,7 +2419,7 @@ impl Scheduler {
             return;
         }
 
-        let pending_work_defaults = self.kernel.table.pending_work_defaults().get();
+        let pending_work_defaults = self.kernel.state().pending_work_defaults().get();
         let queue_checks_armed = !pending_work_defaults.is_empty()
             || self.kernel.table.has_pending_work_limited_processes();
 
@@ -2441,7 +2441,7 @@ impl Scheduler {
                 self.kernel.table.get(&pid).and_then(|process| {
                     let limit = self
                         .kernel
-                        .table
+                        .state()
                         .pending_work_defaults()
                         .effective(process.pending_work_limits())
                         .pending_signals()?;
@@ -2477,7 +2477,7 @@ impl Scheduler {
                 self.kernel.table.get(&pid).and_then(|process| {
                     let limit = self
                         .kernel
-                        .table
+                        .state()
                         .pending_work_defaults()
                         .effective(process.pending_work_limits())
                         .pending_messages()?;
@@ -2607,7 +2607,7 @@ impl Scheduler {
                         let (pid, generation, close) = receipt.disarm_for_immediate_close();
                         if self
                             .kernel
-                            .table
+                            .state()
                             .pid_directory_handle()
                             .directory_generation(&pid)
                             == Some(generation)
@@ -2687,7 +2687,7 @@ impl Scheduler {
                     if let Some(close) = owner_close.take() {
                         if self
                             .kernel
-                            .table
+                            .state()
                             .pid_directory_handle()
                             .directory_generation(&pid)
                             == Some(generation)
@@ -2745,7 +2745,7 @@ impl Scheduler {
                 } => {
                     let current = self
                         .kernel
-                        .table
+                        .state()
                         .pid_directory_handle()
                         .directory_generation(&pid)
                         == Some(generation);
@@ -2774,7 +2774,7 @@ impl Scheduler {
                     if let Some(close) = terminal.take_failure_close() {
                         if self
                             .kernel
-                            .table
+                            .state()
                             .pid_directory_handle()
                             .directory_generation(&pid)
                             == Some(generation)
@@ -2790,7 +2790,7 @@ impl Scheduler {
                     if let Some(close) = terminal.acknowledge(reply) {
                         if self
                             .kernel
-                            .table
+                            .state()
                             .pid_directory_handle()
                             .directory_generation(&pid)
                             == Some(generation)
@@ -2824,13 +2824,13 @@ impl Scheduler {
     pub(super) fn drain_substrate_queries(&mut self) {
         for mut query in self.kernel.take_queries() {
             let process_target = query.process_target().and_then(|pid| {
-                pid.local_parts(self.kernel.table.identity_domain())
+                pid.local_parts(self.kernel.state().identity_domain())
                     .map(|_| pid.clone())
             });
             if let Some(pid) = process_target.as_ref()
                 && !self.kernel.table.home_is_local(pid)
             {
-                let Some(home) = self.kernel.table.coordination_owner_home(pid) else {
+                let Some(home) = self.kernel.state().coordination_owner_home(pid) else {
                     // A live Moving precursor has no production coordination
                     // owner. Drop the query fail-closed rather than applying it
                     // against this sibling's absent resident.
@@ -3037,7 +3037,7 @@ impl Scheduler {
             } => {
                 if self
                     .kernel
-                    .table
+                    .state()
                     .pid_directory_handle()
                     .directory_generation(&subject)
                     != Some(generation)
@@ -3067,7 +3067,7 @@ impl Scheduler {
 
             HostOp::LargestProcessMemory { requester, tag } => {
                 if requester
-                    .local_parts(self.kernel.table.identity_domain())
+                    .local_parts(self.kernel.state().identity_domain())
                     .is_none()
                 {
                     return;
@@ -3099,7 +3099,7 @@ impl Scheduler {
 
             HostOp::Unregister { name } => {
                 self.kernel
-                    .table
+                    .state_mut()
                     .unregister_name(&AtomIndex::pack(name, 0, 0));
             }
 
@@ -3233,7 +3233,7 @@ impl Scheduler {
                         .flags
                         .arm_kernel(dreamvm_process::KernelMask::SIGNALS);
                     self.kernel
-                        .table
+                        .state_mut()
                         .subscribe_signal(subscriber, signal.atom_name());
                     ack.complete(Ok(ProcessEffectOutcome::Done));
                 } else {
@@ -3418,7 +3418,7 @@ impl Scheduler {
             // substrate bridge omits `ack`; process homes return the remaining
             // duration to their caller.
             HostOp::CancelNativeTimer { ref_, ack } => {
-                let remaining = self.kernel.table.access_native_timer(&ref_, true);
+                let remaining = self.kernel.state_mut().access_native_timer(&ref_, true);
                 if let Some(ack) = ack {
                     ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
                 }
@@ -3429,14 +3429,14 @@ impl Scheduler {
                 ref_,
                 ack,
             } => {
-                let remaining = self.kernel.table.access_native_timer(&ref_, true);
+                let remaining = self.kernel.state_mut().access_native_timer(&ref_, true);
                 ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Cancelled(
                     remaining,
                 ));
             }
 
             HostOp::ReadNativeTimer { ref_, ack } => {
-                let remaining = self.kernel.table.access_native_timer(&ref_, false);
+                let remaining = self.kernel.state_mut().access_native_timer(&ref_, false);
                 ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
             }
 
@@ -3515,7 +3515,7 @@ impl Scheduler {
             SendDest::LocalPid(pid) => Some(pid.clone()),
             SendDest::LocalName(name) => self
                 .kernel
-                .table
+                .state()
                 .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
                 .and_then(|target| match target {
                     RegName::Pid(pid) => Some(pid),
@@ -3523,9 +3523,9 @@ impl Scheduler {
                 }),
             SendDest::RemotePid(pid) => {
                 self.kernel
-                    .table
+                    .state_mut()
                     .insert_channel_alias(alias.clone(), sender);
-                self.kernel.table.queue_off_vm_remote_channel_monitor(
+                self.kernel.state_mut().queue_off_vm_remote_channel_monitor(
                     PendingOffVmRemoteChannelMonitor {
                         ref_: alias,
                         wire_watcher: from_key,
@@ -3537,9 +3537,9 @@ impl Scheduler {
             }
             SendDest::RemoteName { node, name } => {
                 self.kernel
-                    .table
+                    .state_mut()
                     .insert_channel_alias(alias.clone(), sender);
-                self.kernel.table.queue_off_vm_remote_channel_monitor(
+                self.kernel.state_mut().queue_off_vm_remote_channel_monitor(
                     PendingOffVmRemoteChannelMonitor {
                         ref_: alias,
                         wire_watcher: from_key,
@@ -3553,7 +3553,7 @@ impl Scheduler {
                 return;
             }
             SendDest::AliasRef { .. } | SendDest::LocalAliasRef { .. } => {
-                self.kernel.table.insert_channel_alias(alias, sender);
+                self.kernel.state_mut().insert_channel_alias(alias, sender);
                 self.apply_off_vm_send(from, dest, envelope);
                 return;
             }
@@ -3565,7 +3565,7 @@ impl Scheduler {
         };
         match self
             .kernel
-            .table
+            .state_mut()
             .insert_monitored_channel_alias(alias, target.clone(), sender)
         {
             Ok(()) => {
@@ -3591,13 +3591,13 @@ impl Scheduler {
             return;
         };
         if target
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             self.kernel
-                .table
+                .state_mut()
                 .insert_channel_alias(alias.clone(), sender);
-            self.kernel.table.queue_off_vm_remote_channel_monitor(
+            self.kernel.state_mut().queue_off_vm_remote_channel_monitor(
                 PendingOffVmRemoteChannelMonitor {
                     ref_: alias,
                     wire_watcher: watcher_key,
@@ -3609,7 +3609,7 @@ impl Scheduler {
         }
         match self
             .kernel
-            .table
+            .state_mut()
             .insert_monitored_channel_alias(alias, target, sender)
         {
             Ok(()) => {}
@@ -3651,7 +3651,7 @@ impl Scheduler {
         // Register the channel alias so the runner's `{Ref, Outcome}` routes
         // to this off-VM caller. Taking the sender later IS the unregister.
         self.kernel
-            .table
+            .state_mut()
             .insert_channel_alias(alias.clone(), sender);
 
         // Spawn the runner. On an unresolvable target `spawn_apply_trampoline`
@@ -3693,7 +3693,7 @@ impl Scheduler {
         if !self.is_local_ref(&alias) {
             return;
         }
-        let _ = self.kernel.table.take_channel_alias(&alias);
+        let _ = self.kernel.state_mut().take_channel_alias(&alias);
         self.kernel.cancel_pending_eval(&alias);
         let alias_key = self
             .local_ref_registry_key(&alias)
@@ -4017,7 +4017,7 @@ impl Scheduler {
         // The event was admitted while the tracee was live. Its exact pid
         // remains callback data even if exit cleanup has since removed it.
         if tracee
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return;
@@ -4054,7 +4054,7 @@ impl Scheduler {
                 // already-admitted follow-on callback either.
                 if payload
                     .tracee
-                    .local_parts(self.kernel.table.identity_domain())
+                    .local_parts(self.kernel.state().identity_domain())
                     .is_none()
                 {
                     return;
@@ -4344,7 +4344,7 @@ impl Scheduler {
         let reply = Term::tuple(vec![alias_term, outcome]);
         #[cfg(feature = "unsafe-arena")]
         let reply = reply.copy_into(&mut dreamvm_term::Arena::off_heap());
-        if let Some(sender) = self.kernel.table.take_channel_alias(&alias) {
+        if let Some(sender) = self.kernel.state_mut().take_channel_alias(&alias) {
             sender.send(reply);
         }
     }
@@ -4402,7 +4402,7 @@ impl Scheduler {
     /// synthetic wire caller deliberately has no resident process-table slot.
     fn apply_off_vm_send(&mut self, from: DreamPid, dest: SendDest, msg: OffHeapTerm) {
         if from
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return;
@@ -4416,7 +4416,7 @@ impl Scheduler {
             SendDest::LocalName(name) => {
                 let target = self
                     .kernel
-                    .table
+                    .state()
                     .whereis_name(&AtomIndex::pack(name, 0, 0))
                     .and_then(|target| match target {
                         RegName::Pid(pid) => Some(pid),
@@ -4430,7 +4430,7 @@ impl Scheduler {
             }
             SendDest::RemotePid(target) => {
                 self.kernel
-                    .table
+                    .state_mut()
                     .pending_dist_sends
                     .push(PendingDistSend::new(
                         DistSendTarget::Pid(target),
@@ -4440,13 +4440,13 @@ impl Scheduler {
                     ));
             }
             SendDest::RemoteName { node, name } => {
-                let name = self.kernel.table.intern_atom_for_dist(&name);
+                let name = self.kernel.state().intern_atom_for_dist(&name);
                 let node = self
                     .kernel
-                    .table
+                    .state()
                     .intern_atom_for_dist(&node_name_atom(&node));
                 self.kernel
-                    .table
+                    .state_mut()
                     .pending_dist_sends
                     .push(PendingDistSend::new(
                         DistSendTarget::RegName { name, node },
@@ -4457,7 +4457,7 @@ impl Scheduler {
             }
             SendDest::AliasRef { alias_ref } => {
                 self.kernel
-                    .table
+                    .state_mut()
                     .pending_dist_sends
                     .push(PendingDistSend::new(
                         DistSendTarget::AliasRef {
@@ -4490,7 +4490,7 @@ impl Scheduler {
             return Err(ProcessEffectError::ProcessGone);
         }
         if target
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_some()
         {
             let routed_monitor = CrossSchedSignal::Monitor {
@@ -4520,7 +4520,7 @@ impl Scheduler {
             }
             return Ok(ProcessEffectOutcome::Done);
         }
-        if !self.kernel.table.has_distribution_identity() {
+        if !self.kernel.state().has_distribution_identity() {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 
@@ -4533,7 +4533,7 @@ impl Scheduler {
         NodeName::parse(target.node_atom().as_str())
             .map_err(|_| ProcessEffectError::RemoteUnsupported)?;
         self.kernel
-            .table
+            .state_mut()
             .pending_dist_monitors
             .push(PendingDistMonitor {
                 watcher: watcher.clone(),
@@ -4567,10 +4567,10 @@ impl Scheduler {
         }
 
         if to
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
-            if !self.kernel.table.has_distribution_identity() {
+            if !self.kernel.state().has_distribution_identity() {
                 return Err(ProcessEffectError::RemoteUnsupported);
             }
             let target_node = NodeName::parse(to.node_atom().as_str())
@@ -4603,7 +4603,7 @@ impl Scheduler {
             return Ok(ProcessEffectOutcome::Done);
         }
 
-        if self.kernel.table.inbox_directory_installed() {
+        if self.kernel.state().inbox_directory_installed() {
             self.kernel.table.ingest(to);
         }
         if self.kernel.table.is_alive(to)
@@ -4641,12 +4641,12 @@ impl Scheduler {
         match &target {
             OutgoingMonitorTarget::Pid(pid)
                 if pid
-                    .local_parts(self.kernel.table.identity_domain())
+                    .local_parts(self.kernel.state().identity_domain())
                     .is_none() =>
             {
                 if NodeName::parse(pid.node_atom().as_str()).is_ok() {
                     self.kernel
-                        .table
+                        .state_mut()
                         .pending_dist_demonitors
                         .push(PendingDistDemonitor {
                             watcher: watcher.clone(),
@@ -4661,7 +4661,7 @@ impl Scheduler {
                 resolved_local_pid: None,
             } => {
                 self.kernel
-                    .table
+                    .state_mut()
                     .pending_dist_demonitors
                     .push(PendingDistDemonitor {
                         watcher: watcher.clone(),
@@ -4702,7 +4702,7 @@ impl Scheduler {
             return Err(ProcessEffectError::ProcessGone);
         }
         if to
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_some()
         {
             let routed_link = CrossSchedSignal::Link {
@@ -4723,7 +4723,7 @@ impl Scheduler {
                 Err(ProcessEffectError::NoProcess)
             };
         }
-        if !self.kernel.table.has_distribution_identity() {
+        if !self.kernel.state().has_distribution_identity() {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 
@@ -4732,7 +4732,7 @@ impl Scheduler {
             rare.links.insert(to.clone());
             rare.links_unlinking.remove(to);
         }
-        self.kernel.table.pending_dist_links.push(PendingDistLink {
+        self.kernel.state_mut().pending_dist_links.push(PendingDistLink {
             target_node: NodeName::parse(to.node_atom().as_str())
                 .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
             local: from.clone(),
@@ -4754,7 +4754,7 @@ impl Scheduler {
             return Err(ProcessEffectError::ProcessGone);
         }
         if to
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_some()
         {
             return if self.kernel.table.is_alive_observed(to) {
@@ -4770,7 +4770,7 @@ impl Scheduler {
                 Err(ProcessEffectError::NoProcess)
             };
         }
-        if self.kernel.table.has_distribution_identity() {
+        if self.kernel.state().has_distribution_identity() {
             let commit = self
                 .kernel
                 .table
@@ -4786,7 +4786,7 @@ impl Scheduler {
     /// Publish a validated link without another fallible acknowledgement.
     fn commit_process_link(&mut self, from: &DreamPid, to: &DreamPid) {
         if to
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_some()
             && !self.kernel.table.is_alive_observed(to)
         {
@@ -4839,7 +4839,7 @@ impl Scheduler {
             return Err(ProcessEffectError::ProcessGone);
         }
         if to
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_some()
         {
             let linked = self
@@ -4879,7 +4879,7 @@ impl Scheduler {
             let _ = self.kernel.table.unlink(from, to);
             return Ok(ProcessEffectOutcome::Done);
         }
-        if !self.kernel.table.has_distribution_identity() {
+        if !self.kernel.state().has_distribution_identity() {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 
@@ -4897,7 +4897,7 @@ impl Scheduler {
             process.rare_mut().links_unlinking.insert(to.clone(), id);
         }
         self.kernel
-            .table
+            .state_mut()
             .pending_dist_unlinks
             .push(PendingDistUnlink {
                 target_node: NodeName::parse(to.node_atom().as_str())
@@ -4924,9 +4924,9 @@ impl Scheduler {
         match target {
             HostMonitorTarget::Pid(pid)
                 if pid
-                    .local_parts(self.kernel.table.identity_domain())
+                    .local_parts(self.kernel.state().identity_domain())
                     .is_none()
-                    && !self.kernel.table.has_distribution_identity() =>
+                    && !self.kernel.state().has_distribution_identity() =>
             {
                 Err(ProcessEffectError::RemoteUnsupported)
             }
@@ -4951,7 +4951,7 @@ impl Scheduler {
             return;
         };
         if ref_
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             if let Some(ack) = ack {
@@ -5172,7 +5172,7 @@ impl Scheduler {
                         from: from.clone(),
                     };
                     let routed = to
-                        .local_parts(self.kernel.table.identity_domain())
+                        .local_parts(self.kernel.state().identity_domain())
                         .is_some()
                         && self.kernel.table.try_route_cross_sched(routed_link);
                     if routed {
@@ -5211,7 +5211,7 @@ impl Scheduler {
                         mref: ref_.clone(),
                     };
                     let routed = to
-                        .local_parts(self.kernel.table.identity_domain())
+                        .local_parts(self.kernel.state().identity_domain())
                         .is_some()
                         && self.kernel.table.try_route_cross_sched(routed_monitor);
                     if routed {
@@ -5250,7 +5250,7 @@ impl Scheduler {
                         mref: ref_.clone(),
                     };
                     let routed = to
-                        .local_parts(self.kernel.table.identity_domain())
+                        .local_parts(self.kernel.state().identity_domain())
                         .is_some()
                         && self.kernel.table.try_route_cross_sched(routed_demonitor);
                     if routed {
@@ -5407,7 +5407,7 @@ impl Scheduler {
                     // immediate DOWN as `{Name, Node}`. Keep that alternative
                     // typed instead of fabricating a pid-shaped sentinel.
                     let watched = DistMonitorTarget::Name {
-                        node: self.kernel.table.local_node(),
+                        node: self.kernel.state().local_node(),
                         name: erly_symbols::Atom::from_utf8(name.as_bytes())
                             .expect("distribution names are valid atoms"),
                     };
@@ -5441,7 +5441,7 @@ impl Scheduler {
                                 // this scheduler (the distribution connection's
                                 // owner), while the ordered monitor signal takes
                                 // the ordinary cross-scheduler delivery path.
-                                self.kernel.table.bind_inbound_dist_name_monitor(
+                                self.kernel.state_mut().bind_inbound_dist_name_monitor(
                                     peer_node.clone(),
                                     ref_.clone(),
                                     target,
@@ -5453,7 +5453,7 @@ impl Scheduler {
                                 };
                                 proc.push_signal(signal);
                                 self.kernel.table.pending_wakeups.push(target.clone());
-                                self.kernel.table.bind_inbound_dist_name_monitor(
+                                self.kernel.state_mut().bind_inbound_dist_name_monitor(
                                     peer_node.clone(),
                                     ref_.clone(),
                                     target,
@@ -5532,7 +5532,7 @@ impl Scheduler {
                     priority,
                     trace_token,
                 } => {
-                    let Some(owner) = self.kernel.table.resolve_alias(&alias) else {
+                    let Some(owner) = self.kernel.state().resolve_alias(&alias) else {
                         continue; // alias deregistered / unaliased: no-op
                     };
                     // EEP-76: honour the wire prio bit ONLY when the resolved
@@ -5604,7 +5604,7 @@ impl Scheduler {
                     connection_id,
                     is_hidden,
                 } => {
-                    if self.kernel.table.scheduler_home() == Some(0)
+                    if self.kernel.state().scheduler_home() == Some(0)
                         && let Some(routes) = self.io.dist_inbox_routes.as_ref()
                     {
                         for (destination, notify) in routes.iter().skip(1) {
@@ -5715,7 +5715,7 @@ impl Scheduler {
                         self.apply_dist_events(relationship_events);
                     }
 
-                    if self.kernel.table.scheduler_home() == Some(0)
+                    if self.kernel.state().scheduler_home() == Some(0)
                         && let Some(routes) = self.io.dist_inbox_routes.as_ref()
                     {
                         for (destination, notify) in routes.iter().skip(1) {
@@ -5904,10 +5904,10 @@ impl Scheduler {
                     for action in reply.actions {
                         match action {
                             DistSpawnReplyAction::Demonitor(entry) => {
-                                self.kernel.table.pending_dist_demonitors.push(entry)
+                                self.kernel.state_mut().pending_dist_demonitors.push(entry)
                             }
                             DistSpawnReplyAction::Link(entry) => {
-                                self.kernel.table.pending_dist_spawn_links.push(entry);
+                                self.kernel.state_mut().pending_dist_spawn_links.push(entry);
                             }
                             DistSpawnReplyAction::Monitor(entry) => {
                                 self.kernel.table.pending_dist_spawn_monitors.push(entry);
@@ -6043,7 +6043,7 @@ impl Scheduler {
     /// monitor time.
     fn route_inbound_dist_name_demonitor(&mut self, target: DreamPid, mref: DreamRef) {
         if target
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return;
@@ -6067,7 +6067,7 @@ impl Scheduler {
             return false;
         };
         if target
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return false;
@@ -6075,10 +6075,10 @@ impl Scheduler {
         if self.kernel.table.get(target).is_some() {
             return false;
         }
-        let Some(home) = self.kernel.table.inbox_owner(target) else {
+        let Some(home) = self.kernel.state().inbox_owner(target) else {
             return false;
         };
-        if self.kernel.table.scheduler_home() == Some(home) {
+        if self.kernel.state().scheduler_home() == Some(home) {
             return false;
         }
         let Some(routes) = self.io.dist_inbox_routes.as_ref() else {
@@ -6380,7 +6380,7 @@ impl Scheduler {
         // request and we arm the same `os:set_signal` producer here. Idempotent
         // per VM and signal. The pending list is empty on the overwhelming
         // common slot (a cheap `mem::take`).
-        for sig_name in self.kernel.table.take_pending_signal_arms() {
+        for sig_name in self.kernel.state_mut().take_pending_signal_arms() {
             dreamvm_bif_erlang::arm_signal_watcher(&sig_name, Arc::clone(&self.env.vm_registries));
         }
         if self.env.vm_registries.os_signal_inbox.has_pending() {
@@ -6418,14 +6418,14 @@ impl Scheduler {
                 // `{notify, SigAtom}` term the classifier maps to
                 // `Delivery::Signal`. A subscriber no longer in the table is a
                 // dead subscriber and is pruned (P3).
-                for sub in self.kernel.table.signal_subscribers_for(&event.signal_name) {
+                for sub in self.kernel.state().signal_subscribers_for(&event.signal_name) {
                     let msg = Term::tuple(vec![
                         self.intern_atom("notify"),
                         Term::atom_indexed(signal_atom_idx.clone()),
                     ]);
                     if !self.kernel.table.deliver_routed(&sub, msg) {
                         self.kernel
-                            .table
+                            .state_mut()
                             .prune_signal_subscriber(&event.signal_name, &sub);
                     }
                 }
@@ -7141,7 +7141,7 @@ impl Scheduler {
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
                     proc.flags.arm_kernel(dreamvm_process::KernelMask::SIGNALS);
                     self.kernel
-                        .table
+                        .state_mut()
                         .subscribe_signal(dream_pid.clone(), signal.atom_name());
                     if let Some(proc) = self.kernel.table.get_mut(pid) {
                         proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
@@ -7268,7 +7268,7 @@ impl Scheduler {
                 msg,
                 wrapped,
             } => {
-                let outcome = match self.kernel.table.normalize_fiber_timer_dest(&dest) {
+                let outcome = match self.kernel.state().normalize_fiber_timer_dest(&dest) {
                     Ok(dest) => {
                         // The wheel mints the ref so it carries this scheduler's
                         // arming-home stamp; a cross-scheduler `cancel_timer` on
@@ -7299,7 +7299,7 @@ impl Scheduler {
                 }
             }
             Desire::AccessTimer { ref_, cancel } => {
-                let remaining = self.kernel.table.access_native_timer(&ref_, cancel);
+                let remaining = self.kernel.state_mut().access_native_timer(&ref_, cancel);
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::TimerAccess(remaining)));
                 }
@@ -7410,13 +7410,13 @@ impl Scheduler {
         let words = dreamvm_term::ref_counter_words(counter);
         let mref_term = self
             .kernel
-            .table
+            .state()
             .identity_domain()
             .mint_ref(words)
             .expect("a fresh fiber monitor ref belongs to the scheduler VM");
         let remote = match server {
             FiberCallTarget::Pid(pid) => pid
-                .local_parts(self.kernel.table.identity_domain())
+                .local_parts(self.kernel.state().identity_domain())
                 .is_none(),
             FiberCallTarget::RemoteName { .. } => true,
         };
@@ -7428,7 +7428,7 @@ impl Scheduler {
                     OutgoingMonitorTarget::Pid(server_pid.clone()),
                 );
                 self.kernel
-                    .table
+                    .state_mut()
                     .pending_dist_monitors
                     .push(PendingDistMonitor {
                         watcher: caller_pid.clone(),
@@ -7500,7 +7500,7 @@ impl Scheduler {
         flush: bool,
         notify_remote: bool,
     ) {
-        let remote = !self.kernel.table.is_local_node(&server.node());
+        let remote = !self.kernel.state().is_local_node(&server.node());
         if !remote {
             let _ = self.apply_process_demonitor(caller, mref.clone());
             if flush {
@@ -7529,7 +7529,7 @@ impl Scheduler {
                 .resident_pid(caller)
                 .expect("fiber caller is resident");
             self.kernel
-                .table
+                .state_mut()
                 .pending_dist_demonitors
                 .push(PendingDistDemonitor {
                     watcher,
@@ -7650,7 +7650,7 @@ impl Scheduler {
             ) {
                 Some(mref) => pending.push((index, mref, server_pid)),
                 None if server_pid
-                    .local_parts(self.kernel.table.identity_domain())
+                    .local_parts(self.kernel.state().identity_domain())
                     .is_some() =>
                 {
                     let reason = Term::atom(
@@ -8275,7 +8275,7 @@ impl Scheduler {
         reason: ExitReason,
     ) {
         if owner_pid
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return;
@@ -8519,9 +8519,9 @@ impl Scheduler {
                     };
                     let static_placement = self
                         .kernel
-                        .table
+                        .state()
                         .cross_sched_home()
-                        .filter(|home| self.kernel.table.resolve_home(&pid) != Some(*home));
+                        .filter(|home| self.kernel.state().resolve_home(&pid) != Some(*home));
                     // Resolve caller-supplied placement policy before retaining
                     // either publication write guard. A custom home resolver is
                     // allowed to inspect the PID directory, so invoking it while
@@ -8533,7 +8533,7 @@ impl Scheduler {
                     // capacity is retained and execution state is seated
                     // privately. No PID-only/idempotent activation can
                     // accidentally bless a later or already-active record.
-                    let pid_directory = self.kernel.table.pid_directory_handle();
+                    let pid_directory = self.kernel.state().pid_directory_handle();
                     let generation = pid_directory
                         .directory_generation(&pid)
                         .expect("a pending spawn retains its directory generation");

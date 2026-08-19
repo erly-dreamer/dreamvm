@@ -1381,16 +1381,16 @@ impl Scheduler {
         let vm_registries = Arc::new(VmRegistries::with_spawn_defaults_environment_and_identity(
             spawn_defaults,
             environment,
-            kernel.table.identity_domain().clone(),
+            kernel.state().identity_domain().clone(),
         ));
         kernel
-            .table
+            .state_mut()
             .set_os_signal_inbox(Arc::clone(&vm_registries.os_signal_inbox));
         let io = SchedulerIo::new(
             Arc::clone(&vm_registries.io_accounting),
             Arc::clone(&vm_registries.environment),
             dreamvm_port::PortIdGenerator::new(),
-            kernel.table.identity_domain().clone(),
+            kernel.state().identity_domain().clone(),
         );
         // Dirty workers submit read-only process queries through the scheduler
         // owner rather than touching ProcessTable off-slot. Notify after every
@@ -1403,14 +1403,14 @@ impl Scheduler {
             SchedulerRustlerDirtyProcessQueries {
                 tx: kernel.substrate_query_sender(),
                 wake: Arc::clone(&io.sched_inbox_notify),
-                identity_domain: kernel.table.identity_domain().clone(),
+                identity_domain: kernel.state().identity_domain().clone(),
             },
         ));
         bif_table.bind_rustler_dirty_process_effects(Arc::new(
             SchedulerRustlerDirtyProcessEffects {
                 tx: kernel.substrate_query_sender(),
                 wake: Arc::clone(&io.sched_inbox_notify),
-                identity_domain: kernel.table.identity_domain().clone(),
+                identity_domain: kernel.state().identity_domain().clone(),
             },
         ));
         // The identity runtime-owner group can claim exactly one term domain.
@@ -1418,7 +1418,7 @@ impl Scheduler {
         // environment without its owner, and retain the atomically returned
         // first lease for this primary scheduler.
         let identity_runtime_owner =
-            dreamvm_term::VmIdentityRuntimeOwner::new(kernel.table.identity_domain().clone());
+            dreamvm_term::VmIdentityRuntimeOwner::new(kernel.state().identity_domain().clone());
         #[cfg(feature = "term-heap-kernel-migration")]
         let (term_domain_owner, term_domain_lease) = identity_runtime_owner
             .claim_term_domain_owner()
@@ -1429,10 +1429,10 @@ impl Scheduler {
             bif_table,
             dispatch_table,
             export_registry,
-            EtsRegistry::new(kernel.table.identity_domain().clone()),
+            EtsRegistry::new(kernel.state().identity_domain().clone()),
             vm_registries,
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
-            kernel.table.identity_domain().clone(),
+            kernel.state().identity_domain().clone(),
             #[cfg(feature = "term-heap-kernel-migration")]
             term_domain_owner,
         ));
@@ -1442,7 +1442,7 @@ impl Scheduler {
         // trace-pattern BIFs invoke it so native regions compiled before the
         // mutation deopt at their next guarded external-call site instead of
         // skipping the interpreter's call-profile and call-trace hooks.
-        kernel.table.set_trace_code_barrier({
+        kernel.state_mut().set_trace_code_barrier({
             let epoch = Arc::clone(&env.code_load_epoch);
             Arc::new(move || epoch.bump())
         });
@@ -1454,7 +1454,7 @@ impl Scheduler {
             .native_resource_domain();
         native_resource_domain.bind_process_liveness(
             kernel.services.local_pid_domain(),
-            kernel.table.live_set_handle(),
+            kernel.state().live_set_handle(),
         );
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(true, Arc::clone(&io.sched_inbox_notify));
@@ -1572,24 +1572,24 @@ impl Scheduler {
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
         let environment = Arc::clone(&env.vm_registries.environment);
         let port_id_generator = self.io.port_table.id_generator();
-        let pid_directory = self.kernel.table.pid_directory_handle();
+        let pid_directory = self.kernel.state().pid_directory_handle();
         let atom_table = Arc::clone(&env.atom_table);
-        let identity_domain = self.kernel.table.identity_domain().clone();
+        let identity_domain = self.kernel.state().identity_domain().clone();
         let mut table = ProcessTable::with_pid_directory_and_defaults_in_domain(
             pid_directory,
             Arc::clone(&atom_table),
             Arc::clone(&env.vm_registries.spawn_defaults),
-            self.kernel.table.pending_work_defaults_store(),
+            self.kernel.state().pending_work_defaults_store(),
             identity_domain.clone(),
         );
         table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
-        if let Some(lookup) = self.kernel.table.export_lookup() {
+        if let Some(lookup) = self.kernel.state().export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
         }
-        if let Some(validator) = self.kernel.table.trace_match_spec_validator() {
+        if let Some(validator) = self.kernel.state().trace_match_spec_validator() {
             table.set_trace_match_spec_validator(validator);
         }
-        if let Some(barrier) = self.kernel.table.trace_code_barrier() {
+        if let Some(barrier) = self.kernel.state().trace_code_barrier() {
             table.set_trace_code_barrier(barrier);
         }
         table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
@@ -1599,7 +1599,7 @@ impl Scheduler {
         // `whereis` on any other. Without this, each sibling kept its own empty
         // registry -> a name registered on one scheduler read as `undefined` on
         // another, the kernel/mnesia startup-burst `{noproc}` race.
-        table.set_name_registry(self.kernel.table.name_registry_handle());
+        table.set_name_registry(self.kernel.state().name_registry_handle());
         // A peer connection stays coordinator-owned, but an inbound named
         // monitor may select a process on any sibling. Share only the compact
         // ref-to-selection index so demonitor, exit, and node-down converge on
@@ -1611,7 +1611,7 @@ impl Scheduler {
         // `Task.async`/`Task.await` replies to the task's alias `ref`) running on
         // a different scheduler than the alias owner dropped the message,
         // crashing parallel protocol consolidation in `mix compile` at N>1.
-        table.set_alias_registry(self.kernel.table.alias_registry_handle());
+        table.set_alias_registry(self.kernel.state().alias_registry_handle());
         // Join the primary's node-global live-pid set. A pid placed on a sibling
         // is absent from the caller's per-scheduler
         // process map, so a bare `is_process_alive` read reports a false `false`.
@@ -2001,7 +2001,7 @@ impl Scheduler {
             Some(dreamvm_process::PendingWorkLimit::new(cap)?)
         };
         self.kernel
-            .table
+            .state()
             .pending_work_defaults()
             .set_limit(dreamvm_process::PendingWorkKind::PendingMessages, limit);
         Ok(())
@@ -2011,7 +2011,7 @@ impl Scheduler {
     /// [`Self::set_max_message_queue_len`].
     pub fn max_message_queue_len(&self) -> u64 {
         self.kernel
-            .table
+            .state()
             .pending_work_defaults()
             .get()
             .pending_messages()
@@ -2048,7 +2048,7 @@ impl Scheduler {
             Some(dreamvm_process::PendingWorkLimit::new(cap)?)
         };
         self.kernel
-            .table
+            .state()
             .pending_work_defaults()
             .set_limit(dreamvm_process::PendingWorkKind::PendingSignals, limit);
         Ok(())
@@ -2057,7 +2057,7 @@ impl Scheduler {
     /// Return the configured signal-queue hard cap (`0` means unbounded).
     pub fn max_signal_queue_len(&self) -> u64 {
         self.kernel
-            .table
+            .state()
             .pending_work_defaults()
             .get()
             .pending_signals()
@@ -2997,7 +2997,7 @@ impl Scheduler {
     pub fn cross_scheduler_activity_observation(
         &self,
     ) -> Option<dreamvm_resources::cross_sched::CrossSchedulerActivitySnapshot> {
-        self.kernel.table.cross_scheduler_activity_observation()
+        self.kernel.state().cross_scheduler_activity_observation()
     }
 
     /// Take shared source activity advances after every sibling stops.
@@ -3006,7 +3006,7 @@ impl Scheduler {
         &self,
     ) -> Option<dreamvm_resources::cross_sched::CrossSchedulerActivitySnapshot> {
         self.kernel
-            .table
+            .state()
             .take_cross_scheduler_activity_observation()
     }
 
@@ -3114,7 +3114,7 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn terminate_process(&mut self, pid: &DreamPid, reason: ExitReason) {
         if pid
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return;
@@ -3129,7 +3129,7 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn reap_failed_hosted_service_start(&mut self, pid: &DreamPid) {
         if pid
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return;
@@ -3610,7 +3610,7 @@ impl Scheduler {
         {
             return false;
         }
-        let Some(deadline) = self.kernel.table.next_timer_deadline() else {
+        let Some(deadline) = self.kernel.state_mut().next_timer_deadline() else {
             return false;
         };
         self.env
@@ -3653,7 +3653,7 @@ impl Scheduler {
         placement_home: PlacementHomeResolver,
     ) {
         self.kernel
-            .table
+            .state_mut()
             .install_routed_cross_sched_outbox(senders, placement_home);
     }
 
@@ -4186,7 +4186,7 @@ impl Scheduler {
     /// processes, and tasks resident on another scheduler return `false`.
     pub fn has_task(&self, pid: &DreamPid) -> bool {
         if pid
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return false;
@@ -4488,7 +4488,7 @@ impl Scheduler {
     /// OTP: `erts_set_process_priority` (`erl_process.c:9456-9470`).
     pub fn set_process_priority(&mut self, pid: &DreamPid, prio: dreamvm_process::ProcessPriority) {
         if pid
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
             return;
@@ -4520,7 +4520,7 @@ impl Scheduler {
     /// which transitions the receiving process `Waiting -> Runnable` whenever
     /// a non-message signal is enqueued in the outer queue.
     pub fn wake_for_signal(&mut self, pid: dreamvm_term::Pid) {
-        let Some(_) = pid.local_parts(self.kernel.table.identity_domain()) else {
+        let Some(_) = pid.local_parts(self.kernel.state().identity_domain()) else {
             return;
         };
         let pid_key = pid.clone();

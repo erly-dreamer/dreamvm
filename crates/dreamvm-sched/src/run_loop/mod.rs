@@ -853,8 +853,8 @@ impl Scheduler {
             opts.priority
                 .unwrap_or(dreamvm_process::ProcessPriority::Normal),
         );
-        let identity_domain = self.kernel.table.identity_domain().clone();
-        let admission_home = self.kernel.table.cross_sched_home();
+        let identity_domain = self.kernel.state().identity_domain().clone();
+        let admission_home = self.kernel.state().cross_sched_home();
         let scheduler_count = self.scheduler_count() as usize;
         let placement_directory = &self.env.migration_override;
         // Retain scheduler-local map capacity before +P or pid allocation. The
@@ -1051,13 +1051,13 @@ impl Scheduler {
         // the same per-worker principle as every other guardrail here (a timer
         // owned by a process on a sibling scheduler is on the sibling's wheel and
         // is the sibling's gate's concern).
-        if self.kernel.table.has_due_timer()
+        if self.kernel.state().has_due_timer()
             || !self.kernel.table.pending_wakeups.is_empty()
             || self.kernel.table.has_pending_trap_candidates()
             // A native `Env::trap_signal` subscription needs its OS watcher armed
             // by the next normal slot's signal drain; block fast-resume
             // until it is (the list drains to empty on that slot, so no busy loop).
-            || self.kernel.table.has_pending_signal_arms()
+            || self.kernel.state().has_pending_signal_arms()
         {
             return false;
         }
@@ -1168,7 +1168,7 @@ impl Scheduler {
         // the same per-worker principle as every other guardrail here (a timer
         // owned by a process on a sibling scheduler is on the sibling's wheel and
         // is the sibling's gate's concern).
-        if self.kernel.table.has_due_timer() {
+        if self.kernel.state().has_due_timer() {
             #[cfg(feature = "test-observability")]
             self.fast_resume_observation
                 .record_decline(FastResumeDeclineReason::DueTimer);
@@ -1189,7 +1189,7 @@ impl Scheduler {
         // A native `Env::trap_signal` subscription needs its OS watcher armed
         // by the next normal slot's signal drain; block fast-resume until it is
         // (the list drains to empty on that slot, so no busy loop).
-        if self.kernel.table.has_pending_signal_arms() {
+        if self.kernel.state().has_pending_signal_arms() {
             #[cfg(feature = "test-observability")]
             self.fast_resume_observation
                 .record_decline(FastResumeDeclineReason::PendingSignalArm);
@@ -1708,7 +1708,7 @@ impl Scheduler {
                 // timer heap, not the live-entry map: cancelled timers leave tombstones
                 // in the heap, and those still need the normal expiry sweep when they
                 // reach their deadline.
-                if self.kernel.table.timers().has_scheduled_slots() {
+                if self.kernel.state().timers().has_scheduled_slots() {
                     let now = dreamvm_timer::now_ms();
                     self.kernel.table.expire_timers(now);
                 }
@@ -1992,7 +1992,7 @@ impl Scheduler {
                         }
                     };
                     candidate
-                        .local_parts(self.kernel.table.identity_domain())
+                        .local_parts(self.kernel.state().identity_domain())
                         .expect("run-queue pid must belong to this VM");
                     // A stale token can race ahead of pending-spawn activation.
                     // The child has no Task yet, but it is not lifecycle-only:
@@ -2042,7 +2042,7 @@ impl Scheduler {
             // interpreter receives the same key below; no process borrow or
             // lifecycle state is retained across dispatch.
             erl_pid
-                .local_parts(self.kernel.table.identity_domain())
+                .local_parts(self.kernel.state().identity_domain())
                 .expect("a scheduler slot always carries this VM's process identity");
             let current_pid_key = self
                 .kernel
@@ -2768,7 +2768,7 @@ impl Scheduler {
                         );
                         let mon_pid_clone = mon_pid.clone();
                         mon_pid_clone
-                            .local_parts(self.kernel.table.identity_domain())
+                            .local_parts(self.kernel.state().identity_domain())
                             .expect("system monitor target must belong to this VM");
                         self.kernel.table.send(&mon_pid_clone, msg);
                         // Wake the monitor process if it was parked on receive.
@@ -2863,11 +2863,11 @@ impl Scheduler {
                     {
                         let mon_pid = mon_pid.clone();
                         mon_pid
-                            .local_parts(self.kernel.table.identity_domain())
+                            .local_parts(self.kernel.state().identity_domain())
                             .expect("system monitor target must belong to this VM");
                         for (sus_pid, port) in suspends {
                             if sus_pid
-                                .local_parts(self.kernel.table.identity_domain())
+                                .local_parts(self.kernel.state().identity_domain())
                                 .is_none()
                             {
                                 continue;
@@ -3968,7 +3968,7 @@ impl Scheduler {
                     if let Some(ref mon_pid) = snap.pid {
                         let mon_pid_clone = mon_pid.clone();
                         mon_pid_clone
-                            .local_parts(self.kernel.table.identity_domain())
+                            .local_parts(self.kernel.state().identity_domain())
                             .expect("system monitor target must belong to this VM");
                         emit_gc_monitor_messages(
                             &mut self.kernel.table,
@@ -4807,7 +4807,7 @@ impl Scheduler {
                     .get_task(&receiver)
                     .zip(
                         receiver
-                            .local_parts(self.kernel.table.identity_domain())
+                            .local_parts(self.kernel.state().identity_domain())
                             .and_then(|_| self.kernel.table.get(&receiver)),
                     )
                     .map(|(task, proc)| Self::entry_cache_matches_process(task, proc))
@@ -4856,7 +4856,7 @@ impl Scheduler {
     /// (`time.c` / `erl_time_sup.c`). DREAM uses a bounded sleep or notify-select
     /// on `next_timer_deadline` for each worker.
     pub(crate) fn park_until_next_timer(&mut self) -> bool {
-        let Some(deadline) = self.kernel.table.next_timer_deadline() else {
+        let Some(deadline) = self.kernel.state_mut().next_timer_deadline() else {
             return false;
         };
         #[cfg(feature = "test-observability")]
@@ -4921,7 +4921,7 @@ impl Scheduler {
         continuation: HibernateContinuation,
     ) -> RunResult {
         erl_pid
-            .local_parts(self.kernel.table.identity_domain())
+            .local_parts(self.kernel.state().identity_domain())
             .expect("hibernate target must belong to this VM");
         let resume_ip = continuation.resume_ip();
         let live_x = continuation.live_x();
@@ -5843,7 +5843,7 @@ mod same_process_continuation_tests {
     }
 
     fn reductions_of(sched: &Scheduler, pid: &DreamPid) -> u64 {
-        pid.local_parts(sched.kernel.table.identity_domain())
+        pid.local_parts(sched.kernel.state().identity_domain())
             .expect("test pid belongs to scheduler");
         sched
             .kernel
@@ -5854,7 +5854,7 @@ mod same_process_continuation_tests {
     }
 
     fn status_of(sched: &Scheduler, pid: &DreamPid) -> Option<ProcessStatus> {
-        pid.local_parts(sched.kernel.table.identity_domain())
+        pid.local_parts(sched.kernel.state().identity_domain())
             .expect("test pid belongs to scheduler");
         sched.kernel.table.get(pid).map(|p| p.status.clone())
     }
@@ -7351,7 +7351,7 @@ mod suspended_signal_service_tests {
         let peer = sched.process_table_mut().spawn(SpawnOpts::default());
         let mref = sched
             .kernel
-            .table
+            .state()
             .identity_domain()
             .mint_ref([77, 0, 0])
             .expect("mint monitor ref");

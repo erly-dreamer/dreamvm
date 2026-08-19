@@ -48,7 +48,7 @@ impl Scheduler {
     /// Release owned resources while preserving the process's exit reason for
     /// classic-inet socket monitors.
     pub(super) fn close_owned_ports_with_reason(&mut self, pid: &DreamPid, reason: &Term) {
-        let Some(term_pid) = self.kernel.table.resident_pid(pid) else {
+        let Some(term_pid) = self.kernel.resident_pid(pid) else {
             return;
         };
         // Static placement metadata lives as long as its resident. Retire it at
@@ -121,7 +121,7 @@ impl Scheduler {
         if downs.is_empty() {
             return;
         }
-        let local_node = self.kernel.table.local_node().clone();
+        let local_node = self.kernel.state().local_node().clone();
         for down in downs {
             let observer = down.observer.clone();
             let msg = super::helpers::build_port_monitor_down_msg(
@@ -132,11 +132,11 @@ impl Scheduler {
             self.kernel.table.send(&observer, msg);
             if self
                 .kernel
-                .table
-                .get(&observer)
-                .map(|p| p.wake_eligible())
+                .with_resident(&observer, dreamvm_process::Process::wake_eligible)
                 .unwrap_or(false)
             {
+                // A status change publishes membership, so it stays on the
+                // scheduling path rather than the field-write path.
                 if let Some(proc) = self.kernel.table.get_mut(&observer) {
                     proc.status = ProcessStatus::Runnable;
                 }
@@ -158,7 +158,7 @@ impl Scheduler {
     /// behind; the restarted supervisor's `:ets.new(Name, [named_table, ...])`
     /// then raises `:badarg` and the cascade repeats.
     pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &DreamPid) {
-        let Some(owner) = self.kernel.table.resident_pid(pid) else {
+        let Some(owner) = self.kernel.resident_pid(pid) else {
             return;
         };
         let hook = dreamvm_ets::EtsOwnerExitHook::new(owner);
@@ -171,7 +171,7 @@ impl Scheduler {
             .handle_owner_exit(&hook.owner);
         for (heir_pid, msg) in transfers {
             if heir_pid
-                .local_parts(self.kernel.table.identity_domain())
+                .local_parts(self.kernel.state().identity_domain())
                 .is_none()
             {
                 continue;
@@ -203,7 +203,7 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancel_caller(pid);
-        if let Some(owner) = self.kernel.table.resident_pid(pid) {
+        if let Some(owner) = self.kernel.resident_pid(pid) {
             self.env.resource_owner_registry.fire_owner_down(&owner);
         }
     }
@@ -218,7 +218,7 @@ impl Scheduler {
     /// surface at the next dispatch boundary.
     pub(crate) fn terminate_process_immediately(&mut self, pid: &DreamPid, reason: ExitReason) {
         let reason_term = reason.term_clone(&self.env.atom_table);
-        let Some(resident_pid) = self.kernel.table.resident_pid(pid) else {
+        let Some(resident_pid) = self.kernel.resident_pid(pid) else {
             return;
         };
         if let Some(key) = self.apply_result_route_key(pid) {
@@ -269,7 +269,7 @@ impl Scheduler {
         // non-`normal`/`shutdown` atom reason is abnormal.
         if self
             .kernel
-            .table
+            .state()
             .registered_name(exited_pid)
             .is_some_and(|name| name.as_str() == "application_controller")
         {
@@ -314,8 +314,8 @@ impl Scheduler {
             && let Some(RegName::Pid(controller)) =
                 self.kernel.services.whereis_name(&controller_name)
         {
-            if let Some(controller_process) = self.kernel.table.get_mut(&controller) {
-                controller_process.push_signal(dreamvm_process::Signal::Exit {
+            if let Some(()) = self.kernel.with_resident_mut(&controller, |process| {
+                process.push_signal(dreamvm_process::Signal::Exit {
                     from: parent,
                     reason: ExitReason::Abnormal(shutdown),
                     link_exit: false,
@@ -323,6 +323,7 @@ impl Scheduler {
                     trace_token: None,
                     priority: false,
                 });
+            }) {
             }
             self.wake_for_signal(controller);
             return;
@@ -356,7 +357,7 @@ impl Scheduler {
             {
                 let to_label = self
                     .kernel
-                    .table
+                    .state()
                     .registered_name(&master)
                     .map(|atom| atom.as_str().to_string());
                 if to_label.as_deref() == Some(target_name.as_str()) {
@@ -382,7 +383,7 @@ impl Scheduler {
             // The exact route directory is authoritative. Keep the static home
             // route as a fallback for multi-scheduler test configurations that
             // deliberately omit the directory.
-            if self.kernel.table.try_route_cross_sched(routed_exit) {
+            if self.kernel.try_route_cross_sched(routed_exit) {
                 continue;
             }
             if let Some(master_proc) = self.kernel.table.get_mut(&master) {
