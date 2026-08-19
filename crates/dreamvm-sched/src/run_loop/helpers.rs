@@ -229,7 +229,7 @@ pub(super) fn make_proplist(pairs: &[(&str, Term)], atom_table: &AtomTable) -> T
 /// `erts/emulator/beam/erl_trace.c:1676-1673`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_gc_monitor_messages(
-    table: &mut ProcessTable,
+    kernel: &mut crate::ProcessKernel,
     subject_pid: &DreamPid,
     atom_table: &AtomTable,
     snap: &dreamvm_trace::message::SystemMonitorSnapshot,
@@ -243,7 +243,7 @@ pub(super) fn emit_gc_monitor_messages(
         None => return,
     };
 
-    let Some(subject_pid) = table.resident_pid(subject_pid) else {
+    let Some(subject_pid) = kernel.resident_pid(subject_pid) else {
         return;
     };
     let pid_term = Term::pid(subject_pid);
@@ -298,7 +298,7 @@ pub(super) fn emit_gc_monitor_messages(
                 Term::atom_indexed(lh_atom),
                 props,
             ]);
-            deliver_monitor_msg(table, mon_pid, msg);
+            deliver_monitor_msg(kernel, mon_pid, msg);
         }
     }
 
@@ -324,7 +324,7 @@ pub(super) fn emit_gc_monitor_messages(
             Term::atom_indexed(lg_atom),
             props,
         ]);
-        deliver_monitor_msg(table, mon_pid, msg);
+        deliver_monitor_msg(kernel, mon_pid, msg);
     }
 }
 
@@ -531,12 +531,19 @@ pub(super) fn build_port_monitor_down_msg(
 /// wake step will silently leave the monitor process blocked even
 /// though it has mail -- the `send`-without-status-flip pattern does
 /// not self-document its precondition.
-pub(super) fn deliver_monitor_msg(table: &mut ProcessTable, mon_pid: &DreamPid, msg: Term) {
-    if mon_pid.local_parts(table.identity_domain()).is_none() {
+pub(super) fn deliver_monitor_msg(
+    kernel: &mut crate::ProcessKernel,
+    mon_pid: &DreamPid,
+    msg: Term,
+) {
+    if mon_pid
+        .local_parts(kernel.state().identity_domain())
+        .is_none()
+    {
         return;
     }
     // Enqueue message only; caller must trigger the wakeup separately.
-    table.send(mon_pid, msg);
+    kernel.with_resident_ops(|residents| residents.send(mon_pid, msg));
 }
 
 /// Collect the elements of a proper list `Term` into a `Vec<Term>`.
@@ -1171,7 +1178,7 @@ pub(super) fn forward_node_event_to_net_kernel(
     node: &erly_symbols::NodeName,
     up: bool,
     reason: &str,
-    table: &mut ProcessTable,
+    kernel: &mut crate::ProcessKernel,
     atom_table: &AtomTable,
 ) {
     use dreamvm_node_substrate::{NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL};
@@ -1181,7 +1188,9 @@ pub(super) fn forward_node_event_to_net_kernel(
         Ok(idx) => idx,
         Err(_) => return,
     };
-    let Some(RegName::Pid(host_pid)) = table.whereis_name(&net_kernel_idx) else {
+    let Some(RegName::Pid(host_pid)) =
+        kernel.with_resident_ops(|residents| residents.whereis_name(&net_kernel_idx))
+    else {
         // No net_kernel host registered: the emulator fan-out already ran; the
         // host forward is purely additive, so a missing host is a silent no-op.
         return;
@@ -1213,5 +1222,5 @@ pub(super) fn forward_node_event_to_net_kernel(
         ])
     };
 
-    table.deliver_external(&host_pid, sentinel);
+    kernel.with_resident_owner(|owner| owner.deliver_external(&host_pid, sentinel));
 }

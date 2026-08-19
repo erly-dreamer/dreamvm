@@ -5705,7 +5705,7 @@ impl Scheduler {
                         &node,
                         true,
                         "",
-                        &mut self.kernel.table,
+                        &mut self.kernel,
                         &self.env.atom_table,
                     );
                 }
@@ -5837,7 +5837,7 @@ impl Scheduler {
                             &node,
                             false,
                             reason,
-                            &mut self.kernel.table,
+                            &mut self.kernel,
                             &self.env.atom_table,
                         );
                     }
@@ -6217,9 +6217,12 @@ impl Scheduler {
         // re-borrow `self` mutably for mailbox delivery.
 
         // Socket deliveries.
-        let table = &self.kernel.table;
+        let kernel = &self.kernel;
         let socket_deliveries = self.env.socket_delivery_registry.drain_where(|owner| {
-            owner.local_parts(table.identity_domain()).is_some() && table.contains(owner)
+            owner
+                .local_parts(kernel.state().identity_domain())
+                .is_some()
+                && kernel.contains_resident(owner)
         });
         for delivery in socket_deliveries {
             let owner = delivery.owner.clone();
@@ -6316,9 +6319,10 @@ impl Scheduler {
         //
         // OTP shape: `inet_drv.c` `async_reply` ->
         // `{inet_async, ListenSocket, Ref, {ok, AcceptedSocket} | {error, Reason}}`.
-        let table = &self.kernel.table;
+        let kernel = &self.kernel;
         let completions = self.env.native_message_inbox.drain_where(|to| {
-            to.local_parts(table.identity_domain()).is_some() && table.contains(to)
+            to.local_parts(kernel.state().identity_domain()).is_some()
+                && kernel.contains_resident(to)
         });
         for completion in completions {
             let owner = completion.to;
@@ -6336,7 +6340,7 @@ impl Scheduler {
         // multi-scheduler isolation while giving native BIFs the equivalent of
         // `enif_send` to a system process. The modern socket host uses the
         // exact OTP registry protocol (`{'$socket', add|del, Socket}`).
-        let table = &self.kernel.table;
+        let kernel = &self.kernel;
         let services = &self.kernel.services;
         let registered = self
             .env
@@ -6344,7 +6348,7 @@ impl Scheduler {
             .drain_registered_where(|name| {
                 matches!(
                     services.whereis_name(&AtomIndex::pack(name.clone(), 0, 0)),
-                    Some(RegName::Pid(pid)) if table.contains(&pid)
+                    Some(RegName::Pid(pid)) if kernel.contains_resident(&pid)
                 )
             });
         for message in registered {
@@ -7661,15 +7665,15 @@ impl Scheduler {
         req: Term,
         deadline_ms: Option<u64>,
     ) {
-        let park = |table: &mut dreamvm_process::ProcessTable, deliver| {
-            if let Some(proc) = table.get_mut(pid) {
+        let park = |kernel: &mut crate::ProcessKernel, deliver| {
+            kernel.with_resident_mut(pid, |proc| {
                 proc.set_fiber_park(FiberPark::Deliver(deliver));
-            }
+            });
         };
         let server = match self.resolve_fiber_dest(&server) {
             Ok(server) => server,
             Err(deliver) => {
-                park(&mut self.kernel.table, deliver);
+                park(&mut self.kernel, deliver);
                 return;
             }
         };
@@ -7678,7 +7682,7 @@ impl Scheduler {
                 FiberCallTarget::RemoteName { .. } => FiberDeliver::CallUnroutable,
                 FiberCallTarget::Pid(_) => FiberDeliver::CallNoProc,
             };
-            park(&mut self.kernel.table, failure);
+            park(&mut self.kernel, failure);
             return;
         };
         // Arm the deadline and selective reference wait, then park.

@@ -446,6 +446,22 @@ the exact production count per file. The one remaining binding with a current
 resident is the run slice's own, which belongs to the run loop because the run
 loop owns the lease.
 
+The kernel's own bodies enter through the same two seams. A signal, host-op, or
+fiber-effect body that monitors, links, sends, demonitors, or traces now calls
+`with_resident_ops`; one that publishes a delivery, a timer, or a distribution
+variant calls `with_resident_owner`; and a question a `&self` body asks answers
+through an owner read (`resident_pid`, `resident_is_alive`,
+`resident_is_alive_observed`, `contains_resident`, `home_is_local`,
+`pending_work_limited_pids`, `resident_pids`, `resident_memory_stats`) rather
+than through a binding, because `with_resident_ops` takes `&mut` and a shared
+question cannot bind. Four helpers took `&mut ProcessTable` because they were
+written before the seam existed: the GC system-monitor emit, its monitor
+delivery, the net_kernel node-event forward, and the fiber call-target park.
+Each takes `&mut ProcessKernel` instead. What still names the storage inside the kernel is
+the reserve pair and its publication, the resident visitors, the two host-drive
+compositions, `spawn`, and the scheduler-owned accessor bodies; those are the
+points the storage switch redirects, so they are deliberately not converted.
+
 The resident half is an enum, because a scheduler reaches its residents in two
 structurally different situations and both have to answer the same callbacks.
 Inside a run slice one resident is leased out of the arena, so it is reached

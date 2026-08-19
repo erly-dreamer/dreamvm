@@ -3950,7 +3950,7 @@ impl Scheduler {
                             .local_parts(self.kernel.state().identity_domain())
                             .expect("system monitor target must belong to this VM");
                         emit_gc_monitor_messages(
-                            &mut self.kernel.table,
+                            &mut self.kernel,
                             &erl_pid,
                             &self.env.atom_table,
                             &snap,
