@@ -7351,11 +7351,24 @@ fn bif_group_leader_0(
 /// - `Pid` names a process that is not alive.
 ///
 /// `Leader` may be a local or external pid. OTP validates that it is a pid but
-/// deliberately stores a non-local pid unchanged (`bif.c::group_leader_2`);
-/// `rpc` relies on this when it makes the caller's remote group leader the
-/// leader of a local worker process.
+/// deliberately stores a non-local pid unchanged; `rpc` relies on this when it
+/// makes the caller's remote group leader the leader of a local worker process.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `group_leader_2`.
+/// OTP source: `erlang:group_leader/2` is Erlang-level
+/// (`erts/preloaded/src/erlang.erl:3328`) over two BIFs, and it is SYNCHRONOUS
+/// either way it goes. `erts_internal:group_leader/2`
+/// (`erts/emulator/beam/bif.c:4904`) takes the target's main lock with
+/// `erts_try_lock_sig_free_proc` (`erl_process.c:14831`) and runs
+/// `erts_set_group_leader` in the CALLER's context, answering `true`, the atom
+/// `badarg` when the target is gone, or `false` when the lock or the target's
+/// signal queue is busy. On `false` the wrapper falls back to
+/// `erts_internal:group_leader/3` (`bif.c:4888`), which queues a signal
+/// carrying the caller's pid and a reply ref
+/// (`erl_proc_sig_queue.c:2970`), and then blocks in `receive {Ref, Res}`;
+/// the target's handler applies the change and replies `{Ref, true}` or
+/// `{Ref, badarg}` (`handle_group_leader`, `group_leader_reply`). So when the
+/// call returns `true` the change is already in effect, and a target that is
+/// not alive is a `badarg` exception rather than a queued no-op.
 #[bif(
     module = "erlang",
     name = "group_leader",
@@ -7378,19 +7391,24 @@ pub fn bif_group_leader_2(
         _ => return Err(Exception::badarg_no_interner()),
     };
     let target_erl = target.clone();
-    // Cross-scheduler group_leader/2 (multi-scheduler K-A cluster sweep): a target
-    // owned by a *sibling* scheduler is absent from THIS scheduler's table, so the
-    // bare `get_mut(&target_erl)` below would MISS and raise a spurious `badarg`
-    // (and never set the GL) for a live process homed elsewhere. Route through the
-    // same `try_route_cross_sched` seam `exit/2` / `link/1` / `monitor/2` use: the
-    // owning scheduler drains `CrossSchedSignal::GroupLeader` and applies a
-    // `Signal::SetGroupLeader` under its own `&mut` (`apply_local_cross_sched_signal`).
-    // OTP's `group_leader_2` (`bif.c`) likewise reaches the target on any scheduler
-    // via `erts_pid2proc`/the signal queue. At N=1 no outbox is installed, so
-    // `try_route_cross_sched` returns false and this takes the byte-identical local
-    // `get_mut` path. The target's liveness is validated by the owning scheduler's
-    // drain (a dead/absent target drops the signal), matching OTP, which validates
-    // the target with `erts_pid2proc_not_running` on the target's own scheduler.
+    // A target owned by a *sibling* scheduler is absent from THIS scheduler's
+    // table, so the bare `set_group_leader` below would MISS and raise a
+    // spurious `badarg` for a live process homed elsewhere. Route it through the
+    // same `try_route_cross_sched` seam the other cross-scheduler signals use:
+    // the owning scheduler stages a `Signal::SetGroupLeader` into the target's
+    // queue, and the target applies it the next time it drains. At N=1 no outbox
+    // is installed, so the routing attempt declines and this takes the local
+    // path.
+    //
+    // A dead sibling-owned target also declines: the pid directory is the
+    // liveness oracle, `deliver_cross_sched_via_producer` refuses a `NotLive`
+    // route, and the call falls through to the local miss and the `badarg` OTP
+    // raises. That half matches.
+    //
+    // The routed path is NOT synchronous, and OTP's is (see above): the change
+    // lands when the target next runs rather than before this returns. Closing
+    // that needs a reply ref on the cross-scheduler signal and a trap here, and
+    // the reply half is owned by the scheduler rather than by this BIF.
     if table.route_sibling_group_leader(target.clone(), leader.clone()) {
         return Ok(cached_atom!("true"));
     }
