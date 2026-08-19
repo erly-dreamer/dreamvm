@@ -8713,40 +8713,39 @@ impl Scheduler {
                     // Regression pinned by:
                     // `spawn_intent_child_precedes_existing_runnable_process`.
                     //
-                    // The seat holds a `&mut Process` for as long as the
-                    // seated task lives, so this one borrow cannot become a
-                    // scoped visit until the task map moves into the resident
-                    // body. It is the pool-task-map slice's, not this one's.
-                    let proc = self.kernel.table.get_mut(&pid).expect(
-                        "a prepared pending-spawn activation retains its resident process",
-                    );
-                    let starts_suspended = proc.status == ProcessStatus::Suspended;
-                    let seated_task = if starts_suspended {
-                        task_admission.seat_suspended(proc, task)
-                    } else {
-                        task_admission.seat(proc, task)
-                    };
-                    #[cfg(test)]
-                    pending_spawn_activation_failpoint(
-                        PendingSpawnActivationFailpoint::AfterPrivateSeat,
-                        &pid,
-                        seated_task.process_status(),
-                    );
-                    if let Some(placement) = placement {
-                        placement.publish();
-                    }
-                    directory_activation.publish();
-                    #[cfg(test)]
-                    pending_spawn_activation_failpoint(
-                        PendingSpawnActivationFailpoint::AfterDirectoryActivation,
-                        &pid,
-                        seated_task.process_status(),
-                    );
-                    if starts_suspended {
-                        seated_task.publish_suspended();
-                    } else {
-                        seated_task.publish_front();
-                    }
+                    self.kernel
+                        .with_rescheduled_resident_mut(&pid, |proc| {
+                            let starts_suspended = proc.status == ProcessStatus::Suspended;
+                            let seated_task = if starts_suspended {
+                                task_admission.seat_suspended(proc, task)
+                            } else {
+                                task_admission.seat(proc, task)
+                            };
+                            #[cfg(test)]
+                            pending_spawn_activation_failpoint(
+                                PendingSpawnActivationFailpoint::AfterPrivateSeat,
+                                &pid,
+                                seated_task.process_status(),
+                            );
+                            if let Some(placement) = placement {
+                                placement.publish();
+                            }
+                            directory_activation.publish();
+                            #[cfg(test)]
+                            pending_spawn_activation_failpoint(
+                                PendingSpawnActivationFailpoint::AfterDirectoryActivation,
+                                &pid,
+                                seated_task.process_status(),
+                            );
+                            if starts_suspended {
+                                seated_task.publish_suspended();
+                            } else {
+                                seated_task.publish_front();
+                            }
+                        })
+                        .expect(
+                            "a prepared pending-spawn activation retains its resident process",
+                        );
                 }
                 dreamvm_process::SpawnIntent::BadArityFun { closure } => {
                     // `spawn_opt(Fun, _)` with mismatched arity: exit the

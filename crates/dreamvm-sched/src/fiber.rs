@@ -235,17 +235,13 @@ impl Scheduler {
             .pool
             .prepare_pending_spawn_task_admission()
             .map_err(|_| crate::ChildAdmissionError::ActivationFailed)?;
-        // The seat holds a `&mut Process` for as long as the seated task
-        // lives, so this one borrow cannot become a scoped visit until the task
-        // map moves into the resident body. It is the pool-task-map slice's.
-        let process = self
-            .kernel
-            .table
-            .get_mut(pid)
+        self.kernel
+            .with_rescheduled_resident_mut(pid, |process| {
+                let seated = task_admission.seat_parked(process, task);
+                directory_activation.publish();
+                seated.publish_parked();
+            })
             .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
-        let seated = task_admission.seat_parked(process, task);
-        directory_activation.publish();
-        seated.publish_parked();
         Ok(())
     }
 

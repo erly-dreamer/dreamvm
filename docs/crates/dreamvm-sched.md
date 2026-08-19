@@ -184,10 +184,20 @@ and the store's unleased arm reaches every resident through a shared borrow
 anyway. A write that changes scheduling
 state names a separate entry, so the store can derive the resident's new
 run-lane membership from the status transition instead of republishing stale
-membership around a flip. Two shapes cannot become a scoped visit yet, and each
-belongs to a later slice: a task seat, which holds a `&mut Process` for as long
-as the seated task lives, and the semantic operations that reach the resident
-half through `ResidentOps`.
+membership around a flip. That entry is what a pending-spawn activation uses:
+its seat both writes the child's status and publishes its queue membership, so
+the two belong to one visit. The only shape left that cannot become a scoped
+visit is the semantic operations that reach the resident half through
+`ResidentOps`.
+
+A task seat looked like a second such shape and is not. The seat token borrows
+the process only to write its status, snapshot the status to restore, assert it
+at publication, and restore it if the tail unwinds; it does not outlive the
+publication tail, which is a handful of statements. What the tail also needs is
+disjoint from the resident owner: the task admission borrows the pool, and both
+the directory-activation and placement capabilities borrow handles returned BY
+VALUE rather than borrowing the owner. So the whole tail moves inside the visit
+and the seat's borrow is the visit's own.
 
 The two nonresident boundaries, the file-device bridge and the NIF resource
 callback environment, name an owner rather than a table. Each genuinely needs
@@ -317,11 +327,17 @@ did: tags live in the observing resident's body and a boundary drain installing
 one holds no lease.
 
 What still names the storage outside the kernel is the run slice's own current
-resident, plus the two task seats that hold a resident borrow for as long as the
-seated task lives. Under the store the current resident is the LEASE rather than
-a lookup: its body is withdrawn from the arena for the duration of the slice, so
-a keyed store visit would not find it. Those convert with the run-slice lease
-and the pool task map, not with a mechanical pass.
+resident. Under the store the current resident is the LEASE rather than a
+lookup: its body is withdrawn from the arena for the duration of the slice, so
+a keyed store visit would not find it. It converts with the run-slice lease,
+not with a mechanical pass.
+
+A pending-spawn seat's publication does change once the run lanes are the
+membership: today it enqueues through the pool, and under the store the lane
+insert is the visit's disposition instead, named once rather than performed
+beside the visit. That orders the lane insert strictly after the directory
+activation the seat already waits for, where today the two are only ordered by
+adjacent statements.
 
 The slice's own binding needs a shape the boundary binding does not. A boundary
 consumer takes its `ResidentOps` for the duration of one scoped call and lets it
