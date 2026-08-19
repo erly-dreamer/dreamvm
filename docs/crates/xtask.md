@@ -53,6 +53,27 @@ Layer + integrity gates (wired into `just gate`):
   must be globally unique and form an exact source-path-matched bijection.
   Review still owns the semantic judgment that each adapter is one-way and
   state-free and that its deletion gate is exact.
+- `check-facade-aliases`: assert `dreamvm-rustler-shim`'s hidden `__private`
+  module exports every name a macro expansion reaches through it. A Rustler
+  crate depends on `rustler` alone, so that module is its only route into
+  DREAM: `#[nif]`, `init!`, and `#[resource_impl]` emit
+  `::rustler::__private::<alias>::<Item>` directly, the `#[bif]` they lower to
+  has its `::dreamvm_*::` paths rewritten onto the same aliases, and the
+  shim's own `macro_rules!` bodies reach them through `$crate`. The aliases
+  are hand-written per-item `pub use` lists, so a name added to a component
+  crate and emitted from a macro is a two-file change whose missing half
+  breaks only a ported Rustler crate, and nothing an ordinary build compiles.
+  The shim's own trybuild UI suite does not cover it either: the crate
+  trybuild generates carries the component crates as direct dependencies, so
+  the macro's facade rewrite short-circuits and those fixtures never reach
+  `__private`.
+  The invariant is one-directional (everything emitted must be exported, not
+  the reverse), the crate-to-alias map is read from the macro's own
+  `facade_alias` rather than duplicated, and the `#[bif]` arms no `#[nif]`
+  lowering can select carry a documented exclusion naming the pin that makes
+  them unreachable; the check fails when a pin moves. `dreamvm-native`'s
+  `__private` re-exports whole crates and so is structurally immune, which is
+  why only the shim is checked.
 - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md`
   against the BIF inventory: missing rows, stale rows, status
   mismatches.
@@ -498,9 +519,9 @@ baseline without measuring anything more.
   every workspace crate is in `layer_map` or the excluded set
   (verified by a unit test).
 - The integrity gates (`check-bif-duplicates`, `check-shim-callers`,
-  `check-runtime-shims`, `check-compat-matrix`, `check-doc-style`,
-  `check-fixture-provenance`) are wired into `just gate` AND
-  `just preflight`, so a green preflight implies a green gate set.
+  `check-runtime-shims`, `check-facade-aliases`, `check-compat-matrix`,
+  `check-doc-style`, `check-fixture-provenance`) are wired into `just gate`
+  AND `just preflight`, so a green preflight implies a green gate set.
 - `preflight` prepares lock-derived Mix dependencies, fails before the build
   when a required pinned tool or Unix PTY facility is unavailable, and runs
   the ignored pinned-launcher differential on Unix.

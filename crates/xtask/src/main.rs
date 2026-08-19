@@ -202,6 +202,13 @@
 //! - `check-runtime-shims`: enforce ADR 0048's strict temporary runtime-shim
 //!   ledger schema, source-marker grammar, globally unique IDs, exact tracked
 //!   source paths, and marker-row bijection. Wired into `just gate`.
+//! - `check-facade-aliases`: assert `dreamvm-rustler-shim`'s hidden
+//!   `__private` module exports every name the macro expansions reach through
+//!   it -- the `::dreamvm_*::` paths `dreamvm-bif-macro` rewrites onto it plus
+//!   the `::rustler::__private::` paths `dreamvm-rustler-macros` emits
+//!   directly. A Rustler crate can name no other route into DREAM, so a
+//!   missing re-export breaks every ported NIF crate and nothing that an
+//!   ordinary build compiles. Wired into `just gate`.
 //! - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md` against
 //!   the BIF inventory. Reports missing matrix rows (module has BIFs but no
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
@@ -267,6 +274,7 @@ mod check_bif_duplicates;
 mod check_compat_matrix;
 mod check_doc_links;
 mod check_doc_style;
+mod check_facade_aliases;
 mod check_feature_skew;
 mod check_process_exit_callers;
 mod check_runtime_shims;
@@ -393,6 +401,9 @@ fn main() {
         Some("check-runtime-shims") => exit_on_err(check_runtime_shims::cmd_check_runtime_shims()),
         Some("check-process-exit-callers") => {
             exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
+        }
+        Some("check-facade-aliases") => {
+            exit_on_err(check_facade_aliases::cmd_check_facade_aliases())
         }
         Some("check-feature-skew") => exit_on_err(check_feature_skew::cmd_check_feature_skew()),
         Some("check-test-deadlines") => {
@@ -598,6 +609,10 @@ fn usage() {
          fast-fail gate (use bif_X_inner for cross-BIF chaining)"
     );
     eprintln!("  check-runtime-shims   validate ADR 0048 runtime shim markers and ledger rows");
+    eprintln!(
+        "  check-facade-aliases  assert the Rustler shim's `__private` exports every name \
+         the `#[bif]`, `#[nif]`, `init!`, and `#[resource_impl]` expansions emit through it"
+    );
     eprintln!(
         "  check-process-exit-callers reject scheduler removals that bypass owner revocation"
     );
@@ -1039,6 +1054,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-runtime-shims",
             &["xtask", "check-runtime-shims"],
+            None,
+        ),
+        (
+            "xtask check-facade-aliases",
+            &["xtask", "check-facade-aliases"],
             None,
         ),
         (

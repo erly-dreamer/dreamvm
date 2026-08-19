@@ -323,7 +323,7 @@ one serialized `just preflight` after the integrated switch and deletion
 series. This changes sweep frequency for that arc, not the requirement that
 every commit remain functional and preflight-capable.
 
-`just preflight` delegates to `cargo xtask preflight`, which runs 46 stages
+`just preflight` delegates to `cargo xtask preflight`, which runs 47 stages
 after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is
 the authoritative list; the groups are:
 
@@ -346,7 +346,7 @@ default-off matrix  term-heap kernel migration matrix (the
 integrity           corpus-status, check-ecosystem-anchors,
                     check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,
-                    check-runtime-shims,
+                    check-runtime-shims, check-facade-aliases,
                     check-process-exit-callers, check-test-deadlines,
                     check-toolchain-resolution,
                     check-compat-matrix,
