@@ -676,6 +676,20 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
+- **`compile:forms/2` under an embedded OTP profile costs ~46s for a 58-line
+  module.** Instrumented on an idle host in a debug build: the two
+  `SHUTDOWN_ORDER_PROBE` compiles in
+  `crates/dreamvm-host-runtime/tests/embedded_application_boot.rs` measured
+  45.4s and 47.6s, and they are most of that test's 107s. For comparison,
+  `embedded_elixir_code_can_compile_a_module` in the same file runs
+  `Code.compile_string/1` over a three-line Elixir module comfortably inside
+  10s. The deadline was raised to match the measurement so the test stops
+  failing deterministically, but that is the symptom: 46s to compile one small
+  Erlang module is worth profiling on its own, and until it comes down this
+  test binary needs a scoped nextest cap to stay inside any sweep. Whether the
+  cost is the embedded-bytes code path, first-load of the compiler modules, or
+  the interpreter itself is not yet established.
+
 - **Nine tests keep an internal deadline that nextest's cap can never let
   fire.** When a test's sequential internal budgets sum past the cap that
   applies to it, the cap wins: nextest SIGKILLs and prints "test timed out",

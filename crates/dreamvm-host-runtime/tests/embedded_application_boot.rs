@@ -154,6 +154,37 @@ fn elixir_profile() -> RuntimeBundle {
     .unwrap()
 }
 
+/// How long a compile inside an embedded-profile VM may take.
+///
+/// This is not headroom over a fast operation; it is sized from the operation.
+/// Instrumented on an idle host in a debug build -- the profile the default
+/// sweep runs -- the two [`SHUTDOWN_ORDER_PROBE`] compiles below measured 45.4s
+/// and 47.6s. The 10s budget they used to carry was therefore not tight, it was
+/// unreachable, and the test failed deterministically rather than flakily:
+/// three runs out of three at load average 15, three more at load 9, always at
+/// the first compile with `Eval { stage: "compile:forms/2", source: Timeout }`.
+///
+/// The same constant covers [`compile_probe`], which is the Elixir side of the
+/// same operation. Ten seconds is enough for it on a quiet host and demonstrably
+/// not enough on a busy one: once the shutdown test above stopped failing fast
+/// and started running its full length beside it,
+/// `elixir_profile_boot_is_isolated_per_vm` began failing on its own compile
+/// instead. Every test in this file holds one or two live embedded VMs, so they
+/// are each other's load; `.config/nextest.toml` also gives this binary a
+/// serial test group so they stop competing in the first place.
+///
+/// 120s is about 2.5x the measured cost, which is the spread this workspace's
+/// differentials show between an idle host and a saturated whole-workspace
+/// sweep. It is a flat constant rather than a build-scaled one because the
+/// release cost of this path has not been measured; scaling it from an assumed
+/// debug-to-release ratio would be inventing the number this comment exists to
+/// report. The scoped `slow-timeout` in `.config/nextest.toml` keeps the whole
+/// test bounded either way.
+///
+/// That 45s is itself worth a look: it is a 58-line Erlang module through
+/// `compile:forms/2`, while the Elixir probe compiles three lines.
+const EMBEDDED_COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
+
 const SHUTDOWN_ORDER_PROBE: &str = r#"
 -module(dreamvm_shutdown_order_probe).
 -behaviour(application).
@@ -246,7 +277,7 @@ fn compile_probe(vm: &Vm, module: &str, value: i64) {
             "Elixir.Code",
             "compile_string",
             &[source],
-            Duration::from_secs(10),
+            EMBEDDED_COMPILE_TIMEOUT,
         )
         .expect("Code.compile_string/1 runs with the Elixir application started");
 }
@@ -340,7 +371,7 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
     let vm = Vm::start_blocking(VmConfig::new().runtime_bundle(runtime.clone()))
         .expect("DREAM boots the application controller from embedded OTP bytes");
     vm.node()
-        .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, Duration::from_secs(10))
+        .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, EMBEDDED_COMPILE_TIMEOUT)
         .expect("shutdown-order application callback compiles");
     let _: OwnedTerm = vm
         .node()
@@ -368,7 +399,7 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
     )
     .expect("a second embedded OTP VM boots independently");
     vm.node()
-        .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, Duration::from_secs(10))
+        .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, EMBEDDED_COMPILE_TIMEOUT)
         .expect("blocking shutdown application callback compiles");
     let _: OwnedTerm = vm
         .node()
