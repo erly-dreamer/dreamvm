@@ -86,12 +86,23 @@ The TLS row is not a bulk-throughput claim: one short connection gives the
 handshake a large share of the sample. Use a sustained transfer workload before
 making a TLS throughput decision.
 
-The timer signal-queue fix retains its July 17 result. Socket-list remains an
-open repeated-GC-evacuation problem. The checked unique match-context
-projection reduces the binary-parse row by 44.1% of DREAM instructions and
-improves its cycle ratio by 52.8% from the August 1 baseline. Its Criterion A/B
-is 5.26 times faster than the former generic copy-on-write projection. Small
-shifts in boot-sensitive rows are not regression evidence.
+The timer signal-queue fix retains its July 17 result. The checked unique
+match-context projection reduced the binary-parse row by 44.1% of DREAM
+instructions and improved its cycle ratio by 52.8% from the August 1 baseline.
+Its Criterion A/B is 5.26 times faster than the former generic copy-on-write
+projection. Small shifts in boot-sensitive rows are not regression evidence.
+
+**Two rows in this table have moved a long way since it was taken, in opposite
+directions.** Re-measured on 2026-08-19 with the same rig and the same row
+definitions, binary parse is 139.013 B instructions and 50.74x OTP, against the
+47.174 B and 17.27x above; socket receive, list is 38.392 B and 5.11x, against
+362.725 B and 48.25x. Both movements are DREAM-side: the same run reproduces
+this table's OTP column to within 0.33% and 0.03% on those two rows. Neither has
+been
+attributed, and the socket-list row's former repeated-GC-evacuation reading no
+longer describes a 5.11x row. Treat the two DREAM cells above as superseded
+until a full rebaseline replaces the table. Evidence:
+[jit-less-comparator-2026-08-19.md](runs/jit-less-comparator-2026-08-19.md).
 
 ### AOT and JIT attribution
 
@@ -214,11 +225,50 @@ task-clock against 43.0x instructions), so a timing harness sees more than the
 counters predict. The record is
 [jit-less-interval-2026-08-19.md](runs/jit-less-interval-2026-08-19.md).
 
-The same sweep establishes a measurement rule worth reusing: `instructions:u` on
+The subsystem, daemon and application-compiler rows were then measured the same
+way, so the three tiers have a like-for-like comparator too. Same arms, same
+collector arm, boot or control subtracted, median of five interleaved rounds for
+the subsystem and daemon rows and three for the application rows.
+
+| Row | With the JIT | Without it | Instruction cost |
+| --- | ---: | ---: | ---: |
+| daemon fib, +S1 to +S4 | 2.585 B to 2.590 B | 124.102 B to 124.114 B | 48.0x |
+| counters add, +S1 and +S4 | 11.896 B | 59.778 B | 5.03x |
+| daemon mixed, +S1 to +S4 | 64.965 B to 65.466 B | 190.442 B to 190.876 B | 2.92x |
+| binary parse | 139.013 B | 153.122 B | 1.10x |
+| EEx-200 | 84.039 B | 91.646 B | 1.09x |
+| timer churn | 4.885 B | 5.250 B | 1.07x |
+| daemon ping-pong, +S1 to +S4 | 61.065 B to 61.592 B | 64.538 B to 65.024 B | 1.06x |
+| Plug.Debugger | 298.511 B | 312.733 B | 1.05x |
+| TLS record | 1.630 B | 1.640 B | 1.01x |
+| socket receive binary, socket receive list, zlib codec, ETF round trip | | | 1.00x |
+| Mix app rebuild | 47.745 B | 41.213 B | **0.86x** |
+| `elixir` boot | 9.153 B | 6.814 B | **0.74x** |
+
+Twenty-one further rows turn the two-regime reading above into a spectrum
+ordered by how much of a row is a tight interpreted BEAM loop. Rows whose work
+happens in Rust BIFs do not move at all; rows that are almost entirely a BEAM
+loop fall off the cliff; `counters add` and the daemon's deliberately mixed row
+sit in between. The gain regime is larger than the compile row alone suggested:
+a real Mix application rebuild is 14% cheaper without the JIT and 20% cheaper
+with admission denied in the same binary, and an Elixir boot is 26% cheaper,
+all of it the VM-global cache invalidation described under the application
+tier. On a quiet host the daemon `fib` row's task-clock ratio is 55.7x to 60.8x
+against 48.0x on instructions, so a timing harness or a test deadline sees more
+than the counters predict there as well. The record is
+[jit-less-comparator-2026-08-19.md](runs/jit-less-comparator-2026-08-19.md).
+
+The same sweeps establish a measurement rule worth reusing: `instructions:u` on
 this host is invariant to load. Cell medians taken at a one-minute load average
-of 294 and at 3 agree to within 0.019% across 24 cells, while task-clock on an
-unchanged instruction count moved by a factor of 3.3 over the same range. An
-instruction A/B does not need a quiet box; a time A/B does.
+of 294 and at 3 agree to within 0.019% across 24 CPU cells, while task-clock on
+an unchanged instruction count moved by a factor of 3.3 over the same range. The
+comparator run reproduces that on 46 subsystem and daemon cells across a loadavg
+range of 5.5 to 167, worst disagreement 0.299% once `timer churn` is excluded.
+An instruction A/B does not need a quiet box; a time A/B does. The exception is
+worth knowing: `timer churn` arms its timers against a fixed 300 ms deadline, so
+under load it genuinely does different work and its instruction count moves by
+11% to 14%. Instructions are invariant when the work is fixed, not
+unconditionally.
 
 ## Wall-clock microbenchmarks
 
@@ -392,6 +442,15 @@ admission threshold is not the defect; scoped invalidation is the open work. The
 record is
 [jit-admission-and-invalidation-2026-08-19.md](runs/jit-admission-and-invalidation-2026-08-19.md).
 
+These rows now have a JIT-less comparator, and it is the tier where removing
+the JIT wins. Re-measured on 2026-08-19 against the current Elixir 1.20.3 pin,
+EEx-200 and Plug.Debugger are within 6% either way of their JIT-on cost, but a
+fresh-VM Mix application rebuild is 14% cheaper without the JIT feature and 20%
+cheaper with admission denied in the same binary, and an `elixir` boot is 26%
+cheaper. All of it is the VM-global cache invalidation described above, at
+real-workload scale rather than on the `compile:forms/2` probe. The record is
+[jit-less-comparator-2026-08-19.md](runs/jit-less-comparator-2026-08-19.md).
+
 The maintained sampler now interleaves DREAM and OTP, retains raw samples,
 pins matching scheduler counts, verifies the exact generated module and
 artifact set, and measures an already-built fresh-VM no-op through the same
@@ -417,13 +476,15 @@ The current measured gaps are:
 - saturated cross-scheduler application delivery, where the assembled host
   collapses above +S1 despite zero request errors;
 - application compiler throughput, including a same-version rebaseline to
-  replace the 15.9% to 17.0% cross-version instruction comparison; and
+  replace the 15.9% to 17.0% cross-version instruction comparison;
 - JIT cache invalidation, which is VM-global on a content-addressed cache and
   costs 66.3% of instructions on a compile-plus-load loop while suppressing
-  admission entirely during boot; and
-- the maintained baseline rows have no JIT-less comparator outside the seven CPU
-  rows measured for the Slice 5b interval, so the subsystem rows cannot yet be
-  read across a build that carries no generated route.
+  admission entirely during boot;
+- binary parsing, which is 2.95x more expensive than the August 2 row above and
+  unattributed; and
+- the wall-clock, memory and startup, scheduler-scaling, distribution, Rust
+  interop and Jiffy tiers still have no JIT-less comparator. The CPU, subsystem,
+  daemon and application-compiler tiers do.
 
 Implementation work belongs in [the backlog](../process/backlog.md). Experiment
 notes should explain a measured decision; this page should remain a compact

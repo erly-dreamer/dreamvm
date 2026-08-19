@@ -264,16 +264,25 @@ alone.
   admission decision, and wrong when pricing a real feature-off configuration,
   because it understates it. Evidence:
   `docs/perf/runs/jit-less-interval-2026-08-19.md`.
-- **The subsystem baseline rows have no JIT-less comparator.** Slice 5b disables
-  every generated route, and the seven CPU rows have been measured in that
-  configuration (34x to 111x on dispatch-bound rows, 1.06x on process and
-  message rows, 0.65x on compile). The subsystem rows, the daemon rows and the
-  application rows have not. Without them the first post-5b measurement has
-  nothing like-for-like to be compared against, on the one commit where "did the
-  cut break anything" matters most. Retake them with a binary built
-  `--no-default-features --features unsafe-arena,embedded-otp,embedded-elixir,embedded-source,alloc-jemalloc`
-  before the 5b centre commit. Method and harness:
-  `docs/perf/runs/jit-less-interval-2026-08-19.md` and its sidecars.
+- **Binary parse costs 2.95x what it did on 2026-08-02, and nobody has bisected
+  it.** The maintained row was 47.174 B instructions and 17.27x OTP after the
+  August 2 bit-match ownership repair landed its checked unique match-context
+  projection. Measured today with `scripts/perf-subsystems.sh` verbatim on the
+  same row definition, it is 139.013 B and 50.74x. The movement is DREAM-side:
+  the same run reproduces the page's OTP column to within 0.33% on this row
+  (2.740 B against 2.731 B), the row sizes are untouched, and the pinned-OTP
+  bump regenerated `subsys_binparse.beam` at an identical byte length. Roughly
+  the size of the repair that landed the row's last improvement, on a row ADR
+  0023 keeps active through v0.8. Evidence:
+  `docs/perf/runs/jit-less-comparator-2026-08-19.md`.
+- **`scripts/perf-daemon.sh` still resolves the retired OTP pin.** It hardcodes
+  `$HOME/.local/share/mise/installs/erlang/29.0.1`, so the maintained daemon rows
+  compare DREAM against 29.0.1 while the project pin is 29.0.5. The install is
+  still on disk, so the rig runs and reports a stale-provenance number rather
+  than failing. Resolve the pin through `mise where erlang` as the subsystem rig
+  already does. The numbers barely move (boot-subtracted, 29.0.5 is 0.26%
+  cheaper on `fib` and 0.72% on `pingpong`), so this is a provenance repair, not
+  a rebaseline.
 - **Compiling a real dependency tree: 53x, and now measurable.** The Mix
   compile row had only synthetic inputs behind it. Giving each engine its own
   `_build` root in the ecosystem tier made a real one routine: Phoenix 1.8.9
