@@ -323,6 +323,16 @@ a lookup: its body is withdrawn from the arena for the duration of the slice, so
 a keyed store visit would not find it. Those convert with the run-slice lease
 and the pool task map, not with a mechanical pass.
 
+The slice's own binding needs a shape the boundary binding does not. A boundary
+consumer takes its `ResidentOps` for the duration of one scoped call and lets it
+go; a slice cannot, because the interpreter's per-slot context holds its
+`ResidentOps` BY VALUE in a struct literal alongside dozens of other fields. So
+the callback backend has to live on the slot's own stack and outlive the facade
+built from it, which is a value-shaped binding rather than a scoped one. The
+alternative, making that field a borrow, ripples through every BIF. The
+value-shaped binding exists and the differential's leased arm uses it, so the
+shape is proven before anything depends on it.
+
 The production switch still must prove VM, PID, directory, route, lifecycle,
 resident, slot, and lease generations, attachment recovery, and final-thread
 terminalization. The arena grows by checked geometric growth and recycles

@@ -110,6 +110,15 @@ In every case the reason is the same, that the sender's hold set, the retained
 timer ref and the child's relationships are resident state written through a
 visit while the index, the wheel and the option defaults are not.
 
+The facade binds two ways, and the difference is not stylistic. A boundary
+consumer takes it for the duration of one scoped call, which is exactly right
+when nothing outlives the operation. A scheduler slice cannot: the interpreter's
+per-slot context holds its `ResidentOps` by value, so the callback backend has
+to live on the slot's own stack and outlive the facade built from it. The
+value-shaped binding exists for that, and it keeps every guarantee the scoped
+one has: the backend stays opaque, exposes no resident storage, and cannot
+outlive the context it borrows.
+
 One seam operation carries an owner the reference implementation does not
 need. A custom monitor DOWN tag belongs to the resident that established the
 monitor. The standalone table keeps one scheduler-global map and finds a tag

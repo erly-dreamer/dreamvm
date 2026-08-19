@@ -434,6 +434,38 @@ struct CallbackBackend<'context, 'callbacks, C> {
     callbacks: &'callbacks ResidentCallbacks<C>,
 }
 
+/// One caller-held callback backend, for a consumer that needs a
+/// [`ResidentOps`] VALUE rather than a lexically scoped one.
+///
+/// [`ResidentOps::with_callbacks`] lends the facade for the duration of one
+/// call, which is exactly what a boundary consumer wants: nothing outlives the
+/// operation. A SCHEDULER SLICE cannot use it. The interpreter's
+/// `ProcessBifCtx` holds its `ResidentOps` by value and is built once per slot
+/// from a struct literal with dozens of other fields, so the backend has to
+/// live on the slot's own stack and outlive the facade built from it.
+///
+/// The alternative is to make that field a `&mut ResidentOps`, which ripples
+/// through every BIF in `dreamvm-interp`. Holding the backend is the smaller
+/// change, and it keeps the facade's own guarantees intact: the backend is
+/// still opaque, still exposes no resident storage, and still cannot outlive
+/// the context it borrows.
+#[doc(hidden)]
+pub struct ResidentCallbackBackend<'context, 'callbacks, C> {
+    inner: CallbackBackend<'context, 'callbacks, C>,
+}
+
+impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
+    /// Hold one context and its callback table for as long as the caller needs
+    /// a facade over them.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(context: &'context mut C, callbacks: &'callbacks ResidentCallbacks<C>) -> Self {
+        Self {
+            inner: CallbackBackend { context, callbacks },
+        }
+    }
+}
+
 impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
     fn visit_process(
         &self,
@@ -1565,6 +1597,31 @@ impl<'a> ResidentOps<'a> {
     ) -> R {
         let mut backend = CallbackBackend { context, callbacks };
         Self::with_backend(&mut backend, current, run)
+    }
+
+    /// Bind one caller-held callback backend for a scheduler slice.
+    ///
+    /// The value-shaped counterpart of [`Self::with_callbacks`], for a
+    /// consumer that must retain the facade past the call that made it. The
+    /// backend must resolve any supplied current pid and key to the same exact
+    /// VM-local resident row before this returns.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_callbacks<'context, 'callbacks, C>(
+        backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
+        current: Option<CurrentResident<'a>>,
+    ) -> Self
+    where
+        'context: 'a,
+        'callbacks: 'a,
+        C: 'a,
+    {
+        Self::validate_current(&backend.inner, current);
+        Self {
+            backend: &mut backend.inner,
+            current,
+            _thread_bound: PhantomData,
+        }
     }
 
     /// Bind the current process table for one interpreter or test call.

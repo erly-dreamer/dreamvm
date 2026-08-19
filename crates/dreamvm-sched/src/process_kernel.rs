@@ -4311,7 +4311,7 @@ impl ProcessKernel {
         if let Some(owner) = self.table.resident_pid(pid) {
             self.resource_owner_registry.fire_owner_down(&owner);
         }
-        self.table.exit_process(pid, reason);
+        self.with_resident_owner(|owner| dreamvm_process::exit_process(owner, pid, reason));
     }
 
     /// Terminate a native process through every kernel-owned lifecycle seam.
@@ -4375,7 +4375,7 @@ impl ProcessKernel {
         if let Some(owner) = self.table.resident_pid(pid) {
             self.resource_owner_registry.fire_owner_down(&owner);
         }
-        self.table.remove_process_halted(pid);
+        self.with_resident_owner(|owner| dreamvm_process::remove_process_halted(owner, pid));
     }
 
     /// Borrow the VM atom table.
@@ -8880,15 +8880,32 @@ mod tests {
                     residents: ResidentAccess::Current(lease),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                 };
-                let mut returns = ResidentOps::with_callbacks(
+                // The VALUE-shaped binding, deliberately: this arm is the one
+                // a scheduler slice takes, and a slice cannot use the scoped
+                // one at all. The interpreter's `ProcessBifCtx` holds its
+                // `ResidentOps` by value, so the backend has to sit on the
+                // slot's own stack and outlive the facade. Exercising it here
+                // is what proves the slice's shape compiles under the store
+                // before anything depends on it.
+                let mut backend = dreamvm_process::ResidentCallbackBackend::new(
                     &mut context,
                     &ResidentCallbackContext::CALLBACKS,
+                );
+                let mut ops = ResidentOps::bind_callbacks(
+                    &mut backend,
                     Some(dreamvm_process::CurrentResident::new(
                         &store_pids[0],
                         &current_key,
                     )),
-                    |ops| script(ops, &store_pids, &store_refs),
                 );
+                let mut returns = script(&mut ops, &store_pids, &store_refs);
+                // Neither value has a destructor, so the borrow of `context`
+                // ends at their last use and the probe below reaches the
+                // context directly. A slice ends the same way: its facade goes
+                // out of scope at the end of dispatch, before the epilogue
+                // touches the owner again.
+                let _ = &ops;
+                let _ = &backend;
                 returns.extend(probe.probe(&mut context, &store_pids, &store_refs));
                 // The removal runs on the owner rather than through
                 // `ResidentOps`, and under this binding the resident it
