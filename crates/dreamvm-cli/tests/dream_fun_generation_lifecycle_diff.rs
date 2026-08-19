@@ -43,6 +43,10 @@ struct Transcript {
 }
 
 fn run_otp(otp_root: &Path, entry: &str) -> Transcript {
+    eval_otp(otp_root, &probe_eval(entry, &fixtures_dir()))
+}
+
+fn eval_otp(otp_root: &Path, expression: &str) -> Transcript {
     let fixtures = fixtures_dir();
     // Run from a scratch directory: an aborting VM writes its crashdump into
     // the working directory, and the purge probe below deliberately aborts
@@ -57,7 +61,7 @@ fn run_otp(otp_root: &Path, entry: &str) -> Transcript {
         .arg("-pz")
         .arg(&fixtures)
         .arg("-eval")
-        .arg(probe_eval(entry, &fixtures))
+        .arg(expression)
         .output()
         .expect("run pinned OTP fun-lifecycle probe");
     Transcript {
@@ -68,6 +72,10 @@ fn run_otp(otp_root: &Path, entry: &str) -> Transcript {
 }
 
 fn run_dream(otp_root: &Path, entry: &str) -> Transcript {
+    eval_dream(otp_root, &probe_eval(entry, &fixtures_dir()))
+}
+
+fn eval_dream(otp_root: &Path, expression: &str) -> Transcript {
     let fixtures = fixtures_dir();
     let scratch = tempfile::tempdir().expect("create probe scratch directory");
     let output = Command::new(dream_bin())
@@ -77,7 +85,7 @@ fn run_dream(otp_root: &Path, entry: &str) -> Transcript {
         .arg("-pz")
         .arg(&fixtures)
         .arg("-eval")
-        .arg(probe_eval(entry, &fixtures))
+        .arg(expression)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
@@ -93,19 +101,15 @@ fn run_dream(otp_root: &Path, entry: &str) -> Transcript {
 /// resolve to after a second generation is loaded, who counts as "running old
 /// code", and when a soft purge is refused.
 ///
-/// Exactly one row diverges on DREAM today and it is registered in
-/// `docs/reference/otp-parity-gaps.md`: a dormant LOCAL fun created by
-/// generation 1 resolves against generation 2 after the reload, where OTP
-/// keeps calling the generation that created it. That is the single most
-/// load-bearing row for ADR 0045's R5 package, because "acquire an exact
-/// callable-generation execution lease at every local-fun invocation" is
-/// exactly the mechanism DREAM does not have yet.
-///
-/// The divergent row is asserted to STILL diverge rather than skipped, so
-/// closing the gap fails this test and forces the register row to retire with
-/// the fix.
+/// The load-bearing row is `after_reload`. A dormant LOCAL fun created by
+/// generation 1 keeps calling generation 1 after the reload, while the
+/// external fun and a direct call follow generation 2. That is the exact
+/// callable-generation identity ADR 0045's R5 package builds on, and DREAM
+/// reproduces it by resolving a local closure against the generation whose
+/// `beam_lib:md5/1` digest created it rather than against whichever generation
+/// is current.
 #[test]
-fn local_fun_reload_generation_semantics_match_pinned_otp_except_the_registered_gap() {
+fn local_fun_reload_generation_semantics_match_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -147,44 +151,11 @@ fn local_fun_reload_generation_semantics_match_pinned_otp_except_the_registered_
         dream.stderr
     );
 
-    // REGISTERED DIVERGENCE: DREAM resolves a dormant local fun against the
-    // latest loaded generation. Everything else must match row for row.
-    const REGISTERED_DIVERGENCE: &str = "after_reload";
-    let split = |rows: &[String]| -> (Vec<String>, Option<String>) {
-        let mut kept = Vec::new();
-        let mut divergent = None;
-        for row in rows {
-            match row.split_once('|') {
-                Some((tag, _)) if tag == REGISTERED_DIVERGENCE => divergent = Some(row.clone()),
-                _ => kept.push(row.clone()),
-            }
-        }
-        (kept, divergent)
-    };
-    let (otp_kept, otp_divergent) = split(&otp.rows);
-    let (dream_kept, dream_divergent) = split(&dream.rows);
-
     assert_result_lines_match(
-        &dream_kept,
-        &otp_kept,
+        &dream.rows,
+        &otp.rows,
         &dream.stderr,
-        "local-fun reload semantics (excluding the registered after_reload gap)",
-    );
-
-    let otp_divergent = otp_divergent.expect("OTP transcript must carry an after_reload row");
-    let dream_divergent = dream_divergent.expect("DREAM transcript must carry an after_reload row");
-    assert_ne!(
-        dream_divergent, otp_divergent,
-        "DREAM now keeps a dormant local fun on its creating generation. That is \
-         good news: retire the local-fun generation row from \
-         docs/reference/otp-parity-gaps.md and fold `after_reload` back into the \
-         row-for-row comparison above."
-    );
-    assert_eq!(
-        dream_divergent, "after_reload|{{value,{local_from_generation,2}},{value,2},{value,2}}",
-        "DREAM's registered local-fun generation divergence changed shape. \
-         Re-characterise it before updating this expectation; the register row \
-         describes the previous shape."
+        "local-fun reload semantics",
     );
 }
 
@@ -192,28 +163,23 @@ fn local_fun_reload_generation_semantics_match_pinned_otp_except_the_registered_
 /// generation, leave dormant-fun holders alive, and turn a retained local fun
 /// into `badfun` (another generation is current) or `undef` (none is).
 ///
+/// Three FUN-RESOLUTION rows carry the generation contract:
+///
+/// - `after_hard_purge`: generation 1 is gone and generation 2 is current, so
+///   a fun captured from generation 1 raises `badfun` -- it is NOT silently
+///   re-resolved against the surviving generation.
+/// - `after_delete`: `delete/1` only makes generation 2 old, so a fun captured
+///   from it keeps calling the deleted-but-loaded code.
+/// - `after_final_purge`: no generation of the module is current at all, so
+///   OTP reaches `error_handler:undefined_lambda/3` and raises `undef` rather
+///   than `badfun`.
+///
 /// DREAM used to abort the whole VM here: `code:purge/1` with a process parked
 /// inside the old generation dropped the generation without moving the process
-/// off it, and the next dispatch faulted. That is fixed -- the purge returns
-/// `true`, the lingerer is killed, both dormant-fun holders survive, and every
-/// structural row of the contract now matches OTP.
-///
-/// Two FUN-RESOLUTION rows still diverge, and both are the registered
-/// dormant-local-fun gap seen from the purge side: DREAM resolves a local fun
-/// by module and generated function name at invocation instead of holding an
-/// exact generation identity, so a fun whose own generation was purged is
-/// silently re-resolved against the surviving one, and a fun whose generation
-/// was merely `delete`d can no longer be found at all. A third row diverges for
-/// a different, narrower reason -- when NO generation of the module is current,
-/// OTP reaches `error_handler:undefined_lambda/3` and raises `undef` where
-/// DREAM raises `badfun`. Both are registered in
-/// `docs/reference/otp-parity-gaps.md`.
-///
-/// The divergent rows are asserted to STILL diverge rather than skipped, so
-/// closing either gap fails this test and forces its register row to retire
-/// with the fix. Everything else is compared row for row.
+/// off it, and the next dispatch faulted. That is fixed, and every row of the
+/// contract now matches OTP.
 #[test]
-fn hard_purge_contract_matches_pinned_otp_except_the_registered_fun_gaps() {
+fn hard_purge_contract_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -259,94 +225,140 @@ fn hard_purge_contract_matches_pinned_otp_except_the_registered_fun_gaps() {
         dream.stderr
     );
 
-    // REGISTERED DIVERGENCES, by row tag. Every other row must match OTP.
-    const REGISTERED_DIVERGENCES: [&str; 3] =
-        ["after_hard_purge", "after_delete", "after_final_purge"];
-    let split = |rows: &[String]| -> (Vec<String>, Vec<(String, String)>) {
-        let mut kept = Vec::new();
-        let mut divergent = Vec::new();
-        for row in rows {
-            match row.split_once('|') {
-                Some((tag, _)) if REGISTERED_DIVERGENCES.contains(&tag) => {
-                    divergent.push((tag.to_string(), strip_layout(row)));
-                }
-                _ => kept.push(row.clone()),
-            }
-        }
-        (kept, divergent)
-    };
-    let (otp_kept, otp_divergent) = split(&otp.rows);
-    let (dream_kept, dream_divergent) = split(&dream.rows);
+    assert_result_lines_match(&dream.rows, &otp.rows, &dream.stderr, "hard-purge contract");
+}
 
+/// The `erlang:apply/2` route into a local fun, and the shape of the `undef`
+/// it raises when the fun's module is gone entirely.
+///
+/// `apply/2` is a separate dispatch path from the `call_fun` opcodes, and it
+/// is the one `erl_eval` takes for every fun it evaluates -- so the shell, an
+/// `-eval` expression, and every `apply(Fun, Args)` in ordinary code reach a
+/// local fun through here rather than through `call_fun`. It had the same
+/// latest-generation resolution the opcodes had.
+///
+/// The probe is driven from `-eval` rather than a fixture module precisely so
+/// the fun arrives by that route. The fun itself is still real bytecode: it is
+/// created by `convergence_fun_gen_v1.beam`, the same committed fixture the
+/// other two tests load.
+///
+/// Two observations, both against pinned OTP:
+///
+/// - after a reload, `apply(Fun, [])` on a fun captured from generation 1
+///   still answers generation 1;
+/// - with no generation of the module current, the raised `undef` sits on
+///   OTP's `error_handler:crash(Fun, Args)` frame -- three elements wide and
+///   naming the fun VALUE, not the four-element `{M, F, Args, Loc}` an MFA
+///   miss reports. The fun term itself is not comparable across VMs, so the
+///   frame is projected through `is_function/1` and `fun_info/2`.
+#[test]
+fn apply2_local_fun_generation_and_undef_frame_match_pinned_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = fixtures_dir();
+    let dir = dir.display();
+
+    let reload = format!(
+        "{{ok,B1}} = file:read_file(\"{dir}/convergence_fun_gen_v1.beam\"), \
+         {{ok,B2}} = file:read_file(\"{dir}/convergence_fun_gen_v2.beam\"), \
+         {{module,convergence_fun_gen}} = \
+           code:load_binary(convergence_fun_gen, \"convergence_fun_gen.beam\", B1), \
+         F = convergence_fun_gen:make_local(), \
+         {{module,convergence_fun_gen}} = \
+           code:load_binary(convergence_fun_gen, \"convergence_fun_gen.beam\", B2), \
+         io:format(\"apply2_after_reload|~w~n\", [erlang:apply(F, [])]), \
+         io:format(\"direct_call_after_reload|~w~n\", [convergence_fun_gen:generation()]), \
+         halt()."
+    );
+    let otp = eval_otp(&otp_root, &reload);
+    assert_eq!(
+        otp.status,
+        Some(0),
+        "pinned OTP apply/2 reload probe failed:\n{}",
+        otp.stderr
+    );
+    // Assert the OTP contract directly, so a silently-changed oracle cannot
+    // make the comparison vacuous.
+    assert_eq!(
+        otp.rows,
+        vec![
+            "apply2_after_reload|{local_from_generation,1}".to_string(),
+            "direct_call_after_reload|2".to_string(),
+        ],
+        "pinned OTP must apply a dormant local fun against its creating \
+         generation while a direct call follows the latest"
+    );
+    let dream = eval_dream(&otp_root, &reload);
+    assert_eq!(
+        dream.status,
+        Some(0),
+        "DREAM apply/2 reload probe failed:\n{}",
+        dream.stderr
+    );
     assert_result_lines_match(
-        &dream_kept,
-        &otp_kept,
+        &dream.rows,
+        &otp.rows,
         &dream.stderr,
-        "hard-purge contract (excluding the registered fun-resolution rows)",
+        "apply/2 local-fun generation",
     );
 
-    // Each registered row must still differ, so closing a gap fails here and
-    // retires its register row with the fix.
-    assert_eq!(
-        dream_divergent.len(),
-        REGISTERED_DIVERGENCES.len(),
-        "DREAM did not produce every registered row:\n{dream_divergent:#?}"
+    let stale = format!(
+        "{{ok,B}} = file:read_file(\"{dir}/convergence_fun_gen_v1.beam\"), \
+         {{module,convergence_fun_gen}} = \
+           code:load_binary(convergence_fun_gen, \"convergence_fun_gen.beam\", B), \
+         F = convergence_fun_gen:make_local(), \
+         true = code:delete(convergence_fun_gen), \
+         false = code:purge(convergence_fun_gen), \
+         try F() of V -> io:format(\"unexpected_value|~w~n\", [V]) \
+         catch C:R:S -> \
+           [T | Rest] = S, \
+           io:format(\"class_reason|~w:~w~n\", [C, R]), \
+           io:format(\"top_frame_size|~w~n\", [tuple_size(T)]), \
+           io:format(\"top_names_a_fun|~w~n\", [is_function(element(1, T))]), \
+           io:format(\"top_fun_identity|~w~n\", \
+             [{{erlang:fun_info(element(1, T), module), \
+                erlang:fun_info(element(1, T), arity), \
+                erlang:fun_info(element(1, T), type)}}]), \
+           io:format(\"top_args|~w~n\", [element(2, T)]), \
+           io:format(\"top_location|~w~n\", [element(3, T)]), \
+           io:format(\"caller_frame_present|~w~n\", [Rest =/= []]) \
+         end, \
+         halt()."
     );
-    for ((otp_tag, otp_row), (dream_tag, dream_row)) in otp_divergent.iter().zip(&dream_divergent) {
-        assert_eq!(otp_tag, dream_tag, "row order diverged between the engines");
-        assert_ne!(
-            dream_row, otp_row,
-            "DREAM's `{dream_tag}` row now matches OTP. That is good news: retire \
-             the matching row from docs/reference/otp-parity-gaps.md and fold \
-             `{dream_tag}` back into the row-for-row comparison above."
-        );
-    }
-
-    // ... and each must still differ in the SHAPE the register row describes,
-    // so a change of shape forces re-characterisation rather than passing.
-    let dream_by_tag = |tag: &str| -> String {
-        dream_divergent
-            .iter()
-            .find(|(row_tag, _)| row_tag == tag)
-            .map(|(_, row)| row.clone())
-            .unwrap_or_else(|| panic!("DREAM transcript must carry a `{tag}` row"))
-    };
-    // Generation identity, seen twice. A local fun captured from generation 1
-    // is re-resolved against generation 2 after generation 1 is purged; a local
-    // fun captured from generation 2 cannot be found once generation 2 is
-    // `delete`d, where OTP keeps calling the deleted-but-loaded code.
+    let otp = eval_otp(&otp_root, &stale);
     assert_eq!(
-        dream_by_tag("after_hard_purge"),
-        strip_layout(
-            "after_hard_purge|{{local_fun_holder_alive,true},{external_fun_holder_alive,true},\
-             {stale_local_fun_call,{value,{local_from_generation,2}}},\
-             {external_fun_call,{value,2}},{direct_call,{value,2}}}"
-        ),
-        "DREAM's registered local-fun generation divergence changed shape on the \
-         purge side. Re-characterise it before updating this expectation."
+        otp.status,
+        Some(0),
+        "pinned OTP stale-fun frame probe failed:\n{}",
+        otp.stderr
     );
     assert_eq!(
-        dream_by_tag("after_delete"),
-        strip_layout(
-            "after_delete|{{direct_call,{error,undef}},\
-             {local_fun_call,{error,{badfun,fun_term}}},\
-             {external_fun_call,{error,undef}},{module_loaded,false}}"
-        ),
-        "DREAM's registered local-fun generation divergence changed shape on the \
-         delete side. Re-characterise it before updating this expectation."
+        otp.rows,
+        vec![
+            "class_reason|error:undef".to_string(),
+            "top_frame_size|3".to_string(),
+            "top_names_a_fun|true".to_string(),
+            "top_fun_identity|{{module,convergence_fun_gen},{arity,0},{type,local}}".to_string(),
+            "top_args|[]".to_string(),
+            "top_location|[]".to_string(),
+            "caller_frame_present|true".to_string(),
+        ],
+        "pinned OTP must raise undef over a three-element frame naming the fun \
+         value; re-derive this before editing it"
     );
-    // The narrower error-taxonomy row: no generation of the module is current,
-    // so OTP takes the `undefined_lambda/3` path and raises `undef`.
+    let dream = eval_dream(&otp_root, &stale);
     assert_eq!(
-        dream_by_tag("after_final_purge"),
-        strip_layout(
-            "after_final_purge|{{local_fun_holder_alive,true},\
-             {stale_local_fun_call,{error,{badfun,fun_term}}},\
-             {external_fun_call,{error,undef}},{direct_call,{error,undef}},\
-             {module_loaded,false}}"
-        ),
-        "DREAM's registered local-fun `badfun`-for-`undef` divergence changed \
-         shape. Re-characterise it before updating this expectation."
+        dream.status,
+        Some(0),
+        "DREAM stale-fun frame probe failed:\n{}",
+        dream.stderr
+    );
+    assert_result_lines_match(
+        &dream.rows,
+        &otp.rows,
+        &dream.stderr,
+        "stale local-fun undef frame",
     );
 }
 

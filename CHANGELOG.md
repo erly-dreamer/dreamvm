@@ -137,12 +137,41 @@ takes the VM down, and the whole OTP hard-purge contract is now pinned against
 it rather than the crash. The purge returns `true`, the lingering process is
 killed, both dormant-fun holders survive untouched, `code:delete/1` and the
 final purge report what OTP reports, and the module's loaded state tracks OTP
-row for row. Two fun-resolution rows still differ and are registered: a local
-fun is resolved by name at invocation rather than held to its creating
-generation, and a local fun whose module has no current generation at all
-raises `badfun` where OTP reaches `error_handler:undefined_lambda/3` and raises
-`undef`. The differential asserts those two still differ, so closing either
-fails the test and retires its register row with the fix.
+row for row.
+
+A local fun now calls the code version that created it. Reloading a module left
+every dormant closure captured from the old version pointing at the new one, so
+a fun made by generation 1 ran generation 1's body before a reload and
+generation 2's body after it, and did so by reusing generation 1's entry
+label against generation 2's instruction stream, which only lands on the
+corresponding function when the two versions happen to agree on labels.
+Keeping a local fun on its creating generation is the documented difference
+between it and `fun M:F/A`, which follows the latest version and always did.
+The same rule settles the stale-fun edges: a fun whose generation has been
+purged raises `badfun` instead of silently re-resolving against the surviving
+one, a fun whose generation `code:delete/1` merely made old keeps running that
+still-loaded code, and a fun whose module has no current generation at all now
+raises `undef`, which is what OTP's `error_handler:undefined_lambda/3` raises,
+in place of `badfun`. Resolution compares the module digest OTP itself keys fun
+entries on, so reloading identical bytes still adopts the retained closures.
+`erlang:apply(Fun, Args)` follows the same rule as a direct fun call, which
+matters more than it sounds: `erl_eval` applies every fun it evaluates through
+that route, so the shell and `-eval` expressions reached a local fun by a path
+the fun-call opcodes did not share.
+
+The `undef` those stale funs raise now also carries the frame OTP puts above
+it. OTP reaches it through `error_handler:undefined_lambda/3`, whose
+`crash(Fun, Args)` builds `{Fun, Args, []}`: three elements naming the fun
+VALUE, where an ordinary missing-function `undef` reports a four-element
+`{Module, Function, Args, Location}`. Code that inspects an undef stacktrace to
+tell "this callback is not exported" from "this fun outlived its code" can now
+make that distinction on DREAM.
+
+The reload half, the purge half, the `apply/2` route, and the frame shape are
+all locked against pinned OTP 29.0.5. One case still differs and is registered:
+a local fun encoded with `term_to_binary/1` or received over distribution is
+resolved against the current generation only, so decoding one whose generation
+has since been superseded raises `undef` where OTP still calls the old code.
 
 A function called as `M:F(Args)` with a run-time function name is now traced.
 The compiler emits the `apply` opcode for that shape, not `call_ext`, and the

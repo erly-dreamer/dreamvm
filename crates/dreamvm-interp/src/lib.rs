@@ -10820,68 +10820,85 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Ok(Some(ApplyFunExecution::Bytecode { entry_ip }));
         }
 
-        // Regular closure: resolve module.
+        // Regular closure: resolve the generation that created it.
         let bif_table_for_autoload = self.bif_table.as_ref().map(Arc::clone);
-        let home_module = self.module.as_ref();
         let mut ctx = ctx;
-        let module = if let Some(home) = home_module {
-            if home.name == closure.module {
-                Arc::clone(home)
-            } else {
-                let from_table = self
-                    .module_table
-                    .as_ref()
-                    .and_then(|mt| mt.get(&closure.module))
-                    .map(Arc::clone);
-                match from_table {
-                    Some(m) => m,
-                    None => {
-                        // Try autoload.
-                        let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
-                            (Some(c), Some(bt)) => {
-                                let mut server_guard =
-                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                                let path_guard =
-                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
-                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
-                                    (Some(server), Some(path)) => inline_load_module(
-                                        server,
-                                        path,
-                                        c.atom_table,
-                                        bt.as_ref(),
-                                        closure.module.atom(),
-                                        c.resident_ops
-                                            .export_lookup()
-                                            .map(|lookup| lookup.as_ref()),
-                                    ),
-                                    _ => Ok(None),
-                                }
-                            }
+        let Some(home_module) = self.module.as_ref() else {
+            return Err(dreamvm_error::Exception::badarg_no_interner());
+        };
+        let candidate: Option<Arc<DreamModule>> = if home_module.name == closure.module {
+            Some(Arc::clone(home_module))
+        } else {
+            self.module_table
+                .as_ref()
+                .and_then(|mt| mt.get(&closure.module))
+                .map(Arc::clone)
+        };
+        // A local fun calls the generation that CREATED it; the current
+        // generation is only a candidate. See `resolve_local_fun_generation`.
+        let generation = resolve_local_fun_generation(
+            &closure,
+            candidate,
+            ctx.as_deref().and_then(|c| c.code_server.as_deref()),
+        );
+        let module = match generation {
+            LocalFunGeneration::Callable(module) => module,
+            LocalFunGeneration::Unloaded => {
+                return Err(dreamvm_error::Exception::badfun_no_interner(
+                    fun_term.clone(),
+                ));
+            }
+            LocalFunGeneration::NoModule => {
+                // Try autoload, as OTP's `error_handler:undefined_lambda/3`
+                // does before it gives up.
+                let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
+                    (Some(c), Some(bt)) => {
+                        let mut server_guard =
+                            c.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                        let path_guard = c.code_path.as_deref().map(|rw| rw.read().unwrap());
+                        match (server_guard.as_deref_mut(), path_guard.as_deref()) {
+                            (Some(server), Some(path)) => inline_load_module(
+                                server,
+                                path,
+                                c.atom_table,
+                                bt.as_ref(),
+                                closure.module.atom(),
+                                c.resident_ops.export_lookup().map(|lookup| lookup.as_ref()),
+                            ),
                             _ => Ok(None),
-                        };
-                        match loaded {
-                            Ok(Some(dm)) => {
-                                if let Err(error) =
-                                    self.splice_autoloaded_module(ctx, Arc::clone(&dm))
-                                {
-                                    tracing::error!(%error, "strict native import validation rejected autoload");
-                                    return Err(dreamvm_error::Exception::badfun_no_interner(
-                                        fun_term.clone(),
-                                    ));
-                                }
-                                dm
-                            }
-                            Ok(None) | Err(()) => {
-                                return Err(dreamvm_error::Exception::badfun_no_interner(
-                                    fun_term.clone(),
-                                ));
-                            }
                         }
+                    }
+                    _ => Ok(None),
+                };
+                match loaded {
+                    Ok(Some(dm)) => {
+                        if let Err(error) = self.splice_autoloaded_module(ctx, Arc::clone(&dm)) {
+                            tracing::error!(%error, "strict native import validation rejected autoload");
+                            return Err(dreamvm_error::Exception::badfun_no_interner(
+                                fun_term.clone(),
+                            ));
+                        }
+                        if !dm.owns_local_fun(closure.new_uniq.as_deref()) {
+                            return Err(dreamvm_error::Exception::badfun_no_interner(
+                                fun_term.clone(),
+                            ));
+                        }
+                        dm
+                    }
+                    // As above: no current generation means OTP's
+                    // `undefined_lambda/3` reaches `crash(Fun, Args)`.
+                    Ok(None) | Err(()) => {
+                        let args_list = args
+                            .iter()
+                            .rev()
+                            .fold(Term::nil(), |acc, t| Term::cons(t.clone(), acc));
+                        return Err(dreamvm_error::Exception::undef_with_lambda_frame(
+                            fun_term.clone(),
+                            args_list,
+                        ));
                     }
                 }
             }
-        } else {
-            return Err(dreamvm_error::Exception::badarg_no_interner());
         };
 
         // Resolve entry label.
@@ -11532,71 +11549,97 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         //      backwards compatibility with the v0.3 same-module path.
         let mut ctx = ctx;
         let bif_table_for_autoload = self.bif_table.as_ref().map(Arc::clone);
-        let home_module = self.module.as_ref();
-        let module = if let Some(home) = home_module {
-            if home.name == closure.module {
-                Arc::clone(home)
-            } else {
-                let from_table = self
-                    .module_table
-                    .as_ref()
-                    .and_then(|mt| mt.get(&closure.module))
-                    .map(Arc::clone);
-                match from_table {
-                    Some(m) => m,
-                    None => {
-                        // Phase 4 iter 54: closure module not loaded yet --
-                        // try autoload before declaring badfun. Mirrors the
-                        // external-fun arm above. Required for closures
-                        // (regular, label-bearing) whose defining module
-                        // hasn't been first-touched by a regular CallExt
-                        // before the closure is invoked from a HO BIF.
-                        let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
-                            (Some(c), Some(bt)) => {
-                                let mut server_guard =
-                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                                let path_guard =
-                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
-                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
-                                    (Some(server), Some(path)) => inline_load_module(
-                                        server,
-                                        path,
-                                        c.atom_table,
-                                        bt.as_ref(),
-                                        closure.module.atom(),
-                                        c.resident_ops
-                                            .export_lookup()
-                                            .map(|lookup| lookup.as_ref()),
-                                    ),
-                                    _ => Ok(None),
-                                }
-                            }
+        let Some(home_module) = self.module.as_ref() else {
+            // apply_fun called outside dispatch_loop context.
+            return Err(dreamvm_error::Exception::badarg_no_interner());
+        };
+        let candidate: Option<Arc<DreamModule>> = if home_module.name == closure.module {
+            Some(Arc::clone(home_module))
+        } else {
+            self.module_table
+                .as_ref()
+                .and_then(|mt| mt.get(&closure.module))
+                .map(Arc::clone)
+        };
+        // A local fun calls the generation that CREATED it; the current
+        // generation is only a candidate. See `resolve_local_fun_generation`.
+        let generation = resolve_local_fun_generation(
+            &closure,
+            candidate,
+            ctx.as_deref().and_then(|c| c.code_server.as_deref()),
+        );
+        let module = match generation {
+            LocalFunGeneration::Callable(module) => module,
+            // A current generation exists but does not define this fun:
+            // `badfun`, and autoloading cannot change that.
+            LocalFunGeneration::Unloaded => {
+                return Err(dreamvm_error::Exception::badfun_no_interner(
+                    fun_term.clone(),
+                ));
+            }
+            LocalFunGeneration::NoModule => {
+                // Phase 4 iter 54: closure module not loaded yet -- try
+                // autoload first. Mirrors the external-fun arm above, and
+                // OTP's `error_handler:undefined_lambda/3` `ensure_loaded`.
+                // Required for closures (regular, label-bearing) whose
+                // defining module hasn't been first-touched by a regular
+                // CallExt before the closure is invoked from a HO BIF.
+                let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
+                    (Some(c), Some(bt)) => {
+                        let mut server_guard =
+                            c.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                        let path_guard = c.code_path.as_deref().map(|rw| rw.read().unwrap());
+                        match (server_guard.as_deref_mut(), path_guard.as_deref()) {
+                            (Some(server), Some(path)) => inline_load_module(
+                                server,
+                                path,
+                                c.atom_table,
+                                bt.as_ref(),
+                                closure.module.atom(),
+                                c.resident_ops.export_lookup().map(|lookup| lookup.as_ref()),
+                            ),
                             _ => Ok(None),
-                        };
-                        match loaded {
-                            Ok(Some(dm)) => {
-                                if let Err(error) = self
-                                    .splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
-                                {
-                                    tracing::error!(%error, "strict native import validation rejected autoload");
-                                    return Err(dreamvm_error::Exception::badfun_no_interner(
-                                        fun_term.clone(),
-                                    ));
-                                }
-                                dm
-                            }
-                            Ok(None) | Err(()) => {
-                                return Err(dreamvm_error::Exception::badfun_no_interner(
-                                    fun_term.clone(),
-                                ));
-                            }
                         }
+                    }
+                    _ => Ok(None),
+                };
+                match loaded {
+                    Ok(Some(dm)) => {
+                        if let Err(error) =
+                            self.splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
+                        {
+                            tracing::error!(%error, "strict native import validation rejected autoload");
+                            return Err(dreamvm_error::Exception::badfun_no_interner(
+                                fun_term.clone(),
+                            ));
+                        }
+                        // The freshly loaded generation only runs the fun when
+                        // it is the one that created it -- OTP's
+                        // `undefined_lambda/3` re-applies and lands back in
+                        // `call_fun`, which raises `badfun` for a current
+                        // module that does not define the fun.
+                        if !dm.owns_local_fun(closure.new_uniq.as_deref()) {
+                            return Err(dreamvm_error::Exception::badfun_no_interner(
+                                fun_term.clone(),
+                            ));
+                        }
+                        dm
+                    }
+                    // No generation of the module can be made current, so OTP
+                    // reaches `crash(Fun, Args)` and raises `undef` above a
+                    // `{Fun, Args, []}` frame.
+                    Ok(None) | Err(()) => {
+                        let args_list = args
+                            .iter()
+                            .rev()
+                            .fold(Term::nil(), |acc, t| Term::cons(t.clone(), acc));
+                        return Err(dreamvm_error::Exception::undef_with_lambda_frame(
+                            fun_term.clone(),
+                            args_list,
+                        ));
                     }
                 }
             }
-        } else {
-            // apply_fun called outside dispatch_loop context.
-            return Err(dreamvm_error::Exception::badarg_no_interner());
         };
 
         // Set up X-registers: args in X[0..arity], env in X[arity..arity+num_free].
@@ -12347,6 +12390,113 @@ pub fn resolve_wire_decoded_local_fun<'a>(
     })
 }
 
+/// Which callable generation a local closure dispatches into.
+///
+/// This is DREAM's shape of OTP's fun-entry dispatch address. OTP reads
+/// `funp->entry.disp->addresses[code_ix]`, which the loader pointed at the
+/// generation that created the fun and which `erts_fun_purge_prepare` rewrites
+/// to `beam_unloaded_fun` when that generation is purged
+/// (`erts/emulator/beam/erl_fun.c`). `call_fun` then splits the unloaded case
+/// in two (`erts/emulator/beam/beam_common.c`): a module that is loaded and
+/// current but does not define the fun raises `EXC_BADFUN`, while a module with
+/// no current generation reaches `error_handler:undefined_lambda/3` and so
+/// `undef`.
+#[derive(Debug)]
+pub(crate) enum LocalFunGeneration {
+    /// The generation that created the closure is still callable. Its
+    /// `fun_label` addresses this module and nothing else.
+    Callable(Arc<DreamModule>),
+    /// No callable generation defines the fun, but some generation of its
+    /// module is current: OTP's `beam_unloaded_fun` + `modp->curr.code_hdr !=
+    /// NULL` arm, which raises `badfun`.
+    Unloaded,
+    /// No generation of the module is loaded: OTP's `beam_unloaded_fun` +
+    /// no-current-code arm, which autoloads through
+    /// `error_handler:undefined_lambda/3` and raises `undef` when that fails.
+    NoModule,
+}
+
+/// Resolve the exact generation a local closure was created by.
+///
+/// `candidate` is whatever the ordinary current-generation lookup produced (the
+/// caller's home module or the module-table snapshot). When it owns the closure
+/// -- the overwhelmingly common case, since a fun is normally called while its
+/// defining generation is still current -- this is a digest comparison and
+/// nothing else. Only a genuine generation mismatch pays for the code-server
+/// lookup, which is the only place DREAM's `old` generation is reachable.
+///
+/// The `old` generation is consulted before `curr` because that is where a
+/// mismatched closure almost always belongs: `curr` is re-checked because the
+/// module-table snapshot the caller read can lag a load that already committed.
+///
+/// Without a code server there is no generation authority at all, so a
+/// candidate that does not own the closure can only be reported as `Unloaded`.
+/// Every such VM loads a module at most once, and synthetic modules mint
+/// closures with no digest, so this cannot reject a fun a test built by hand.
+///
+/// The candidate is taken BY VALUE and moved into the answer: every caller
+/// already owns the handle it looked up, and a redundant refcount bump and drop
+/// pair would be two atomic read-modify-writes on a per-call path. The
+/// generation-mismatch half lives in a separate `#[cold]` function so this one
+/// inlines down to the digest comparison at each call site.
+///
+/// # Panics
+///
+/// Panics when the code-server mutex is poisoned, matching every other
+/// code-server acquisition on the dispatch paths: a panic while the code
+/// server was being mutated leaves generation bookkeeping torn, and running a
+/// fun against it is worse than stopping.
+#[inline]
+pub(crate) fn resolve_local_fun_generation(
+    closure: &FunClosure,
+    candidate: Option<Arc<DreamModule>>,
+    code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
+) -> LocalFunGeneration {
+    match candidate {
+        Some(module) if module.owns_local_fun(closure.new_uniq.as_deref()) => {
+            LocalFunGeneration::Callable(module)
+        }
+        other => resolve_superseded_local_fun_generation(closure, other, code_server),
+    }
+}
+
+/// The half of [`resolve_local_fun_generation`] that runs only when the current
+/// generation did not create the closure, which happens only after a reload,
+/// delete, or purge.
+#[cold]
+fn resolve_superseded_local_fun_generation(
+    closure: &FunClosure,
+    candidate: Option<Arc<DreamModule>>,
+    code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
+) -> LocalFunGeneration {
+    let digest = closure.new_uniq.as_deref();
+    let Some(server) = code_server else {
+        return match candidate {
+            Some(_) => LocalFunGeneration::Unloaded,
+            None => LocalFunGeneration::NoModule,
+        };
+    };
+    // Clone the two generation handles out under a short lock: the caller may
+    // go on to autoload, which takes the same lock.
+    let (curr, old) = {
+        let guard = server.lock().expect("code server lock poisoned");
+        match guard.entry(closure.module.atom()) {
+            Some(entry) => (entry.curr.clone(), entry.old.clone()),
+            None => (None, None),
+        }
+    };
+    for generation in [old.as_ref(), curr.as_ref()].into_iter().flatten() {
+        if generation.owns_local_fun(digest) {
+            return LocalFunGeneration::Callable(Arc::clone(generation));
+        }
+    }
+    if curr.is_some() || candidate.is_some() {
+        LocalFunGeneration::Unloaded
+    } else {
+        LocalFunGeneration::NoModule
+    }
+}
+
 /// Validate and prepare the dispatch for an `erlang:apply(Fun, Args)`
 /// intercept shared by the CallExt and CallExtOnly arms.
 ///
@@ -12367,8 +12517,10 @@ pub fn resolve_wire_decoded_local_fun<'a>(
 ///   (the caller signals autoload; if that fails, `error:undef` with the
 ///   `{M, F, Args}` top frame -- OTP semantics, verified on OTP 29)
 /// - external fun's `M:F/A` export missing -> `error:undef`
-/// - local closure's defining module not loaded -> `AutoloadNeeded`,
-///   then `error:{badfun, Fun}` on autoload failure (the stale-fun shape)
+/// - local closure whose creating generation is gone but whose module is still
+///   current -> `error:{badfun, Fun}`
+/// - local closure whose module has no current generation -> `AutoloadNeeded`,
+///   then `error:undef` on autoload failure, over OTP's `{Fun, Args, []}` frame
 fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     proc_ctx: Option<&ProcessBifCtx<'_>>,
@@ -12505,7 +12657,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         // non-scheduler call paths). Iter 32 surface: erlang:apply/2 in
         // erlang.beam tail-calling a closure built in another module --
         // `cur_module` is the wrong instruction stream.
-        let target_mod_opt: Option<Arc<DreamModule>> = if closure.module == cur_module.name {
+        let candidate: Option<Arc<DreamModule>> = if closure.module == cur_module.name {
             Some(Arc::clone(cur_module))
         } else {
             proc_ctx
@@ -12519,11 +12671,26 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 })
                 .map(Arc::clone)
         };
-        let target_mod: Arc<DreamModule> = match target_mod_opt {
-            Some(m) => m,
-            None => {
-                // Iter 54: regular closure's module not loaded yet --
-                // signal autoload.
+        // A local fun calls the generation that CREATED it; the current
+        // generation is only a candidate. `erl_eval` applies every fun it
+        // evaluates through here, so this arm carries the shell, `-eval`, and
+        // `erlang:apply/2` routes to the same rule the `call_fun` opcodes take.
+        let generation = resolve_local_fun_generation(
+            &closure,
+            candidate,
+            proc_ctx.and_then(|ctx| ctx.code_server.as_deref()),
+        );
+        let target_mod: Arc<DreamModule> = match generation {
+            LocalFunGeneration::Callable(module) => module,
+            // A current generation exists but does not define this fun.
+            LocalFunGeneration::Unloaded => {
+                return Err(dreamvm_error::Exception::badfun_no_interner(
+                    apply_fun.clone(),
+                ));
+            }
+            // Iter 54: regular closure's module not loaded yet --
+            // signal autoload.
+            LocalFunGeneration::NoModule => {
                 return Ok(Apply2Setup::AutoloadNeeded {
                     target_module: closure.module.clone(),
                     target_function: closure.function.clone(),
@@ -16406,7 +16573,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `goto non_bif_stacktrace` skip for `error`/`exit`/`throw`.
     fn inject_erlang_bif_fault(&self, bif: BifRef, args: &[Term], exc: Exception) -> Exception {
         // Never overwrite a frame a deeper path already synthesised.
-        if exc.synthetic_top_frame.is_some() {
+        if exc.synthetic_top_frame.is_some() || exc.prebuilt_top_frame.is_some() {
             return exc;
         }
         if exc.class != dreamvm_error::Class::Error {
@@ -22257,12 +22424,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         is_tail,
                     ))
                 } else {
-                    // Autoload failed (or impossible). For an external fun
-                    // (`fun M:F/A`) over a missing module, OTP raises undef
-                    // with the {M, F, Args} top frame; a local closure whose
-                    // defining module is gone stays badfun (the stale-fun
-                    // shape). x_regs are intact here -- prepare resolves the
-                    // target before any register splat.
+                    // Autoload failed (or impossible), so no generation of the
+                    // module will ever be current. Both arms raise undef, and
+                    // differ only in the frame OTP puts above it: an external
+                    // fun (`fun M:F/A`) goes through
+                    // `error_handler:undefined_function/3` and reports
+                    // `{M, F, Args, []}`, a local closure goes through
+                    // `undefined_lambda/3` -> `crash(Fun, Args)` and reports
+                    // the three-element `{Fun, Args, []}`. A local closure over
+                    // a module that IS current but does not define it never
+                    // reaches here: `prepare_apply2_dispatch` raises badfun for
+                    // that case directly. x_regs are intact here -- prepare
+                    // resolves the target before any register splat.
                     let is_external = matches!(
                         self.process.x_regs[0].view(),
                         ReprView::Fun(f) if f.fun_label == u32::MAX
@@ -22282,11 +22455,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         };
                         Some(Err(InterpError::Exception(exc)))
                     } else {
-                        Some(Err(InterpError::Exception(
-                            dreamvm_error::Exception::badfun_no_interner(
-                                self.process.x_regs[0].clone(),
-                            ),
-                        )))
+                        let exc = Exception::undef_with_lambda_frame(
+                            self.process.x_regs[0].clone(),
+                            self.process.x_regs[1].clone(),
+                        );
+                        // Same tail rule as the external arm above.
+                        let exc = if is_tail {
+                            exc.with_omitted_raise_site_frame()
+                        } else {
+                            exc
+                        };
+                        Some(Err(InterpError::Exception(exc)))
                     }
                 }
             }
@@ -23325,7 +23504,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Exception {
         // Never overwrite a frame the BIF (or a deeper dispatch) already
         // synthesised -- it knows its own MFA + args better than this site.
-        if exc.synthetic_top_frame.is_some() {
+        if exc.synthetic_top_frame.is_some() || exc.prebuilt_top_frame.is_some() {
             return exc;
         }
         let is_error_class = exc.class == dreamvm_error::Class::Error;
@@ -30166,38 +30345,70 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // The cross-module shape mirrors `apply_fun_inner`'s regular-
             // closure arm: prefer the live `self.cur_module` if it matches,
             // otherwise consult `module_table`.
-            let target_module_opt: Option<Arc<DreamModule>> =
-                if self.cur_module.name == closure.module {
-                    Some(Arc::clone(&self.cur_module))
-                } else {
-                    self.process
-                        .module_table
-                        .as_ref()
-                        .and_then(|mt| mt.get(&closure.module))
-                        .map(Arc::clone)
-                };
-            // Module not loaded yet -- signal autoload so the dispatcher's
-            // outer loop loads + re-executes this CallFun. Mirrors the
-            // external-fun autoload-on-miss arm above.
-            let Some(target_module) = target_module_opt else {
-                let autoload_possible = self.proc_ctx.is_some()
-                    && !self.process.autoload_already_failed(&closure.module);
-                if autoload_possible {
+            let candidate: Option<Arc<DreamModule>> = if self.cur_module.name == closure.module {
+                Some(Arc::clone(&self.cur_module))
+            } else {
+                self.process
+                    .module_table
+                    .as_ref()
+                    .and_then(|mt| mt.get(&closure.module))
+                    .map(Arc::clone)
+            };
+            // A local fun calls the generation that CREATED it, so the current
+            // generation is only a candidate: `resolve_local_fun_generation`
+            // accepts it when it owns the closure and otherwise looks for the
+            // creating generation among the code server's callable ones.
+            let generation = {
+                let code_server = self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.code_server.as_deref());
+                resolve_local_fun_generation(&closure, candidate, code_server)
+            };
+            let target_module = match generation {
+                LocalFunGeneration::Callable(module) => module,
+                // Some generation of the module is current but none defines
+                // this fun: OTP's `EXC_BADFUN` arm. Autoloading cannot conjure
+                // the missing generation, so raise directly.
+                LocalFunGeneration::Unloaded => {
+                    let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                    return Err(InterpError::Exception(exc));
+                }
+                // No generation of the module is loaded. Signal autoload so the
+                // dispatcher's outer loop loads + re-executes this CallFun --
+                // OTP reaches the same place through
+                // `error_handler:undefined_lambda/3`'s `ensure_loaded`.
+                LocalFunGeneration::NoModule => {
+                    let autoload_possible = self.proc_ctx.is_some()
+                        && !self.process.autoload_already_failed(&closure.module);
+                    if autoload_possible {
+                        let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
+                            Term::cons(self.process.x_regs[i].clone(), acc)
+                        });
+                        return self.signal_autoload(
+                            label,
+                            closure.module.clone(),
+                            closure.function.clone(),
+                            arity,
+                            args_list,
+                            true,
+                            dealloc.is_some(),
+                        );
+                    }
+                    // Autoload is impossible or already failed, so no
+                    // generation of the module will ever be current. OTP's
+                    // `undefined_lambda/3` falls through to
+                    // `crash(Fun, Args)`, which raises `undef` -- NOT the
+                    // `badfun` reserved for a current module that does not
+                    // define the fun -- above a `{Fun, Args, []}` frame naming
+                    // the fun value rather than an MFA.
                     let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                         Term::cons(self.process.x_regs[i].clone(), acc)
                     });
-                    return self.signal_autoload(
-                        label,
-                        closure.module.clone(),
-                        closure.function.clone(),
-                        arity,
-                        args_list,
-                        true,
-                        dealloc.is_some(),
-                    );
+                    let exc =
+                        dreamvm_error::Exception::undef_with_lambda_frame(fun_term, args_list);
+                    return Err(InterpError::Exception(exc));
                 }
-                let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                return Err(InterpError::Exception(exc));
             };
             let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
             // Bind captured env into X[arity..arity+num_free] only after every
@@ -33220,12 +33431,41 @@ fn cap_provided_stacktrace(trace: &Term) -> Term {
     list
 }
 
+/// The innermost stacktrace frame a runtime raise site supplies, when the
+/// exception was raised outside the BEAM callee frame OTP reports.
+///
+/// The two shapes are mutually exclusive by construction: an exception carries
+/// at most one of `Exception::synthetic_top_frame` and
+/// `Exception::prebuilt_top_frame`.
+#[derive(Clone, Copy)]
+enum InnermostFrame<'a> {
+    /// A missing MFA, rendered as `{M, F, ArgsOrArity, Loc}`. The builder owns
+    /// the location slot, which is where an EEP-54 `error_info` lands.
+    Mfa(&'a (Term, Term, Term)),
+    /// A frame OTP does not shape as an MFA, already assembled and emitted
+    /// verbatim. `error_handler:crash(Fun, Args)`'s `{Fun, Args, []}` is the
+    /// case that needs it.
+    Prebuilt(&'a Term),
+}
+
+/// Project an exception's innermost-frame slots into the one the builder takes.
+fn innermost_frame_of(exc: &Exception) -> Option<InnermostFrame<'_>> {
+    exc.synthetic_top_frame
+        .as_deref()
+        .map(InnermostFrame::Mfa)
+        .or_else(|| {
+            exc.prebuilt_top_frame
+                .as_deref()
+                .map(InnermostFrame::Prebuilt)
+        })
+}
+
 fn build_stacktrace_term(
     cur_module: &DreamModule,
     cur_ip: usize,
     call_stack: &[ReturnFrame],
     top_frame_args: Option<&Term>,
-    synthetic_top_frame: Option<&(Term, Term, Term)>,
+    innermost_frame: Option<InnermostFrame<'_>>,
     top_frame_error_info: Option<&Term>,
     // When `true`, the live raise-site (running-`ip`) frame is omitted. Set for
     // an `undef` raised at a TAIL-call site, where the calling function's CP was
@@ -33332,7 +33572,7 @@ fn build_stacktrace_term(
     });
 
     let top_extra_targets_synthetic =
-        synthetic_top_frame.is_some() && top_frame_error_info.is_some();
+        matches!(innermost_frame, Some(InnermostFrame::Mfa(_))) && top_frame_error_info.is_some();
 
     // Synthesised top frame: set when runtime dispatch already knows the MFA
     // OTP would report as the innermost frame, but DREAM raises outside a
@@ -33340,18 +33580,22 @@ fn build_stacktrace_term(
     // OTP routes it through `error_handler:undefined_function/3`, whose
     // stacktrace starts with `{M, F, Args, []}` for the unresolved MFA. Direct
     // intercepts such as `init:stop/1` use the same mechanism for badarg.
-    if let Some((m, f, args_or_arity)) = synthetic_top_frame {
-        let loc = if top_extra_targets_synthetic {
-            top_extra.clone().unwrap_or_else(Term::nil)
-        } else {
-            Term::nil()
-        };
-        frames.push(Term::tuple(vec![
-            m.clone(),
-            f.clone(),
-            args_or_arity.clone(),
-            loc,
-        ]));
+    match innermost_frame {
+        Some(InnermostFrame::Mfa((m, f, args_or_arity))) => {
+            let loc = if top_extra_targets_synthetic {
+                top_extra.clone().unwrap_or_else(Term::nil)
+            } else {
+                Term::nil()
+            };
+            frames.push(Term::tuple(vec![
+                m.clone(),
+                f.clone(),
+                args_or_arity.clone(),
+                loc,
+            ]));
+        }
+        Some(InnermostFrame::Prebuilt(frame)) => frames.push(frame.clone()),
+        None => {}
     }
 
     // Raise-site frame. error/2 supplies the arglist here. When a
@@ -34573,7 +34817,7 @@ fn raise_exception<P: SchedulingPolicy>(
                 process.ip,
                 &process.call_stack,
                 exc.top_frame_args.as_deref(),
-                exc.synthetic_top_frame.as_deref(),
+                innermost_frame_of(&exc),
                 exc.top_frame_error_info.as_deref(),
                 exc.omit_raise_site_frame,
             ),
@@ -34724,7 +34968,7 @@ fn raise_exception<P: SchedulingPolicy>(
                     process.ip,
                     &process.call_stack,
                     exc.top_frame_args.as_deref(),
-                    exc.synthetic_top_frame.as_deref(),
+                    innermost_frame_of(&exc),
                     exc.top_frame_error_info.as_deref(),
                     exc.omit_raise_site_frame,
                 ),
@@ -43824,7 +44068,7 @@ mod tests {
             0,
             &[],
             Some(&args),
-            Some(&synthetic),
+            Some(InnermostFrame::Mfa(&synthetic)),
             Some(&map),
             false,
         );
@@ -43945,8 +44189,15 @@ mod tests {
         };
 
         // BODY case (flag false): raise-site frame `tail_caller/0` IS present.
-        let body =
-            build_stacktrace_term(&module, 0, &call_stack, None, Some(&synthetic), None, false);
+        let body = build_stacktrace_term(
+            &module,
+            0,
+            &call_stack,
+            None,
+            Some(InnermostFrame::Mfa(&synthetic)),
+            None,
+            false,
+        );
         let body_frames = frames_of(&body);
         assert_eq!(
             body_frames,
@@ -43960,8 +44211,15 @@ mod tests {
 
         // TAIL case (flag true): raise-site frame `tail_caller/0` is OMITTED;
         // the synthesised callee MFA leads straight into the surviving caller.
-        let tail =
-            build_stacktrace_term(&module, 0, &call_stack, None, Some(&synthetic), None, true);
+        let tail = build_stacktrace_term(
+            &module,
+            0,
+            &call_stack,
+            None,
+            Some(InnermostFrame::Mfa(&synthetic)),
+            None,
+            true,
+        );
         let tail_frames = frames_of(&tail);
         assert_eq!(
             tail_frames,

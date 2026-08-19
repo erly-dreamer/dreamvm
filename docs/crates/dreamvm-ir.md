@@ -547,6 +547,15 @@ OTP loader. Wire resolution additionally requires raw BEAM provenance and
 the exact 16-byte module digest, including an all-zero digest. Synthetic
 modules never gain wire-resolution authority.
 
+`DreamModule::owns_local_fun` answers whether one callable generation created
+a given local closure, comparing the closure's creating-generation digest
+against this generation's `beam_lib:md5/1` value under the same raw-provenance
+requirement. It is what lets the interpreter dispatch a dormant local fun into
+the generation that made it instead of whichever one is current. A closure
+carrying no digest (a synthetic module's `make_fun3`, a hand-built closure,
+`erlang:make_fun/3`) has no generation to discriminate on, and any generation
+owns it.
+
 Schema 6 added the `BreakpointLineTable` beside the line map, as
 `(function index, line)` pairs validated against the decoded function list.
 Schema 9 retains allocation liveness operands on `put_record`,

@@ -69,6 +69,20 @@ pub struct Exception {
     /// Boxed so the common-case `None` keeps `Exception` pointer-sized,
     /// matching the same trade-off as `top_frame_args`.
     pub synthetic_top_frame: Option<Box<(Term, Term, Term)>>,
+    /// A fully assembled innermost stack frame, emitted verbatim.
+    ///
+    /// [`Self::synthetic_top_frame`] covers every frame OTP reports as an MFA,
+    /// which is almost all of them. A few are not MFA-shaped at all:
+    /// `error_handler:crash(Fun, Args)` builds `{Fun, Args, []}` for a local
+    /// fun whose module has no current generation
+    /// (`lib/kernel/src/error_handler.erl`), a three-element frame naming the
+    /// fun VALUE where an MFA frame would name a module and a function. This
+    /// slot carries such a frame already built.
+    ///
+    /// At most one of the two is set. `None` for every ordinary exception.
+    ///
+    /// Boxed for the same reason [`Self::top_frame_args`] is.
+    pub prebuilt_top_frame: Option<Box<Term>>,
     /// Materialised stacktrace term captured at the uncaught-raise site, in
     /// OTP's `[{M, F, Args_or_Arity, Loc}, ...]` shape.
     ///
@@ -175,6 +189,7 @@ pub struct OffHeapException {
     stack_trace: StackTrace,
     top_frame_args: Option<Box<OffHeapTerm>>,
     synthetic_top_frame: Option<Box<(OffHeapTerm, OffHeapTerm, OffHeapTerm)>>,
+    prebuilt_top_frame: Option<Box<OffHeapTerm>>,
     captured_stack: Option<Box<OffHeapTerm>>,
     top_frame_error_info: Option<Box<OffHeapTerm>>,
     provided_stacktrace: Option<Box<OffHeapTerm>>,
@@ -191,6 +206,7 @@ impl OffHeapException {
             stack_trace,
             top_frame_args,
             synthetic_top_frame,
+            prebuilt_top_frame,
             captured_stack,
             top_frame_error_info,
             provided_stacktrace,
@@ -209,6 +225,8 @@ impl OffHeapException {
                     OffHeapTerm::detach(&terms.2),
                 ))
             }),
+            prebuilt_top_frame: prebuilt_top_frame
+                .map(|term| Box::new(OffHeapTerm::detach(term.as_ref()))),
             captured_stack: captured_stack.map(|term| Box::new(OffHeapTerm::detach(term.as_ref()))),
             top_frame_error_info: top_frame_error_info
                 .map(|term| Box::new(OffHeapTerm::detach(term.as_ref()))),
@@ -230,6 +248,9 @@ impl OffHeapException {
                 let (module, function, args) = *terms;
                 Box::new((module.into_term(), function.into_term(), args.into_term()))
             }),
+            prebuilt_top_frame: self
+                .prebuilt_top_frame
+                .map(|term| Box::new(term.into_term())),
             captured_stack: self.captured_stack.map(|term| Box::new(term.into_term())),
             top_frame_error_info: self
                 .top_frame_error_info
@@ -273,6 +294,9 @@ impl Exception {
                 tf.2.copy_into(&mut off),
             )));
         }
+        if let Some(frame) = self.prebuilt_top_frame.as_deref() {
+            self.prebuilt_top_frame = Some(Box::new(frame.copy_into(&mut off)));
+        }
         if let Some(info) = self.top_frame_error_info.as_deref() {
             self.top_frame_error_info = Some(Box::new(info.copy_into(&mut off)));
         }
@@ -293,6 +317,7 @@ impl Exception {
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         std::iter::once(&mut self.value)
             .chain(self.top_frame_args.as_deref_mut())
+            .chain(self.prebuilt_top_frame.as_deref_mut())
             .chain(self.captured_stack.as_deref_mut())
             .chain(self.top_frame_error_info.as_deref_mut())
             .chain(self.provided_stacktrace.as_deref_mut())
@@ -311,6 +336,7 @@ impl Exception {
     /// against the subsequent single enumeration before it can run the mover.
     pub fn term_root_count(&self) -> usize {
         1 + usize::from(self.top_frame_args.is_some())
+            + usize::from(self.prebuilt_top_frame.is_some())
             + usize::from(self.captured_stack.is_some())
             + usize::from(self.top_frame_error_info.is_some())
             + usize::from(self.provided_stacktrace.is_some())
@@ -339,6 +365,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            prebuilt_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
@@ -379,6 +406,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            prebuilt_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
@@ -542,6 +570,27 @@ impl Exception {
         Self::undef().with_synthetic_top_frame(m, f, args_or_arity)
     }
 
+    /// `error:undef` with OTP's `undefined_lambda` top frame, `{Fun, Args, []}`.
+    ///
+    /// Calling a local fun whose module has no current generation does not go
+    /// through `undefined_function/3` and so does not produce an MFA frame.
+    /// The runtime dispatches to `error_handler:undefined_lambda(Module, Fun,
+    /// Args)`, which autoloads and, failing that, calls `crash(Fun, Args)` ->
+    /// `crash({Fun, Args, []})` -> `erlang:raise(error, undef, [Tuple | Stk])`
+    /// (`lib/kernel/src/error_handler.erl`, OTP 29.0.5). The frame therefore
+    /// names the fun VALUE and is three elements wide, its last being the
+    /// empty location list every synthesised frame carries. Verified on pinned
+    /// OTP 29.0.5: a retained fun called after its module was deleted and
+    /// purged reports `{#Fun<m.0.61096904>, [], []}` above the caller's own
+    /// frame.
+    ///
+    /// DREAM raises undef directly from fun dispatch rather than routing
+    /// through `error_handler`, so the frame is built here.
+    pub fn undef_with_lambda_frame(fun: dreamvm_term::Term, args: dreamvm_term::Term) -> Self {
+        let frame = Term::tuple(vec![fun, args, Term::nil()]);
+        Self::undef().with_prebuilt_top_frame(frame)
+    }
+
     /// Attach an EEP-54 `error_info` map for the top stacktrace frame.
     ///
     /// When set, `build_stacktrace` renders the top frame's Extra proplist as
@@ -570,6 +619,17 @@ impl Exception {
         args_or_arity: dreamvm_term::Term,
     ) -> Self {
         self.synthetic_top_frame = Some(Box::new((m, f, args_or_arity)));
+        self
+    }
+
+    /// Attach an already-assembled innermost stack frame, emitted verbatim.
+    ///
+    /// Use this only for a frame OTP does not shape as an MFA; every MFA frame
+    /// belongs in [`Self::with_synthetic_top_frame`], which builds the standard
+    /// `{M, F, ArgsOrArity, Loc}` tuple and keeps the location slot under the
+    /// stacktrace builder's control.
+    pub fn with_prebuilt_top_frame(mut self, frame: dreamvm_term::Term) -> Self {
+        self.prebuilt_top_frame = Some(Box::new(frame));
         self
     }
 
@@ -1015,6 +1075,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            prebuilt_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
@@ -1048,6 +1109,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: Some(Box::new(args)),
             synthetic_top_frame: None,
+            prebuilt_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
@@ -1088,6 +1150,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: Some(Box::new(args)),
             synthetic_top_frame: None,
+            prebuilt_top_frame: None,
             captured_stack: None,
             top_frame_error_info: Some(Box::new(error_info_map)),
             provided_stacktrace: None,
@@ -1108,6 +1171,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            prebuilt_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
@@ -1130,6 +1194,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            prebuilt_top_frame: None,
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,

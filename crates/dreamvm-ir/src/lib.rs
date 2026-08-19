@@ -3974,6 +3974,37 @@ impl DreamModule {
         index.get(&FunctionLookup { name, arity }).copied()
     }
 
+    /// Does this callable generation own the local fun that carries
+    /// `creator_digest`?
+    ///
+    /// A local closure calls the code version that created it, never whichever
+    /// version happens to be current. OTP gets that from its global fun table:
+    /// one `ErlFunEntry` is interned per `(module, index, arity, uniq)` where
+    /// `uniq` is the defining module's `beam_lib:md5/1` digest
+    /// (`erts/emulator/beam/erl_fun.c` `fun_cmp`), and each entry's dispatch
+    /// address points into the generation that loaded it. A reload compiled
+    /// from different source has a different digest and therefore never
+    /// captures an older generation's closures; a reload of the *identical*
+    /// bytes shares the entry and does adopt them.
+    ///
+    /// `creator_digest` is the closure's `new_uniq`. `None` means the closure
+    /// carries no creating-generation identity at all -- a synthetic module's
+    /// `make_fun3`, a hand-built `FunClosure`, or `erlang:make_fun/3` -- so
+    /// there is nothing to discriminate on and any resolved generation owns it.
+    /// `#[inline]` because this runs on every local-fun call and the workspace
+    /// builds without LTO, so a plain cross-crate `pub fn` would be an
+    /// out-of-line call for two field reads and a 16-byte compare.
+    #[inline]
+    pub fn owns_local_fun(&self, creator_digest: Option<&[u8; 16]>) -> bool {
+        let Some(digest) = creator_digest else {
+            return true;
+        };
+        matches!(
+            self.metadata.source_identity,
+            BeamSourceIdentity::RawBeam(_)
+        ) && self.metadata.md5 == *digest
+    }
+
     /// Resolve a wire-decoded local closure to its loaded `(function, fun_label)`.
     ///
     /// A `NEW_FUN_EXT` closure decoded off the wire (or via

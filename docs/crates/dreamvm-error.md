@@ -34,6 +34,18 @@ argument list. The interpreter uses the extra fields to reproduce OTP's
 observable stacktrace. `raise/3` stores its supplied trace verbatim rather than
 rebuilding one from the live call stack.
 
+An innermost frame OTP reports for a runtime path that has no BEAM callee frame
+travels in one of two slots. Almost every such frame is an MFA, and
+`with_synthetic_top_frame` carries it as module, function, and args-or-arity so
+the stacktrace builder keeps the location slot under its own control. The
+exception is a frame OTP does not shape as an MFA at all:
+`error_handler:crash(Fun, Args)` reports `{Fun, Args, []}` for a local fun whose
+module has no current generation, three elements naming the fun value.
+`with_prebuilt_top_frame` carries such a frame already assembled and the builder
+emits it verbatim. At most one of the two is set, and
+`undef_with_lambda_frame` is the named constructor that pairs the second with
+`undef`.
+
 `ExceptionFlags` exposes read-only diagnostics for OTP's packed layout. Raw
 flag and reason-code mutation is crate-private so a caller cannot silently set
 class bits, reserved bits, or an undefined code index.

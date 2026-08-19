@@ -365,6 +365,37 @@ snapshot before reuse. Writers publish the new table before bumping the epoch;
 readers use the matching acquire ordering. Code deletion and purge also consult
 live frames across processes before removing an old generation.
 
+### Local-fun generation identity
+
+A local closure calls the generation that created it, not whichever generation
+is current. That is the defining difference between a local fun and an external
+`fun M:F/A`, and it is what makes a closure's `fun_label` meaningful, since
+labels are per-generation. `resolve_local_fun_generation` is the single
+place all four dispatch paths decide which generation runs: the `call_fun` /
+`call_fun2` opcodes and their tail forms, the `erlang:apply/2` intercept,
+`apply_fun_inner`, and the higher-order BIF `setup_closure_entry` trampoline.
+The `apply/2` route matters as much as the opcodes: `erl_eval` applies every fun
+it evaluates through it, so the shell and `-eval` expressions reach a local fun
+that way rather than through `call_fun`.
+
+Resolution offers the ordinary current-generation lookup as a candidate; when
+that generation created the closure, which is the common case, a digest
+comparison ends it and nothing else runs. Otherwise the code server supplies the
+old and current generations and the creating one is chosen from them.
+
+When no callable generation created the closure the outcome splits, matching
+OTP's `beam_unloaded_fun` arms in `beam_common.c`'s `call_fun`. A module that
+is loaded and current but does not define the fun raises `badfun`; a module
+with no current generation autoloads first and raises `undef` when that fails,
+which is where `error_handler:undefined_lambda/3` ends up. That `undef` carries
+OTP's `crash(Fun, Args)` frame, `{Fun, Args, []}`, rather than a synthesised
+MFA. A freshly autoloaded generation still has to own the closure before it runs
+it.
+
+A local closure decoded off the wire is resolved by digest against the current
+generation only, so one whose creating generation has been superseded is not
+found. See the parity register.
+
 ## Scheduling and reductions
 
 `SchedulingPolicy` supplies compile-time cost and yield behavior. The normal
