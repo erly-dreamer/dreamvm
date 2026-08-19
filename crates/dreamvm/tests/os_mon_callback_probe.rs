@@ -265,7 +265,28 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
 /// VM, even when that process is resident on a scheduler other than memsup's.
 #[test]
 fn memsup_largest_process_spans_every_scheduler() {
-    const CONTENDED_VM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    // Three waits, three budgets, because one name spent three times is a sum
+    // no reader sees. At 60s each they totalled 180s -- exactly nextest's cap,
+    // so whichever leg hung, the report was "test timed out" rather than which
+    // wait expired and what the VM had printed.
+    //
+    // Sized from measurement rather than from caution. Three runs of this test
+    // on the arena collector (`dreamvm` defaults to `unsafe-arena`), debug
+    // build, on a host at load average 54-58 across 32 cores: boot 2.8-3.1s
+    // (untimed), admission 0.003-2.5ms, probe 0.84-1.15s, drain 0.15-0.28s.
+    // Each budget below is at least 25x its leg's loaded maximum, and the three
+    // together leave a third of the cap unspent for the untimed boot.
+
+    /// The sibling runtime service reports the candidate admitted. Effectively
+    /// instant -- it is admitted during boot, so the message is already queued
+    /// when this waits for it -- and the budget is here for the case where it
+    /// never arrives at all.
+    const ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    /// `memsup:get_memory_data/0` walking every scheduler. The only leg that
+    /// runs real BEAM work, so the only one with a budget worth its size.
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    /// Draining a two-scheduler VM with `os_mon` up.
+    const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     let Ok(otp) = OtpInstallation::discover() else {
         eprintln!(
@@ -290,7 +311,7 @@ fn memsup_largest_process_spans_every_scheduler() {
         VmConfig::new()
             .scheduler_topology(topology)
             .library_dirs([otp.root().join("lib"), fixture_root.path().to_path_buf()])
-            .shutdown_timeout(CONTENDED_VM_TIMEOUT)
+            .shutdown_timeout(SHUTDOWN_TIMEOUT)
             .start_application("os_mon"),
         move |scheduler, _runtime| {
             let module = Arc::new(lower_bytes(
@@ -314,7 +335,7 @@ fn memsup_largest_process_spans_every_scheduler() {
     let vm = Vm::start_blocking(config).expect("boot two-scheduler VM with os_mon");
 
     admitted_rx
-        .recv_timeout(CONTENDED_VM_TIMEOUT)
+        .recv_timeout(ADMISSION_TIMEOUT)
         .expect("sibling runtime service reports candidate admission")
         .expect("admit the memory candidate on scheduler 2");
 
@@ -324,7 +345,7 @@ fn memsup_largest_process_spans_every_scheduler() {
             "os_mon_callback_probe",
             "largest_process_across_schedulers",
             &[] as &[i64],
-            CONTENDED_VM_TIMEOUT,
+            PROBE_TIMEOUT,
         )
         .expect("run multi-scheduler memsup probe");
     assert_eq!(result.as_str(), "ok");

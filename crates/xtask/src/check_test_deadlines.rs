@@ -20,13 +20,30 @@
 //!
 //! ## What the check reads
 //!
-//! Deliberately blunt: it sums the `Duration::from_secs` literals in each
-//! `#[test]` body and compares that against the cap `.config/nextest.toml`
-//! gives that test. It does not evaluate the test -- a budget expressed as a
-//! computed value is invisible to it, and a `from_secs` that is not a deadline
-//! at all counts anyway. Both are acceptable for the question being asked: the
-//! interesting cases are tests that state their budgets as constants, which is
-//! all of them today, and a false positive is one waiver line away.
+//! It sums what each `#[test]` body spends and compares that against the cap
+//! `.config/nextest.toml` gives that test. Three things count, and the second
+//! and third are there because summing literals alone reads a fixed test as
+//! fixed when it is not:
+//!
+//! 1. Bare `Duration::from_secs` / `from_millis` literals.
+//! 2. A NAMED budget, once per USE. `memsup_largest_process_spans_every_scheduler`
+//!    declared one 60-second `CONTENDED_VM_TIMEOUT` and spent it on three
+//!    sequential waits: 60 seconds of literal, 180 seconds of deadline, and a
+//!    tie with the 180-second cap that a literal sum cannot see. Only a name a
+//!    declaration binds to nothing but a duration resolves -- `let reference =
+//!    run_bounded(cmd, Duration::from_secs(20));` binds a RESULT, and charging
+//!    20 seconds for every later mention of `reference` invents budget that is
+//!    not there.
+//! 3. `scaled(..)` at its DEBUG value. `support::scaled` multiplies by ten under
+//!    `debug_assertions`, and every ordinary nextest sweep is a debug build, so
+//!    a leg written as `scaled(from_secs(8))` races the cap as 80 seconds.
+//!
+//! Still deliberately blunt about the rest: it does not evaluate the test, so a
+//! budget computed at run time is invisible to it, a `from_secs` that is not a
+//! deadline counts anyway, a name mentioned in a comment inside the body counts
+//! as a use, and a budget that lives entirely in a helper in another module is
+//! not seen. A false positive is one waiver line away; the sum is a lower bound,
+//! so a clean run is weaker evidence than a finding.
 //!
 //! `#[ignore]`d tests are EXEMPT, not merely skipped. They do not run in the
 //! default suite at all; the acceptance recipes run them through `cargo test
@@ -73,6 +90,11 @@ use std::time::Duration;
 /// wedge -- booting the acceptance Phoenix app on DREAM's interpreter -- has no
 /// deadline at all. Sizing the request legs down would clear the scan and leave
 /// the real hazard exactly as unbounded.
+///
+/// Re-derive it against the CHECK, not only against the tree. What the check
+/// counts is not fixed: teaching it to charge a named budget once per use, and
+/// to read `scaled(..)` at its debug value, moves tests across the cap without
+/// a line of test source changing.
 const WAIVED: &[&str] = &["session_cookie_round_trip_returns_200"];
 
 /// One `#[test]` and what it asks for.
@@ -185,6 +207,11 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
 /// line scan answers all three without making the check depend on parsing
 /// every macro in the workspace.
 pub(crate) fn test_budgets(source: &str, file: &Path) -> Vec<TestBudget> {
+    // File scope, not body scope, and deliberately: a `const` declared inside
+    // one test body lands here too. Names are SCREAMING and a collision across
+    // two tests in one file would have to be two different budgets under one
+    // name, which is a source problem rather than a scanning one.
+    let consts = declarations(source, "const", &BTreeMap::new()).values;
     let mut found = Vec::new();
     let bytes: Vec<&str> = source.lines().collect();
     let mut attributes: Vec<&str> = Vec::new();
@@ -221,7 +248,7 @@ pub(crate) fn test_budgets(source: &str, file: &Path) -> Vec<TestBudget> {
         let (Some(name), Some(body)) = (name, body_after(source, line_start)) else {
             continue;
         };
-        let budget = summed_from_secs(body);
+        let budget = summed_budget(body, &consts);
         if budget > Duration::ZERO {
             found.push(TestBudget {
                 name,
@@ -318,22 +345,320 @@ fn opens_a_char_literal(rest: &std::str::CharIndices<'_>) -> bool {
     }
 }
 
-/// The sum of every `from_secs(<literal>)` in `body`.
-fn summed_from_secs(body: &str) -> Duration {
-    let mut total = 0u64;
-    let mut rest = body;
-    while let Some(at) = rest.find("from_secs(") {
-        rest = &rest[at + "from_secs(".len()..];
-        let digits: String = rest
-            .chars()
-            .take_while(|ch| ch.is_ascii_digit() || *ch == '_')
-            .filter(char::is_ascii_digit)
-            .collect();
-        if let Ok(seconds) = digits.parse::<u64>() {
-            total = total.saturating_add(seconds);
+/// The multiplier `support::scaled` applies in the build the cap actually
+/// races.
+///
+/// `scaled` multiplies its base by `timeout_scale()`, which is ten under
+/// `debug_assertions` and one otherwise. Every ordinary `cargo nextest` sweep
+/// compiles its test binaries in debug, so ten is the number in play whenever
+/// nextest's cap is. Reading a `scaled` budget at its base understates it by an
+/// order of magnitude, and a test sized in `scaled` seconds then looks
+/// comfortably inside a cap it is in fact tying.
+const DEBUG_TIMEOUT_SCALE: u64 = 10;
+
+/// Named `Duration`s and the text their declarations have been blanked out of.
+struct Declarations {
+    values: BTreeMap<String, Duration>,
+    remaining: String,
+}
+
+/// Every `const NAME: Duration = ...;` or `let name = ...;` in `text` whose
+/// right-hand side this check can evaluate.
+///
+/// `keyword` selects which: `const` takes SCREAMING names, `let` takes
+/// lowercase ones, and a name in the wrong case for its keyword is skipped
+/// rather than guessed at.
+///
+/// Each accepted declaration is blanked out of `remaining`, because a name is
+/// charged once per USE below and a declaration is not a use. Leaving it in
+/// would bill a test both for stating its budget and for spending it.
+fn declarations(text: &str, keyword: &str, known: &BTreeMap<String, Duration>) -> Declarations {
+    let mut values: BTreeMap<String, Duration> = BTreeMap::new();
+    let mut remaining = text.to_owned();
+    let mut cursor = 0usize;
+
+    while let Some(offset) = remaining[cursor..].find(keyword) {
+        let start = cursor + offset;
+        cursor = start + keyword.len();
+        if start > 0 && is_ident_byte(remaining.as_bytes()[start - 1]) {
+            continue;
+        }
+        let mut after = skip_whitespace(&remaining, cursor);
+        if keyword == "let" && remaining[after..].starts_with("mut ") {
+            after = skip_whitespace(&remaining, after + "mut ".len());
+        }
+        let Some((name, after_name)) = identifier_at(&remaining, after) else {
+            continue;
+        };
+        let screaming = name.starts_with(|ch: char| ch.is_ascii_uppercase());
+        if (keyword == "const") != screaming {
+            continue;
+        }
+        let Some(assigned) = assignment_at(&remaining, after_name) else {
+            continue;
+        };
+        let Some(end) = remaining[assigned..]
+            .find(';')
+            .map(|offset| assigned + offset + 1)
+        else {
+            continue;
+        };
+        let Some(value) = evaluate(&remaining[assigned..end], known, &values) else {
+            continue;
+        };
+        values.insert(name, value);
+        remaining.replace_range(start..end, &" ".repeat(end - start));
+        cursor = end;
+    }
+
+    Declarations { values, remaining }
+}
+
+/// The `Duration` an expression IS, when this check can read it: a
+/// `from_secs`/`from_millis` literal, or a name already resolved, either one
+/// optionally wrapped in `scaled(..)`.
+///
+/// "Is", not "contains", and that distinction is the whole safety of resolving
+/// names at all. `let reference = run_bounded(sys, Duration::from_secs(20));`
+/// binds the RESULT of a bounded run, not a deadline, and reading it as a
+/// 20-second binding then charges the test 20 seconds for every later mention
+/// of `reference`. Requiring the right-hand side to be nothing but the duration
+/// keeps the resolution to bindings that really are budgets.
+///
+/// Anything else is `None`, and the name it would have bound simply stays
+/// unresolved -- which is what every name did before names were resolved at
+/// all, so an expression this cannot read costs no more than it used to.
+fn evaluate(
+    expression: &str,
+    consts: &BTreeMap<String, Duration>,
+    locals: &BTreeMap<String, Duration>,
+) -> Option<Duration> {
+    let text = expression.trim().trim_end_matches(';').trim();
+    let (inner, scale) = match sole_call_argument(text, "scaled") {
+        Some(argument) => (argument, DEBUG_TIMEOUT_SCALE),
+        None => (text, 1),
+    };
+    let millis = duration_literal(inner).or_else(|| {
+        let name = inner.trim();
+        locals
+            .get(name)
+            .or_else(|| consts.get(name))
+            .map(|value| duration_millis(*value))
+    })?;
+    Some(Duration::from_millis(millis.saturating_mul(scale)))
+}
+
+/// The argument of a call to `name` that is the WHOLE of `text` -- a path
+/// prefix such as `support::` allowed, nothing else before or after.
+fn sole_call_argument<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let at = find_call(text, name)?;
+    if !text[..at]
+        .bytes()
+        .all(|byte| is_ident_byte(byte) || byte == b':')
+    {
+        return None;
+    }
+    let open = at + name.len();
+    let close = matching_paren(text, open)?;
+    (close + 1 == text.len()).then(|| &text[open + 1..close])
+}
+
+/// The milliseconds `text` states, when `text` is a `Duration::from_secs` or
+/// `Duration::from_millis` literal and nothing else.
+fn duration_literal(text: &str) -> Option<u64> {
+    let text = text.trim();
+    for (marker, multiplier) in [("from_secs(", 1000u64), ("from_millis(", 1)] {
+        let Some(at) = text.find(marker) else {
+            continue;
+        };
+        if !text[..at]
+            .bytes()
+            .all(|byte| is_ident_byte(byte) || byte == b':')
+        {
+            continue;
+        }
+        let Some(digits) = text[at + marker.len()..].strip_suffix(')') else {
+            continue;
+        };
+        // The argument has to be ONLY the number: `from_secs(budget + 1)` is
+        // not a literal this check can read, and reading its leading `1` as
+        // the budget would be worse than not reading it at all.
+        if !digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'_')
+        {
+            continue;
+        }
+        if let Some(value) = leading_number(digits) {
+            return Some(value.saturating_mul(multiplier));
         }
     }
-    Duration::from_secs(total)
+    None
+}
+
+/// Every budget `body` asks for, in the units the cap is expressed in.
+///
+/// Three passes, in this order because each one blanks what it consumed:
+/// declarations (so a name is not charged for being declared), then `scaled`
+/// calls (so their base is not also counted bare), then the bare literals and
+/// the named uses that remain.
+fn summed_budget(body: &str, consts: &BTreeMap<String, Duration>) -> Duration {
+    let locals = declarations(body, "let", consts);
+    // A `const` declared inside the body is already in `consts`, which was read
+    // from the whole file; this pass only removes the declaration so its
+    // literal and its name are not both charged.
+    let mut remaining = declarations(&locals.remaining, "const", consts).remaining;
+
+    let mut named = consts.clone();
+    named.extend(locals.values);
+
+    let mut total = 0u64;
+    let mut cursor = 0usize;
+    while let Some(offset) = find_call(&remaining[cursor..], "scaled") {
+        let at = cursor + offset;
+        let open = at + "scaled".len();
+        let Some(close) = matching_paren(&remaining, open) else {
+            break;
+        };
+        let inner = &remaining[open + 1..close];
+        let value = duration_literal(inner)
+            .or_else(|| named.get(inner.trim()).copied().map(duration_millis));
+        cursor = close + 1;
+        if let Some(value) = value {
+            total = total.saturating_add(value.saturating_mul(DEBUG_TIMEOUT_SCALE));
+            remaining.replace_range(at..=close, &" ".repeat(close + 1 - at));
+        }
+    }
+
+    total = total.saturating_add(summed_duration_literals(&remaining));
+    for (name, value) in &named {
+        total = total
+            .saturating_add(duration_millis(*value).saturating_mul(mentions(&remaining, name)));
+    }
+    Duration::from_millis(total)
+}
+
+/// The sum of every `from_secs`/`from_millis` literal in `text`, in
+/// milliseconds.
+fn summed_duration_literals(text: &str) -> u64 {
+    let mut total = 0u64;
+    for (marker, multiplier) in [("from_secs(", 1000u64), ("from_millis(", 1)] {
+        let mut rest = text;
+        while let Some(at) = rest.find(marker) {
+            rest = &rest[at + marker.len()..];
+            if let Some(value) = leading_number(rest) {
+                total = total.saturating_add(value.saturating_mul(multiplier));
+            }
+        }
+    }
+    total
+}
+
+/// How many times `name` appears in `text` as a whole word.
+fn mentions(text: &str, name: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut count = 0u64;
+    let mut from = 0usize;
+    while let Some(offset) = text[from..].find(name) {
+        let at = from + offset;
+        let end = at + name.len();
+        let bounded = (at == 0 || !is_ident_byte(bytes[at - 1]))
+            && (end == bytes.len() || !is_ident_byte(bytes[end]));
+        if bounded {
+            count += 1;
+        }
+        from = end;
+    }
+    count
+}
+
+/// The offset of a call to `name` -- the name as a whole word, immediately
+/// followed by `(`. A path prefix such as `support::` is not part of the match
+/// and does not have to be.
+fn find_call(text: &str, name: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut from = 0usize;
+    while let Some(offset) = text[from..].find(name) {
+        let at = from + offset;
+        let end = at + name.len();
+        if (at == 0 || !is_ident_byte(bytes[at - 1])) && bytes.get(end) == Some(&b'(') {
+            return Some(at);
+        }
+        from = end;
+    }
+    None
+}
+
+/// The `)` closing the `(` at `open`.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, ch) in text[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The offset just past the `=` that assigns a declaration's value, searched
+/// only as far as the statement's `;` so a declaration with no initialiser
+/// cannot capture the next statement's.
+fn assignment_at(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let stop = text[from..]
+        .find(';')
+        .map_or(bytes.len(), |offset| from + offset);
+    (from..stop)
+        .find(|at| {
+            bytes[*at] == b'='
+                && bytes.get(at + 1) != Some(&b'=')
+                && (*at == 0 || !matches!(bytes[at - 1], b'=' | b'!' | b'<' | b'>'))
+        })
+        .map(|at| at + 1)
+}
+
+/// The identifier at `from`, and the offset just past it.
+fn identifier_at(text: &str, from: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut end = from;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    (end > from).then(|| (text[from..end].to_owned(), end))
+}
+
+fn skip_whitespace(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    at
+}
+
+/// The digits at the start of `text`, with `_` separators allowed.
+fn leading_number(text: &str) -> Option<u64> {
+    let digits: String = text
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || *ch == '_')
+        .filter(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn duration_millis(value: Duration) -> u64 {
+    u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The `slow-timeout` ladder from `.config/nextest.toml`.
@@ -688,6 +1013,117 @@ fn a_test_with_no_deadline() {
         assert_eq!(found[0].budget, Duration::from_secs(180));
     }
 
+    /// The defect that a literal sum cannot see: ONE declared budget, spent on
+    /// three sequential waits. This is `memsup_largest_process_spans_every_scheduler`
+    /// as it stood -- 60s of literal, 180s of deadline, and a tie with the cap.
+    #[test]
+    fn a_named_budget_is_charged_once_per_use() {
+        let source = r#"
+#[test]
+fn spends_one_constant_three_times() {
+    const CONTENDED_VM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    let vm = boot(Config::new().shutdown_timeout(CONTENDED_VM_TIMEOUT));
+    admitted.recv_timeout(CONTENDED_VM_TIMEOUT).expect("admitted");
+    vm.eval_blocking("m", "f", &[], CONTENDED_VM_TIMEOUT).expect("probe");
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(180));
+    }
+
+    /// A `let` bound to a CALL that happens to take a deadline is not a budget.
+    /// Reading it as one charged `binary_construct_errors_match_otp` 820s for
+    /// the 140s it actually declares, and did the same to forty-six others.
+    #[test]
+    fn a_binding_to_a_call_result_is_not_a_budget() {
+        let source = r#"
+#[test]
+fn bounds_two_runs() {
+    let reference = run_bounded(sys, Duration::from_secs(20));
+    let actual = run_bounded(dream, Duration::from_secs(120));
+    assert_eq!(reference.stdout, actual.stdout);
+    assert_eq!(reference.status, actual.status);
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(140));
+    }
+
+    /// `scaled` is ten in the build that races the cap. Read at its base, a
+    /// test sized in `scaled` seconds looks an order of magnitude safer than it
+    /// is -- which is how eight already-sized tests read as fixed.
+    #[test]
+    fn a_scaled_budget_counts_at_its_debug_value() {
+        let source = r#"
+#[test]
+fn scales_its_dream_legs() {
+    let dream_timeout = support::scaled(Duration::from_secs(8));
+    let oracle_timeout = Duration::from_secs(30);
+    run(oracle_cmd, oracle_timeout);
+    run(dream_cmd, dream_timeout);
+    run(dream_again, support::scaled(std::time::Duration::from_secs(2)));
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        // 8*10 for the named scaled binding, 30 flat, 2*10 for the inline one.
+        assert_eq!(found[0].budget, Duration::from_secs(130));
+    }
+
+    /// A `scaled` wrapper around a NAMED budget, which is how a test reuses one
+    /// measured base across legs that pay the debug penalty.
+    #[test]
+    fn a_scaled_constant_counts_at_its_debug_value() {
+        let source = r#"
+const COLD_MIX_TEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[test]
+fn scales_a_named_base() {
+    run(cmd, support::scaled(COLD_MIX_TEST_BUDGET));
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(150));
+    }
+
+    /// Milliseconds are budget too. Not usually enough to invert anything on
+    /// their own, but a poll loop written in `from_millis` is invisible to a
+    /// seconds-only sum and the units cost nothing to carry.
+    #[test]
+    fn sub_second_budgets_count() {
+        let source = r#"
+#[test]
+fn waits_in_millis() {
+    let settle = Duration::from_millis(1500);
+    std::thread::sleep(settle);
+    assert!(ready(Duration::from_millis(500)));
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_millis(2000));
+    }
+
+    /// A budget a test declares and never spends costs nothing, so it is worth
+    /// nothing. The point of counting per use is that the count is of USES;
+    /// this is the other end of that rule, and it is load-bearing -- if the
+    /// body scan ever truncates before the uses, this is the shape the failure
+    /// takes, which is why the two scans below spend theirs.
+    #[test]
+    fn a_declared_but_unspent_budget_counts_for_nothing() {
+        let source = r#"
+#[test]
+fn declares_and_forgets() {
+    let budget = Duration::from_secs(300);
+    assert_eq!(1, 1);
+}
+"#;
+        assert!(test_budgets(source, Path::new("probe.rs")).is_empty());
+    }
+
     /// A brace inside a string literal used to close the body early, which
     /// hid every budget below it -- a silent under-count is the one failure
     /// mode a check like this cannot afford.
@@ -697,7 +1133,7 @@ fn a_test_with_no_deadline() {
 #[test]
 fn prints_a_brace() {
     println!("{}", "}");
-    let budget = Duration::from_secs(300);
+    run_bounded(cmd, Duration::from_secs(300));
 }
 "#;
         let found = test_budgets(source, Path::new("probe.rs"));
@@ -713,7 +1149,7 @@ fn prints_a_brace() {
 #[test]
 fn borrows_with_a_lifetime() {
     fn helper<'a>(text: &'a str) -> &'a str { text }
-    let budget = Duration::from_secs(240);
+    run_bounded(cmd, Duration::from_secs(240));
     assert_eq!(helper("x"), "x");
 }
 "#;

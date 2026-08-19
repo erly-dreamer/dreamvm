@@ -93,7 +93,14 @@ Layer + integrity gates (wired into `just gate`):
   unreachable exactly when a run wedges. Scans `crates/*/tests/`, exempts
   `#[ignore]`d tests (the acceptance recipes run those through `cargo test --
   --ignored`, under no cap), and reads the caps out of `.config/nextest.toml`.
-  Wired into `just gate`.
+  A budget counts three ways: bare `Duration` literals, a named budget once per
+  USE (a 60-second constant spent on three sequential waits is 180 seconds of
+  deadline, not 60), and `scaled(..)` at the debug value every ordinary sweep
+  runs it at. A name resolves only when its declaration binds nothing but a
+  duration, so a `let` holding the RESULT of a bounded call is not mistaken for
+  a budget. A budget computed at run time, or living entirely in a helper in
+  another module, is still invisible, so the sum is a floor on the inversions
+  present rather than a bound. Wired into `just gate`.
 
 External example gates (wired into preflight and exposed as `just` recipes):
 
