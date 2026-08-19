@@ -4805,7 +4805,7 @@ impl Scheduler {
     /// [`Self::has_runnable_work`] or inspect [`RunResult::Drained`] from
     /// [`Self::run_one`].
     pub fn is_process_table_empty(&self) -> bool {
-        self.kernel.table.is_empty()
+        self.kernel.has_no_residents()
     }
 }
 

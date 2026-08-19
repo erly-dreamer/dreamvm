@@ -1285,7 +1285,7 @@ pub(crate) fn finish_child_ready(
             .pid_directory_handle()
             .directory_generation(&pid)
             != Some(generation)
-            || !kernel.table.contains(&pid)
+            || !kernel.contains_resident(&pid)
         {
             return Err(ChildReadyError::StaleGeneration);
         }

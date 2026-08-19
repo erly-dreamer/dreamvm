@@ -205,7 +205,7 @@ impl Scheduler {
             return;
         }
         let candidates: Vec<_> = if defaults.is_empty() {
-            self.kernel.table.pending_work_limited_pids().collect()
+            self.kernel.pending_work_limited_pids()
         } else {
             self.kernel.table.iter_pids().collect()
         };
@@ -241,10 +241,9 @@ impl Scheduler {
                 .intern(reason_name)
                 .expect("atom table cap");
             let reason = Term::tuple(vec![Term::atom_indexed(atom), Term::int(i64::from(cap))]);
-            let Some(key) = self.kernel.table.local_pid_key(&pid) else {
-                continue;
-            };
-            let Some(pid) = self.kernel.table.resident_pid_by_local_key(&key) else {
+            // Re-read residency here rather than trusting the candidate list:
+            // an earlier iteration's termination can have retired this pid.
+            let Some(pid) = self.kernel.resident_pid(&pid) else {
                 continue;
             };
             self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
@@ -306,7 +305,8 @@ impl Scheduler {
                 return true;
             }
             if self.kernel.with_resident(pid, |_| ()).is_some() {
-                self.kernel.table.publish_pending_trap(pid);
+                self.kernel
+                    .with_resident_ops(|residents| residents.publish_pending_trap(pid));
             }
         }
         true
@@ -745,7 +745,7 @@ impl Scheduler {
 
     /// Reclaim transient BEAM apply runners whose owning fiber has exited.
     pub(super) fn drain_fiber_apply_cancels(&mut self) {
-        for runner in self.kernel.table.take_pending_fiber_apply_cancels() {
+        for runner in self.kernel.take_pending_fiber_apply_cancels() {
             if let Some(key) = self.apply_result_route_key(&runner) {
                 self.io.apply_result_routes.remove(&key);
             }
@@ -1596,7 +1596,7 @@ impl Scheduler {
                 return;
             }
             let target = target_pid.clone();
-            if !self.kernel.table.home_is_local(&target) {
+            if !self.kernel.home_is_local(&target) {
                 // If a sibling owns it, `try_route_cross_sched` enqueues onto
                 // that sibling's inbox. If routing returns false the pid is gone
                 // or remote, preserving OTP's dead-process no-op.
@@ -2860,7 +2860,7 @@ impl Scheduler {
                     .map(|_| pid.clone())
             });
             if let Some(pid) = process_target.as_ref()
-                && !self.kernel.table.home_is_local(pid)
+                && !self.kernel.home_is_local(pid)
             {
                 let Some(home) = self.kernel.state().coordination_owner_home(pid) else {
                     // A live Moving precursor has no production coordination
@@ -3077,7 +3077,7 @@ impl Scheduler {
                     .pid_directory_handle()
                     .directory_generation(&subject)
                     != Some(generation)
-                    || !self.kernel.table.contains(&subject)
+                    || !self.kernel.contains_resident(&subject)
                 {
                     op.reject_process_gone();
                     return;
@@ -4244,7 +4244,8 @@ impl Scheduler {
                 });
             }
         }
-        self.kernel.table.publish_pending_trap(&fiber);
+        self.kernel
+            .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
     }
 
     /// Route a transient applier's raised exception without first collapsing
@@ -4307,7 +4308,8 @@ impl Scheduler {
             };
             process.set_fiber_park(outcome);
         });
-        self.kernel.table.publish_pending_trap(&fiber);
+        self.kernel
+            .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
     }
 
     fn deliver_fiber_eval_raise(
@@ -4333,7 +4335,8 @@ impl Scheduler {
             };
             process.set_fiber_park(outcome);
         });
-        self.kernel.table.publish_pending_trap(&fiber);
+        self.kernel
+            .with_resident_ops(|residents| residents.publish_pending_trap(&fiber));
     }
 
     fn fiber_eval_deadline(&self, fiber: &DreamPid) -> Option<u64> {
@@ -4718,7 +4721,7 @@ impl Scheduler {
             }
             _ => {
                 if let Some(pid) = target.process_pid()
-                    && !self.kernel.table.home_is_local(pid)
+                    && !self.kernel.home_is_local(pid)
                 {
                     self.kernel
                         .try_route_cross_sched(CrossSchedSignal::Demonitor {
@@ -4903,7 +4906,7 @@ impl Scheduler {
                     })
                 })
                 .unwrap_or((false, false));
-            if linked && !unlinking && !self.kernel.table.home_is_local(to) {
+            if linked && !unlinking && !self.kernel.home_is_local(to) {
                 let id = self
                     .kernel
                     .with_resident(&from_key, dreamvm_process::Process::next_unlink_id)
@@ -6618,7 +6621,8 @@ impl Scheduler {
                     if self
                         .kernel.with_resident(&pid, |p| p.pending_trap.is_some()).unwrap_or(false)
                     {
-                        self.kernel.table.publish_pending_trap(&pid);
+                        self.kernel
+                            .with_resident_ops(|residents| residents.publish_pending_trap(&pid));
                     }
                     continue;
                 }
@@ -6666,7 +6670,8 @@ impl Scheduler {
             }
             match poll_result {
                 std::task::Poll::Pending => {
-                    self.kernel.table.publish_pending_trap(&pid);
+                    self.kernel
+                        .with_resident_ops(|residents| residents.publish_pending_trap(&pid));
                     continue;
                 }
                 std::task::Poll::Ready(outcome) => {
@@ -6741,7 +6746,8 @@ impl Scheduler {
                     let startup_terminal = matches!(&desire, Desire::StartupTerminal);
                     self.apply_fiber_desire(pid, desire);
                     if !startup_terminal {
-                        self.kernel.table.publish_pending_trap(pid);
+                        self.kernel
+                            .with_resident_ops(|residents| residents.publish_pending_trap(pid));
                     }
                 } else {
                     // Production fibers suspend only through `Fiber` verbs,
@@ -7113,7 +7119,8 @@ impl Scheduler {
                     // message matches the smaller set, that rescan leaves the
                     // trap unpublished until the next arrival or deadline.
                     if consumed_match {
-                        self.kernel.table.publish_pending_trap(pid);
+                        self.kernel
+                            .with_resident_ops(|residents| residents.publish_pending_trap(pid));
                     }
                     None
                 }
@@ -7993,7 +8000,8 @@ impl Scheduler {
                 .is_some_and(|scan| scan.is_hard)
         }).unwrap_or(false);
         if hard_purge_in_flight {
-            self.kernel.table.publish_pending_trap(pid);
+            self.kernel
+                .with_resident_ops(|residents| residents.publish_pending_trap(pid));
             return;
         }
 
@@ -8076,7 +8084,8 @@ impl Scheduler {
                 if self
                     .kernel.with_resident(pid, |process| process.pending_trap.is_some()).unwrap_or(false)
                 {
-                    self.kernel.table.publish_pending_trap(pid);
+                    self.kernel
+                        .with_resident_ops(|residents| residents.publish_pending_trap(pid));
                 }
                 return;
             }

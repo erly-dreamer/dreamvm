@@ -2421,6 +2421,19 @@ impl<'a> ResidentOps<'a> {
         self.backend.push_pending_introspect(pid, request)
     }
 
+    /// Re-publish one resident's parked async trap for the next scheduler
+    /// poll.
+    ///
+    /// Answers whether the pid named a resident of this owner. The
+    /// publication index is a scheduler-owned candidate set: a stale entry is
+    /// harmless because the trap drain revalidates every candidate, but a
+    /// missing entry leaves a `TrapWaiting` resident event-idle forever, so a
+    /// path that returns `Poll::Pending` without an event to republish it owes
+    /// this call.
+    pub fn publish_pending_trap(&mut self, pid: &Pid) -> bool {
+        self.backend.publish_pending_trap(pid)
+    }
+
     /// Deliver an introspection result to its exact requester transport.
     pub fn route_or_deliver_introspect_reply(
         &self,

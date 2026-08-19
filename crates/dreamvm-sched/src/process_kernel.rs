@@ -6848,6 +6848,43 @@ impl ProcessKernel {
         self.table.resident_pid(pid)
     }
 
+    /// Whether an exact VM-local PID names a resident of this owner.
+    ///
+    /// A shared read needs no lease, so this is an owner read rather than a
+    /// `ResidentOps` binding.
+    pub(crate) fn contains_resident(&self, pid: &DreamPid) -> bool {
+        self.table.contains(pid)
+    }
+
+    /// Whether this owner holds no residents at all.
+    pub(crate) fn has_no_residents(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    /// Whether `target`'s current home is this owner.
+    ///
+    /// Needs both halves: a physically resident target is local even before
+    /// its residency override is published, and only a pid this owner does not
+    /// hold consults the state half's route and placement resolver. A caller
+    /// that gets `false` forwards through [`Self::try_route_cross_sched`].
+    pub(crate) fn home_is_local(&self, target: &DreamPid) -> bool {
+        self.table.home_is_local(target)
+    }
+
+    /// The residents carrying explicit pending-work constraints.
+    ///
+    /// Collected rather than iterated: the store reaches its residents through
+    /// a borrow that cannot be held across the caller's own resident work, and
+    /// every caller of this candidate set immediately visits each resident.
+    pub(crate) fn pending_work_limited_pids(&self) -> Vec<DreamPid> {
+        self.table.pending_work_limited_pids().collect()
+    }
+
+    /// Drain the transient BEAM apply runners abandoned by exiting fibers.
+    pub(crate) fn take_pending_fiber_apply_cancels(&mut self) -> Vec<DreamPid> {
+        self.table.take_pending_fiber_apply_cancels()
+    }
+
     /// Whether this owner holds a live resident for `pid`.
     pub(crate) fn resident_is_alive(&self, pid: &DreamPid) -> bool {
         self.table.is_alive(pid)
