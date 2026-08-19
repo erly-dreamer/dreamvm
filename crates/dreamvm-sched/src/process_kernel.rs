@@ -6911,6 +6911,18 @@ mod tests {
             )),
         );
         let table_returns = script(&mut residents_ops, &table_pids, &table_refs);
+        let mut table_wakes: Vec<String> = table
+            .take_pending_wakeups()
+            .iter()
+            .map(|pid| {
+                table_pids
+                    .iter()
+                    .position(|candidate| candidate == pid)
+                    .map_or_else(|| "?".to_owned(), |at| at.to_string())
+            })
+            .collect();
+        table_wakes.sort();
+        table_wakes.dedup();
         let table_state: Vec<String> = table_pids
             .iter()
             .map(|pid| {
@@ -6957,7 +6969,7 @@ mod tests {
             .lease_pid(&store_pids[0])
             .expect("the store observes its own resident")
             .expect("the current resident is seated");
-        let (lease, store_returns) = {
+        let (lease, disposition, store_returns) = {
             let mut context = ResidentCallbackContext {
                 state: &mut state,
                 lease,
@@ -6972,9 +6984,29 @@ mod tests {
                 )),
                 |ops| script(ops, &store_pids, &store_refs),
             );
-            (context.lease, returns)
+            (context.lease, context.current_disposition.get(), returns)
         };
-        lease.finish_parked();
+        // The store expresses a wake as queue membership, not as a pending list,
+        // so the lease's own disposition is part of the answer.
+        match disposition {
+            CurrentLeaseDisposition::Restore => lease.finish_parked(),
+            CurrentLeaseDisposition::Queued => lease.finish_queued(false),
+        }
+        store
+            .drain_pending_wakeups()
+            .expect("the fixture store drains its own wakeups");
+        let mut store_wakes = Vec::new();
+        while let Some(lease) = store.dequeue().expect("the fixture queue stays valid") {
+            store_wakes.push(
+                store_pids
+                    .iter()
+                    .position(|candidate| candidate == &lease.process().pid)
+                    .map_or_else(|| "?".to_owned(), |at| at.to_string()),
+            );
+            lease.finish_parked();
+        }
+        store_wakes.sort();
+        store_wakes.dedup();
         let store_state: Vec<String> = store_pids
             .iter()
             .map(|pid| {
@@ -6992,6 +7024,22 @@ mod tests {
             store_returns, table_returns,
             "the lease backend answered differently from the table backend"
         );
+        // The two owners express a wake differently, and only one direction of
+        // that is an invariant. `ProcessTable` records a wake CANDIDATE and lets
+        // the pool resolve eligibility at drain time, so its list
+        // over-approximates and repeats. The store decides eagerly and encodes
+        // the answer as queue membership. So the behavioural facts are the
+        // status transitions compared below - a lost wake leaves a resident
+        // `Waiting` where the reference left it `Runnable` - plus this
+        // containment: the store must never schedule a resident the table would
+        // not have considered at all.
+        for scheduled in &store_wakes {
+            assert!(
+                table_wakes.contains(scheduled),
+                "the lease backend scheduled resident {scheduled}, which the table \
+                 backend never nominated (store={store_wakes:?} table={table_wakes:?})"
+            );
+        }
         for (at, (table_row, store_row)) in table_state.iter().zip(&store_state).enumerate() {
             assert_eq!(
                 store_row, table_row,
@@ -7045,6 +7093,99 @@ mod tests {
                 out.push(format!("alive0={}", ops.is_alive(&pids[0])));
                 out.push(format!("alive2={}", ops.is_alive(&pids[2])));
                 out.push(format!("count={}", ops.resident_count()));
+                out
+            },
+        );
+    }
+
+    /// Render a fast-send outcome without its backend-specific PID.
+    fn fast_send_shape(outcome: &dreamvm_process::FastSend) -> String {
+        match outcome {
+            dreamvm_process::FastSend::Fallback => "fallback".to_owned(),
+            dreamvm_process::FastSend::DeadDrop => "dead".to_owned(),
+            dreamvm_process::FastSend::DeliveredPlain(_) => "plain".to_owned(),
+            dreamvm_process::FastSend::DeliveredPreflipped(_, priority) => {
+                format!("preflipped:{priority:?}")
+            }
+        }
+    }
+
+    /// The delivery family is the largest hand-derived region of the lease
+    /// context and the one whose divergence would be worst: a lost or
+    /// misordered message is BEAM-visible and silent.
+    #[test]
+    fn backends_agree_on_the_delivery_family() {
+        assert_backends_agree(
+            3,
+            0,
+            |at, process| {
+                // One target parked in `receive`, so the preflip arm runs.
+                if at == 2 {
+                    process.status = ProcessStatus::Waiting;
+                }
+            },
+            |ops, pids, _refs| {
+                let mut out = Vec::new();
+                out.push(format!(
+                    "send_pid={:?}",
+                    ops.deliver_send(
+                        &pids[0],
+                        &Term::pid(pids[1].clone()),
+                        &Term::from(1_i64),
+                        true,
+                    )
+                    .map(|delivered| delivered.is_some())
+                ));
+                out.push(format!(
+                    "send_prio={:?}",
+                    ops.deliver_send_prio(
+                        &pids[0],
+                        &Term::pid(pids[2].clone()),
+                        &Term::from(2_i64),
+                        true,
+                        true,
+                    )
+                    .map(|delivered| delivered.is_some())
+                ));
+                out.push(format!(
+                    "send_self={:?}",
+                    ops.deliver_send(
+                        &pids[0],
+                        &Term::pid(pids[0].clone()),
+                        &Term::from(3_i64),
+                        true,
+                    )
+                    .map(|delivered| delivered.is_some())
+                ));
+                out.push(format!(
+                    "routed={}",
+                    ops.deliver_routed(&pids[1], Term::from(4_i64))
+                ));
+                out.push(format!(
+                    "external={}",
+                    ops.deliver_external(&pids[2], Term::from(5_i64))
+                ));
+                out.push(format!(
+                    "fast_peer={}",
+                    fast_send_shape(&ops.try_deliver_local_pid_user_fast(
+                        &pids[0],
+                        &pids[1],
+                        &Term::from(6_i64)
+                    ))
+                ));
+                out.push(format!(
+                    "fast_self={}",
+                    fast_send_shape(&ops.try_deliver_local_pid_user_fast(
+                        &pids[0],
+                        &pids[0],
+                        &Term::from(7_i64)
+                    ))
+                ));
+                out.push(format!(
+                    "exit_reset={}",
+                    ops.deliver_exit_reset(&pids[1], Term::from(8_i64))
+                        .is_some()
+                ));
                 out
             },
         );
