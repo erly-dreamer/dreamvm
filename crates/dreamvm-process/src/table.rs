@@ -4768,7 +4768,7 @@ impl crate::ResidentOwner for ProcessTable {
     fn retire_exited_resident(&mut self, pid: &Pid, closing: ResidentCloseClaim) {
         let pid_key = self
             .packed_local_pid_key(pid)
-            .expect("an exiting resident retains this VM's PID authority");
+            .expect("a retiring resident retains this VM's PID authority");
         if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
             proc.transition_to_exited();
         }
@@ -4776,7 +4776,7 @@ impl crate::ResidentOwner for ProcessTable {
         let retired = self
             .processes
             .remove_by_key(pid_key)
-            .expect("an exiting resident remains seated until cleanup");
+            .expect("a retiring resident remains seated until cleanup");
         if let Err(payload) = drop_resident_then_finish_close(
             retired,
             closing,
@@ -10277,18 +10277,6 @@ impl ProcessTable {
         }
     }
 
-    /// Drop the exiting process from every `busy_dist_port` park set it held.
-    ///
-    /// The target-half cleanup for dist-port parks (mirrors the suspend-monitor
-    /// cleanup on the exit path): the dying process's forward
-    /// [`crate::Process::dist_busy_ports`] set names the ports whose reverse
-    /// index still references it, so each is dropped, and any port whose set
-    /// thereby empties is removed. A dead sender must not linger in a port's
-    /// parked set (a later `resume_dist_port` would iterate a dangling pid).
-    fn release_dist_parks_of(&mut self, sender: &Pid) {
-        release_dist_parks_of(self, sender);
-    }
-
     /// Whether `pid` refers to a process that is observably alive.
     ///
     /// Returns `true` only for processes in a pre-exit lifecycle state
@@ -11889,148 +11877,7 @@ impl ProcessTable {
     /// publish cleanup completion after the resident is removed. That indicates
     /// internal PID-directory ownership corruption.
     pub fn remove_process_halted(&mut self, pid: &Pid) {
-        let Some(pid_key) = self.packed_local_pid_key(pid) else {
-            return;
-        };
-        let Some(exact_pid) = self
-            .processes
-            .get_by_key(pid_key)
-            .map(|process| process.pid.clone())
-        else {
-            return;
-        };
-        self.queue_fiber_apply_cancel(pid);
-        self.resolve_pending_introspect_on_exit(pid);
-        let (monitors_out, monitors_in, suspended_by) = {
-            let proc = match self.processes.get_mut_by_key(pid_key) {
-                Some(p) => p,
-                None => return,
-            };
-            proc.transition_to_exiting(ExitStatusReason { is_normal: true });
-            // The monitor/link cluster lives behind the lazy rare box. A
-            // process with no monitors (common) has `rare_opt() == None` and
-            // we collect empties without forcing the allocation.
-            let monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)> =
-                proc.rare_opt().map_or(Vec::new(), |r| {
-                    r.monitors_out
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect()
-                });
-            // Collect monitors_in keys (we will NOT push DOWN signals).
-            let monitors_in: Vec<DreamRef> = proc
-                .rare_opt()
-                .map_or(Vec::new(), |r| r.monitors_in.keys().cloned().collect());
-            let suspended_by: Vec<Pid> = proc
-                .rare_opt()
-                .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
-            (monitors_out, monitors_in, suspended_by)
-        };
-
-        // Symmetric cleanup of monitors_out (dying process WAS the watcher):
-        // drop each target's monitors_in entry pointing at this now-dead process
-        // so a later exit on the target does not iterate a stale watcher pid.
-        for (ref_id, monitor_target) in &monitors_out {
-            if let Some(target_pid) = monitor_target.process_pid()
-                && let Some(target_proc) = self.get_mut(target_pid)
-            {
-                target_proc
-                    .rare_opt_mut()
-                    .map(|r| r.monitors_in.remove(ref_id));
-            }
-            self.monitor_tags.remove(ref_id);
-        }
-
-        // Symmetric cleanup of suspend monitors (target half only, same as
-        // exit_process): each suspender's `suspending` set still names this
-        // now-dead pid; drop those entries.
-        self.release_suspends_by(&exact_pid);
-        // Origin half, SIBLING-owned targets (#138): route a release to each
-        // sibling target's owner, as in `exit_process`.
-        self.release_remote_suspends_by(&exact_pid);
-        // Dist-port parks (`busy_dist_port`): drop the dying sender from every
-        // busy distribution port's parked set (same rationale as `exit_process`).
-        self.release_dist_parks_of(&exact_pid);
-        for suspender_pid in &suspended_by {
-            if let Some(suspender_proc) = self.get_mut(suspender_pid)
-                && let Some(r) = suspender_proc.rare_opt_mut()
-            {
-                r.suspending.remove(&exact_pid);
-            }
-        }
-
-        // Drop the dying process's own monitors_out entries from the
-        // custom-tag registry (same as exit_process does for monitors_out).
-        // The monitors_in refs are now dead (no DOWN will fire); drop any
-        // custom tags associated with them too.
-        for ref_id in &monitors_in {
-            self.monitor_tags.remove(ref_id);
-        }
-
-        // Drain alias_table entries owned by the halting process (same reason
-        // as in exit_process: prevents stale dead-pid entries accumulating).
-        let (abandoned_callers, closing_pid) = {
-            let mut aliases = self
-                .alias_table
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let callers = aliases.take_channel_monitors(&exact_pid);
-            aliases.remove_owned_by(&exact_pid);
-            // See `exit_process`: this lock pairing closes the registration vs
-            // exit race. Halt does not deliver DOWN, so dropping these senders
-            // makes callers observe VM closure instead of a fabricated reason.
-            let closing = self.pid_directory.begin_close_for_vm_halt(&exact_pid);
-            (callers, closing)
-        };
-
-        // Unregister any name held by the halting process. After the live-set
-        // removal above, for the reason `exit_process` spells out.
-        self.name_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
-
-        drop(abandoned_callers);
-
-        // Remove the process from the table.
-        if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
-            proc.transition_to_exited();
-        }
-        self.pending_work_limited_processes.remove(&pid_key);
-        let retired = self
-            .processes
-            .remove_by_key(pid_key)
-            .expect("a halted resident remains seated until cleanup");
-        if let Err(payload) = drop_resident_then_finish_close(
-            retired,
-            ResidentCloseClaim::from_closing(
-                closing_pid.expect("a halted resident retains exact close authority"),
-            ),
-            "halt cleanup completes its exact PID close",
-        ) {
-            std::panic::resume_unwind(payload);
-        }
-    }
-
-    fn queue_fiber_apply_cancel(&mut self, pid: &Pid) {
-        queue_fiber_apply_cancel(self, pid);
-    }
-
-    /// Resolve requests that the process accepted but exited before serving.
-    ///
-    /// Cross-process introspection has an unavoidable exit-after-park race: the
-    /// requester proves the target is alive, parks a request on its process
-    /// record, and then the target can exit before its next interpreter slot.
-    /// Dropping the record with an empty reply cell strands the requester (and a
-    /// purge barrier waiting on `CheckProcessCode`) forever.
-    ///
-    /// OTP reports a dead target as `undefined` for `process_info/2`. The purge
-    /// frame scan is a separate boolean protocol: a process whose exit is being
-    /// completed cannot retain a live old-code frame, so its result is `false`.
-    /// Route through the same local-cell/cross-scheduler reply seam as an
-    /// ordinary served request so every accepted variant completes exactly once.
-    fn resolve_pending_introspect_on_exit(&mut self, pid: &Pid) {
-        resolve_pending_introspect_on_exit(self, pid);
+        remove_process_halted(self, pid);
     }
 
     // -----------------------------------------------------------------------
@@ -13281,6 +13128,124 @@ impl From<Term> for ExitReason {
 // `ProcessState` directly. `ProcessTable` keeps a thin inherent wrapper for
 // each so its several hundred existing callers are untouched, which is what
 // lets the walk move one body at a time with the suite green throughout.
+
+/// Remove a process during VM halt, without delivering exit or DOWN signals.
+///
+/// The halt counterpart of [`exit_process`]: it retires the same
+/// relationships so no survivor keeps a dangling reference, but it delivers
+/// nothing, because the VM the observers live in is going away too.
+///
+/// Written against [`ResidentOwner`] for the same reason as the exit walk -
+/// one body, either owner.
+pub(crate) fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
+    let Some(exact_pid) = owner.resident_pid(pid) else {
+        return;
+    };
+    queue_fiber_apply_cancel(owner, pid);
+    resolve_pending_introspect_on_exit(owner, pid);
+    let Some((monitors_out, monitors_in, suspended_by)) = owner.with_resident_mut(pid, |proc| {
+        proc.transition_to_exiting(ExitStatusReason { is_normal: true });
+        // The monitor/link cluster lives behind the lazy rare box. A
+        // process with no monitors (common) has `rare_opt() == None` and
+        // we collect empties without forcing the allocation.
+        let monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)> =
+            proc.rare_opt().map_or(Vec::new(), |r| {
+                r.monitors_out
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
+        // Collect monitors_in keys (we will NOT push DOWN signals).
+        let monitors_in: Vec<DreamRef> = proc
+            .rare_opt()
+            .map_or(Vec::new(), |r| r.monitors_in.keys().cloned().collect());
+        let suspended_by: Vec<Pid> = proc
+            .rare_opt()
+            .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
+        (monitors_out, monitors_in, suspended_by)
+    }) else {
+        return;
+    };
+
+    // Symmetric cleanup of monitors_out (dying process WAS the watcher):
+    // drop each target's monitors_in entry pointing at this now-dead process
+    // so a later exit on the target does not iterate a stale watcher pid.
+    for (ref_id, monitor_target) in &monitors_out {
+        if let Some(target_pid) = monitor_target.process_pid() {
+            owner.with_resident_mut(target_pid, |target_proc| {
+                target_proc
+                    .rare_opt_mut()
+                    .map(|r| r.monitors_in.remove(ref_id));
+            });
+        }
+        owner.take_monitor_tag(ref_id);
+    }
+
+    // Symmetric cleanup of suspend monitors (target half only, same as
+    // exit_process): each suspender's `suspending` set still names this
+    // now-dead pid; drop those entries.
+    release_suspends_by(owner, &exact_pid);
+    // Origin half, SIBLING-owned targets (#138): route a release to each
+    // sibling target's owner, as in `exit_process`.
+    release_remote_suspends_by(owner, &exact_pid);
+    // Dist-port parks (`busy_dist_port`): drop the dying sender from every
+    // busy distribution port's parked set (same rationale as `exit_process`).
+    release_dist_parks_of(owner, &exact_pid);
+    for suspender_pid in &suspended_by {
+        owner.with_resident_mut(suspender_pid, |suspender_proc| {
+            if let Some(r) = suspender_proc.rare_opt_mut() {
+                r.suspending.remove(&exact_pid);
+            }
+        });
+    }
+
+    // Drop the dying process's own monitors_out entries from the
+    // custom-tag registry (same as exit_process does for monitors_out).
+    // The monitors_in refs are now dead (no DOWN will fire); drop any
+    // custom tags associated with them too.
+    for ref_id in &monitors_in {
+        owner.take_monitor_tag(ref_id);
+    }
+
+    // Drain alias_table entries owned by the halting process (same reason
+    // as in exit_process: prevents stale dead-pid entries accumulating).
+    let (abandoned_callers, closing_pid) = {
+        let mut aliases = owner
+            .state()
+            .alias_table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let callers = aliases.take_channel_monitors(&exact_pid);
+        aliases.remove_owned_by(&exact_pid);
+        // See `exit_process`: this lock pairing closes the registration vs
+        // exit race. Halt does not deliver DOWN, so dropping these senders
+        // makes callers observe VM closure instead of a fabricated reason.
+        let closing = owner
+            .state()
+            .pid_directory
+            .begin_close_for_vm_halt(&exact_pid);
+        (callers, closing)
+    };
+
+    // Unregister any name held by the halting process. After the live-set
+    // removal above, for the reason `exit_process` spells out.
+    owner
+        .state()
+        .name_registry
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
+
+    drop(abandoned_callers);
+
+    // Retire the resident from its owner and settle the exact directory close.
+    owner.retire_exited_resident(
+        pid,
+        ResidentCloseClaim::from_closing(
+            closing_pid.expect("a halted resident retains exact close authority"),
+        ),
+    );
+}
 
 /// Exit a process: send the exit signal to `pid`, propagate to links, deliver
 /// DOWN to monitors, and retire it from its owner.

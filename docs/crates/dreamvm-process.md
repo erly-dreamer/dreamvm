@@ -77,10 +77,13 @@ Neither surface absorbs the other: distribution queues, the name registry,
 and the alias table stay on `ProcessState` rather than joining the curated BIF
 boundary.
 
-The exit path is the first body on the seam. Its methods are free functions
-over `&mut impl ResidentOwner` and `ProcessTable` keeps a thin inherent wrapper
-for each, so existing callers are untouched and the walk moves one body at a
-time. Where both owners run the same body, they cannot answer differently.
+The two removal walks are the first bodies on the seam: `exit_process`, which
+propagates exit signals and DOWNs before retiring the process, and
+`remove_process_halted`, which retires the same relationships during VM halt
+without delivering anything. Both are free functions over
+`&mut impl ResidentOwner`, and `ProcessTable` keeps a thin inherent wrapper for
+each, so existing callers are untouched. Where both owners run the same body,
+they cannot answer differently.
 
 ### Move-only tokens for the resident boundary
 
