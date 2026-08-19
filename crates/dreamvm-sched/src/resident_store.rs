@@ -1542,6 +1542,70 @@ impl ResidentStore {
         .then(|| process.pid.clone()))
     }
 
+    /// Read one resident in place.
+    ///
+    /// The lease is the sole MUTABLE resident authority (ADR 0043); a read
+    /// needs no withdrawal, because a resident that is not leased still owns
+    /// its slot. Answers `Ok(None)` for a pid this owner does not hold.
+    pub(crate) fn with_resident<R>(
+        &self,
+        pid: &Pid,
+        read: impl FnOnce(&Process) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        let body = self.arena[address.slot.index()]
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        Ok(Some(read(&body.process)))
+    }
+
+    /// Mutate one resident under a lease that republishes its exact prior
+    /// queue membership.
+    ///
+    /// This is the ordinary shape for a field-level change that does not move
+    /// the resident between run lanes - a reduction charge, a flag, a mailbox
+    /// or timer field. The lease is real: acquisition consumes the one
+    /// membership token and `restore_origin` republishes exactly it, so an
+    /// unwind still leaves the slot recoverable.
+    ///
+    /// It deliberately CANNOT be used to change scheduling state. Under the
+    /// store the run lanes *are* the membership, so a status or priority
+    /// change has to name its new membership through a disposition
+    /// (`finish_parked`, `finish_queued`, or a close). Restoring the prior
+    /// membership around such a change would leave a runnable resident off
+    /// every lane - a silently lost wake. The debug tripwire below is what
+    /// keeps a mechanical conversion of an old `get_mut` call site honest.
+    pub(crate) fn with_resident_mut<R>(
+        &mut self,
+        pid: &Pid,
+        write: impl FnOnce(&mut Process) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        let Some(mut lease) = self.lease_pid(pid)? else {
+            return Ok(None);
+        };
+        #[cfg(debug_assertions)]
+        let before = (
+            lease.process().status.clone(),
+            lease.process().flags.priority,
+        );
+        let value = write(lease.process_mut());
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            (
+                lease.process().status.clone(),
+                lease.process().flags.priority
+            ),
+            before,
+            "a membership-preserving resident write cannot change scheduling \
+             state; take an explicit lease and name its disposition"
+        );
+        lease.restore_origin()?;
+        Ok(Some(value))
+    }
+
     /// Select the largest local resident using the legacy deterministic tie.
     pub(crate) fn largest_process_memory(&self) -> Result<Option<(Pid, usize)>, ResidentSeatError> {
         let mut largest: Option<(Pid, usize)> = None;
@@ -5005,6 +5069,72 @@ mod tests {
             assert_eq!(lease.body().process.pid, expected);
             lease.finish_parked();
         }
+    }
+
+    #[test]
+    fn a_membership_preserving_write_keeps_the_queued_resident_in_place() {
+        let mut fixture = Fixture::new();
+        let (first, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let (second, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let (third, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let (parked, _) = fixture.seat(ProcessPriority::Low, InitialMembership::Parked);
+        let before = fixture.queue_state();
+
+        // The middle of a lane is the interesting case: withdrawing it opens a
+        // gap that the restore has to close again in the same place.
+        let charged = fixture
+            .store
+            .with_resident_mut(&second, |process| {
+                process.reductions = process.reductions.saturating_add(7);
+                process.reductions
+            })
+            .expect("the fixture resident is seated")
+            .expect("the store owns the resident");
+        assert_eq!(charged, 7);
+        assert_eq!(
+            fixture
+                .store
+                .with_resident_mut(&parked, |process| {
+                    process.flags.trap_exit = true;
+                    process.flags.trap_exit
+                })
+                .expect("the fixture resident is seated"),
+            Some(true)
+        );
+        assert_eq!(
+            fixture.queue_state(),
+            before,
+            "a membership-preserving write leaves every lane byte-identical"
+        );
+
+        assert_eq!(
+            fixture
+                .store
+                .with_resident(&second, |process| process.reductions)
+                .expect("the fixture resident is seated"),
+            Some(7)
+        );
+
+        for expected in [first, second, third] {
+            let lease = fixture
+                .store
+                .dequeue()
+                .expect("valid queue")
+                .expect("every queued resident survives in order");
+            assert_eq!(lease.process().pid, expected);
+            lease.finish_parked();
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "membership-preserving resident write")]
+    fn a_membership_preserving_write_refuses_a_scheduling_change() {
+        let mut fixture = Fixture::new();
+        let (pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let _ = fixture.store.with_resident_mut(&pid, |process| {
+            // A wake has to name its new membership through a disposition.
+            process.status = ProcessStatus::Runnable;
+        });
     }
 
     #[test]
