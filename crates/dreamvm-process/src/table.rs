@@ -18058,7 +18058,7 @@ mod tests {
                     Signal::UnlinkAck { from, .. } => format!("UnlinkAck({})", index(from)),
                     Signal::Monitor { ref_id, .. } => format!("Monitor({})", ref_index(ref_id)),
                     Signal::Demonitor { .. } => "Demonitor".to_owned(),
-                    other => format!("{}", signal_kind_name(other)),
+                    other => signal_kind_name(other).to_string(),
                 })
                 .collect();
             let rare = process.rare_opt();
