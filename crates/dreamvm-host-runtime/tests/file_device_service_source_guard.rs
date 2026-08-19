@@ -83,7 +83,7 @@ fn scheduler_context_exposes_only_device_mailbox_semantics() {
             .join("src")
             .join("process_kernel.rs"),
     );
-    let context = rust_item(&source, "impl FileDeviceServiceContext<'_>");
+    let context = rust_item(&source, "impl FileDeviceServiceContext<'_, '_>");
     for required in [
         "publish_reserved_mailbox",
         "mailbox_is_resident",

@@ -176,11 +176,26 @@ store-backed owner leases the resident out of its arena for the visit and no
 borrowed resident state may outlive the call. A write that changes scheduling
 state names a separate entry, so the store can derive the resident's new
 run-lane membership from the status transition instead of republishing stale
-membership around a flip. Three shapes cannot become a scoped visit yet, and
-each belongs to a later slice: a task seat, which holds a `&mut Process` for as
-long as the seated task lives; the nonresident file-device service, which
-borrows a table rather than a kernel and converts with its own boundary; and
-the semantic operations that reach the resident half through `ResidentOps`.
+membership around a flip. Two shapes cannot become a scoped visit yet, and each
+belongs to a later slice: a task seat, which holds a `&mut Process` for as long
+as the seated task lives, and the semantic operations that reach the resident
+half through `ResidentOps`.
+
+The two nonresident boundaries, the file-device bridge and the NIF resource
+callback environment, name an owner rather than a table. Each genuinely needs
+both halves (spawn defaults, VM identity, the atom table, registered names and
+the export lookup are resident-independent state, while seating a mailbox,
+observing liveness and delivering a message are resident work), so each carries
+the pair as one value: its owner's `ResidentOps` binding, made once by the
+driving kernel with no current resident, because neither boundary drives a
+slice. Seating a runtime mailbox is the owner's own transaction rather than the
+caller's, since the process record is built from state the caller cannot reach:
+the table installs a reserved process directly, and the store joins the armed
+private reservation to a runtime candidate and publishes the pid only once the
+slot is installed. A resource destructor's send is likewise the owner's, and it
+is deliberately distinct from a process-bound NIF send: OTP runs destructors in
+a no-process environment, so there is no caller-liveness question and no sender
+trace, while target admission is unchanged.
 
 Reading resident-independent state names the state half rather than the
 resident owner it is reached through, because `ProcessTable` and `ProcessState`

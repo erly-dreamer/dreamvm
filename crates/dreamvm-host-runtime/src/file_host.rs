@@ -394,7 +394,7 @@ impl FileDeviceDriver {
 
     /// Drain any pending births/deaths into the tracked device set, creating a
     /// mailbox slot for each new device pid.
-    fn apply_lifecycle(&mut self, context: &mut FileDeviceServiceContext<'_>) {
+    fn apply_lifecycle(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) {
         loop {
             match self.lifecycle_rx.try_recv() {
                 Ok(DeviceLifecycle::Spawned {
@@ -444,7 +444,7 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
         std::any::type_name::<Self>()
     }
 
-    fn drive(&mut self, context: &mut FileDeviceServiceContext<'_>) -> u32 {
+    fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32 {
         self.apply_lifecycle(context);
 
         // Drain each live device pid's mailbox and ship every message to the

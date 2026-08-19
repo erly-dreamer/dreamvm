@@ -142,8 +142,18 @@ fn receive_any_ends_the_resident_borrow_before_park_mutation() {
     assert!(take < beam_recv.find("clear_fiber_wake").unwrap());
     assert!(take < beam_recv.find("set_fiber_park(FiberPark::RecvAny").unwrap());
 
-    let context = rust_item(&kernel, "impl FileDeviceServiceContext<'_>");
-    assert!(context.contains("ResidentOps::bind(self.table, None)"));
+    // The device context names an owner's `ResidentOps` binding, not the
+    // storage behind it: the kernel binds once at the drive site with no
+    // current resident, because the file-device service drives no slice.
+    let declaration = rust_item(&kernel, "pub struct FileDeviceServiceContext<'a, 'scope>");
+    assert!(declaration.contains("residents: &'a mut ResidentOps<'scope>"));
+    assert!(!declaration.contains("ProcessTable"));
+
+    let drive_site = rust_item(&kernel, "pub(crate) fn drive_file_device_service_with(");
+    assert!(drive_site.contains("ResidentOps::bind(table, None)"));
+
+    let context = rust_item(&kernel, "impl FileDeviceServiceContext<'_, '_>");
     assert!(context.contains("take_native_message_with_residents"));
     assert!(!context.contains("dreamvm_rust_process::take_native_message("));
+    assert!(!context.contains("ResidentOps::bind"));
 }

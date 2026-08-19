@@ -105,7 +105,7 @@ use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
 use dreamvm_process::{
-    DistMonitorTarget, ExitReason, ProcessStatus, ProcessTable, RegName,
+    DistMonitorTarget, ExitReason, ProcessStatus, ProcessTable, RegName, ResidentOps,
 };
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
@@ -117,56 +117,61 @@ use erly_symbols::Pid as ErlPid;
 
 const NATIVE_RESOURCE_FINALIZER_BATCH: usize = 64;
 
-/// The NIF resource callback environment, which borrows a table not a kernel.
+/// The NIF resource callback environment, which names an owner not a table.
 ///
-/// Its reads below still name the table rather than the resident-independent
-/// state half, because it holds no kernel and has no state accessor to reach.
-/// It genuinely needs both halves: identity, registered names and the export
-/// lookup are state, while `is_process_alive` is resident work. It converts
-/// with its own boundary, as one value carrying the two halves.
-struct SchedulerResourceCallbackEnv<'a> {
-    atom_table: &'a AtomTable,
-    table: &'a mut ProcessTable,
+/// A resource destructor genuinely needs both halves of its owner: identity,
+/// the atom table, registered names and the export lookup are
+/// resident-independent state, while liveness and delivery are resident work.
+/// It carries the pair as one value -- the owner's own [`ResidentOps`]
+/// binding -- so the environment never names the storage behind either half
+/// and needs no change when the resident store becomes that storage.
+///
+/// Finalizers run at a scheduler boundary with no resident of its own, so the
+/// binding comes from [`ProcessKernel::with_resident_ops`] rather than from a
+/// run slice.
+struct SchedulerResourceCallbackEnv<'a, 'scope> {
+    residents: &'a mut ResidentOps<'scope>,
 }
 
-impl dreamvm_bif_traits::NifReferenceMint for SchedulerResourceCallbackEnv<'_> {
+impl dreamvm_bif_traits::NifReferenceMint for SchedulerResourceCallbackEnv<'_, '_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         let counter = dreamvm_term::next_ref_counter();
         let words = dreamvm_term::ref_counter_words(counter);
-        self.table
+        self.residents
             .identity_domain()
             .mint_ref(words)
             .expect("fresh resource callback ref has valid words")
     }
 }
 
-impl dreamvm_bif_traits::NifExternalTermDecoder for SchedulerResourceCallbackEnv<'_> {
+impl dreamvm_bif_traits::NifExternalTermDecoder for SchedulerResourceCallbackEnv<'_, '_> {
     fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
         dreamvm_bif_erlang::decode_nif_external_term(
             data,
             safe,
-            self.atom_table,
-            self.table.export_lookup().map(Arc::as_ref),
-            self.table.identity_domain(),
+            self.residents.atom_table(),
+            self.residents.export_lookup().map(Arc::as_ref),
+            self.residents.identity_domain(),
         )
     }
 }
 
-impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv<'_> {
+impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv<'_, '_> {
     fn local_node(&self) -> erly_symbols::Atom {
-        self.table.local_node().clone()
+        self.residents.local_node()
     }
 
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
-        self.table.local_pid_domain()
+        self.residents.local_pid_domain()
     }
 
     fn resource_identity_domain(&mut self) -> dreamvm_term::VmIdentityDomain {
-        self.table.identity_domain().clone()
+        self.residents.identity_domain().clone()
     }
 
     fn intern_atom(&mut self, name: &str) -> Result<Term, dreamvm_error::Exception> {
-        self.atom_table
+        self.residents
+            .atom_table()
             .intern(name)
             .map(Term::atom_indexed)
             .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
@@ -176,43 +181,45 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
         &mut self,
         bytes: &[u8],
     ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
-        self.atom_table
+        self.residents
+            .atom_table()
             .intern_latin1(bytes)
             .map(|atom| atom.atom().clone())
             .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
     }
 
     fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
-        self.atom_table
+        self.residents
+            .atom_table()
             .existing_latin1(bytes)
             .map(|atom| atom.atom().clone())
     }
 
     fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
-        pid.local_parts(self.table.identity_domain())?;
+        pid.local_parts(self.residents.identity_domain())?;
         Some(pid.clone())
     }
 
     fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
-        if pid.local_parts(self.table.identity_domain()).is_none() {
+        if pid.local_parts(self.residents.identity_domain()).is_none() {
             return false;
         }
-        self.table.is_alive_observed(pid)
+        self.residents.is_alive_observed(pid)
     }
 
     fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
-        let name = self.atom_table.existing(name.as_str())?;
-        match self.table.whereis_name(&name) {
+        let name = self.residents.atom_table().existing(name.as_str())?;
+        match self.residents.whereis_name(&name) {
             Some(RegName::Pid(pid)) => Some(pid),
             Some(RegName::Port(_)) | None => None,
         }
     }
 
     fn nif_send(&mut self, target: &dreamvm_term::Pid, msg: Term) -> bool {
-        let Some(prepared) = self.table.prepare_nif_callback_send(target) else {
+        let Some(prepared) = self.residents.prepare_nif_callback_send(target) else {
             return false;
         };
-        self.table.commit_nif_send(prepared, &msg);
+        self.residents.commit_nif_send(prepared, &msg);
         true
     }
 }
@@ -2268,12 +2275,11 @@ impl Scheduler {
     }
 
     fn drain_native_resource_finalizers(&mut self) -> usize {
-        let mut callback_env = SchedulerResourceCallbackEnv {
-            atom_table: &self.env.atom_table,
-            table: &mut self.kernel.table,
-        };
-        self.native_resource_domain
-            .drain_finalizers(&mut callback_env, NATIVE_RESOURCE_FINALIZER_BATCH)
+        let domain = Arc::clone(&self.native_resource_domain);
+        self.kernel.with_resident_ops(|residents| {
+            let mut callback_env = SchedulerResourceCallbackEnv { residents };
+            domain.drain_finalizers(&mut callback_env, NATIVE_RESOURCE_FINALIZER_BATCH)
+        })
     }
 
     /// Register one ERTS preloaded module's loaded-state and export metadata.

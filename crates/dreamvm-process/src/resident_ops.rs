@@ -36,7 +36,7 @@ use crate::{
     PreparedNifSend, Process, ProcessPriority, ProcessStatus, RegName, SendError, SeqTraceToken,
     Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
-use crate::{LocalPidKey, ProcessTable};
+use crate::{FreshPidReservation, LocalPidKey, ProcessTable};
 
 #[doc(hidden)]
 pub type VisitProcess<C> = fn(&C, &Pid, &mut dyn for<'resident> FnMut(Option<&'resident Process>));
@@ -186,7 +186,9 @@ declare_resident_semantic_callbacks! {
         fn deliver_exit_reset(target: &Pid, msg: Term) -> Option<Pid>;
         fn try_deliver_local_pid_user_fast(caller: &Pid, target: &Pid, msg: &Term) -> FastSend;
         fn prepare_nif_send(caller: &Pid, target: &Pid) -> Option<PreparedNifSend>;
+        fn prepare_nif_callback_send(target: &Pid) -> Option<PreparedNifSend>;
         fn commit_nif_send(prepared: PreparedNifSend, msg: &Term) -> ();
+        fn publish_runtime_mailbox(pid: &Pid, reservation: FreshPidReservation) -> bool;
         fn try_spawn_beam_from(
             parent: &Pid,
             opts: SpawnOpts,
@@ -895,8 +897,28 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::prepare_nif_send(self, caller, target)
     }
 
+    fn prepare_nif_callback_send(&mut self, target: &Pid) -> Option<PreparedNifSend> {
+        ProcessTable::prepare_nif_callback_send(self, target)
+    }
+
     fn commit_nif_send(&mut self, prepared: PreparedNifSend, msg: &Term) {
         ProcessTable::commit_nif_send(self, prepared, msg);
+    }
+
+    fn publish_runtime_mailbox(&mut self, pid: &Pid, reservation: FreshPidReservation) -> bool {
+        if ProcessTable::owns(self, pid) {
+            drop(reservation);
+            return false;
+        }
+        let defaults = ProcessTable::spawn_defaults(self).get();
+        let process = Process::new_with_defaults(
+            ProcessTable::identity_domain(self).clone(),
+            pid.clone(),
+            SpawnOpts::default(),
+            &defaults,
+        );
+        ProcessTable::install_reserved_process(self, process, reservation);
+        true
     }
 
     fn try_spawn_beam_from(
@@ -1594,6 +1616,12 @@ impl<'a> ResidentOps<'a> {
         crate::process_services::is_local_node(self.backend.identity_domain(), node)
     }
 
+    /// Return the VM identity retained by native local-PID handles.
+    #[must_use]
+    pub fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+        crate::process_services::local_pid_domain(self.backend.identity_domain())
+    }
+
     /// Return the provenance-bearing identity of a resident process.
     #[must_use]
     pub fn resident_pid(&self, pid: &Pid) -> Option<Pid> {
@@ -1796,6 +1824,32 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn commit_nif_send(&mut self, prepared: PreparedNifSend, msg: &Term) {
         self.backend.commit_nif_send(prepared, msg);
+    }
+
+    /// Reserve a send from a process-independent native callback.
+    ///
+    /// OTP runs a resource destructor in a no-process NIF environment, so this
+    /// admits the target exactly as [`Self::prepare_nif_send`] does but asks no
+    /// caller-liveness question and stages no sender trace. Pair it with
+    /// [`Self::commit_nif_send`].
+    pub fn prepare_nif_callback_send(&mut self, target: &Pid) -> Option<PreparedNifSend> {
+        self.backend.prepare_nif_callback_send(target)
+    }
+
+    /// Seat one already reserved runtime mailbox as a taskless resident.
+    ///
+    /// The nonresident file-device bridge is the only host that mints its PID
+    /// before its mailbox is seated, so the reservation arrives already
+    /// armed and private and this call is what makes it resident. Answers
+    /// `false`, consuming the reservation, when the supposedly fresh pid is
+    /// already resident.
+    ///
+    /// The process record is built by the owner rather than the caller: the
+    /// spawn defaults and identity domain it needs live in the owner's
+    /// resident-independent half, and a caller that has neither half cannot
+    /// reach them.
+    pub fn publish_runtime_mailbox(&mut self, pid: &Pid, reservation: FreshPidReservation) -> bool {
+        self.backend.publish_runtime_mailbox(pid, reservation)
     }
 
     /// Borrow the installed export lookup for a synchronous code query.

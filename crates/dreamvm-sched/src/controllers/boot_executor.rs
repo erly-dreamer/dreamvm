@@ -2399,7 +2399,7 @@ mod tests {
             fn type_name(&self) -> &'static str {
                 "quiet_device"
             }
-            fn drive(&mut self, _context: &mut crate::FileDeviceServiceContext<'_>) -> u32 {
+            fn drive(&mut self, _context: &mut crate::FileDeviceServiceContext<'_, '_>) -> u32 {
                 0
             }
             fn is_closed(&self) -> bool {

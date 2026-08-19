@@ -22,8 +22,9 @@ use dreamvm_process::{
     ProcessPriority, ProcessStatus, ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteState,
     RouteEpoch, RuntimePidPublication, RuntimeResidentCandidate, RuntimeResidentPhase,
 };
+use dreamvm_process::{ProcessState, SpawnOpts};
 #[cfg(feature = "beam")]
-use dreamvm_process::{ProcessState, SpawnIntent, SpawnLimitError, SpawnOpts};
+use dreamvm_process::{SpawnIntent, SpawnLimitError};
 use dreamvm_term::{OffHeapTerm, Pid, Ref as DreamRef, VmIdentityDomain};
 
 #[cfg(feature = "beam")]
@@ -1193,6 +1194,56 @@ impl ResidentStore {
             enqueue,
             pending_spawn,
         })
+    }
+
+    /// Seat one already reserved runtime mailbox as a taskless resident.
+    ///
+    /// The nonresident file-device bridge is the only host that mints its PID
+    /// before its mailbox is seated, so its reservation arrives armed and
+    /// private. `bind_fresh_runtime_process` joins that reservation to a
+    /// concrete candidate and this transaction publishes the pid only once the
+    /// slot is installed, so a failed seat leaves no discoverable pid behind.
+    ///
+    /// Answers `false`, consuming the reservation, when the supposedly fresh
+    /// pid already names a resident.
+    pub(crate) fn publish_runtime_mailbox(
+        &mut self,
+        state: &mut ProcessState,
+        pid: &Pid,
+        reservation: dreamvm_process::FreshPidReservation,
+    ) -> bool {
+        if !matches!(self.observe(pid), Ok(None)) {
+            drop(reservation);
+            return false;
+        }
+        let defaults = state.spawn_defaults().get();
+        let process = Process::new_with_defaults(
+            state.identity_domain().clone(),
+            pid.clone(),
+            SpawnOpts::default(),
+            &defaults,
+        );
+        let home = self.home();
+        let Ok(reserved) = state.bind_fresh_runtime_process(process, reservation, home) else {
+            return false;
+        };
+        let Ok((candidate, mut publication)) = reserved.into_runtime_admission() else {
+            return false;
+        };
+        let Ok(seat) = self.prepare_runtime_seat(
+            candidate,
+            &publication,
+            ResidentExecution::Active(ActiveExecution::Taskless),
+            InitialMembership::Parked,
+        ) else {
+            return false;
+        };
+        let resident = seat.install();
+        if !publication.try_publish() {
+            return false;
+        }
+        let _ = resident.commit();
+        true
     }
 
     fn prepare_seat_inner(

@@ -244,6 +244,26 @@ impl ResidentAccess<'_> {
         }
     }
 
+    /// Seat one already reserved runtime mailbox under this owner.
+    ///
+    /// The nonresident file-device bridge is the only caller, and it drives no
+    /// slice, so it always reaches this through the unleased arm. A resident
+    /// running its own slice does not mint device mailboxes.
+    fn publish_runtime_mailbox(
+        &mut self,
+        state: &mut ProcessState,
+        pid: &DreamPid,
+        reservation: dreamvm_process::FreshPidReservation,
+    ) -> bool {
+        match self {
+            Self::Current(_) => {
+                drop(reservation);
+                Self::no_unleased_owner("seating a runtime mailbox")
+            }
+            Self::Unleased(store) => store.publish_runtime_mailbox(state, pid, reservation),
+        }
+    }
+
     fn resident_pids(&self) -> Vec<DreamPid> {
         match self {
             Self::Current(lease) => lease.resident_pids(),
@@ -355,6 +375,16 @@ impl ResidentAccess<'_> {
     /// way in. That is a scheduler bug, not a runtime condition.
     fn no_leased_owner(operation: &'static str) -> ! {
         panic!("{operation} is self-directed and needs the leased resident that owns it")
+    }
+
+    /// Nonresident boundary work has no resident to run under.
+    ///
+    /// The file-device bridge owns no process and drives no slice, so reaching
+    /// one of its operations from a leased owner means the operation acquired
+    /// a resident on the way in. That is a scheduler bug, not a runtime
+    /// condition.
+    fn no_unleased_owner(operation: &'static str) -> ! {
+        panic!("{operation} is nonresident boundary work and cannot run under a leased resident")
     }
 
     fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
@@ -568,7 +598,9 @@ impl ResidentCallbackContext<'_, '_> {
                 deliver_exit_reset: Self::deliver_exit_reset,
                 try_deliver_local_pid_user_fast: Self::try_deliver_local_pid_user_fast,
                 prepare_nif_send: Self::prepare_nif_send,
+                prepare_nif_callback_send: Self::prepare_nif_callback_send,
                 commit_nif_send: Self::commit_nif_send,
+                publish_runtime_mailbox: Self::publish_runtime_mailbox,
                 try_spawn_beam_from: Self::try_spawn_beam_from,
                 try_spawn_beam_link: Self::try_spawn_beam_link,
                 link: Self::link,
@@ -1992,6 +2024,37 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.prepare_nonresident_nif_send(target)
     }
 
+    fn prepare_nif_callback_send(
+        &mut self,
+        target: &DreamPid,
+    ) -> Option<dreamvm_process::PreparedNifSend> {
+        target.local_parts(self.state.identity_domain())?;
+        if let Some(target) = self.read_process(target, |process| {
+            process.and_then(|process| {
+                (!matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                ))
+                .then(|| process.pid.clone())
+            })
+        }) {
+            if self.state.inbox_directory_installed() {
+                self.ingest(&target);
+            }
+            return Some(dreamvm_process::PreparedNifSend::resident(target));
+        }
+        self.state.prepare_nonresident_nif_send(target)
+    }
+
+    fn publish_runtime_mailbox(
+        &mut self,
+        pid: &DreamPid,
+        reservation: dreamvm_process::FreshPidReservation,
+    ) -> bool {
+        self.residents
+            .publish_runtime_mailbox(self.state, pid, reservation)
+    }
+
     fn commit_nif_send(&mut self, prepared: dreamvm_process::PreparedNifSend, message: &Term) {
         if let Some(target) = prepared.resident_target().cloned() {
             let outcome = self
@@ -2969,73 +3032,48 @@ pub(crate) struct NativePlacementCapacity;
 /// This context deliberately exposes no process-table handle and no resident
 /// execution-owner operation. The file-device bridge may publish the mailbox
 /// for an already reserved device PID, classify whether that mailbox remains
-/// resident, and consume its messages with native receive semantics. Process
-/// storage and ingress remain owned by the current process table.
+/// resident, and consume its messages with native receive semantics.
+///
+/// It names an owner rather than a table. The bridge needs both halves --
+/// spawn defaults and VM identity are resident-independent state, while
+/// seating a mailbox and consuming its messages is resident work -- and its
+/// owner's [`ResidentOps`] binding is the one value that carries the pair. The
+/// binding is made once by the driving kernel, because the service is
+/// nonresident: it owns no process and drives no slice, so it never has a
+/// current resident.
 #[cfg(feature = "beam")]
 #[doc(hidden)]
-pub struct FileDeviceServiceContext<'a> {
-    table: &'a mut ProcessTable,
+pub struct FileDeviceServiceContext<'a, 'scope> {
+    residents: &'a mut ResidentOps<'scope>,
 }
 
 #[cfg(feature = "beam")]
-impl FileDeviceServiceContext<'_> {
+impl FileDeviceServiceContext<'_, '_> {
     /// Publish one reserved file-device mailbox before its host returns the PID.
     ///
     /// Returns `false` only when the supposedly fresh PID is already resident.
     /// The rejected reservation is consumed without changing the existing
     /// resident.
     ///
-    /// The spawn-default and identity reads below still name the table rather
-    /// than the resident-independent state half, because this context borrows a
-    /// table and has no state accessor to reach. They convert with the rest of
-    /// the file-device boundary.
+    /// The process record is built by the owner, not here: the spawn defaults
+    /// and identity domain it needs live in the owner's resident-independent
+    /// half, which this context deliberately cannot reach around.
     pub fn publish_reserved_mailbox(
         &mut self,
         pid: &DreamPid,
         reservation: dreamvm_process::FreshPidReservation,
     ) -> bool {
-        if self.table.owns(pid) {
-            drop(reservation);
-            return false;
-        }
-        let defaults = self.table.spawn_defaults().get();
-        let process = dreamvm_process::Process::new_with_defaults(
-            self.table.identity_domain().clone(),
-            pid.clone(),
-            SpawnOpts::default(),
-            &defaults,
-        );
-        self.table.install_reserved_process(process, reservation);
-        true
+        self.residents.publish_runtime_mailbox(pid, reservation)
     }
 
     /// Classify whether this scheduler still owns the device mailbox.
-    ///
-    /// This context borrows the table directly rather than a kernel, so it has
-    /// no scoped visitor to reach. The file-device service is nonresident and
-    /// converts with the rest of its own boundary.
     pub fn mailbox_is_resident(&self, pid: &DreamPid) -> bool {
-        self.table.get(pid).is_some()
+        self.residents.resident_pid(pid).is_some()
     }
 
     /// Consume one device message with the native receive trace semantics.
     pub fn take_mailbox_message(&mut self, pid: &DreamPid) -> Option<Term> {
-        self.with_resident_ops(|residents| {
-            dreamvm_rust_process::take_native_message_with_residents(residents, pid)
-        })
-    }
-
-    /// Run one process-aware operation sequence against the device mailboxes.
-    ///
-    /// The file-device service is nonresident: it owns no process and drives
-    /// no slice, so it never has a current resident. Binding here rather than
-    /// at each consumer keeps the storage named once per owner.
-    fn with_resident_ops<R>(
-        &mut self,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
-    ) -> R {
-        let mut residents = ResidentOps::bind(self.table, None);
-        run(&mut residents)
+        dreamvm_rust_process::take_native_message_with_residents(self.residents, pid)
     }
 }
 
@@ -3052,7 +3090,7 @@ pub trait FileDeviceServiceDriver: Send {
     fn type_name(&self) -> &'static str;
 
     /// Publish pending births and drain live device mailboxes once.
-    fn drive(&mut self, context: &mut FileDeviceServiceContext<'_>) -> u32;
+    fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32;
 
     /// Whether the lifecycle source closed and the driver can be dropped.
     fn is_closed(&self) -> bool;
@@ -6889,7 +6927,10 @@ impl ProcessKernel {
             return false;
         };
         let started = Instant::now();
-        let messages = service.drive(&mut FileDeviceServiceContext { table });
+        let mut residents = ResidentOps::bind(table, None);
+        let messages = service.drive(&mut FileDeviceServiceContext {
+            residents: &mut residents,
+        });
         observe(service.type_name(), messages, started.elapsed());
         if service.is_closed() {
             *file_device_service = None;

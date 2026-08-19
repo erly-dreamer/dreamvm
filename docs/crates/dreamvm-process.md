@@ -1242,6 +1242,18 @@ The scheduler-facing native-host drive boundary also stops accepting
 host's current lease scope. This crate retains the lower semantic operations
 needed by that facade, not a raw lifecycle or storage escape.
 
+The same boundary covers the two nonresident scheduler surfaces, the NIF
+resource callback environment and the file-device bridge, neither of which
+holds a kernel or drives a slice. A resource destructor's send is a distinct
+owner operation from a process-bound NIF send: OTP runs destructors in a
+no-process environment, so target admission is identical while there is no
+caller-liveness question and no sender trace. Seating an already reserved
+runtime mailbox is likewise an owner operation, because the process record is
+built from spawn defaults and an identity domain the caller cannot reach. The
+table installs the reserved process directly; a store-backed owner joins the
+armed private reservation to a runtime candidate and publishes the pid only
+after its slot is installed, so a failed seat leaves no discoverable pid.
+
 The current table-backed operation atomically takes one native mailbox message
 and its inline three-state sequential-trace token under one resident borrow.
 The native host semantic adapter applies preserve, reset, or install semantics
