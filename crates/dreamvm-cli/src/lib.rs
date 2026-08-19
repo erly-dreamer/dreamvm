@@ -1213,34 +1213,51 @@ fn argv0_basename(argv0: &str) -> &str {
     name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
 }
 
-/// Recognise OTP's `peer` module spawning a child node over a stdio control
-/// connection (`peer:start(#{connection => standard_io})`).
+/// The launcher's own name, as clap sees it: `-`-leading tokens that belong to
+/// `dreamvm` itself and must never be read as emulator flags.
 ///
-/// `peer:command_line/2` re-executes the emulator with an argv that ends in the
-/// pair `["-user", atom_to_list(peer)]` so the child installs `peer`'s custom
-/// user and io_server for the stdio control channel. The child carries NO clap
-/// subcommand token: the argv leads with an OTP flag (`-sname`/`-name`/`-user`),
-/// because `peer:command_line/2` assembles `NameArg ++ CmdOpts ++ StartCmd` and
-/// never a subcommand word. Without routing, that argv falls into clap parsing
-/// and dies with a usage error, so the child never writes `{started, node()}`
-/// back and `peer:start` ends in `timeout`.
+/// `Cli` declares no other top-level options -- every DREAM subcommand is a
+/// bare word -- so this is the complete carve-out from
+/// [`is_emulator_self_exec`].
+const LAUNCHER_OWN_OPTIONS: &[&str] = &["-h", "--help", "-V", "--version"];
+
+/// Recognise OTP re-executing this launcher AS THE EMULATOR.
 ///
-/// The gate is the adjacent `-user peer` pair *and* a leading OTP flag (`args`
-/// begins with `-`). Both halves keep it inert for every existing path:
-/// - `dreamvm daemon ... -name X` (forward-compat) and ct_run's `-sname ct`
-///   carry a bare `-name`/`-sname` but never `-user peer`, so gating on the
-///   pair (not on bare name flags) does not touch them.
-/// - the `iex`/`elixir` launchers pass `-user elixir` and `dreamvm erl` passes
-///   `-user dreamvm_user_io`; the value is not `peer`, so the pair never
-///   matches.
-/// - every `dreamvm <subcommand> ...` invocation (daemon, ct_run, run, ...) leads
-///   with a bare subcommand word, not a `-` flag, so the leading-flag half is
-///   false.
-fn is_peer_self_spawn(args: &[String]) -> bool {
-    args.first().is_some_and(|first| first.starts_with('-'))
-        && args
-            .windows(2)
-            .any(|pair| pair[0] == "-user" && pair[1] == "peer")
+/// OTP starts a child node by resolving `init:get_argument(progname)` on `PATH`
+/// and running it with emulator flags. That contract only holds if the program
+/// so named actually boots an emulator when handed them, which is why
+/// `expose_self_tool_commands` publishes the launcher's own basename on the VM
+/// `PATH` and why this gate exists: the child argv carries NO clap subcommand
+/// token, so without routing it falls into clap parsing and dies with a usage
+/// error. The child then never reports back and the caller ends in `timeout`.
+///
+/// Three upstream callers re-exec this way, and they do not agree on a marker
+/// flag:
+/// - `peer:command_line/2` (`lib/stdlib/src/peer.erl`) appends
+///   `["-user", atom_to_list(peer)]` so the child installs peer's stdio control
+///   user;
+/// - `slave:mk_cmd/5` (`lib/stdlib/src/slave.erl`) builds
+///   `<Prog> -detached -noinput -master <Node> -sname <Node> -s slave
+///   slave_start ...` from `progname()`, with no `-user` at all;
+/// - `ct_slave:get_cmd/2` (`lib/common_test/src/ct_slave.erl`) hardcodes the
+///   literal `"erl "` instead of reading `progname`, so it arrives through the
+///   `erl` compat basename and never reaches this gate.
+///
+/// So the gate is the leading `-`, not a flag whitelist. That single condition
+/// is already a complete discriminator against DREAM's own CLI, because a
+/// subcommand is always a bare word: `dreamvm daemon ... -name X`,
+/// `dreamvm ct_run -sname ct`, and `dreamvm run ...` all lead with the
+/// subcommand. The one class of `-`-leading argv that is genuinely the
+/// launcher's own is [`LAUNCHER_OWN_OPTIONS`], which stays with clap.
+///
+/// A whitelist of marker flags was the previous shape (`-user peer`) and it is
+/// what left `slave:start/1,2,3` broken while `peer:start/1` worked: any
+/// whitelist has to be extended for each new upstream caller, and the failure
+/// mode when it is not is a silent child-boot timeout.
+fn is_emulator_self_exec(args: &[String]) -> bool {
+    args.first().is_some_and(|first| {
+        first.starts_with('-') && !LAUNCHER_OWN_OPTIONS.contains(&first.as_str())
+    })
 }
 
 // The `crashdump` subcommand (v0.5 Z2). Self-contained so the Z1 CLI-growth
@@ -1858,18 +1875,18 @@ fn run_with_bundle_inner(
     // normal CLI command can start BEAM work.
     initialize_runtime_support();
 
-    // PEER-1: `peer:start(#{connection => standard_io})` self-spawn. OTP's
-    // `peer` module re-executes this binary (argv[0] is `dreamvm`, not a shim
-    // basename) to boot the child node, carrying `-user peer` so the child
-    // installs peer's stdio control user. The child argv has no clap subcommand
-    // token, so without this it falls into clap parsing and exits with a usage
-    // error -- the child never writes `{started, node()}` back and `peer:start`
+    // OTP re-executing this binary AS THE EMULATOR (argv[0] is `dreamvm`, not a
+    // shim basename): `peer:exec/1` and `slave:mk_cmd/5` both resolve
+    // `progname` on PATH and hand the result emulator flags. That argv has no
+    // clap subcommand token, so without this it falls into clap parsing and
+    // exits with a usage error -- the child never reports back and the caller
     // times out. Route it through the same bundle-aware OTP-flag parser the
     // `erl` shim uses, so the child sees the composed executable's application.
-    // See `is_peer_self_spawn` for why the gate is inert for daemon/ct_run.
+    // See `is_emulator_self_exec` for why the gate is inert for DREAM's own
+    // subcommands and for `--help`/`--version`.
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if is_peer_self_spawn(&args) {
+        if is_emulator_self_exec(&args) {
             return daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
                 "erl",
                 args,
@@ -3103,7 +3120,7 @@ mod unit_tests {
         assert!(!OTP_SHIM_NAMES.contains(&"erlc"));
     }
 
-    // -- peer self-spawn routing (PEER-1) --
+    // -- emulator self-exec routing --
 
     fn v(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
@@ -3114,23 +3131,22 @@ mod unit_tests {
         // `peer:start(#{connection => standard_io})` with no name: the child
         // argv is exactly `["-user", "peer"]` (peer.erl command_line/2,
         // standard_io clause).
-        assert!(is_peer_self_spawn(&v(&["-user", "peer"])));
+        assert!(is_emulator_self_exec(&v(&["-user", "peer"])));
     }
 
     #[test]
     fn peer_self_spawn_with_sname_routes() {
         // Named peer over standard_io: `-sname <N>` precedes the `-user peer`
         // pair (NameArg ++ StartCmd).
-        assert!(is_peer_self_spawn(&v(&[
+        assert!(is_emulator_self_exec(&v(&[
             "-sname", "peer42", "-user", "peer"
         ])));
     }
 
     #[test]
     fn peer_self_spawn_distribution_clause_routes() {
-        // The TCP/dist clauses append `-origin ...` after the pair; the pair is
-        // still present and adjacent.
-        assert!(is_peer_self_spawn(&v(&[
+        // The TCP/dist clauses append `-origin ...` after the pair.
+        assert!(is_emulator_self_exec(&v(&[
             "-name",
             "peer42@host",
             "-user",
@@ -3141,11 +3157,31 @@ mod unit_tests {
     }
 
     #[test]
+    fn slave_mk_cmd_vector_routes() {
+        // `slave:mk_cmd/5` (lib/stdlib/src/slave.erl) after `progname()`
+        // resolved to this launcher. No `-user` flag anywhere, which is why a
+        // `-user peer` whitelist left `slave:start/1,2,3` failing with
+        // `{error, timeout}` while `peer:start/1` worked.
+        assert!(is_emulator_self_exec(&v(&[
+            "-detached",
+            "-noinput",
+            "-master",
+            "master@host",
+            "-sname",
+            "slave@host",
+            "-s",
+            "slave",
+            "slave_start",
+            "master@host",
+            "slave_waiter_0",
+        ])));
+    }
+
+    #[test]
     fn daemon_forward_compat_name_does_not_route() {
-        // The regressed case: `dreamvm daemon --name X -- -name Y` carries bare
-        // `-name` flags but no `-user peer` pair. Leads with the `daemon`
-        // subcommand word, and lacks the pair -- both halves of the gate fail.
-        assert!(!is_peer_self_spawn(&v(&[
+        // `dreamvm daemon --name X -- -name Y` carries bare `-name` flags but
+        // leads with the `daemon` subcommand word.
+        assert!(!is_emulator_self_exec(&v(&[
             "daemon",
             "--name",
             "dream_explicit@127.0.0.1",
@@ -3157,9 +3193,9 @@ mod unit_tests {
 
     #[test]
     fn ct_run_vector_does_not_route() {
-        // ct_run boots distributed with `-sname ct` but never installs the peer
-        // user. Leads with the `ct_run` subcommand word; no `-user peer`.
-        assert!(!is_peer_self_spawn(&v(&[
+        // ct_run boots distributed with `-sname ct`, but leads with the
+        // `ct_run` subcommand word.
+        assert!(!is_emulator_self_exec(&v(&[
             "ct_run",
             "-sname",
             "ct",
@@ -3173,21 +3209,30 @@ mod unit_tests {
     }
 
     #[test]
-    fn elixir_user_flag_does_not_route() {
-        // The `iex`/`elixir` launchers pass `-user elixir`; the value is not
-        // `peer`, so the pair never matches.
-        assert!(!is_peer_self_spawn(&v(&["-user", "elixir", "+iex"])));
+    fn launcher_own_options_do_not_route() {
+        // `Cli` declares `version` and clap supplies `help`, so these four are
+        // the launcher's own `-`-leading tokens and must reach clap. Everything
+        // else that leads with `-` is an emulator flag.
+        for own in LAUNCHER_OWN_OPTIONS {
+            assert!(
+                !is_emulator_self_exec(&v(&[own])),
+                "{own} belongs to the launcher's own CLI, not to the emulator"
+            );
+        }
     }
 
     #[test]
-    fn dream_erl_user_flag_does_not_route() {
-        // `dreamvm erl` installs `-user dreamvm_user_io`; not `peer`.
-        assert!(!is_peer_self_spawn(&v(&["-user", "dreamvm_user_io"])));
+    fn elixir_user_flag_routes() {
+        // Reaching this gate at all means argv[0] was the launcher's own name
+        // rather than the `iex`/`elixir` shim basename, so these ARE emulator
+        // flags handed to a re-exec. Routing them to the `erl` tool is the
+        // whole point; only the shim basename path is dispatched earlier.
+        assert!(is_emulator_self_exec(&v(&["-user", "elixir", "+iex"])));
     }
 
     #[test]
     fn empty_args_do_not_route() {
-        assert!(!is_peer_self_spawn(&[]));
+        assert!(!is_emulator_self_exec(&[]));
     }
 
     // Cluster probe parser.

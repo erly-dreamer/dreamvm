@@ -57,6 +57,19 @@ name now joins the compat basenames DREAM already publishes on the VM `PATH` for
 `erl`, `mix`, and the rest; `progname` itself is unchanged, since OTP's is
 always a bare name too.
 
+`slave:start/1,2,3` and `slave:start_link/1,2,3` now start a node. Those arities
+take no emulator argument and re-exec whatever `progname` names, the same
+contract `peer` uses, so making the name resolve was only half of what they
+need: the launcher must also boot an emulator when it is run under its own name
+with bare emulator flags. It recognised only `peer`'s own `-user peer` marker,
+and `slave` emits no `-user` flag at all, so its child hit the launcher's
+subcommand parser, exited with a usage error, and `slave:start/3` answered
+`{error, timeout}` after 32 seconds. Any argument list that leads with a `-`
+flag other than `--help` or `--version` is now taken as an emulator invocation;
+DREAM's own subcommands are bare words, so they are unaffected. The arities that
+name the emulator explicitly (`slave:start/4,5`) and `ct_slave`, which asks for
+`erl` by name, already worked and are unchanged.
+
 `net_kernel:longnames/0` no longer contradicts the node name in use. A node
 named in `dream.toml` or `DREAM_NODE` resolved to short names whatever its
 host part looked like, so a node running `n@127.0.0.1` reported short names for

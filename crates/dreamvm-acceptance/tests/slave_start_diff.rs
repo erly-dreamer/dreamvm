@@ -1,5 +1,5 @@
 //! Differential: a node made distributed at RUNTIME can start a `slave` node
-//! and call it.
+//! and call it, through both emulator-selection paths `slave` offers.
 //!
 //! # The gap this closes
 //!
@@ -29,6 +29,34 @@
 //! case that starts a node the legacy way, which is why five upstream kernel
 //! suites recorded a single `init_per_suite` verdict and nothing after it.
 //!
+//! # Which emulator the child is, and how it got there
+//!
+//! `slave` reaches the emulator two different ways, and this file covers both
+//! because they exercise different DREAM machinery:
+//!
+//!   * `slave:start/5` takes the program name as its last argument. Passing
+//!     `"erl"` sends both engines through the `erl` BASENAME, and DREAM puts its
+//!     own `erl` compat entry first on the VM `PATH`, so the DREAM half spawns a
+//!     DREAM child, not the pinned `erl`. (Sampled directly: the child's
+//!     `/proc/<pid>/exe` is the DREAM binary and its
+//!     `erlang:system_info(system_version)` reports `DREAM`, while the OTP half's
+//!     is `beam.smp` reporting `Erlang/OTP`.) The comparison is therefore between
+//!     two engines each running their own child, which is what makes the `SAMEVM`
+//!     field below meaningful rather than tautological.
+//!
+//!   * `slave:start/3` takes no program name and calls `progname()`, i.e.
+//!     `init:get_argument(progname)`, which `mk_cmd/5` runs through `sh`. That is
+//!     the same re-exec contract `peer:exec/1` uses, and it needs two things
+//!     from DREAM: the reported progname must RESOLVE on `PATH`, and the
+//!     launcher must boot an emulator when re-executed under its own name with
+//!     bare emulator flags. Both were once false, and the second stayed false
+//!     after the first was fixed because the self-exec gate was keyed to
+//!     `peer`'s `-user peer` marker, which `slave:mk_cmd/5` does not emit.
+//!
+//! `ct_slave:get_cmd/2` (`lib/common_test/src/ct_slave.erl`) is deliberately not
+//! covered here: it hardcodes the literal `"erl "` rather than reading progname,
+//! so it arrives through the same basename path as `slave:start/5`.
+//!
 //! # What this proves (when green)
 //!
 //! From inside a node that started NON-distributed and then called
@@ -36,11 +64,13 @@
 //!
 //!   * `net_kernel:longnames/0` reports `false` (the name domain actually in
 //!     force), not `ignored`;
-//!   * `slave:start/5` returns `{ok, Node}`; and
+//!   * `os:find_executable(progname)` resolves on the origin;
+//!   * `slave:start/3,5` returns `{ok, Node}`;
+//!   * the child is the SAME emulator as the origin; and
 //!   * `rpc:call(Node, erlang, node, [])` answers with that node's own name,
 //!     so the child booted, connected back to the master, and serves calls.
 //!
-//! DREAM's three values must equal the pinned OTP's three values.
+//! DREAM's values must equal the pinned OTP's values.
 //!
 //! # Self-skip convention
 //!
@@ -93,24 +123,61 @@ fn dream_bin() -> Option<PathBuf> {
 ///
 /// The sequence is the corpus harness's own: bring distribution up at runtime
 /// with `net_kernel:start([Name, shortnames])`, then take the legacy path.
-/// `slave:start/5` is the arity `test_server_node:do_start_node_slave/6` calls,
-/// with the emulator named explicitly so both engines spawn the same child.
+/// `start_call` is the `slave:start/N` expression under test, so the two arities
+/// share one probe and differ only in how the emulator is selected.
 ///
 /// The cookie is passed through `Args`, which `slave:mk_cmd/5` appends to the
 /// child's command line. Without it the child would fall back to
 /// `$HOME/.erlang.cookie` and be rejected by a master using a test cookie.
-fn probe_expr(master: &str, slave: &str, cookie: &str) -> String {
+///
+/// `SAMEVM` compares the child's emulator IDENTITY to the origin's: the first
+/// token of `erlang:system_info(system_version)`, which is `Erlang/OTP` for
+/// C BEAM and `DREAM` here. Only the first token, so the field survives version
+/// bumps and per-node scheduler counts, and comparing against the ORIGIN rather
+/// than a hardcoded name means renaming the binary cannot make it pass wrongly.
+///
+/// `EXECRESOLVES` reports `os:find_executable(progname)` on the ORIGIN, before
+/// any child exists. It is the upstream cause of a `slave:start/3` failure, and
+/// reporting it separately keeps that regression from arriving as an opaque
+/// child-boot timeout.
+fn probe_expr(master: &str, start_call: &str) -> String {
     format!(
         "{{ok,_}} = net_kernel:start(['{master}', shortnames]), \
          L = net_kernel:longnames(), \
          {{ok,H}} = inet:gethostname(), \
-         S = (catch slave:start(H, '{slave}', \"-setcookie {cookie}\", no_link, \"erl\")), \
+         X = case init:get_argument(progname) of \
+                 {{ok,[[P]]}} -> os:find_executable(P) =/= false; \
+                 _ -> false \
+             end, \
+         S = (catch {start_call}), \
          R = case S of {{ok,N}} -> rpc:call(N, erlang, node, []); _ -> no_node end, \
-         io:format(\"LONGNAMES=~p SLAVE_OK=~p RPC=~p~n\", \
-                   [L, element(1, S) =:= ok, R]), \
+         V = case S of \
+                 {{ok,N1}} -> \
+                     case rpc:call(N1, erlang, system_info, [system_version]) of \
+                         Str when is_list(Str) -> lists:flatten(Str); \
+                         Bad -> lists:flatten(io_lib:format(\"~0p\", [Bad])) \
+                     end; \
+                 _ -> \"no_child\" \
+             end, \
+         Id = fun(Text) -> case string:lexemes(Text, \" \") of [T|_] -> T; [] -> \"none\" end end, \
+         Same = Id(V) =:= Id(lists:flatten(erlang:system_info(system_version))), \
+         io:format(\"LONGNAMES=~p SLAVE_OK=~p SAMEVM=~p EXECRESOLVES=~p RPC=~p~n\", \
+                   [L, element(1, S) =:= ok, Same, X, R]), \
          case S of {{ok,N2}} -> catch slave:stop(N2); _ -> ok end, \
          halt(0)."
     )
+}
+
+/// The `slave:start/5` call: the emulator is named explicitly, so both engines
+/// resolve it through the `erl` basename on their own `PATH`.
+fn start_5(slave: &str, cookie: &str) -> String {
+    format!("slave:start(H, '{slave}', \"-setcookie {cookie}\", no_link, \"erl\")")
+}
+
+/// The `slave:start/3` call: no emulator argument, so `slave` re-execs whatever
+/// `init:get_argument(progname)` names.
+fn start_3(slave: &str, cookie: &str) -> String {
+    format!("slave:start(H, '{slave}', \"-setcookie {cookie}\")")
 }
 
 /// Extract the single marker line the probe prints.
@@ -118,37 +185,57 @@ fn marker(output: &str) -> Option<&str> {
     output.lines().find(|line| line.starts_with("LONGNAMES="))
 }
 
-#[test]
-fn runtime_started_node_starts_and_calls_a_slave_node() {
-    let Some(otp) = require_otp("slave_start_diff") else {
+/// Pull one `key=value` field out of the marker's space-separated report.
+fn field<'a>(marker_line: &'a str, key: &str) -> &'a str {
+    marker_line
+        .split(' ')
+        .find_map(|part| part.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("marker {marker_line:?} has no {key}= field"))
+}
+
+/// The host part of a printed node atom such as `name@host` or `'name@host'`.
+fn host_of(node_atom: &str) -> String {
+    node_atom
+        .trim_matches('\'')
+        .rsplit_once('@')
+        .map(|(_, host)| host.to_owned())
+        .unwrap_or_default()
+}
+
+/// Run one arity's probe on both engines and compare.
+///
+/// `tag` distinguishes the two cases' node names, because epmd is
+/// process-global and both tests can share one process id.
+fn run_slave_differential(context: &str, tag: &str, start_call: fn(&str, &str) -> String) {
+    let Some(otp) = require_otp(context) else {
         return;
     };
     let Some(dream) = dream_bin() else {
-        eprintln!("SKIP slave_start_diff: dreamvm binary not found");
+        eprintln!("SKIP {context}: dreamvm binary not found");
         return;
     };
     let erl = otp_executable(&otp, "erl");
     let erl_dir = erl.parent().map(std::path::Path::to_path_buf);
     let Some(erl_dir) = erl_dir else {
-        eprintln!("SKIP slave_start_diff: cannot resolve the pinned OTP bin directory");
+        eprintln!("SKIP {context}: cannot resolve the pinned OTP bin directory");
         return;
     };
 
     let Some(epmd_guard) = EpmdGuard::start() else {
-        eprintln!("SKIP slave_start_diff: could not start private epmd");
+        eprintln!("SKIP {context}: could not start private epmd");
         return;
     };
     let epmd_port = epmd_guard.port().to_string();
 
-    // epmd is process-global, so the names carry the pid.
+    // epmd is process-global, so the names carry the pid and the case tag.
     let uid = std::process::id();
     let cookie = "dream_slave_start_cookie";
 
-    // `slave` builds the child command from the emulator name it was handed, and
-    // resolves it on PATH. Both engines therefore spawn the SAME pinned `erl`
-    // child: the comparison is about the master, not about two different
-    // children. The pinned bin directory goes first so a stale `erl` elsewhere
-    // on the developer's PATH cannot be picked up.
+    // The pinned bin directory goes first so a stale `erl` elsewhere on the
+    // developer's PATH cannot be picked up. It does NOT decide which emulator
+    // DREAM's child is: DREAM prepends its own compat-command directory to the
+    // VM `PATH` it hands its children, so `erl` and the launcher's own name both
+    // resolve to the binary under test.
     let path = match std::env::var_os("PATH") {
         Some(existing) => {
             let mut entries = vec![erl_dir.clone()];
@@ -158,41 +245,43 @@ fn runtime_started_node_starts_and_calls_a_slave_node() {
         None => Some(erl_dir.clone().into_os_string()),
     };
     let Some(path) = path else {
-        eprintln!("SKIP slave_start_diff: could not build a PATH containing the pinned erl");
+        eprintln!("SKIP {context}: could not build a PATH containing the pinned erl");
         return;
     };
 
     // --- ORACLE gate: the pinned OTP running the same probe. ---
+    let oracle_slave = format!("slvorcs{tag}{uid}");
     let mut oracle_cmd = Command::new(&erl);
     oracle_cmd
         .env("ERL_EPMD_PORT", &epmd_port)
         .env("PATH", &path)
         .args(["-setcookie", cookie, "-noshell", "-eval"])
         .arg(probe_expr(
-            &format!("slvorc{uid}"),
-            &format!("slvorcs{uid}"),
-            cookie,
+            &format!("slvorc{tag}{uid}"),
+            &start_call(&oracle_slave, cookie),
         ));
     let oracle =
         run_command_with_input(oracle_cmd, &[], Duration::from_secs(90)).unwrap_or_default();
     let Some(oracle_marker) = marker(&oracle) else {
         eprintln!(
-            "SKIP slave_start_diff: the pinned OTP printed no marker line \
+            "SKIP {context}: the pinned OTP printed no marker line \
              (environment cannot run the probe). Output: {oracle:?}"
         );
         return;
     };
-    if !oracle_marker.starts_with("LONGNAMES=false SLAVE_OK=true RPC=")
+    if !oracle_marker
+        .starts_with("LONGNAMES=false SLAVE_OK=true SAMEVM=true EXECRESOLVES=true RPC=")
         || !oracle_marker.contains('@')
     {
         eprintln!(
-            "SKIP slave_start_diff: the pinned OTP could not start a slave node here \
+            "SKIP {context}: the pinned OTP could not start a slave node here \
              (no loopback distribution or no spawnable child). Oracle: {oracle_marker:?}"
         );
         return;
     }
 
     // --- DREAM running the identical probe. ---
+    let dream_slave = format!("slvdrms{tag}{uid}");
     let mut dream_cmd = Command::new(&dream);
     dream_cmd
         .arg("erl")
@@ -208,20 +297,47 @@ fn runtime_started_node_starts_and_calls_a_slave_node() {
             "-eval",
         ])
         .arg(probe_expr(
-            &format!("slvdrm{uid}"),
-            &format!("slvdrms{uid}"),
-            cookie,
+            &format!("slvdrm{tag}{uid}"),
+            &start_call(&dream_slave, cookie),
         ));
     let dream_out =
         run_command_with_input(dream_cmd, &[], Duration::from_secs(120)).unwrap_or_default();
     let dream_marker = marker(&dream_out).unwrap_or_else(|| {
         panic!(
             "DREAM printed no marker line: a runtime-distributed node must reach \
-             `slave:start/5` and report, got:\n{dream_out}"
+             `slave:start` and report, got:\n{dream_out}"
         )
     });
 
-    // Both markers name their own slave node, so compare the two fields that are
+    // Asserted before the start result, because it is the upstream cause: OTP
+    // re-execs the emulator by resolving `progname` on `PATH`, and a `false`
+    // here makes `slave:start/3` fail as an opaque child-boot timeout rather
+    // than naming what broke.
+    assert_eq!(
+        field(dream_marker, "EXECRESOLVES"),
+        "true",
+        "`os:find_executable(init:get_argument(progname))` must resolve on the \
+         origin, or `slave` cannot re-exec this emulator at all.\n  \
+         OTP:   {oracle_marker}\n  DREAM: {dream_marker}"
+    );
+
+    // The child must be the same emulator as the origin, not OTP's.
+    //
+    // This assertion exists because the peer differentials spent a long time
+    // proving the wrong thing: they re-execed OTP's `beam.smp` and passed, so a
+    // test written to prove DREAM's support was proving OTP's. Comparing the
+    // child's emulator identity to the ORIGIN's is the direct observable and
+    // survives renaming the binary, where hardcoding "DREAM" would not.
+    assert_eq!(
+        field(dream_marker, "SAMEVM"),
+        "true",
+        "the slave child must be the SAME emulator as its origin; a `false` here \
+         means `slave` launched some other engine (OTP's own `beam.smp` where one \
+         is reachable), so this test is exercising OTP's slave support rather \
+         than DREAM's.\n  OTP:   {oracle_marker}\n  DREAM: {dream_marker}"
+    );
+
+    // Both markers name their own slave node, so compare the fields that are
     // engine-independent and then the RPC answer against each engine's own name.
     let oracle_fields = oracle_marker
         .rsplit_once(" RPC=")
@@ -229,24 +345,30 @@ fn runtime_started_node_starts_and_calls_a_slave_node() {
     let dream_fields = dream_marker.rsplit_once(" RPC=").expect("DREAM RPC field");
     assert_eq!(
         dream_fields.0, oracle_fields.0,
-        "net_kernel:longnames/0 and slave:start/5 on a node made distributed by \
+        "net_kernel:longnames/0 and slave:start on a node made distributed by \
          net_kernel:start/1 must match the pinned OTP.\n  OTP:   {oracle_marker}\n  DREAM: {dream_marker}"
     );
     assert_eq!(
         dream_fields.1.trim_matches('\''),
-        format!("slvdrms{uid}@{}", host_of(oracle_fields.1)),
+        format!("{dream_slave}@{}", host_of(oracle_fields.1)),
         "the slave node DREAM started must answer rpc:call(Node, erlang, node, []) \
          with its own name.\n  OTP:   {oracle_marker}\n  DREAM: {dream_marker}"
     );
 
-    println!("slave_start_diff: OTP {oracle_marker} | DREAM {dream_marker}");
+    println!("{context}: OTP {oracle_marker} | DREAM {dream_marker}");
 }
 
-/// The host part of a printed node atom such as `name@host` or `'name@host'`.
-fn host_of(node_atom: &str) -> String {
-    node_atom
-        .trim_matches('\'')
-        .rsplit_once('@')
-        .map(|(_, host)| host.to_owned())
-        .unwrap_or_default()
+/// `slave:start/5`: the emulator is named, so the child is reached through the
+/// `erl` compat basename.
+#[test]
+fn runtime_started_node_starts_and_calls_a_slave_node() {
+    run_slave_differential("slave_start_diff/named-emulator", "n", start_5);
+}
+
+/// `slave:start/3`: no emulator argument, so the child is reached by re-execing
+/// whatever `init:get_argument(progname)` names -- the same contract
+/// `peer:exec/1` relies on.
+#[test]
+fn runtime_started_node_starts_a_slave_node_through_progname() {
+    run_slave_differential("slave_start_diff/progname", "p", start_3);
 }

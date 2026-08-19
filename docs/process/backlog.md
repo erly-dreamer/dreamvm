@@ -1451,16 +1451,6 @@ The remaining items share the current `DistEvent::SpawnRequest` /
   provenance lane (the provenance mechanism covers `.erl` / `.S` only
   today); until it lands, regenerating these fixtures is a manual,
   unchecked step.
-- Cover the emulator re-exec path that resolves `progname` through `PATH`.
-  `peer:start/1` is covered now (`peer_boot_concurrency_diff` asserts the child
-  re-execs the same launcher as its origin, and that
-  `os:find_executable(progname)` resolves before any child exists). The other
-  two consumers are not: `slave:start/3` reads `progname` where
-  `slave_start_diff` calls `slave:start/5` with the emulator named explicitly
-  ("so both engines spawn the same child"), so that differential proves the
-  child is DREAM but never exercises the progname lookup; and `ct_slave` goes
-  the same way. A regression there would launch some other emulator and, where
-  one is reachable, pass silently.
 - On every OTP bump, run `cargo xtask bif-gap-sweep`, update
   `INTERP_DISPATCH_BIFS` if intercepts changed, and recheck
   `process_info`, `statistics`, `port_info`, and `system_info` keys.

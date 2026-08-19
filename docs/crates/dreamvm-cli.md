@@ -474,6 +474,17 @@ parsing and enters the matching compatibility launcher. The shared basename
 set in `dreamvm-host-runtime`, the dispatch match in `src/lib.rs`, help routing,
 and tests must change together.
 
+The executable also answers to its own name as an emulator. OTP starts a child
+node by resolving `init:get_argument(progname)` on `PATH` and running it with
+emulator flags, which `peer:exec/1` and `slave:mk_cmd/5` both do, so the
+launcher's own basename joins the compatibility entries on the BEAM-owned
+`PATH` and an argument list that leads with a `-` flag enters the `erl`
+launcher rather than Clap. Subcommands are bare words, so only `--help`,
+`-h`, `--version`, and `-V` remain the launcher's own; every other leading
+flag belongs to the emulator. A marker-flag whitelist does not work here,
+because the upstream callers do not agree on one: `peer` appends `-user peer`
+and `slave` emits no `-user` flag at all.
+
 The launchers execute the corresponding OTP or Elixir modules on DREAM; they
 do not delegate to a separately installed BEAM runtime. Accepted flags must be
 honored or rejected clearly. They must not be silently accepted and discarded.
