@@ -66,6 +66,22 @@ finishes, which is the same bound OTP reaches from the other side by arming a
 five-second alarm when its own `waitpid` reports the child gone. Output the VM
 wrote before exiting is still delivered to the log and to an attached client.
 
+Bit-syntax parsing runs about twice as fast again. A BEAM process picks, once
+per scheduler slot, between a dispatch loop that carries the JIT's call hooks
+and one that does not, and it gives the hooks up after a few slots that used no
+generated code. The rule for how many slots dated from when DREAM charged a
+reduction per instruction; it now charges one per call, as OTP does, so a slot
+covers far more work and occurs far less often. A loop that parses a binary
+natively and then spends a handful of calls in `binary:matches`,
+`binary:split` and a fold was giving the JIT up on every iteration and running
+the next parse interpreted. Waiting six idle slots instead of three, and
+retrying after 128 instead of 64, keeps it: the maintained binary-parse
+measurement falls by half. Pure compute and pure message-passing workloads are
+unchanged to four significant figures. VM startup and a few
+codec-and-socket measurements cost between 0.3% and 3.4% more, because a
+process that has not met a call site before pays to find out whether it can be
+compiled. Nothing observable to Erlang or Elixir code changes either way.
+
 `net_kernel:start/1,2` now applies its options instead of reading `name_domain`
 and discarding the rest. The old behaviour was not merely a dropped option:
 `net_kernel:start(foo, #{bogus_key => 1})` returned `{ok, Pid}` and brought

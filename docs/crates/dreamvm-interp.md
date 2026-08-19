@@ -736,6 +736,22 @@ checks. Safe interpretation and compiler lowering remain available. The
 [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md)
 records the checked composition matrix.
 
+Each slot picks one of two dispatch monomorphizations: hooks live, or hooks
+compiled out entirely. The pick is one branch at the slot boundary, driven by
+whether the previous slot actually ran generated code. A process that spends
+`JIT_IDLE_SLOTS_TO_DISABLE` consecutive slots without one is demoted, and
+re-arms a single trial slot after `JIT_REARM_SLOTS`.
+
+Both numbers are tuning, not semantics, and both are measured against the
+reduction model rather than assumed. A slot is a reduction budget and reductions
+are charged per call, so the idle threshold has to exceed the longest stretch a
+compute process spends in BIF or fun work between native runs, or that process
+loses the JIT once per loop iteration. The re-arm interval is set by
+code-diverse work instead: a promoted slot costs a JIT-useless process cold
+admission attempts at call sites it has not met before, not the per-call hook,
+which a declined call site reduces to one relaxed load. `DREAM_JIT_IDLE_SLOTS`
+and `DREAM_JIT_REARM_SLOTS` override them for the perf lab.
+
 The hook receives the running process's `Arc<BifTable>`. When compiled code
 falls back through a fresh interpreter process, that process retains the same
 owner before constructing its dispatcher. Scheduled execution therefore has

@@ -111,9 +111,22 @@ call rather than per instruction, which puts the counter 0.25% from OTP's,
 costs another 1.759x, and none of that is interpreter work: built without the
 JIT the two sides of that commit are 1.3% apart. What moved is
 `Process::jit_pick_slot`, whose demotion constants were calibrated when a
-reduction was roughly an instruction. Both follow-ups are queued in the backlog.
-Evidence:
+reduction was roughly an instruction. Evidence:
 [binparse-regression-bisect-2026-08-19.md](runs/binparse-regression-bisect-2026-08-19.md).
+
+Those constants are now recalibrated, and half the row came back. Demoting
+after six idle slots rather than three, and re-arming after 128 rather than 64,
+takes binary parse from 139.011 B instructions and 50.73x OTP to 68.287 B and
+24.92x. The idle threshold is set from a measured quantity: the row's parse loop
+spends exactly five consecutive slots outside native code between walks, so any
+threshold at or below five threw it out of the JIT once per iteration. Seven CPU
+rows do not move. VM boot pays 3.4% and four subsystem rows pay between 0.3% and
+2.6%, because what a promoted slot costs a JIT-useless process is cold
+admission, not the per-call hook: an eightfold change in hook exposure moves
+ring and gen_server by 0.03%. The conservative alternative is measured and
+recorded rather than merely mentioned. The `bs_start_match` `Resume` lowering,
+worth another 1.55x of the same row, stays queued. Evidence:
+[jit-demotion-recalibration-2026-08-19.md](runs/jit-demotion-recalibration-2026-08-19.md).
 
 ### AOT and JIT attribution
 

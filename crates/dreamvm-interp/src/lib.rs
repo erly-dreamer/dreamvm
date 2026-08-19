@@ -9479,20 +9479,72 @@ pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
 
 /// Consecutive JIT-enabled slots with zero native leaf runs before a process
 /// is demoted to the hook-free (`JIT = false`) dispatch monomorphization. Small
-/// so a pure message-passing process settles on `false` within a few slots (the
-/// task's "steady state for gen_server-style processes is JIT=false within a few
-/// slots"), but > 1 so a single quiet slot on an otherwise-compute process does
-/// not thrash the pick.
+/// so a pure message-passing process settles on `false` and pays no per-call
+/// hook cost, but large enough that a compute process which interleaves its
+/// native work with a stretch of BIF or fun calls is not thrown out of the JIT
+/// for the length of that stretch.
+///
+/// That second requirement is what sets the number, and it is measured rather
+/// than guessed. A slot is a reduction budget, and reductions are charged per
+/// call; a bit-syntax parse loop that walks a binary natively and then folds
+/// over the pieces spends five consecutive slots in the fold, so a threshold of
+/// five or less demotes it once per iteration and it runs the next walk
+/// interpreted. Six is the smallest threshold that keeps it, and every larger
+/// one costs VM boot more without buying the loop anything.
 #[cfg(feature = "unsafe-jit")]
-pub const JIT_IDLE_SLOTS_TO_DISABLE: u16 = 3;
+pub const JIT_IDLE_SLOTS_TO_DISABLE: u16 = 6;
 
 /// While demoted (`JIT = false`), how many slots to wait before re-arming (one
 /// trial slot with the hooks live again) so a process that later turns
 /// compute-heavy recovers the JIT. The re-evaluation is free -- it rides the
-/// per-slot pick, no per-call cost -- so this only trades a tiny periodic hook
-/// re-exposure (1 slot in `JIT_REARM_SLOTS + few`) for recovery latency.
+/// per-slot pick, no per-call cost -- so this trades periodic hook re-exposure
+/// for recovery latency.
+///
+/// What a promoted slot costs a JIT-useless process is NOT the per-call hook: a
+/// call site the JIT has already declined is one relaxed load, and the ring and
+/// `gen_server` rows do not move at all across re-arm intervals from 4 to 128.
+/// It is cold admission -- a process still meeting call sites for the first
+/// time pays a compile attempt for each. So this number is set by code-diverse
+/// work, VM boot above all, whose cost falls as the interval grows and flattens
+/// around 128. Raising it further only lengthens recovery for a process that
+/// does demote and then turns compute-heavy.
+///
+/// Moving it with [`JIT_IDLE_SLOTS_TO_DISABLE`] also holds the promoted
+/// fraction, `JIT_IDLE_SLOTS_TO_DISABLE / (JIT_IDLE_SLOTS_TO_DISABLE +
+/// JIT_REARM_SLOTS + 1)`, at the one-slot-in-twenty-three the original net-win
+/// study calibrated.
 #[cfg(feature = "unsafe-jit")]
-pub const JIT_REARM_SLOTS: u16 = 64;
+pub const JIT_REARM_SLOTS: u16 = 128;
+
+/// The effective demotion threshold (see [`JIT_IDLE_SLOTS_TO_DISABLE`]). Read
+/// once. Env-overridable via `DREAM_JIT_IDLE_SLOTS` for the perf lab, which is
+/// how the pair above was swept without a rebuild per point.
+#[cfg(feature = "unsafe-jit")]
+fn jit_idle_slots_to_disable() -> u16 {
+    use std::sync::OnceLock;
+    static T: OnceLock<u16> = OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("DREAM_JIT_IDLE_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(JIT_IDLE_SLOTS_TO_DISABLE)
+    })
+}
+
+/// The effective re-arm interval (see [`JIT_REARM_SLOTS`]). Read once.
+/// Env-overridable via `DREAM_JIT_REARM_SLOTS` for the perf lab.
+#[cfg(feature = "unsafe-jit")]
+fn jit_rearm_slots() -> u16 {
+    use std::sync::OnceLock;
+    static T: OnceLock<u16> = OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("DREAM_JIT_REARM_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(JIT_REARM_SLOTS)
+    })
+}
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Mint the interpreter-owned zero-root segment authorities.
@@ -9593,9 +9645,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if self.jit_active {
             if self.jit_native_runs == 0 {
                 self.jit_idle_slots = self.jit_idle_slots.saturating_add(1);
-                if self.jit_idle_slots >= JIT_IDLE_SLOTS_TO_DISABLE {
+                if self.jit_idle_slots >= jit_idle_slots_to_disable() {
                     self.jit_active = false;
-                    self.jit_rearm_countdown = JIT_REARM_SLOTS;
+                    self.jit_rearm_countdown = jit_rearm_slots();
                 }
             } else {
                 self.jit_idle_slots = 0;
@@ -43250,6 +43302,106 @@ mod tests {
             LatencyPolicy::SLOT_BUDGET,
             "Process::new must initialise fcalls to SLOT_BUDGET"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // JIT slot-demotion heuristic: the demote / re-arm cycle and its duty cycle
+    // -----------------------------------------------------------------------
+
+    /// A slot that ran native code resets the idle counter, so a steadily
+    /// compiled process never leaves the hook-carrying monomorphization no
+    /// matter how long it runs.
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn jit_pick_slot_keeps_a_process_that_keeps_running_native_code() {
+        let mut process = make_process();
+        let slots = (u32::from(JIT_IDLE_SLOTS_TO_DISABLE) + u32::from(JIT_REARM_SLOTS)) * 4;
+        for slot in 0..slots {
+            process.jit_native_runs = 1;
+            assert!(
+                process.jit_pick_slot(),
+                "a slot with a native run must never demote (slot {slot})"
+            );
+        }
+    }
+
+    /// A process that never runs native code settles into a fixed cycle:
+    /// `JIT_IDLE_SLOTS_TO_DISABLE` promoted slots, then the demoting slot and
+    /// `JIT_REARM_SLOTS` further demoted ones, then one re-armed trial slot
+    /// that starts the cycle again.
+    ///
+    /// The ratio of those two counts is the whole tuning question. It is what
+    /// a permanently JIT-useless process (VM boot, a `gen_server` spine, a
+    /// BIF-bound codec row) pays for hooks that never fire, and it is priced in
+    /// `docs/perf/runs/jit-demotion-recalibration-2026-08-19.md`. Moving one
+    /// constant without the other moves that price, which is why this test
+    /// pins the cycle shape rather than either number alone.
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn jit_pick_slot_settles_into_the_calibrated_demote_rearm_duty_cycle() {
+        let mut process = make_process();
+        // Run out the optimistic first promotion so the count below measures
+        // the steady state rather than the startup transient.
+        let cycle = usize::from(JIT_IDLE_SLOTS_TO_DISABLE) + usize::from(JIT_REARM_SLOTS) + 1;
+        for _ in 0..cycle {
+            process.jit_native_runs = 0;
+            process.jit_pick_slot();
+        }
+
+        let mut promoted = 0usize;
+        for _ in 0..cycle {
+            process.jit_native_runs = 0;
+            if process.jit_pick_slot() {
+                promoted += 1;
+            }
+        }
+        assert_eq!(
+            promoted,
+            usize::from(JIT_IDLE_SLOTS_TO_DISABLE),
+            "exactly the idle budget is spent promoted in each steady cycle"
+        );
+
+        // The calibrated duty: about one slot in twenty-three carries hooks it
+        // never uses. The band is wide enough that a deliberate re-tune of both
+        // constants together passes and a re-tune of one alone does not.
+        let duty = promoted as f64 / cycle as f64;
+        assert!(
+            (0.030..=0.060).contains(&duty),
+            "JIT-useless duty cycle {duty} left the calibrated band; \
+             re-price it across the maintained rows before moving it"
+        );
+    }
+
+    /// A demoted process that becomes compute-heavy again recovers on its trial
+    /// slot: the trial runs promoted, its native run resets the idle counter,
+    /// and the process stays promoted from then on.
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn jit_pick_slot_recovers_on_the_trial_slot_when_native_work_returns() {
+        let mut process = make_process();
+        let mut demoted_slots = 0usize;
+        loop {
+            process.jit_native_runs = 0;
+            if process.jit_pick_slot() {
+                if demoted_slots > 0 {
+                    break;
+                }
+            } else {
+                demoted_slots += 1;
+            }
+            assert!(demoted_slots <= usize::from(JIT_REARM_SLOTS) + 1);
+        }
+        assert_eq!(
+            demoted_slots,
+            usize::from(JIT_REARM_SLOTS) + 1,
+            "the demoting slot plus the re-arm countdown are all run demoted"
+        );
+
+        // The trial slot found native work. From here the process is promoted.
+        for _ in 0..(usize::from(JIT_IDLE_SLOTS_TO_DISABLE) * 4) {
+            process.jit_native_runs = 1;
+            assert!(process.jit_pick_slot());
+        }
     }
 
     #[test]

@@ -223,6 +223,9 @@ Profiles agree. On `3a0a70e30`, `dreamvm_jit_cranelift::shims::*` plus the
 `DREAM_JIT_DUMP_DIR` run emits `jit_subsys_binparse_walk_2` on both. Admission
 is not the problem. Entry is.
 
+That recalibration has since been done, and half the row came back:
+`jit-demotion-recalibration-2026-08-19.md`.
+
 **Verdict: a correct fix that exposed a stale heuristic.** The reduction model
 is right and is differential locked; it should not move. `JIT_IDLE_SLOTS_TO_DISABLE`
 and `JIT_REARM_SLOTS` are what is stale, and recalibrating them against the

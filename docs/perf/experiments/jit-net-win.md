@@ -40,6 +40,11 @@ rare unicode redirect call the ops as `::<false>` so the non-`unsafe-jit` build
 compiles a SINGLE instantiation of each op (identical codegen to before the
 split); `unsafe-jit` off is completely unchanged.
 
+> The two constants quoted below were recalibrated on 2026-08-19 against the
+> per-call reduction model that replaced the per-instruction one; they are now 6
+> and 128. The paragraph's mechanism is unchanged. See
+> `docs/perf/runs/jit-demotion-recalibration-2026-08-19.md`.
+
 **Discovery heuristic (zero per-call cost).** All processes start `jit_active =
 true`. A per-process counter `jit_native_runs` is bumped ONLY in the
 `LeafJitOutcome::Ran`/`Yielded` arms (i.e. only when native code actually ran,

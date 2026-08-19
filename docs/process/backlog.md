@@ -264,21 +264,6 @@ alone.
   admission decision, and wrong when pricing a real feature-off configuration,
   because it understates it. Evidence:
   `docs/perf/runs/jit-less-interval-2026-08-19.md`.
-- **Recalibrate the JIT slot-demotion heuristic against the corrected reduction
-  model.** `Process::jit_pick_slot` demotes a process to the JIT-less dispatch
-  monomorphization after `JIT_IDLE_SLOTS_TO_DISABLE = 3` consecutive slots with
-  no native run, and keeps it demoted for `JIT_REARM_SLOTS = 64`. Both constants
-  were chosen when a reduction was roughly an instruction. Charging one
-  reduction per call, which is OTP's model and is differential locked, makes a
-  slot cover 6.7x more instructions and occur 6.7x less often, so a loop that
-  interleaves one native-eligible call with a long stretch of BIF and fun work
-  now demotes where it used to stay promoted. Measured on the binary-parse row:
-  the same binary keeps a 2.14x JIT win on the bit-syntax walk alone and only
-  1.09x once a `lists:foldl` leg shares the loop, which is 1.76x of the row. The
-  reduction model is correct and must not move; the constants are the tuning
-  question. Needs its own before-and-after across the maintained rows, not just
-  this one. Evidence:
-  `docs/perf/runs/binparse-regression-bisect-2026-08-19.md`.
 - **Lower `walk/2`-shaped `bs_start_match` as `Resume` where the compiler proves
   it is one.** Preserving OTP's `BsStartMode` distinction removed a
   resume-in-place short circuit, so a `bs_start_match` that finds a match
