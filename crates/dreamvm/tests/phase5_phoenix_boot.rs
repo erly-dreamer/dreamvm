@@ -2,8 +2,10 @@
 //!
 //! Phase 5 picks up where Phase 4 closed (iter 53): the `elixir` and
 //! `:logger` Elixir applications boot, and `logger:log/2` exercises the
-//! handler chain. Phase 5 boots the committed acceptance Phoenix app at
-//! `acceptance/phoenix_app/_build/prod/lib/dream_acceptance/` which depends
+//! handler chain. Phase 5 boots the acceptance Phoenix app from its BUILT
+//! tree at `acceptance/phoenix_app/_build/prod/lib/dream_acceptance/`. Only
+//! the app's source is committed; `_build/` is generated, so this probe
+//! depends on a fixture tree that may be absent or incomplete. It depends
 //! on `kernel, stdlib, elixir, logger, phoenix, phoenix_live_view,
 //! phoenix_pubsub, jason, bandit`. The same boot -> observe -> implement ->
 //! repeat loop drives the iter cadence.
@@ -16,8 +18,10 @@
 //!
 //! ## Skipped when the acceptance fixtures are not built
 //!
-//! `just acceptance-fixtures` builds the Phoenix app's `_build/` tree.
-//! When the tree is absent the test prints a notice and returns cleanly.
+//! `just acceptance-fixtures` builds the Phoenix app's `_build/` tree. When
+//! that tree is absent -- or present but missing the app's own `ebin`,
+//! which is what an interrupted fixture build leaves behind -- the test
+//! prints a `SKIP` notice and returns cleanly.
 
 mod support;
 
@@ -36,14 +40,6 @@ fn otp_root() -> Option<PathBuf> {
 
 fn elixir_root() -> Option<PathBuf> {
     support::elixir_root(file!())
-}
-
-fn phoenix_build_root() -> Option<PathBuf> {
-    // The acceptance Phoenix app's `_build/prod/lib/`.
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../acceptance/phoenix_app/_build/prod/lib");
-    let resolved = root.canonicalize().ok()?;
-    resolved.is_dir().then_some(resolved)
 }
 
 fn collect_ebins(root: &Path) -> Vec<PathBuf> {
@@ -93,11 +89,7 @@ fn phase5_application_ensure_all_started_phoenix() {
     let Some(elixir_root) = elixir_root() else {
         return;
     };
-    let Some(phoenix_root) = phoenix_build_root() else {
-        eprintln!(
-            "skipping phase5 probe: acceptance Phoenix app not built. \
-             Run `just acceptance-fixtures` first."
-        );
+    let Some(phoenix_root) = support::phoenix_build_root("phase5 probe") else {
         return;
     };
 
@@ -211,9 +203,19 @@ fn phase5_application_ensure_all_started_phoenix() {
     }
 
     // Chain A #36 item 4: running check via `ac_tab` lookup.
+    //
+    // A clean `outcome` above does NOT mean the applies succeeded. A boot
+    // script discards every `apply` return value, exactly as OTP's
+    // `init:eval_script/2` does, so an `ensure_all_started` that answered
+    // `{error, Reason}` is indistinguishable from one that answered `{ok, _}`.
+    // Only a RAISED exception reaches `outcome`. This lookup is therefore the
+    // first place the boot's success is actually observed, and the reason it
+    // failed is not in scope here -- re-run the apply through a wrapper that
+    // raises on `{error, _}` to recover it.
     assert!(
         sched.is_application_running("dream_acceptance"),
-        "phase5 probe: apply returned normally but dream_acceptance is NOT \
-         running per `ac_tab` lookup."
+        "phase5 probe: the boot script ran without raising, but dream_acceptance \
+         is NOT running per `ac_tab`. The boot driver discards apply return \
+         values, so `ensure_all_started` most likely answered `{{error, _}}`."
     );
 }

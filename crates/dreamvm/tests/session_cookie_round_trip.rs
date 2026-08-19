@@ -23,8 +23,10 @@
 //!
 //! - OTP and Elixir must be discoverable through their configured roots or
 //!   executables on `PATH`.
-//! - The acceptance Phoenix app must be built (`just acceptance-fixtures`).
-//! - The test skips cleanly when either precondition is absent.
+//! - The acceptance Phoenix app must be built (`just acceptance-fixtures`),
+//!   including its own `ebin` -- an interrupted fixture build leaves the
+//!   dependencies compiled and the app itself missing.
+//! - The test skips cleanly when either precondition is unmet.
 
 #![allow(clippy::too_many_lines)]
 
@@ -55,12 +57,6 @@ fn otp_root() -> Option<PathBuf> {
 
 fn elixir_root() -> Option<PathBuf> {
     support::elixir_root(file!())
-}
-
-fn phoenix_build_root() -> Option<PathBuf> {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../acceptance/phoenix_app/_build/prod/lib");
-    root.canonicalize().ok().filter(|r| r.is_dir())
 }
 
 fn collect_ebins(root: &Path) -> Vec<PathBuf> {
@@ -336,11 +332,7 @@ fn session_cookie_round_trip_returns_200() {
     let Some(elixir_root) = elixir_root() else {
         return;
     };
-    let Some(phoenix_root) = phoenix_build_root() else {
-        eprintln!(
-            "skipping session-cookie probe: acceptance Phoenix app not built. \
-             Run `just acceptance-fixtures` first."
-        );
+    let Some(phoenix_root) = support::phoenix_build_root("session-cookie probe") else {
         return;
     };
 

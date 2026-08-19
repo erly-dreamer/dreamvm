@@ -31,9 +31,9 @@
 //!
 //! ## Skipped when fixtures are not built
 //!
-//! Same shape as `phase6_endpoint_bind.rs`: the test prints a notice and
-//! returns cleanly when the selected toolchain or the acceptance Phoenix
-//! build tree is absent.
+//! Same shape as `phase6_endpoint_bind.rs`: the test prints a `SKIP` notice
+//! and returns cleanly when the selected toolchain is absent, or when the
+//! acceptance Phoenix build tree is absent or only partially built.
 
 mod support;
 
@@ -61,13 +61,6 @@ fn otp_root() -> Option<PathBuf> {
 
 fn elixir_root() -> Option<PathBuf> {
     support::elixir_root(file!())
-}
-
-fn phoenix_build_root() -> Option<PathBuf> {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../acceptance/phoenix_app/_build/prod/lib");
-    let resolved = root.canonicalize().ok()?;
-    resolved.is_dir().then_some(resolved)
 }
 
 fn collect_ebins(root: &Path) -> Vec<PathBuf> {
@@ -276,11 +269,7 @@ fn phase6_endpoint_binds_on_https_port() {
     let Some(elixir_root) = elixir_root() else {
         return;
     };
-    let Some(phoenix_root) = phoenix_build_root() else {
-        eprintln!(
-            "skipping phase6 https probe: acceptance Phoenix app not built. \
-             Run `just acceptance-fixtures` first."
-        );
+    let Some(phoenix_root) = support::phoenix_build_root("phase6 https probe") else {
         return;
     };
 

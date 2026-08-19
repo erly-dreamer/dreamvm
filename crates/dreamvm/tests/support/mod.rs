@@ -64,3 +64,56 @@ pub fn elixir_ebin_dirs(root: &Path) -> Vec<PathBuf> {
         .and_then(|installation| installation.ebin_dirs())
         .unwrap_or_else(|error| panic!("{error}"))
 }
+
+/// Discover the acceptance Phoenix app's built `_build/prod/lib` tree.
+///
+/// `just acceptance-fixtures` populates this tree in two stages: `mix
+/// deps.compile` writes one `ebin` per dependency, and a separate `mix
+/// compile` builds `dream_acceptance` itself. An interrupted run therefore
+/// leaves a tree that looks built -- every dependency is present -- while the
+/// application under test has no `ebin` at all.
+///
+/// Selecting on the container directory alone accepts that half-built tree.
+/// The probes then boot, `application:ensure_all_started(dream_acceptance)`
+/// answers `{error, {dream_acceptance, {"no such file or directory",
+/// "dream_acceptance.app"}}}`, and because a boot script discards every
+/// `apply` return value the way OTP's `init:eval_script/2` does, nothing
+/// observes that error. What surfaces instead is a missing `ac_tab` row or an
+/// endpoint that never bound -- symptoms that read like VM defects.
+///
+/// So the marker is the artifact whose absence produced that error:
+/// `dream_acceptance/ebin/dream_acceptance.app`, which `mix compile` writes
+/// last. Without it the fixture recipe has not completed, the tree is unbuilt,
+/// and the caller skips.
+pub fn phoenix_build_root(context: &str) -> Option<PathBuf> {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../acceptance/phoenix_app/_build/prod/lib");
+    let resolved = root
+        .canonicalize()
+        .ok()
+        .filter(|resolved| resolved.is_dir());
+    let Some(resolved) = resolved else {
+        eprintln!(
+            "SKIP {context}: acceptance Phoenix app not built ({} is absent). \
+             Run `just acceptance-fixtures` first.",
+            root.display()
+        );
+        return None;
+    };
+
+    let app_file = resolved
+        .join("dream_acceptance")
+        .join("ebin")
+        .join("dream_acceptance.app");
+    if !app_file.is_file() {
+        eprintln!(
+            "SKIP {context}: acceptance Phoenix app only partially built \
+             ({} is absent, though its dependencies are present). \
+             Run `just acceptance-fixtures` first.",
+            app_file.display()
+        );
+        return None;
+    }
+
+    Some(resolved)
+}

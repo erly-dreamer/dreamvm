@@ -164,12 +164,24 @@ process messaging, OTP behaviors, code loading, and error paths. Focused unit
 tests may construct lower-level state when they are checking an invariant that
 does not require bytecode.
 
+Five integration tests (`phase5_phoenix_boot`, `phase6_3_liveview_mount`,
+`phase6_endpoint_bind`, `phase6_endpoint_bind_https`,
+`session_cookie_round_trip`) boot the acceptance Phoenix app from
+`acceptance/phoenix_app/_build/`, which `just acceptance-fixtures` generates
+and Git ignores. They skip with a `SKIP` notice when that tree is absent or
+only partially built. `mix` populates it in two stages (dependencies first,
+then the app itself), so an interrupted fixture build leaves every dependency
+compiled and `dream_acceptance` without an `ebin`. The probes select on the
+app's own `dream_acceptance.app`, not on the container directory, because the
+container alone cannot tell those two states apart.
+
 Useful commands:
 
 ```console
 cargo test -p dreamvm
 cargo test -p dreamvm --doc
 cargo xtask check-layers
+just acceptance-fixtures   # generates the Phoenix probes' _build/ tree
 just gate
 ```
 

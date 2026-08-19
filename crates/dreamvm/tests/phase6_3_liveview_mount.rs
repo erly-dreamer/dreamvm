@@ -6,8 +6,9 @@
 //! "counter"`). PASSING as of the Phase 6.3 substrate work.
 //!
 //! This runs in-process (no daemon spawn). The test auto-skips when the
-//! acceptance Phoenix build tree is absent (`just acceptance-fixtures` builds
-//! it) -- same skip shape as `phase6_endpoint_bind_https.rs`. The daemon
+//! acceptance Phoenix build tree is absent or only partially built
+//! (`just acceptance-fixtures` builds it) -- same skip shape as
+//! `phase6_endpoint_bind_https.rs`. The daemon
 //! cluster path (G1b in `dreamvm-acceptance/tests/cluster.rs`) still has a
 //! Tracker.Shard registration race that this in-process probe avoids by
 //! mounting after `ensure_all_started` settles.
@@ -41,12 +42,6 @@ fn otp_root() -> Option<PathBuf> {
 
 fn elixir_root() -> Option<PathBuf> {
     support::elixir_root(file!())
-}
-
-fn phoenix_build_root() -> Option<PathBuf> {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../acceptance/phoenix_app/_build/prod/lib");
-    root.canonicalize().ok().filter(|r| r.is_dir())
 }
 
 fn collect_ebins(root: &Path) -> Vec<PathBuf> {
@@ -245,11 +240,7 @@ fn phase6_3_get_root_returns_liveview_html() {
     let Some(elixir_root) = elixir_root() else {
         return;
     };
-    let Some(phoenix_root) = phoenix_build_root() else {
-        eprintln!(
-            "skipping phase6.3 probe: acceptance Phoenix app not built. \
-             Run `just acceptance-fixtures` first."
-        );
+    let Some(phoenix_root) = support::phoenix_build_root("phase6.3 probe") else {
         return;
     };
 
