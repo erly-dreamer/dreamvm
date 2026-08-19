@@ -3,11 +3,33 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Method spellings that reach `ProcessTable`'s removals directly.
 const DIRECT_EXIT_PATTERNS: &[&str] = &[
     ".table.exit_process(",
     ".table.remove_process_halted(",
     ".process_table_mut().exit_process(",
 ];
+
+/// Path spellings of the same two walks called as free functions.
+///
+/// `dreamvm-process` owns the exit and halt walks as owner-generic free
+/// functions so `ProcessKernel` can run them over its own resident storage.
+/// Once they are exported for that, `dreamvm_process::exit_process(self, ..)`
+/// reaches the identical cascade from anywhere in these crates -- with no
+/// resource-owner revocation in front of it, and matching none of the method
+/// patterns above, because there is no receiver to anchor on.
+const FREE_FUNCTION_EXIT_PATTERNS: &[&str] = &[
+    "dreamvm_process::exit_process(",
+    "dreamvm_process::remove_process_halted(",
+];
+
+/// Walk names whose import makes the unqualified free-function call spellable.
+///
+/// An editor's auto-import writes `use dreamvm_process::exit_process;` and
+/// then a bare `exit_process(self, ..)`, which spells the path once and never
+/// again. Rejecting the import is what makes the qualified patterns above a
+/// seam rather than a speed bump.
+const FREE_FUNCTION_EXIT_NAMES: &[&str] = &["exit_process", "remove_process_halted"];
 
 /// Reject direct process-table removals in scheduler-owned runtime layers.
 ///
@@ -31,11 +53,8 @@ pub(crate) fn cmd_check_process_exit_callers() -> Result<(), String> {
         }
         let source = fs::read_to_string(&path)
             .map_err(|error| format!("read {}: {error}", path.display()))?;
-        if DIRECT_EXIT_PATTERNS
-            .iter()
-            .any(|pattern| contains_ignoring_whitespace(&source, pattern))
-        {
-            violations.push(path);
+        if let Some(spelling) = removal_bypass_spelling(&source) {
+            violations.push((path, spelling));
         }
     }
 
@@ -48,7 +67,7 @@ pub(crate) fn cmd_check_process_exit_callers() -> Result<(), String> {
 
     let paths = violations
         .into_iter()
-        .map(|path| format!("  {}", path.display()))
+        .map(|(path, spelling)| format!("  {} ({spelling})", path.display()))
         .collect::<Vec<_>>()
         .join("\n");
     Err(format!(
@@ -56,6 +75,79 @@ pub(crate) fn cmd_check_process_exit_callers() -> Result<(), String> {
          route removal through Scheduler::terminate_process, \
          ProcessKernel::exit_process, or ProcessKernel::remove_process_halted"
     ))
+}
+
+/// Return the bypassing spelling this source uses, if it uses one.
+fn removal_bypass_spelling(source: &str) -> Option<String> {
+    let direct = DIRECT_EXIT_PATTERNS
+        .iter()
+        .chain(FREE_FUNCTION_EXIT_PATTERNS)
+        .find(|pattern| contains_ignoring_whitespace(source, pattern));
+    if let Some(pattern) = direct {
+        return Some((*pattern).to_string());
+    }
+    imported_removal_walk(source).map(|item| format!("imports the walk: {item}"))
+}
+
+/// Return the `use` item that imports one of `dreamvm-process`'s removal walks.
+///
+/// Only `use` items are inspected. These crates mention `exit_process` dozens
+/// of times in prose -- OTP cross-references, cascade-ordering notes, the
+/// kernel's own method name -- so a bare identifier scan would be noise, while
+/// an import is unambiguous.
+fn imported_removal_walk(source: &str) -> Option<String> {
+    use_items(source).into_iter().find(|item| {
+        item.contains("dreamvm_process")
+            && FREE_FUNCTION_EXIT_NAMES
+                .iter()
+                .any(|name| contains_identifier(item, name))
+    })
+}
+
+/// Collect each `use` item in the source, joined across the lines it spans.
+///
+/// rustfmt breaks a wide import across lines, so a line-at-a-time scan would
+/// miss `use dreamvm_process::{\n    exit_process,\n    ...\n};` -- which is
+/// exactly the shape a grouped import grows into.
+fn use_items(source: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut open: Option<String> = None;
+
+    for line in source.lines() {
+        let trimmed = line.trim();
+        match open.as_mut() {
+            Some(item) => item.push_str(trimmed),
+            None if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") => {
+                open = Some(trimmed.to_string());
+            }
+            None => continue,
+        }
+        if open.as_ref().is_some_and(|item| item.contains(';')) {
+            items.push(open.take().expect("an open item just terminated"));
+        }
+    }
+
+    items
+}
+
+/// Report whether `name` appears in `haystack` as a whole identifier.
+fn contains_identifier(haystack: &str, name: &str) -> bool {
+    let mut rest = haystack;
+    while let Some(offset) = rest.find(name) {
+        let (before, after) = rest.split_at(offset);
+        let after = &after[name.len()..];
+        if !before.chars().next_back().is_some_and(is_identifier_char)
+            && !after.chars().next().is_some_and(is_identifier_char)
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn is_identifier_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 fn contains_ignoring_whitespace(source: &str, pattern: &str) -> bool {
@@ -98,7 +190,7 @@ fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
-    use super::contains_ignoring_whitespace;
+    use super::{contains_identifier, contains_ignoring_whitespace, removal_bypass_spelling};
 
     #[test]
     fn whitespace_insensitive_matcher_preserves_compacted_source_behavior() {
@@ -111,5 +203,68 @@ mod tests {
             ".table.exit_process("
         ));
         assert!(contains_ignoring_whitespace("anything", ""));
+    }
+
+    #[test]
+    fn qualified_free_function_call_is_a_bypass() {
+        assert_eq!(
+            removal_bypass_spelling("dreamvm_process::exit_process(self, pid, reason);").as_deref(),
+            Some("dreamvm_process::exit_process(")
+        );
+        assert_eq!(
+            removal_bypass_spelling("dreamvm_process::remove_process_halted(self, pid);")
+                .as_deref(),
+            Some("dreamvm_process::remove_process_halted(")
+        );
+    }
+
+    #[test]
+    fn importing_the_walk_is_a_bypass_even_across_a_wrapped_group() {
+        assert!(
+            removal_bypass_spelling("use dreamvm_process::exit_process;\nfoo();").is_some(),
+            "a plain import spells the path once and hides every later call"
+        );
+        assert!(
+            removal_bypass_spelling(
+                "use dreamvm_process::{\n    ExitReason,\n    exit_process,\n};\n"
+            )
+            .is_some(),
+            "rustfmt wraps a grouped import, so the scan must span lines"
+        );
+        assert!(
+            removal_bypass_spelling("use dreamvm_process::exit_process as run_walk;").is_some(),
+            "renaming the import does not change what it reaches"
+        );
+    }
+
+    #[test]
+    fn prose_and_neighbouring_names_stay_clean() {
+        assert!(
+            removal_bypass_spelling(
+                "/// The exit cascade (ProcessTable::exit_process) pushes DOWN signals.\n\
+                 // OTP: `erts_do_exit_process` -> `erts_port_release`.\n\
+                 self.kernel.exit_process(pid, reason);\n"
+            )
+            .is_none(),
+            "these crates mention the walk in prose constantly; only calls are violations"
+        );
+        assert!(
+            removal_bypass_spelling("use dreamvm_process::{ExitReason, ProcessTable};").is_none(),
+            "importing the crate's other items is ordinary"
+        );
+        assert!(
+            removal_bypass_spelling("use dreamvm_process::exit_process_effects;").is_none(),
+            "a longer name that merely starts with the walk's is a different item"
+        );
+    }
+
+    #[test]
+    fn identifier_match_respects_both_boundaries() {
+        assert!(contains_identifier(
+            "use a::{b, exit_process};",
+            "exit_process"
+        ));
+        assert!(!contains_identifier("exit_process_effects", "exit_process"));
+        assert!(!contains_identifier("queue_exit_process", "exit_process"));
     }
 }
