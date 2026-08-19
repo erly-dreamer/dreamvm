@@ -4693,6 +4693,14 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    // Addressing counters for `callback_backend_matches_table_addressing_and_semantics`.
+    //
+    // These are process-global, and `cargo test` runs a crate's tests as
+    // threads in ONE process (where `cargo nextest` gives each its own), so any
+    // other test reaching the counting visitors lands inside this test's
+    // measurement window. Only the counting callback set below touches them,
+    // and only that one test installs it; every other test uses the plain
+    // visitors. Do not widen `counting_table_callbacks` to a second caller.
     static PID_READS: AtomicUsize = AtomicUsize::new(0);
     static PID_WRITES: AtomicUsize = AtomicUsize::new(0);
     static KEY_READS: AtomicUsize = AtomicUsize::new(0);
@@ -4703,7 +4711,6 @@ mod tests {
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
-        PID_READS.fetch_add(1, Ordering::Relaxed);
         visit(table.get(pid));
     }
 
@@ -4712,7 +4719,6 @@ mod tests {
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
-        PID_WRITES.fetch_add(1, Ordering::Relaxed);
         visit(table.get_mut(pid));
     }
 
@@ -4721,7 +4727,6 @@ mod tests {
         key: &LocalPidKey,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
-        KEY_READS.fetch_add(1, Ordering::Relaxed);
         visit(table.get_by_local_key(key));
     }
 
@@ -4730,8 +4735,54 @@ mod tests {
         key: &LocalPidKey,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
-        KEY_WRITES.fetch_add(1, Ordering::Relaxed);
         visit(table.get_mut_by_local_key(key));
+    }
+
+    fn count_table_process(
+        table: &ProcessTable,
+        pid: &Pid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
+    ) {
+        PID_READS.fetch_add(1, Ordering::Relaxed);
+        visit_table_process(table, pid, visit);
+    }
+
+    fn count_table_process_mut(
+        table: &mut ProcessTable,
+        pid: &Pid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
+    ) {
+        PID_WRITES.fetch_add(1, Ordering::Relaxed);
+        visit_table_process_mut(table, pid, visit);
+    }
+
+    fn count_table_process_by_key(
+        table: &ProcessTable,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
+    ) {
+        KEY_READS.fetch_add(1, Ordering::Relaxed);
+        visit_table_process_by_key(table, key, visit);
+    }
+
+    fn count_table_process_by_key_mut(
+        table: &mut ProcessTable,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
+    ) {
+        KEY_WRITES.fetch_add(1, Ordering::Relaxed);
+        visit_table_process_by_key_mut(table, key, visit);
+    }
+
+    /// The counting callback set. Exactly one test installs it; see the
+    /// counters' own comment for why a second caller would break it.
+    fn counting_table_callbacks() -> ResidentCallbacks<ProcessTable> {
+        let mut callbacks = table_callbacks();
+        callbacks.visit_process = count_table_process;
+        callbacks.visit_process_mut = count_table_process_mut;
+        callbacks.visit_process_by_key = count_table_process_by_key;
+        callbacks.visit_process_by_key_mut = count_table_process_by_key_mut;
+        callbacks
     }
 
     fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
@@ -4766,7 +4817,7 @@ mod tests {
         KEY_READS.store(0, Ordering::Relaxed);
         KEY_WRITES.store(0, Ordering::Relaxed);
 
-        let callbacks = table_callbacks();
+        let callbacks = counting_table_callbacks();
         ResidentOps::with_callbacks(
             &mut table,
             &callbacks,
