@@ -78,7 +78,13 @@ Layer + integrity gates (wired into `just gate`):
   `PrivateNif` helpers are parsed but omitted from this public surface.
   `--write` regenerates the page. Wired into `just gate`.
 - `check-process-exit-callers`: reject scheduler process-removal call
-  sites that bypass owner revocation. Wired into `just gate`.
+  sites that bypass owner revocation. Its roots are the layers that hold a
+  `ProcessKernel` or run against the table one owns: `dreamvm-sched`,
+  `dreamvm-interp`, `dreamvm-host-runtime`. A crate holding only a
+  `&mut ProcessTable` is out of scope by construction rather than by oversight,
+  because it has no registry to revoke against; the subcommand's own rustdoc
+  carries the reasoning, the measured effect of widening to `dreamvm-node`, and
+  the receiver-anchoring limit. Wired into `just gate`.
 
 External example gates (wired into preflight and exposed as `just` recipes):
 
@@ -418,11 +424,25 @@ baseline without measuring anything more.
   baseline is RECORDED, and a baseline keeps the two engines' words on its
   divergence rows. `corpus run` still compares DREAM's observed verdicts
   against the recorded ones alone, so a case that keeps failing but starts
-  failing for a different reason is not a `run` failure. Closing that needs a
-  reason recorded for every case rather than for the divergent ones, which
-  multiplies a baseline's size and makes every re-record churn rows that carry
-  no judgement. It should land when a change is wanted that `run` provably
-  cannot see, so the table earns the churn.
+  failing for a different reason is not a `run` failure.
+
+  The blind spot is narrower than "every case". Across the 521 baselines'
+  16,554 cases: 13,287 (80.3%) are `ok` on both engines and have no reason to
+  record; 2,327 (14.1%) diverge and already carry a hand-written
+  `classification` plus `note`; the gap is the 940 (5.7%) where both engines
+  agree on a non-`ok` verdict, so `run` sees agreement while the underlying
+  reason is free to change. Scoping the recording to those 940 (rows that are
+  already failing or skipped, not all 16,554) is roughly a seventeenth of the
+  cost the "reason for every case" framing implies, and it churns no row that
+  carries a judgement today.
+
+  What still needs deciding is the reason's shape, and that is the real
+  engineering cost. A raw failure message carries pids, refs, temp paths, and
+  line numbers, so recording it verbatim would churn every re-record for no
+  signal; the entry needs a normalized key with those masked, in the same
+  spirit as the differential probes' canonicalization. It should land with that
+  normalizer designed, since re-recording all 521 suites against the pinned OTP
+  is the expensive half and is worth paying once.
 
 - **`.gleam` / `.ex` fixture compilation.** The `gen-fixtures` switch has
   reserved arms for both. Current language coverage builds complete Mix and

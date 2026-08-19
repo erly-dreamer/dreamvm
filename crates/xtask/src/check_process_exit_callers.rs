@@ -36,6 +36,62 @@ const FREE_FUNCTION_EXIT_NAMES: &[&str] = &["exit_process", "remove_process_halt
 /// `ProcessKernel` revokes every VM-scoped resource-owner lease immediately
 /// before delegating to `ProcessTable`. A direct call from the BEAM scheduler
 /// can otherwise leave a retained owner clone active after its pid is gone.
+///
+/// # Why these three roots, and not every crate that names the walk
+///
+/// The roots are the layers that hold a `ProcessKernel`, or can reach one:
+/// `dreamvm-sched` (7) owns it, and `dreamvm-interp` (7) and
+/// `dreamvm-host-runtime` (8) run against the table it owns. Revocation is
+/// something those layers can perform and might forget, which is exactly what
+/// a guard is for.
+///
+/// A crate that holds only a `&mut ProcessTable` is a different case. It has
+/// no registry to revoke against, so "route through the seam" is not advice it
+/// can take -- the seam's whole input is a kernel it does not have.
+/// `RustProcessHost::drive` and `RustProcessHost::exit` in
+/// `dreamvm-rust-process` are the documented instances: low-level adapters for
+/// users who intentionally drive a table without `dreamvm-sched`, which finish
+/// the table lifecycle directly and say so. Scheduler composition of the same
+/// hosts goes through `DriveRustProcess::drive` and the kernel.
+///
+/// `dreamvm-node` (9) was raised as a candidate root because
+/// `DreamNode::exit_local_process` calls `ProcessTable::exit_process` in
+/// production source. It is the same table-only case, and it is not a root for
+/// three separate reasons, each sufficient:
+///
+/// 1. It cannot revoke. `dreamvm-node` depends on `dreamvm-resources` only for
+///    the distribution vocabulary (`DistEvent`, `DistInbox`, `connect_queue`);
+///    `ResourceOwnerRegistry` is installed on the kernel from the VM env and
+///    exposed nowhere above it. The coordinator's removal seam is
+///    `Scheduler::terminate_process`, which it already uses everywhere it
+///    removes a scheduler-owned process (`embed.rs`).
+/// 2. Nothing production calls the bypassing method. Every caller of
+///    `exit_local_process` -- this crate's own unit tests,
+///    `crates/dreamvm-node/tests`, `crates/dreamvm-acceptance/tests` -- builds
+///    a standalone `ProcessTable::new_in_domain(..)`. There is no kernel and no
+///    registry anywhere on that path, so no lease outlives its pid.
+///    The daemon's real distributed exit is two-phase and correct: the
+///    scheduler removes through `ProcessKernel::exit_process` (revoke, then
+///    walk), `ProcessTable::exit_process` parks `pending_dist_link_exits`, and
+///    the driver's `flush_pending_dist_link_exits` drains them into
+///    `flush_local_link_exit`, which emits reverse `DOP_EXIT` frames and
+///    removes nothing.
+/// 3. Adding the root was measured, and it makes the check worse. The patterns
+///    are receiver-anchored, so widening flags
+///    `runtime.rs`'s `.process_table_mut().exit_process(` -- a `#[cfg(test)]`
+///    unit test -- and does *not* flag `node.rs`'s
+///    `proc_table.exit_process(`, the production line that prompted the
+///    question, whose receiver is a local binding. A false positive plus a
+///    false negative on the one site at issue.
+///
+/// # Accepted limit
+///
+/// Point 3 generalises: a local rebind (`let table = &mut self.table;`) evades
+/// the receiver-anchored patterns. That is deliberate. Matching a bare
+/// `<ident>.exit_process(` would need `#[cfg(test)]` awareness this text scan
+/// does not have, and would immediately fire on `dreamvm-interp`'s in-`src`
+/// test module. The guard catches the accident -- an engine reaching for the
+/// table because it is in scope -- not an author working around it.
 pub(crate) fn cmd_check_process_exit_callers() -> Result<(), String> {
     let mut rust_files = Vec::new();
     for root in [
@@ -255,6 +311,30 @@ mod tests {
         assert!(
             removal_bypass_spelling("use dreamvm_process::exit_process_effects;").is_none(),
             "a longer name that merely starts with the walk's is a different item"
+        );
+    }
+
+    /// The patterns anchor on a receiver, which is what bounds the guard's
+    /// roots. Both halves of this test are load-bearing for the scope note on
+    /// `cmd_check_process_exit_callers`: the scheduler facade's accessor is
+    /// caught, a local binding holding the same table is not.
+    ///
+    /// Widening to a bare `<ident>.exit_process(` is not a free improvement.
+    /// It requires `#[cfg(test)]` awareness this scan does not have, because
+    /// `dreamvm-interp` and `dreamvm-node` both unit-test the walk from inside
+    /// `src`. If this assertion is ever flipped, re-read that note first.
+    #[test]
+    fn receiver_anchoring_is_the_boundary_and_a_rebind_escapes_it() {
+        assert_eq!(
+            removal_bypass_spelling("sched.process_table_mut().exit_process(&pid, reason);")
+                .as_deref(),
+            Some(".process_table_mut().exit_process("),
+            "the scheduler facade's accessor is the shape an engine reaches for"
+        );
+        assert!(
+            removal_bypass_spelling("let table = &mut self.table;\ntable.exit_process(&pid, r);")
+                .is_none(),
+            "an accepted limit, not an oversight: catching this needs cfg(test) awareness"
         );
     }
 

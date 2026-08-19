@@ -3978,6 +3978,24 @@ impl DreamNode {
 
     /// Exit a local process and drive the reverse distribution signals.
     ///
+    /// # Process-table ownership
+    ///
+    /// This is the fused form, for a caller that owns a `ProcessTable` outright
+    /// and has no scheduler: it completes the table lifecycle itself. Pass it a
+    /// standalone `ProcessTable`, never a scheduler's. A scheduler's table
+    /// belongs to a `ProcessKernel` that revokes resource-owner leases before
+    /// removing an entry, and this method cannot perform that revocation --
+    /// the registry is kernel-owned and exposed nowhere above it, so a lease
+    /// would outlive its pid with nothing to notice.
+    ///
+    /// Scheduler-composed removal is two-phase instead, and every production
+    /// path uses it: `Scheduler::terminate_process` removes the process
+    /// (revoking first), `ProcessTable::exit_process` parks the peer work in
+    /// `pending_dist_link_exits`, and the driver's
+    /// `flush_pending_dist_link_exits` drains it into
+    /// [`flush_local_link_exit`](Self::flush_local_link_exit), which emits the
+    /// same reverse frames and removes nothing.
+    ///
     /// Runs the local exit sequence (`ProcessTable::exit_process`: link/monitor
     /// propagation to *local* processes, registered-name cleanup, removal from
     /// the table), then walks every peer connection so each remote peer that

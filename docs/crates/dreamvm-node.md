@@ -585,7 +585,14 @@ before the connection-table bind is published.
 When a local process exits, `exit_local_process` performs local process-table
 cleanup and sends reverse exit and monitor signals to remote peers.
 `flush_local_link_exit` is the narrower form used when the scheduler already
-performed local cleanup. Both carry the dying process's active sequential-trace
+performed local cleanup. The daemon uses the narrower form: it holds a
+scheduler, so removal goes through `Scheduler::terminate_process` (which
+revokes resource-owner leases before the walk) and the driver drains the parked
+`pending_dist_link_exits` into `flush_local_link_exit`. The fused form is for a
+caller that owns a `ProcessTable` outright and has no scheduler to route
+through; it must not be handed a scheduler's table, because the resource-owner
+registry is kernel-owned and the coordinator cannot revoke against it. Both
+carry the dying process's active sequential-trace
 token, captured and serial-bumped by the scheduler's exit path, onto the
 reverse link-death frames only; the reverse monitor-death frames stay tokenless
 because OTP defines no token-carrying monitor-exit opcode.
