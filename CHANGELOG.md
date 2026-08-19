@@ -73,6 +73,18 @@ holder count that crosses OTP's outstanding-kill bound so the kill phase takes
 more than one batch, are locked by a real-BEAM differential against pinned OTP
 29.0.5.
 
+`code:purge/1` with a process parked inside the purged generation no longer
+takes the VM down, and the whole OTP hard-purge contract is now pinned against
+it rather than the crash. The purge returns `true`, the lingering process is
+killed, both dormant-fun holders survive untouched, `code:delete/1` and the
+final purge report what OTP reports, and the module's loaded state tracks OTP
+row for row. Two fun-resolution rows still differ and are registered: a local
+fun is resolved by name at invocation rather than held to its creating
+generation, and a local fun whose module has no current generation at all
+raises `badfun` where OTP reaches `error_handler:undefined_lambda/3` and raises
+`undef`. The differential asserts those two still differ, so closing either
+fails the test and retires its register row with the fix.
+
 A function called as `M:F(Args)` with a run-time function name is now traced.
 The compiler emits the `apply` opcode for that shape, not `call_ext`, and the
 opcode jumps straight into the callee's labelled entry; OTP's breakpoint sits on
