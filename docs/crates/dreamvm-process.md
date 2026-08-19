@@ -62,6 +62,26 @@ The split is structural only. `ProcessTable` remains the production owner and
 the semantic backend behind `ResidentOps`; nothing chooses between two
 authorities, and no behavior depends on which half a field now lives in.
 
+### One body, either owner: the `ResidentOwner` seam
+
+`ResidentOwner` is how a body that needs both halves at once runs under either
+physical owner. It exposes the `ProcessState` half directly and reaches every
+resident through a scoped visitor, never a returned `&mut Process`. A
+store-backed owner leases the current resident out of its arena for the
+duration of a slice and reaches a peer by withdrawing it, so no borrowed
+resident may outlive the call. Operations that need both halves at once
+(delivery, ingest, cross-scheduler routing, tracing, terminal cleanup) are
+owner methods, so each owner reaches them the way it already does: the table
+through its inherent methods, a store-backed owner through `ResidentOps`.
+Neither surface absorbs the other: distribution queues, the name registry,
+and the alias table stay on `ProcessState` rather than joining the curated BIF
+boundary.
+
+The exit path is the first body on the seam. Its methods are free functions
+over `&mut impl ResidentOwner` and `ProcessTable` keeps a thin inherent wrapper
+for each, so existing callers are untouched and the walk moves one body at a
+time. Where both owners run the same body, they cannot answer differently.
+
 ### Move-only tokens for the resident boundary
 
 The types that carry a process across the process/scheduler layer boundary are

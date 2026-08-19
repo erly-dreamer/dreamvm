@@ -136,8 +136,8 @@ use crate::pending_work_limits::{
     PendingWorkLimits,
 };
 use crate::pid_directory::{
-    ClosingPid, FreshPidReservation, PidActivationError, PidDirectory, PidMigrationError,
-    ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteState,
+    FreshPidReservation, PidActivationError, PidDirectory, PidMigrationError, ResidentCloseClaim,
+    ResolvedPidRoute, ResolvedPidRouteState,
 };
 use crate::pid_gen::PidGenerator;
 use crate::process::{
@@ -147,6 +147,7 @@ use crate::process::{
     TrapFuture, process_status_atom_name,
 };
 use crate::process_services::{self, ProcessServices};
+use crate::resident_owner::ResidentOwner;
 use crate::signal_queue::{Signal, SystemTaskKind};
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
@@ -4626,9 +4627,118 @@ impl std::ops::DerefMut for ProcessTable {
     }
 }
 
+/// The standalone table is one physical owner of the exit walk.
+///
+/// Every method here forwards to the inherent operation that already carries
+/// the table's semantics; none re-derives one. That is what makes the walk
+/// safe to move onto this seam a method at a time: the body changes owner,
+/// the behaviour does not.
+impl crate::ResidentOwner for ProcessTable {
+    fn state(&self) -> &ProcessState {
+        &self.state
+    }
+
+    fn state_mut(&mut self) -> &mut ProcessState {
+        &mut self.state
+    }
+
+    fn with_resident<R>(&self, pid: &Pid, visit: impl FnOnce(&Process) -> R) -> Option<R> {
+        self.get(pid).map(visit)
+    }
+
+    fn with_resident_mut<R>(
+        &mut self,
+        pid: &Pid,
+        visit: impl FnOnce(&mut Process) -> R,
+    ) -> Option<R> {
+        self.get_mut(pid).map(visit)
+    }
+
+    fn contains(&self, pid: &Pid) -> bool {
+        self.get(pid).is_some()
+    }
+
+    fn resident_pid(&self, pid: &Pid) -> Option<Pid> {
+        self.get(pid).map(|process| process.pid.clone())
+    }
+
+    fn queue_wakeup(&mut self, pid: Pid) {
+        self.pending_wakeups.push(pid);
+    }
+
+    fn queue_fiber_apply_cancel(&mut self, runner: Pid) {
+        self.pending_fiber_apply_cancels.push(runner);
+    }
+
+    fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
+        self.monitor_tags.remove(monitor_ref)
+    }
+
+    fn home_is_local(&self, target: &Pid) -> bool {
+        Self::home_is_local(self, target)
+    }
+
+    fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
+        Self::try_route_cross_sched(self, signal)
+    }
+
+    fn deliver_send(
+        &mut self,
+        caller: &Pid,
+        to: &Term,
+        msg: &Term,
+        wake_target_on_success: bool,
+    ) -> Result<Option<Pid>, SendError> {
+        Self::deliver_send(self, caller, to, msg, wake_target_on_success)
+    }
+
+    fn ingest(&mut self, pid: &Pid) {
+        Self::ingest(self, pid);
+    }
+
+    fn close_inbox_and_ingest(&mut self, pid: &Pid) -> bool {
+        Self::close_inbox_and_ingest(self, pid)
+    }
+
+    fn trace_message_enqueued(&mut self, target: &Pid, msg: &Term) {
+        Self::trace_message_enqueued(self, target, msg);
+    }
+
+    fn route_or_deliver_introspect_reply(
+        &self,
+        requester: &Pid,
+        req_ref: &DreamRef,
+        result: Term,
+        cell: &dreamvm_resources::cross_sched::IntrospectReply,
+    ) {
+        Self::route_or_deliver_introspect_reply(self, requester, req_ref, result, cell);
+    }
+
+    fn retire_exited_resident(&mut self, pid: &Pid, closing: ResidentCloseClaim) {
+        let pid_key = self
+            .packed_local_pid_key(pid)
+            .expect("an exiting resident retains this VM's PID authority");
+        if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
+            proc.transition_to_exited();
+        }
+        self.pending_work_limited_processes.remove(&pid_key);
+        let retired = self
+            .processes
+            .remove_by_key(pid_key)
+            .expect("an exiting resident remains seated until cleanup");
+        if let Err(payload) = drop_resident_then_finish_close(
+            retired,
+            closing,
+            "resident cleanup completes its exact PID close",
+        ) {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
 fn drop_resident_then_finish_close(
     process: Process,
-    closing: ClosingPid,
+    closing: ResidentCloseClaim,
     invariant: &'static str,
 ) -> std::thread::Result<()> {
     // The directory is already Closing and its producer rejects new work, but
@@ -4662,8 +4772,9 @@ impl Drop for ProcessTable {
             if let Some(key) = self.packed_local_pid_key(&pid) {
                 self.pending_work_limited_processes.remove(&key);
                 if let Some(process) = self.processes.remove_by_key(key) {
-                    let closing =
-                        closing.expect("a teardown resident retains exact close authority");
+                    let closing = ResidentCloseClaim::from_closing(
+                        closing.expect("a teardown resident retains exact close authority"),
+                    );
                     let dropped = drop_resident_then_finish_close(
                         process,
                         closing,
@@ -10193,13 +10304,7 @@ impl ProcessTable {
     ///
     /// OTP: `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
     pub fn release_suspends_by(&mut self, suspender: &Pid) {
-        let targets: Vec<Pid> = match self.get_mut(suspender) {
-            Some(proc) => proc.rare_mut().suspending.drain().collect(),
-            None => return,
-        };
-        for target in targets {
-            self.release_suspend_of(suspender, &target);
-        }
+        release_suspends_by(self, suspender);
     }
 
     /// Fully release a single suspend `suspender` held on `target`, resuming the
@@ -10218,16 +10323,7 @@ impl ProcessTable {
     ///
     /// OTP: `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
     pub fn release_suspend_of(&mut self, suspender: &Pid, target: &Pid) {
-        if let Some(tproc) = self.get_mut(target)
-            && tproc
-                .rare_opt_mut()
-                .is_some_and(|r| r.suspenders.remove(suspender).is_some())
-            && !tproc.has_suspend_hold()
-            && tproc.status == ProcessStatus::Suspended
-        {
-            tproc.status = ProcessStatus::Runnable;
-            self.pending_wakeups.push(target.clone());
-        }
+        release_suspend_of(self, suspender, target);
     }
 
     /// Release every suspend the exiting `suspender` held on a SIBLING-owned
@@ -10248,26 +10344,7 @@ impl ProcessTable {
     /// routes cross-scheduler -- so this drains nothing and the exit path stays
     /// byte-identical.
     pub fn release_remote_suspends_by(&mut self, suspender: &Pid) {
-        let targets: Vec<Pid> = match self.get_mut(suspender) {
-            Some(proc) => proc.rare_mut().suspending_remote.drain().collect(),
-            None => return,
-        };
-        for target in targets {
-            // Co-resident under the current placement: release it against our
-            // own table (the sibling route no longer applies).
-            if self.resident_pid(&target).is_some() && self.home_is_local(&target) {
-                self.release_suspend_of(suspender, &target);
-                continue;
-            }
-            // Still sibling-owned: route the release to the target's owning
-            // scheduler, which applies it under its `&mut` at its next slot. If
-            // routing fails (target raced away entirely) the target is already
-            // gone -- nothing to release.
-            self.try_route_cross_sched(CrossSchedSignal::ReleaseSuspend {
-                target,
-                suspender: suspender.clone(),
-            });
-        }
+        release_remote_suspends_by(self, suspender);
     }
 
     // -----------------------------------------------------------------------
@@ -10369,21 +10446,7 @@ impl ProcessTable {
     /// thereby empties is removed. A dead sender must not linger in a port's
     /// parked set (a later `resume_dist_port` would iterate a dangling pid).
     fn release_dist_parks_of(&mut self, sender: &Pid) {
-        let ports: Vec<DreamPort> = self
-            .get(sender)
-            .and_then(|proc| proc.rare_opt())
-            .map_or(Vec::new(), |r| r.dist_busy_ports.iter().cloned().collect());
-        if ports.is_empty() {
-            return;
-        }
-        for port in ports {
-            if let Some(set) = self.dist_port_suspends.get_mut(&port) {
-                set.remove(sender);
-                if set.is_empty() {
-                    self.dist_port_suspends.remove(&port);
-                }
-            }
-        }
+        release_dist_parks_of(self, sender);
     }
 
     /// Whether `pid` refers to a process that is observably alive.
@@ -12832,7 +12895,9 @@ impl ProcessTable {
             .expect("an exiting resident remains seated until cleanup");
         if let Err(payload) = drop_resident_then_finish_close(
             retired,
-            closing_pid.expect("an exiting resident retains exact close authority"),
+            ResidentCloseClaim::from_closing(
+                closing_pid.expect("an exiting resident retains exact close authority"),
+            ),
             "resident cleanup completes its exact PID close",
         ) {
             std::panic::resume_unwind(payload);
@@ -12984,7 +13049,9 @@ impl ProcessTable {
             .expect("a halted resident remains seated until cleanup");
         if let Err(payload) = drop_resident_then_finish_close(
             retired,
-            closing_pid.expect("a halted resident retains exact close authority"),
+            ResidentCloseClaim::from_closing(
+                closing_pid.expect("a halted resident retains exact close authority"),
+            ),
             "halt cleanup completes its exact PID close",
         ) {
             std::panic::resume_unwind(payload);
@@ -12992,16 +13059,7 @@ impl ProcessTable {
     }
 
     fn queue_fiber_apply_cancel(&mut self, pid: &Pid) {
-        let runner =
-            self.get(pid)
-                .and_then(|process| match process.fiber_park()? {
-                    FiberPark::ResolverPending { runner }
-                    | FiberPark::EvalPending { runner, .. } => runner.clone(),
-                    _ => None,
-                });
-        if let Some(runner) = runner {
-            self.pending_fiber_apply_cancels.push(runner);
-        }
+        queue_fiber_apply_cancel(self, pid);
     }
 
     /// Resolve requests that the process accepted but exited before serving.
@@ -13018,24 +13076,7 @@ impl ProcessTable {
     /// Route through the same local-cell/cross-scheduler reply seam as an
     /// ordinary served request so every accepted variant completes exactly once.
     fn resolve_pending_introspect_on_exit(&mut self, pid: &Pid) {
-        let pending = self
-            .get_mut(pid)
-            .map(Process::drain_pending_introspect)
-            .unwrap_or_default();
-        for request in pending {
-            let result = match request.items {
-                dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(_) => {
-                    Term::atom(erly_symbols::Atom::known("false"))
-                }
-                _ => Term::atom(erly_symbols::Atom::known("undefined")),
-            };
-            self.route_or_deliver_introspect_reply(
-                &request.requester,
-                &request.req_ref,
-                result,
-                &request.reply,
-            );
-        }
+        resolve_pending_introspect_on_exit(self, pid);
     }
 
     // -----------------------------------------------------------------------
@@ -14271,6 +14312,155 @@ impl From<Term> for ExitReason {
     /// Wrap an arbitrary term as an abnormal exit reason.
     fn from(t: Term) -> Self {
         ExitReason::Abnormal(t)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The exit walk, written against the owner seam
+// ---------------------------------------------------------------------------
+//
+// These are the exit path's own bodies, moved off `ProcessTable` and onto
+// [`ResidentOwner`] so the scheduler kernel can run the same code once it
+// owns residents in a slot arena rather than a local pid map. They are not
+// re-derivations: each is the method that was here, with its resident
+// touches routed through the seam and its state touches reaching
+// `ProcessState` directly. `ProcessTable` keeps a thin inherent wrapper for
+// each so its several hundred existing callers are untouched, which is what
+// lets the walk move one body at a time with the suite green throughout.
+
+/// Release one suspend `suspender` holds over `target`, resuming the target
+/// when that was its last hold.
+///
+/// OTP: `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
+pub(crate) fn release_suspend_of(owner: &mut impl ResidentOwner, suspender: &Pid, target: &Pid) {
+    let resumed = owner.with_resident_mut(target, |tproc| {
+        if tproc
+            .rare_opt_mut()
+            .is_some_and(|r| r.suspenders.remove(suspender).is_some())
+            && !tproc.has_suspend_hold()
+            && tproc.status == ProcessStatus::Suspended
+        {
+            tproc.status = ProcessStatus::Runnable;
+            return true;
+        }
+        false
+    });
+    if resumed == Some(true) {
+        owner.queue_wakeup(target.clone());
+    }
+}
+
+/// Drop every suspend `suspender` holds over a co-resident target.
+pub(crate) fn release_suspends_by(owner: &mut impl ResidentOwner, suspender: &Pid) {
+    let Some(targets) = owner.with_resident_mut(suspender, |proc| {
+        proc.rare_mut().suspending.drain().collect::<Vec<Pid>>()
+    }) else {
+        return;
+    };
+    for target in targets {
+        release_suspend_of(owner, suspender, &target);
+    }
+}
+
+/// Drop every suspend `suspender` holds over a sibling-owned target.
+pub(crate) fn release_remote_suspends_by(owner: &mut impl ResidentOwner, suspender: &Pid) {
+    let Some(targets) = owner.with_resident_mut(suspender, |proc| {
+        proc.rare_mut()
+            .suspending_remote
+            .drain()
+            .collect::<Vec<Pid>>()
+    }) else {
+        return;
+    };
+    for target in targets {
+        // Co-resident under the current placement: release it against this
+        // owner (the sibling route no longer applies).
+        if owner.resident_pid(&target).is_some() && owner.home_is_local(&target) {
+            release_suspend_of(owner, suspender, &target);
+            continue;
+        }
+        // Still sibling-owned: route the release to the target's owning
+        // scheduler, which applies it under its own authority at its next
+        // slot. If routing fails (target raced away entirely) the target is
+        // already gone -- nothing to release.
+        owner.try_route_cross_sched(CrossSchedSignal::ReleaseSuspend {
+            target,
+            suspender: suspender.clone(),
+        });
+    }
+}
+
+/// Hand a BEAM runner abandoned by an exiting fiber to the scheduler.
+///
+/// The owner discovers the ownership while it still holds the fiber's park
+/// state, but only the scheduler owns apply-result routes and can kill the
+/// runner.
+pub(crate) fn queue_fiber_apply_cancel(owner: &mut impl ResidentOwner, pid: &Pid) {
+    let runner = owner
+        .with_resident(pid, |process| match process.fiber_park()? {
+            FiberPark::ResolverPending { runner } | FiberPark::EvalPending { runner, .. } => {
+                runner.clone()
+            }
+            _ => None,
+        })
+        .flatten();
+    if let Some(runner) = runner {
+        owner.queue_fiber_apply_cancel(runner);
+    }
+}
+
+/// Drop the exiting sender from every dist port that still parks it.
+///
+/// The dying process's forward [`crate::Process::dist_busy_ports`] set names
+/// the ports whose reverse index still references it, so each is dropped, and
+/// any port whose set thereby empties is removed. A dead sender must not
+/// linger in a port's parked set (a later `resume_dist_port` would iterate a
+/// dangling pid).
+pub(crate) fn release_dist_parks_of(owner: &mut impl ResidentOwner, sender: &Pid) {
+    let ports: Vec<DreamPort> = owner
+        .with_resident(sender, |proc| {
+            proc.rare_opt()
+                .map_or(Vec::new(), |r| r.dist_busy_ports.iter().cloned().collect())
+        })
+        .unwrap_or_default();
+    if ports.is_empty() {
+        return;
+    }
+    let state = owner.state_mut();
+    for port in ports {
+        if let Some(set) = state.dist_port_suspends.get_mut(&port) {
+            set.remove(sender);
+            if set.is_empty() {
+                state.dist_port_suspends.remove(&port);
+            }
+        }
+    }
+}
+
+/// Answer every introspection request parked on the exiting process.
+///
+/// OTP reports a dead target as `undefined` for `process_info/2`. The purge
+/// frame scan is a separate boolean protocol: a process whose exit is being
+/// completed cannot retain a live old-code frame, so its result is `false`.
+/// Route through the same local-cell/cross-scheduler reply seam as an
+/// ordinary served request so every accepted variant completes exactly once.
+pub(crate) fn resolve_pending_introspect_on_exit(owner: &mut impl ResidentOwner, pid: &Pid) {
+    let pending = owner
+        .with_resident_mut(pid, Process::drain_pending_introspect)
+        .unwrap_or_default();
+    for request in pending {
+        let result = match request.items {
+            dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(_) => {
+                Term::atom(erly_symbols::Atom::known("false"))
+            }
+            _ => Term::atom(erly_symbols::Atom::known("undefined")),
+        };
+        owner.route_or_deliver_introspect_reply(
+            &request.requester,
+            &request.req_ref,
+            result,
+            &request.reply,
+        );
     }
 }
 

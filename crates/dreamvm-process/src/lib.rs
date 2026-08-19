@@ -158,6 +158,7 @@ pub mod process_bif;
 mod process_limit;
 mod process_services;
 mod resident_ops;
+mod resident_owner;
 pub mod signal_queue;
 mod signals;
 mod table;
@@ -238,6 +239,8 @@ pub use resident_ops::{
     VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,
     VisitProcessMut as ResidentVisitProcessMut,
 };
+#[doc(hidden)]
+pub use resident_owner::ResidentOwner;
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitEnvelope, ExitReason, MonitorRef, SignalDispatch};
 /// Rustler `enif_send` prepare/trace/commit compatibility token.
