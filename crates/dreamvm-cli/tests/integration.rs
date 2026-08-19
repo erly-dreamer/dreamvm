@@ -7359,9 +7359,16 @@ fn dream_mix_compile_fresh_project_succeeds() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("DREAM_LOG", "warn");
+    // Scaled for the same reason the cold `mix test` below is: this is the same
+    // Mix compile pipeline on the same interpreter, measured at 3.0s release
+    // against 31.8s debug, and it stretched to 85s inside a saturated
+    // whole-workspace sweep. A bare 60s constant described only the idle debug
+    // host. The `mix new` leg above is stock OTP and is unaffected by DREAM's
+    // build profile, so it keeps its plain constant; the two together stay
+    // inside this test's nextest slow-timeout.
     let dream = command_output_with_timeout(
         dream,
-        std::time::Duration::from_secs(60),
+        scaled(std::time::Duration::from_secs(15)),
         "DREAM mix compile fresh project",
     );
 
@@ -7413,8 +7420,8 @@ fn dream_mix_compile_fresh_project_succeeds() {
 fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
     /// Release-build, idle-host budget for one cold `mix test` through the
     /// public symlink. Multiplied by [`timeout_scale`]; the debug default
-    /// takes it to 150s, comfortably inside nextest's 180s whole-test cap so
-    /// this deadline fires first and reports the child's output.
+    /// takes it to 150s, inside this test's nextest slow-timeout so this
+    /// deadline fires first and reports the child's output.
     const COLD_MIX_TEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
     let tmp = tempfile::TempDir::new().expect("create cold Mix test tempdir");

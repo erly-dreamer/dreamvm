@@ -149,6 +149,19 @@ slow-timeout = { period = "60s", terminate-after = 12 }
 filter = 'test(heart_watchdog_matches_otp)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
+# The two heavy Mix differentials each drive Mix's compile pipeline on DREAM's
+# interpreter, which is the workload with the widest build-and-load spread this
+# suite has: 3.0s release, 32-35s debug alone, 85s debug inside a saturated
+# whole-workspace sweep. Their own deadlines are scaled for that spread and land
+# at 150s in a debug build, plus a 30s stock-OTP leg in the compile test. The
+# default 180s cap left no room above those, which inverts the ordering that
+# makes a timeout diagnosable: nextest SIGKILLs and reports "test timed out",
+# where the test's own deadline panics with the child's stdout and stderr.
+# 60s x 4 keeps the internal deadline the one that fires first.
+[[profile.default.overrides]]
+filter = 'test(dream_mix_symlink_cold_test_requires_test_helper_bytes_intact) | test(dream_mix_compile_fresh_project_succeeds)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 # closing_a_tls_socket_ends_its_receives_like_otp runs eight close/recv shapes,
 # each in its OWN VM invocation on both engines, because batching them into one
 # escript let a wedged shape mask the next one's hang. Sixteen process launches
