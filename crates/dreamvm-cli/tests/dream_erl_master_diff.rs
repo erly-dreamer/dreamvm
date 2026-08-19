@@ -244,6 +244,71 @@ fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
     assert_master_relay_result("DREAM master -> OTP child", otp_child, dream_master_guard);
 }
 
+/// The same-engine cell the mixed matrix above omits, and the only one real
+/// `slave` traffic takes: `slave:mk_cmd/5` builds `Prog -detached -noinput
+/// -master <MasterNode> ...` from `init:get_argument(progname)`
+/// (`lib/stdlib/src/slave.erl`), and DREAM prepends its own runtime shim
+/// directory to a port child's PATH, so the `erl` a DREAM master spawns is
+/// DREAM.
+///
+/// The child's kernel start is what makes this a liveness test rather than a
+/// connectivity one: `file_server:do_start/1` and `user_sup:start_relay/1` both
+/// `rpc:call/4` the master while `kernel` is starting, and `rpc:call/4` is
+/// `call/5` with `infinity` (`lib/kernel/src/rpc.erl`), so neither has a
+/// deadline of its own. A child that stops servicing its distribution socket
+/// while the boot driver drives the boot script leaves both replies unread until
+/// the connection ages out on tick timeout.
+#[test]
+fn erl_master_relays_work_for_the_dream_to_dream_pair() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
+    let host = local_hostname();
+    let cookie = format!("dream_pair_{}", std::process::id());
+
+    let master_short = format!("dd_master_{}", std::process::id());
+    let master = format!("{master_short}@{host}");
+    let mut master_cmd = Command::new(dream_bin());
+    master_cmd
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "-sname",
+            &master_short,
+            "-setcookie",
+            &cookie,
+            "-eval",
+            master_eval(),
+        ]);
+    let master_guard = MasterGuard::start(&mut master_cmd).expect("start DREAM master");
+    let child_short = format!("dd_child_{}", std::process::id());
+    let child = Command::new(dream_bin())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "-sname",
+            &child_short,
+            "-setcookie",
+            &cookie,
+            "-master",
+            &master,
+            "-eval",
+            &child_eval(&master),
+        ])
+        .output()
+        .expect("run DREAM master child");
+    assert_master_relay_result("DREAM master -> DREAM child", child, master_guard);
+}
+
 #[test]
 fn erl_master_rejects_a_custom_beam_epmd_module_before_boot() {
     let Some(otp_root) = mise_otp_root() else {
