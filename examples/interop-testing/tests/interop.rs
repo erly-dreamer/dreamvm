@@ -24,6 +24,50 @@ const CHECKOUT_GUARD: &str = include_str!("../beam/checkout_guard.erl");
 const FACTORIAL_BEAM: &[u8] =
     include_bytes!("../../../crates/dreamvm-test-fixtures/fixtures/factorial.beam");
 
+/// How long to wait for `load_erl`. This runs the Erlang compiler inside the
+/// VM, so it is seconds of real work rather than milliseconds, and it is the
+/// deadline worth thinking about.
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait for one `eval_erl` round trip. The guard function is
+/// arithmetic and a `gen_server:call`; this is headroom, not a measurement.
+const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Multiply a deadline by [`timeout_scale`].
+fn scaled(base: Duration) -> Duration {
+    base.mul_f64(timeout_scale())
+}
+
+/// How much slower this build and this machine are than the release build on an
+/// idle host that the deadlines above are written for.
+///
+/// Both deadlines guard BEAM code running inside the embedded VM, so an
+/// unoptimized build pays for an unoptimized interpreter on all of it, and
+/// `cargo test` builds in debug by default -- exactly the profile a reader
+/// following the README runs.
+///
+/// The margin here is comfortable rather than thin: narrowing the scale until
+/// the test fails puts `load_erl` between 0.5s and 1.0s in a debug build, so
+/// the compile deadline has more than ten times the room it needs. That is a
+/// property of this module, not of the pattern. `checkout_guard.erl` is a few
+/// lines through the Erlang compiler, where `calling-beam` drives the much
+/// heavier Elixir compiler and measured a 1.03x margin on the same shape of
+/// bare constant. The scale is here so both examples describe their work the
+/// same way, and so a slower machine or a larger module has a knob.
+///
+/// The default tracks the build, which is knowable here, and
+/// `DREAM_EXAMPLE_TIMEOUT_SCALE` (a positive multiplier) covers the load, which
+/// is not. Raise it rather than editing the constants, so the numbers above
+/// keep describing the work instead of the worst environment anyone has run
+/// this in.
+fn timeout_scale() -> f64 {
+    std::env::var("DREAM_EXAMPLE_TIMEOUT_SCALE")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(if cfg!(debug_assertions) { 6.0 } else { 1.0 })
+}
+
 #[test]
 fn erlang_module_calls_the_real_rust_service() -> Result<(), Box<dyn std::error::Error>> {
     // with_otp supplies the compiler and gen_server modules from an installed
@@ -35,10 +79,10 @@ fn erlang_module_calls_the_real_rust_service() -> Result<(), Box<dyn std::error:
 
     // Small protocol modules can be compiled and loaded directly in a test.
     // Keep larger application fixtures as committed .beam files instead.
-    vm.load_erl(CHECKOUT_GUARD, Duration::from_secs(10))?;
+    vm.load_erl(CHECKOUT_GUARD, scaled(COMPILE_TIMEOUT))?;
 
-    let approved = vm.eval_erl("checkout_guard:decision(100, 0).", Duration::from_secs(2))?;
-    let reviewed = vm.eval_erl("checkout_guard:decision(600, 1).", Duration::from_secs(2))?;
+    let approved = vm.eval_erl("checkout_guard:decision(100, 0).", scaled(CALL_TIMEOUT))?;
+    let reviewed = vm.eval_erl("checkout_guard:decision(600, 1).", scaled(CALL_TIMEOUT))?;
 
     assert_eq!(approved, Term::atom(atom("approve")));
     assert_eq!(reviewed, Term::atom(atom("review")));

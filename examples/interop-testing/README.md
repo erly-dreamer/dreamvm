@@ -39,6 +39,18 @@ Expected result:
 test result: ok. 3 passed; 0 failed
 ```
 
+`load_erl` and `eval_erl` each take a deadline, sized for a release build on an
+idle machine. `load_erl` runs the Erlang compiler inside the VM, so an
+unoptimized build makes it seconds of work rather than milliseconds, and
+`cargo test` builds in debug by default; the test already scales its deadlines
+for that. If you are sharing a machine with other heavy jobs, buy more headroom
+without editing anything:
+
+```console
+DREAM_EXAMPLE_TIMEOUT_SCALE=10 \
+mise exec -- cargo test --manifest-path examples/interop-testing/Cargo.toml
+```
+
 `LiveVm::with_otp()` first checks `DREAM_OTP_ROOT`, then asks the `erl` on
 `PATH` for its OTP root. It uses the compiler modules from that tree inside
 DREAM; it does not invoke `erlc`. The committed factorial test uses `Vm::new()`
