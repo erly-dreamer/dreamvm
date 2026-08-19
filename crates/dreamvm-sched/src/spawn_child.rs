@@ -1516,7 +1516,6 @@ impl<'a> ChildAdmission<'a> {
             .try_eval_handle()
             .ok_or(ChildAdmissionError::VmStopped)?;
         let reserved = Self::kernel_mut_of(scheduler)
-            .table
             .reserve_child_process(opts)
             .map_err(|_| ChildAdmissionError::ProcessLimit)?;
         Ok(Self {
@@ -1597,7 +1596,6 @@ impl<'a> ChildAdmission<'a> {
                 .map_err(|_| ChildAdmissionError::AtomLimit)?;
             if let Err(failure) = self
                 .kernel_mut()
-                .table
                 .register_child_name(name.clone(), pid.clone())
             {
                 let (reason, existing) = failure.into_parts();

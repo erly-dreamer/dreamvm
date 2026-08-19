@@ -211,6 +211,17 @@ home from the owner's own routing, and bind the reservation to that owner's
 unforgeable seat authority. A store-backed owner owes all four of those, and
 none of them is a rename.
 
+Those three have kernel-level forms, so no production call site chooses between
+the halves and the cut has one body per operation to redirect. Child name
+registration is already owner-agnostic: it asks its residents for the
+observed-alive answer and hands it to the state half. The two reservers still
+forward, and a store-backed owner discharges their three obligations
+differently: its slot and limited-set capacity is retained by the seat
+preparation after admission rather than before, which is equivalent only
+because the admission lives in a move-only reservation whose drop releases it;
+its home is the store's own; and refusing a reservation that still carries a
+table seat is the store's counterpart of the seat authority.
+
 The scheduler-owned operations that are neither a resident visit nor a state
 read fall into four groups, each of which has to name what the store owes it
 before the field is cut. Publication of pending work (traps, spawn intents,

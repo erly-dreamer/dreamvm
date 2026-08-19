@@ -870,7 +870,6 @@ impl Scheduler {
 
         let process = self
             .kernel
-            .table
             .reserve_direct_process(opts)
             .map_err(|_| DirectSpawnError::SystemLimit)?;
         let pid = process.pid().clone();

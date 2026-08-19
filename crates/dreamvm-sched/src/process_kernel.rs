@@ -3651,6 +3651,73 @@ fn assert_process_kernel_is_send() {
 }
 
 impl ProcessKernel {
+    /// Reserve one private parentless process for active publication.
+    ///
+    /// RESIDENT-AWARE, and the differing arity is the tell: the state method of
+    /// the same name reserves the `+P` seat and builds the process, and nothing
+    /// more. Three obligations belong to whichever owner will seat the
+    /// resident, and only that owner can discharge them.
+    ///
+    /// `ProcessTable` discharges them by growing the resident map and the
+    /// pending-work-limited set BEFORE `+P` admission, so a retained seat
+    /// cannot be stranded by a later allocation failure; by deriving the
+    /// physical resident home from its own routing rather than from the
+    /// caller; and by binding the reservation to its unforgeable seat
+    /// authority, so a sibling table cannot seat it.
+    ///
+    /// A store-backed owner owes the same three and answers each differently:
+    /// its slot and limited-set capacity is retained by the seat preparation
+    /// AFTER admission rather than before, which is equivalent only because the
+    /// admission lives in a move-only reservation whose drop releases it; its
+    /// home is the store's own; and `ReservedProcess::into_runtime_admission`
+    /// refuses a reservation that still carries a table seat, which is the
+    /// store's counterpart of the seat authority.
+    pub(crate) fn reserve_direct_process(
+        &mut self,
+        opts: SpawnOpts,
+    ) -> Result<dreamvm_process::ReservedProcess, dreamvm_process::SpawnLimitError> {
+        self.table.reserve_direct_process(opts)
+    }
+
+    /// Reserve one private child process for `PendingSpawn` publication.
+    ///
+    /// RESIDENT-AWARE for the same three reasons as
+    /// [`Self::reserve_direct_process`]; only the publication phase differs.
+    /// The child transaction publishes the candidate as `PendingSpawn` once its
+    /// execution payload is prepared, then activates the same directory
+    /// generation once its scheduler attachment is seated.
+    pub(crate) fn reserve_child_process(
+        &mut self,
+        opts: SpawnOpts,
+    ) -> Result<dreamvm_process::ReservedProcess, dreamvm_process::SpawnLimitError> {
+        self.table.reserve_child_process(opts)
+    }
+
+    /// Register one admitted child's name while retaining the collision owner.
+    ///
+    /// RESIDENT-AWARE, and again the arity is the tell. The registry itself is
+    /// resident-independent state, but the liveness question is resident work:
+    /// a process that is already `Exiting`, or that holds a queued fatal exit,
+    /// is still in the live set, and OTP answers `notalive` for exactly those
+    /// (`erts_register_name` sets `c_p->fvalue = am_notalive`). So this owner
+    /// asks its residents first and hands the observation to the state half,
+    /// rather than letting the registry re-derive a weaker answer from the live
+    /// set alone.
+    ///
+    /// The observation is taken before the registry write lock, as the startup
+    /// terminal has always taken it. The lock-ordered variant is
+    /// `register_name`, whose serialization against exit cleanup is documented
+    /// at its own definition.
+    pub(crate) fn register_child_name(
+        &mut self,
+        name: AtomIndex,
+        pid: DreamPid,
+    ) -> Result<(), dreamvm_process::NameRegistrationFailure> {
+        let observed_alive = self.with_resident_ops(|residents| residents.is_alive_observed(&pid));
+        self.state_mut()
+            .register_child_name(name, pid, observed_alive)
+    }
+
     /// Publish one completely prepared native resident with its fixed home.
     ///
     /// The optional directory is present only in a BEAM scheduler set. Its
@@ -4585,7 +4652,6 @@ impl ProcessKernel {
             registration,
         } = config;
         let mut reserved = self
-            .table
             .reserve_direct_process(opts)
             .map_err(|_| RootRustHostAdmissionError::ProcessLimit)?;
         let pid = reserved.pid().clone();
@@ -4605,7 +4671,7 @@ impl ProcessKernel {
         let attachment = self.host_attachments.install_prepared_active(prepared);
 
         if let Some(name) = registration
-            && let Err(failure) = self.table.register_child_name(name, pid.clone())
+            && let Err(failure) = self.register_child_name(name, pid.clone())
         {
             let (reason, existing) = failure.into_parts();
             let host = self
