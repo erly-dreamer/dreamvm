@@ -61,6 +61,17 @@ The same walkthrough is an automated test that checks the output above exactly:
 mise exec -- cargo test --manifest-path examples/calling-beam/Cargo.toml
 ```
 
+Every call into the VM takes a deadline, sized for a release build on an idle
+machine. Section 2 runs the Elixir compiler inside the VM, so an unoptimized
+build makes it seconds of work rather than milliseconds; the example already
+scales its deadlines for a debug build. If you are sharing a machine with other
+heavy jobs, buy more headroom without editing anything:
+
+```console
+DREAM_EXAMPLE_TIMEOUT_SCALE=10 \
+mise exec -- cargo run --manifest-path examples/calling-beam/Cargo.toml
+```
+
 The package has one dependency, `dreamvm-native`, with its default `beam`
 feature. Nothing else is needed to call BEAM code from Rust.
 

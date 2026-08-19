@@ -21,9 +21,48 @@ use dreamvm_native::process::{EvalError, Mfa, ProcessSpec};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// How long to wait for one call into the VM. Milliseconds of real work (the
+/// first `Orders.total/2` round trip measures 7.8ms); the rest is headroom.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for `Code.compile_string/1`. This one runs the Elixir
+/// compiler inside the VM, so it is seconds of real work rather than
+/// milliseconds, and it is the deadline worth thinking about.
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait for a reply handed back from the async process or the
+/// scheduler fiber. The call it wraps already has its own deadline; this only
+/// bounds the channel receive.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Multiply a deadline by [`timeout_scale`].
+fn scaled(base: Duration) -> Duration {
+    base.mul_f64(timeout_scale())
+}
+
+/// How much slower this build and this machine are than the release build on an
+/// idle host that the deadlines above are written for.
+///
+/// Everything timed here runs BEAM code inside the embedded VM, so an
+/// unoptimized build pays for an unoptimized interpreter on all of it. The gap
+/// is not subtle: `Code.compile_string/1` costs milliseconds in a release build
+/// and measured 9.7s in a debug build against a 10s base, a margin of 1.03x.
+/// That is a coin flip against host load, and a busy machine turns it into a
+/// certainty. The call deadlines are never the ones that fire; the round trip
+/// they guard has three orders of magnitude of headroom.
+///
+/// So the default scale tracks the build, which is knowable here, and
+/// `DREAM_EXAMPLE_TIMEOUT_SCALE` (a positive multiplier) covers the load, which
+/// is not. Raise it on a loaded CI host or a slow machine rather than editing
+/// the constants, so the numbers above keep describing the work instead of the
+/// worst environment anyone has run this in.
+fn timeout_scale() -> f64 {
+    std::env::var("DREAM_EXAMPLE_TIMEOUT_SCALE")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(if cfg!(debug_assertions) { 6.0 } else { 1.0 })
+}
 
 /// Compiled into the running VM by section 2. A real application ships
 /// already-compiled `.beam` files; this example compiles from source so it
@@ -102,15 +141,15 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
         "erlang",
         "is_atom",
         &[atom("native_target")],
-        CALL_TIMEOUT,
+        scaled(CALL_TIMEOUT),
     )?;
     println!("   erlang:is_atom(native_target) = {native}");
 
-    let range: Vec<i64> = node.eval_blocking("lists", "seq", &[1_i64, 5], CALL_TIMEOUT)?;
+    let range: Vec<i64> = node.eval_blocking("lists", "seq", &[1_i64, 5], scaled(CALL_TIMEOUT))?;
     println!("   lists:seq(1, 5) = {range:?}");
 
     let shouted: String =
-        node.eval_blocking("Elixir.String", "upcase", &["dream"], CALL_TIMEOUT)?;
+        node.eval_blocking("Elixir.String", "upcase", &["dream"], scaled(CALL_TIMEOUT))?;
     println!("   Elixir.String.upcase(\"dream\") = {shouted:?}");
 
     // Heterogeneous arguments do not share one Rust type, so they travel as
@@ -122,7 +161,7 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
             OwnedTerm::encode([1_i64, 2, 3].as_slice()),
             OwnedTerm::encode("-"),
         ],
-        CALL_TIMEOUT,
+        scaled(CALL_TIMEOUT),
     )?;
     let joined: String = joined.decode()?;
     println!("   Elixir.Enum.join([1,2,3], \"-\") = {joined:?}");
@@ -130,7 +169,8 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
     // A BEAM function's side effects are real. `IO.inspect/1` writes through
     // its group leader, which is this program's stdout, and returns its
     // argument. The bare `42` in the output below is Elixir writing, not Rust.
-    let inspected: i64 = node.eval_blocking("Elixir.IO", "inspect", &[42_i64], CALL_TIMEOUT)?;
+    let inspected: i64 =
+        node.eval_blocking("Elixir.IO", "inspect", &[42_i64], scaled(CALL_TIMEOUT))?;
     println!("   Elixir.IO.inspect(42) wrote the line above and returned {inspected}");
 
     Ok(())
@@ -145,10 +185,10 @@ fn call_your_own_module(node: &Node) -> Result<Total, Error> {
         "Elixir.Code",
         "compile_string",
         &[ORDERS_MODULE],
-        COMPILE_TIMEOUT,
+        scaled(COMPILE_TIMEOUT),
     )?;
 
-    let total = orders::total_blocking(node, 1_000, 150, CALL_TIMEOUT)?;
+    let total = orders::total_blocking(node, 1_000, 150, scaled(CALL_TIMEOUT))?;
     println!("   Orders.total(1000, 150) = {total:?}");
 
     Ok(total)
@@ -162,7 +202,7 @@ fn call_from_every_process_home(node: &Node, expected: Total) -> Result<(), Erro
     println!("3. the same import from three process homes");
 
     // This ordinary OS thread uses the `_blocking` wrapper.
-    let from_thread = orders::total_blocking(node, 1_000, 150, CALL_TIMEOUT)?;
+    let from_thread = orders::total_blocking(node, 1_000, 150, scaled(CALL_TIMEOUT))?;
     println!("   host thread      = {from_thread:?}");
 
     // An async process awaits the plain wrapper. Its body is a future, so
@@ -170,22 +210,22 @@ fn call_from_every_process_home(node: &Node, expected: Total) -> Result<(), Erro
     let (async_tx, async_rx) = mpsc::channel();
     let async_node = node.clone();
     node.spawn_process_blocking(ProcessSpec::async_task(move |_ctx| async move {
-        let total = orders::total(&async_node, 1_000, 150, CALL_TIMEOUT).await;
+        let total = orders::total(&async_node, 1_000, 150, scaled(CALL_TIMEOUT)).await;
         async_tx.send(total.map_err(|error| error.to_string())).ok();
         Ok(())
     }))?;
-    let from_async = async_rx.recv_timeout(REPLY_TIMEOUT)??;
+    let from_async = async_rx.recv_timeout(scaled(REPLY_TIMEOUT))??;
     println!("   async process    = {from_async:?}");
 
     // A fiber runs on a VM scheduler stack. The `_fiber` wrapper parks the
     // fiber rather than blocking the scheduler thread underneath it.
     let (fiber_tx, fiber_rx) = mpsc::channel();
     node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-        let total = orders::total_fiber(fiber, 1_000, 150, CALL_TIMEOUT);
+        let total = orders::total_fiber(fiber, 1_000, 150, scaled(CALL_TIMEOUT));
         fiber_tx.send(total.map_err(|error| error.to_string())).ok();
         Ok(())
     }))?;
-    let from_fiber = fiber_rx.recv_timeout(REPLY_TIMEOUT)??;
+    let from_fiber = fiber_rx.recv_timeout(scaled(REPLY_TIMEOUT))??;
     println!("   scheduler fiber  = {from_fiber:?}");
 
     if from_thread != expected || from_async != expected || from_fiber != expected {
@@ -196,7 +236,8 @@ fn call_from_every_process_home(node: &Node, expected: Total) -> Result<(), Erro
     // an `Mfa` once keeps a reused target canonical. The text is Erlang atom
     // syntax, so an Elixir module name needs the quotes Erlang would need.
     let target: Mfa = "'Elixir.CallingBeam.Orders':total/2".parse()?;
-    let from_eval: Total = node.eval_mfa_blocking(&target, &[1_000_i64, 150], CALL_TIMEOUT)?;
+    let from_eval: Total =
+        node.eval_mfa_blocking(&target, &[1_000_i64, 150], scaled(CALL_TIMEOUT))?;
     println!("   Node::eval_mfa   = {from_eval:?}");
 
     Ok(())
@@ -211,7 +252,7 @@ fn see_what_failure_looks_like(node: &Node) -> Result<(), Error> {
 
     // The BEAM function raised. Class, reason, and stacktrace survive as BEAM
     // values rather than a formatted string.
-    match orders::boom_blocking(node, "invalid order".to_owned(), CALL_TIMEOUT) {
+    match orders::boom_blocking(node, "invalid order".to_owned(), scaled(CALL_TIMEOUT)) {
         Err(ImportError::Raised(exception)) => {
             println!(
                 "   raised     -> ImportError::Raised({})",
@@ -223,6 +264,11 @@ fn see_what_failure_looks_like(node: &Node) -> Result<(), Error> {
 
     // The deadline elapsed. DREAM cancelled the helper process; nothing is
     // left running behind the call.
+    //
+    // Deliberately NOT scaled: unlike the deadlines above this one is an
+    // assertion rather than headroom. It has to elapse for the example to
+    // demonstrate anything, and it is set against a sleep 240x longer than
+    // itself, so no plausible scale would change the outcome.
     let sleeping: Result<OwnedTerm, EvalError> = node.eval_blocking(
         "Elixir.Process",
         "sleep",
@@ -237,7 +283,7 @@ fn see_what_failure_looks_like(node: &Node) -> Result<(), Error> {
     // A dynamic name that cannot be a BEAM atom is rejected before dispatch.
     let overlong = "m".repeat(300);
     let bad_name: Result<OwnedTerm, EvalError> =
-        node.eval_blocking(&overlong, "run", &[] as &[i64], CALL_TIMEOUT);
+        node.eval_blocking(&overlong, "run", &[] as &[i64], scaled(CALL_TIMEOUT));
     match bad_name {
         Err(EvalError::InvalidModuleName { .. }) => {
             println!("   bad name   -> EvalError::InvalidModuleName");
@@ -268,10 +314,9 @@ fn run() -> Result<ShutdownOutcome, Error> {
 fn main() -> Result<(), Error> {
     let shutdown = run()?;
     if shutdown != ShutdownOutcome::Drained {
-        return Err(io::Error::other(format!(
-            "DREAM stopped without a clean drain: {shutdown:?}"
-        ))
-        .into());
+        return Err(
+            io::Error::other(format!("DREAM stopped without a clean drain: {shutdown:?}")).into(),
+        );
     }
     println!("shutdown: {shutdown:?}");
     Ok(())
