@@ -272,7 +272,10 @@ fn native_spawner_installation_stays_scheduler_owned() {
 
     let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
     let kernel_installer = rust_item(&kernel, "pub fn install_native_spawner(");
-    assert!(kernel_installer.contains("self.table.set_native_spawner(spawner)"));
+    // The spawner is a field of the resident-independent state half, so the one
+    // sanctioned setter names that half rather than the resident owner it is
+    // reached through today. The pin stays exact: one call form, one function.
+    assert!(kernel_installer.contains("self.state_mut().set_native_spawner(spawner)"));
     assert!(!kernel_installer.contains("ResidentOps"));
 
     let mut sources = Vec::new();

@@ -2984,6 +2984,11 @@ impl FileDeviceServiceContext<'_> {
     /// Returns `false` only when the supposedly fresh PID is already resident.
     /// The rejected reservation is consumed without changing the existing
     /// resident.
+    ///
+    /// The spawn-default and identity reads below still name the table rather
+    /// than the resident-independent state half, because this context borrows a
+    /// table and has no state accessor to reach. They convert with the rest of
+    /// the file-device boundary.
     pub fn publish_reserved_mailbox(
         &mut self,
         pid: &DreamPid,
@@ -3625,8 +3630,8 @@ impl ProcessKernel {
     {
         let pid = reserved.pid().clone();
         let placement = if let (Some(directory), Some(home)) =
-            (placement_directory, self.table.cross_sched_home())
-            && self.table.resolve_home(&pid) != Some(home)
+            (placement_directory, self.state().cross_sched_home())
+            && self.state().resolve_home(&pid) != Some(home)
         {
             Some(
                 directory
@@ -3762,7 +3767,7 @@ impl ProcessKernel {
 
     /// Retain a VM-owned pid only after proving it belongs to this kernel.
     fn local_pid_key(&self, pid: &DreamPid) -> Option<DreamPid> {
-        pid.local_parts(self.table.identity_domain())?;
+        pid.local_parts(self.state().identity_domain())?;
         Some(pid.clone())
     }
 
@@ -3887,7 +3892,7 @@ impl ProcessKernel {
     /// result for that context's lifetime.
     #[doc(hidden)]
     pub fn capture_resource_owner(&self, pid: &DreamPid) -> Option<ResourceOwner> {
-        pid.local_parts(self.table.identity_domain())?;
+        pid.local_parts(self.state().identity_domain())?;
         let owner = self
             .table
             .is_alive(pid)
@@ -3906,7 +3911,7 @@ impl ProcessKernel {
     /// error cannot leave a live, registered pid behind.
     #[doc(hidden)]
     pub fn reap_failed_process_home_spawn(&mut self, pid: &DreamPid) {
-        if pid.local_parts(self.table.identity_domain()).is_none() {
+        if pid.local_parts(self.state().identity_domain()).is_none() {
             return;
         }
         let killed = Term::atom(erly_symbols::Atom::known("killed"));
@@ -3950,7 +3955,7 @@ impl ProcessKernel {
     /// its ports, ETS, application, and trace cleanup.
     #[doc(hidden)]
     pub fn terminate_process(&mut self, pid: &DreamPid, reason: ExitReason) {
-        if pid.local_parts(self.table.identity_domain()).is_none() {
+        if pid.local_parts(self.state().identity_domain()).is_none() {
             return;
         }
         let Some(pid) = self.table.resident_pid(pid) else {
@@ -3959,7 +3964,7 @@ impl ProcessKernel {
         if !reason.is_kill() && self.begin_hosted_exit(&pid, &reason) {
             return;
         }
-        let reason_term = reason.term_clone(self.table.atom_table());
+        let reason_term = reason.term_clone(self.state().atom_table());
         self.terminate_native_home(&pid, reason_term);
         self.exit_process(&pid, reason);
     }
@@ -3981,7 +3986,7 @@ impl ProcessKernel {
     /// Reap a hosted service whose drive task never started.
     #[doc(hidden)]
     pub fn reap_failed_hosted_service_start(&mut self, pid: &DreamPid) {
-        if pid.local_parts(self.table.identity_domain()).is_none() {
+        if pid.local_parts(self.state().identity_domain()).is_none() {
             return;
         }
         let Some(pid) = self.table.resident_pid(pid) else {
@@ -3991,7 +3996,7 @@ impl ProcessKernel {
             .take_unstarted_hosted_service(&pid)
             .expect("a failed hosted-service start retains one active attachment");
         let reason = ExitReason::Normal;
-        let reason_term = reason.term_clone(self.table.atom_table());
+        let reason_term = reason.term_clone(self.state().atom_table());
         self.terminate_native_home(&pid, reason_term);
         self.exit_process(&pid, reason);
         drop(host);
@@ -4036,7 +4041,7 @@ impl ProcessKernel {
     /// Clone the VM pid generator.
     #[must_use]
     pub fn arc_pid_gen(&self) -> Arc<dreamvm_process::PidGenerator> {
-        self.table.arc_pid_gen()
+        self.state().arc_pid_gen()
     }
 
     /// Clone the trusted native-host effect sender.
@@ -4049,7 +4054,7 @@ impl ProcessKernel {
             self.reply_scope.clone(),
             self.live_node.clone(),
         )
-        .with_pid_directory(self.table.pid_directory_handle())
+        .with_pid_directory(self.state().pid_directory_handle())
     }
 
     #[cfg(feature = "beam")]
@@ -4216,7 +4221,7 @@ impl ProcessKernel {
         let Some(router) = &self.query_router else {
             return false;
         };
-        let pids = self.table.live_pids();
+        let pids = self.state().live_pids();
         let aggregation = Arc::new(LargestProcessMemoryAggregation::new(
             pids.len(),
             requester,
@@ -4423,7 +4428,7 @@ impl ProcessKernel {
     /// Try to build an off-VM handle while the VM identity remains live.
     #[must_use]
     pub fn try_eval_handle(&self) -> Option<EvalHandle> {
-        let caller_number = self.table.arc_pid_gen().next();
+        let caller_number = self.state().arc_pid_gen().next();
         let caller = self
             .table
             .identity_domain()
@@ -4491,7 +4496,7 @@ impl ProcessKernel {
     /// storage authority from this operation.
     #[doc(hidden)]
     pub fn install_native_spawner(&mut self, spawner: Arc<dyn dreamvm_bif_traits::NativeSpawner>) {
-        self.table.set_native_spawner(spawner);
+        self.state_mut().set_native_spawner(spawner);
     }
 
     /// Admit one scheduler-owned root Rust host through a closed transaction.
@@ -4623,7 +4628,7 @@ impl ProcessKernel {
         gate: crate::spawn_child::ChildDriveGate,
     ) {
         let key = pid
-            .local_parts(self.table.identity_domain())
+            .local_parts(self.state().identity_domain())
             .expect("a fiber drive gate belongs to this VM");
         let replaced = self.fiber_drive_gates.insert(key, (generation, gate));
         assert!(
@@ -4638,7 +4643,7 @@ impl ProcessKernel {
         generation: dreamvm_process::DirectoryGeneration,
         gate: &crate::spawn_child::ChildDriveGate,
     ) -> bool {
-        let Some(key) = pid.local_parts(self.table.identity_domain()) else {
+        let Some(key) = pid.local_parts(self.state().identity_domain()) else {
             return false;
         };
         self.fiber_drive_gates
@@ -4652,12 +4657,16 @@ impl ProcessKernel {
         generation: dreamvm_process::DirectoryGeneration,
         gate: &crate::spawn_child::ChildDriveGate,
     ) -> bool {
-        if self.table.pid_directory_handle().directory_generation(pid) != Some(generation)
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(pid)
+            != Some(generation)
             || !gate.is_released()
         {
             return false;
         }
-        let Some(key) = pid.local_parts(self.table.identity_domain()) else {
+        let Some(key) = pid.local_parts(self.state().identity_domain()) else {
             return false;
         };
         let matches = self
@@ -4675,7 +4684,12 @@ impl ProcessKernel {
         pid: &DreamPid,
         generation: dreamvm_process::DirectoryGeneration,
     ) -> bool {
-        if self.table.pid_directory_handle().directory_generation(pid) != Some(generation) {
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(pid)
+            != Some(generation)
+        {
             return false;
         }
         let Some(fiber) = self.fibers.get_mut(pid) else {
@@ -4698,18 +4712,21 @@ impl ProcessKernel {
         if self.fiber_drive_gates.is_empty() {
             return true;
         }
-        let Some(key) = pid.local_parts(self.table.identity_domain()) else {
+        let Some(key) = pid.local_parts(self.state().identity_domain()) else {
             return false;
         };
         let Some((generation, gate)) = self.fiber_drive_gates.get(&key) else {
             return true;
         };
-        self.table.pid_directory_handle().directory_generation(pid) == Some(*generation)
+        self.state()
+            .pid_directory_handle()
+            .directory_generation(pid)
+            == Some(*generation)
             && gate.is_released()
     }
 
     fn remove_fiber_drive_gate(&mut self, pid: &DreamPid) {
-        if let Some(key) = pid.local_parts(self.table.identity_domain()) {
+        if let Some(key) = pid.local_parts(self.state().identity_domain()) {
             self.fiber_drive_gates.remove(&key);
         }
     }
@@ -4732,7 +4749,11 @@ impl ProcessKernel {
         key: HostAttachmentKey,
         gate: &crate::spawn_child::ChildDriveGate,
     ) -> bool {
-        if self.table.pid_directory_handle().directory_generation(pid) != Some(generation)
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(pid)
+            != Some(generation)
             || !self.rust_host_gate_matches(pid, generation, key, gate)
         {
             return false;
@@ -4755,7 +4776,12 @@ impl ProcessKernel {
         key: HostAttachmentKey,
         gate: &crate::spawn_child::ChildDriveGate,
     ) -> bool {
-        if self.table.pid_directory_handle().directory_generation(pid) != Some(generation) {
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(pid)
+            != Some(generation)
+        {
             return false;
         }
         self.host_attachments.release(pid, generation, key, gate)
@@ -4841,7 +4867,7 @@ impl ProcessKernel {
         {
             return false;
         }
-        let reason_term = reason.term_clone(self.table.atom_table());
+        let reason_term = reason.term_clone(self.state().atom_table());
         self.host_attachments
             .begin_exit(pid, reason_term)
             .expect("a checked Rust host remains installed")
@@ -4866,7 +4892,7 @@ impl ProcessKernel {
     #[cfg_attr(feature = "beam", allow(dead_code))]
     fn spawn_fiber(&mut self, future: FiberFuture, mut opts: SpawnOpts) -> DreamPid {
         let install_identity_domain = future.identity_domain_setter();
-        install_identity_domain(self.table.identity_domain().clone());
+        install_identity_domain(self.state().identity_domain().clone());
         opts.message_queue_data_off_heap = Some(true);
         let pid = self.table.spawn(opts);
         let resident_pid = self
@@ -4897,7 +4923,7 @@ impl ProcessKernel {
     #[cfg(not(feature = "beam"))]
     pub(crate) fn install_reserved_fiber(&mut self, pid: DreamPid, future: FiberFuture) {
         let install_identity_domain = future.identity_domain_setter();
-        install_identity_domain(self.table.identity_domain().clone());
+        install_identity_domain(self.state().identity_domain().clone());
         self.with_rescheduled_resident_mut(&pid, |process| {
             assert_eq!(
                 process.status,
@@ -5015,7 +5041,7 @@ impl ProcessKernel {
     }
 
     fn enforce_pending_limits(&mut self) -> bool {
-        let defaults = self.table.pending_work_defaults().get();
+        let defaults = self.state().pending_work_defaults().get();
         if defaults.is_empty() && !self.table.has_pending_work_limited_processes() {
             return false;
         }
@@ -5294,25 +5320,25 @@ impl ProcessKernel {
                 let _ = self.services.unregister_name(&AtomIndex::pack(name, 0, 0));
             }
             HostOp::TerminateLocal { pid, reason } => {
-                if pid.local_parts(self.table.identity_domain()).is_none() {
+                if pid.local_parts(self.state().identity_domain()).is_none() {
                     return;
                 }
                 let reason = reason.map_or(ExitReason::Normal, |term| {
                     ExitReason::from_exit_term(term.into_term())
                 });
-                let reason_term = reason.term_clone(self.table.atom_table());
+                let reason_term = reason.term_clone(self.state().atom_table());
                 self.terminate_native_home(&pid, reason_term);
                 self.exit_process(&pid, reason);
             }
             HostOp::BeginHostedExit { pid, reason } => {
-                if pid.local_parts(self.table.identity_domain()).is_none() {
+                if pid.local_parts(self.state().identity_domain()).is_none() {
                     return;
                 }
                 let reason = ExitReason::from_exit_term(reason.into_term());
                 self.mark_hosted_exit(&pid, &reason);
             }
             HostOp::CompleteHostedExit { pid, reason } => {
-                if pid.local_parts(self.table.identity_domain()).is_none() {
+                if pid.local_parts(self.state().identity_domain()).is_none() {
                     return;
                 }
                 if self.with_resident(&pid, |process| {
@@ -5322,7 +5348,7 @@ impl ProcessKernel {
                     return;
                 }
                 let reason = ExitReason::from_exit_term(reason.into_term());
-                let reason_term = reason.term_clone(self.table.atom_table());
+                let reason_term = reason.term_clone(self.state().atom_table());
                 self.terminate_native_home(&pid, reason_term);
                 self.exit_process(&pid, reason);
             }
@@ -5344,7 +5370,7 @@ impl ProcessKernel {
                 } else if deferred {
                     match &target {
                         HostMonitorTarget::Pid(pid)
-                            if pid.local_parts(self.table.identity_domain()).is_some() =>
+                            if pid.local_parts(self.state().identity_domain()).is_some() =>
                         {
                             Ok(ProcessEffectOutcome::Done)
                         }
@@ -5354,7 +5380,7 @@ impl ProcessKernel {
                 } else {
                     match target {
                         HostMonitorTarget::Pid(pid)
-                            if pid.local_parts(self.table.identity_domain()).is_some() =>
+                            if pid.local_parts(self.state().identity_domain()).is_some() =>
                         {
                             if self.table.monitor(&from, &pid, ref_.clone()).is_none() {
                                 let pid_key = pid.clone();
@@ -5400,7 +5426,7 @@ impl ProcessKernel {
                 }
                 match target {
                     HostMonitorTarget::Pid(pid)
-                        if pid.local_parts(self.table.identity_domain()).is_some() =>
+                        if pid.local_parts(self.state().identity_domain()).is_some() =>
                     {
                         if self.table.monitor(&from, &pid, ref_.clone()).is_none() {
                             let pid_key = pid.clone();
@@ -5525,7 +5551,7 @@ impl ProcessKernel {
                 });
             }
             HostOp::Unlink { from, to, ack } => {
-                if from.local_parts(self.table.identity_domain()).is_none() {
+                if from.local_parts(self.state().identity_domain()).is_none() {
                     if let Some(ack) = ack {
                         ack.complete(Err(ProcessEffectError::ProcessGone));
                     }
@@ -5665,7 +5691,7 @@ impl ProcessKernel {
                 }
             }
             HostOp::CancelNativeTimer { ref_, ack } => {
-                let remaining = self.table.access_native_timer(&ref_, true);
+                let remaining = self.state_mut().access_native_timer(&ref_, true);
                 if let Some(ack) = ack {
                     ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
                 }
@@ -5675,13 +5701,13 @@ impl ProcessKernel {
                 ref_,
                 ack,
             } => {
-                let remaining = self.table.access_native_timer(&ref_, true);
+                let remaining = self.state_mut().access_native_timer(&ref_, true);
                 ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Cancelled(
                     remaining,
                 ));
             }
             HostOp::ReadNativeTimer { ref_, ack } => {
-                let remaining = self.table.access_native_timer(&ref_, false);
+                let remaining = self.state_mut().access_native_timer(&ref_, false);
                 ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
             }
             HostOp::Call {
@@ -5690,7 +5716,7 @@ impl ProcessKernel {
                 dest,
                 envelope,
             } => {
-                if alias.local_parts(self.table.identity_domain()).is_none() {
+                if alias.local_parts(self.state().identity_domain()).is_none() {
                     return;
                 }
                 let sender = self
@@ -5712,7 +5738,7 @@ impl ProcessKernel {
                         | SendDest::RemoteName { .. }
                         | SendDest::AliasRef { .. }
                         | SendDest::LocalAliasRef { .. } => {
-                            self.table.insert_channel_alias(alias, sender);
+                            self.state_mut().insert_channel_alias(alias, sender);
                             self.send(from, dest, envelope.into_term());
                             return;
                         }
@@ -5721,7 +5747,7 @@ impl ProcessKernel {
                         sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
                         return;
                     };
-                    if target.local_parts(self.table.identity_domain()).is_none() {
+                    if target.local_parts(self.state().identity_domain()).is_none() {
                         sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
                         return;
                     }
@@ -5749,7 +5775,7 @@ impl ProcessKernel {
                 watcher: _,
                 target,
             } => {
-                if alias.local_parts(self.table.identity_domain()).is_none() {
+                if alias.local_parts(self.state().identity_domain()).is_none() {
                     return;
                 }
                 let sender = self
@@ -5758,7 +5784,7 @@ impl ProcessKernel {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&alias);
                 if let Some(sender) = sender {
-                    if target.local_parts(self.table.identity_domain()).is_none() {
+                    if target.local_parts(self.state().identity_domain()).is_none() {
                         sender.server_down(Term::atom(erly_symbols::Atom::known("noconnection")));
                         return;
                     }
@@ -5775,7 +5801,7 @@ impl ProcessKernel {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&alias);
-                let _ = self.table.take_channel_alias(&alias);
+                let _ = self.state_mut().take_channel_alias(&alias);
             }
             HostOp::QuiescenceFence { ack } => self.accept_quiescence_fence(ack),
             HostOp::Eval { alias, .. } => {
@@ -5841,7 +5867,7 @@ impl ProcessKernel {
     }
 
     fn off_vm_send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
-        if from.local_parts(self.table.identity_domain()).is_none() {
+        if from.local_parts(self.state().identity_domain()).is_none() {
             return;
         }
         let target = match dest {
@@ -6045,7 +6071,10 @@ impl ProcessKernel {
                         && let Ok(receipt) = *result
                     {
                         let (pid, generation, close) = receipt.disarm_for_immediate_close();
-                        if self.table.pid_directory_handle().directory_generation(&pid)
+                        if self
+                            .state()
+                            .pid_directory_handle()
+                            .directory_generation(&pid)
                             == Some(generation)
                         {
                             self.terminate_process(&pid, close.reason().into_exit_reason());
@@ -6116,7 +6145,10 @@ impl ProcessKernel {
                         close
                     };
                     if let Some(close) = owner_close.take() {
-                        if self.table.pid_directory_handle().directory_generation(&pid)
+                        if self
+                            .state()
+                            .pid_directory_handle()
+                            .directory_generation(&pid)
                             == Some(generation)
                         {
                             self.terminate_process(&pid, close.reason().into_exit_reason());
@@ -6166,7 +6198,10 @@ impl ProcessKernel {
                     runtime_slot,
                     reply,
                 } => {
-                    let current = self.table.pid_directory_handle().directory_generation(&pid)
+                    let current = self
+                        .state()
+                        .pid_directory_handle()
+                        .directory_generation(&pid)
                         == Some(generation);
                     if reply.is_closed() {
                         if let Some(close) = runtime_slot
@@ -6187,7 +6222,10 @@ impl ProcessKernel {
                         runtime_slot,
                     );
                     if let Some(close) = terminal.take_failure_close() {
-                        if self.table.pid_directory_handle().directory_generation(&pid)
+                        if self
+                            .state()
+                            .pid_directory_handle()
+                            .directory_generation(&pid)
                             == Some(generation)
                         {
                             self.terminate_process(&pid, close.reason().into_exit_reason());
@@ -6195,7 +6233,10 @@ impl ProcessKernel {
                         close.complete();
                     }
                     if let Some(close) = terminal.acknowledge(reply) {
-                        if self.table.pid_directory_handle().directory_generation(&pid)
+                        if self
+                            .state()
+                            .pid_directory_handle()
+                            .directory_generation(&pid)
                             == Some(generation)
                         {
                             self.terminate_process(&pid, close.reason().into_exit_reason());
@@ -6223,7 +6264,7 @@ impl ProcessKernel {
         for pid in &pids {
             progressed |= self.drain_native_process_signals(pid);
         }
-        let defaults = self.table.pending_work_defaults().get();
+        let defaults = self.state().pending_work_defaults().get();
         let candidates = if defaults.pending_messages().is_some() {
             pids
         } else if !self.table.has_pending_work_limited_processes() {
@@ -6395,7 +6436,7 @@ impl ProcessKernel {
                             })
                             .unwrap_or(false);
                         if deactivate_alias {
-                            self.table.remove_alias(&ref_id);
+                            self.state_mut().remove_alias(&ref_id);
                         }
                         self.table.trace_message_enqueued(pid, &message);
                     }
@@ -6408,7 +6449,7 @@ impl ProcessKernel {
                     trace_token,
                     priority: alias_priority,
                 } => {
-                    if from.local_parts(self.table.identity_domain()).is_none() {
+                    if from.local_parts(self.state().identity_domain()).is_none() {
                         continue;
                     }
                     let cascade_reason = if reason.is_kill() && !link_exit {
@@ -6799,7 +6840,7 @@ impl ProcessKernel {
 
     /// This VM's local node name.
     pub(crate) fn local_node(&self) -> erly_symbols::Atom {
-        self.table.local_node().clone()
+        self.state().local_node().clone()
     }
 
     /// Route one cross-scheduler signal to its owning sibling.
@@ -6994,7 +7035,7 @@ impl ProcessKernel {
                         }
                         Desire::Unlink { target } => {
                             let resume =
-                                if target.local_parts(self.table.identity_domain()).is_some() {
+                                if target.local_parts(self.state().identity_domain()).is_some() {
                                     let _ = self.table.unlink(&pid, &target);
                                     Resume::EffectDone
                                 } else {
@@ -7037,7 +7078,7 @@ impl ProcessKernel {
                         }
                         Desire::Monitor { target, ref_ } => {
                             let resume =
-                                if target.local_parts(self.table.identity_domain()).is_some() {
+                                if target.local_parts(self.state().identity_domain()).is_some() {
                                     if self.table.monitor(&pid, &target, ref_.clone()).is_none() {
                                         let target_key = target.clone();
                                         self.table.deliver_immediate_pid_down(
@@ -7085,7 +7126,7 @@ impl ProcessKernel {
                             msg,
                             wrapped,
                         } => {
-                            let outcome = match self.table.normalize_fiber_timer_dest(&dest) {
+                            let outcome = match self.state().normalize_fiber_timer_dest(&dest) {
                                 Ok(dest) => {
                                     // The wheel mints the ref so it carries this
                                     // scheduler's arming-home stamp.
@@ -7109,7 +7150,7 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::AccessTimer { ref_, cancel } => {
-                            let remaining = self.table.access_native_timer(&ref_, cancel);
+                            let remaining = self.state_mut().access_native_timer(&ref_, cancel);
                             self.fibers
                                 .get_mut(&pid)
                                 .expect("pending fiber exists")
