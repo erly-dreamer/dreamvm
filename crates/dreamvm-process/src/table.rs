@@ -3604,6 +3604,57 @@ impl ProcessState {
         process_services::is_local_node(&self.identity_domain, node)
     }
 
+    /// Cancel one monitor setup which has not left this scheduler yet.
+    ///
+    /// Once a worker has handed the entry to its distribution coordinator the
+    /// queue no longer contains it; watcher cleanup must then enqueue the
+    /// matching demonitor behind the published setup instead.
+    fn cancel_pending_dist_monitor(
+        &mut self,
+        watcher: &Pid,
+        target: &DistMonitorTarget,
+        ref_: &DreamRef,
+    ) -> bool {
+        let before = self.pending_dist_monitors.len();
+        self.pending_dist_monitors.retain(|monitor| {
+            !(monitor.watcher == *watcher && monitor.target == *target && monitor.ref_ == *ref_)
+        });
+        self.pending_dist_monitors.len() != before
+    }
+
+    /// Cancel a distributed gen_call that has not reached the daemon yet.
+    /// Returns `true` when the matching monitor was still pending and removes
+    /// both that monitor and its correlated request send. Once the monitor has
+    /// drained, the caller must use the ordinary distributed demonitor path.
+    pub fn cancel_pending_dist_gen_call(
+        &mut self,
+        caller: &Pid,
+        server: &FiberCallTarget,
+        reply_ref: &DreamRef,
+    ) -> bool {
+        let before = self.pending_dist_monitors.len();
+        self.pending_dist_monitors.retain(|monitor| {
+            let target_matches = match (&monitor.target, server) {
+                (DistMonitorTarget::Pid(target), FiberCallTarget::Pid(pid)) => target == pid,
+                (
+                    DistMonitorTarget::Name {
+                        node: target_node,
+                        name: target_name,
+                    },
+                    FiberCallTarget::RemoteName { name, node },
+                ) => target_node == node.atom() && target_name == name.atom(),
+                _ => false,
+            };
+            !(monitor.watcher == *caller && target_matches && monitor.ref_ == *reply_ref)
+        });
+        let removed = self.pending_dist_monitors.len() != before;
+        if removed {
+            self.pending_dist_sends
+                .retain(|send| !pending_gen_call_matches(send, caller, server, reply_ref));
+        }
+        removed
+    }
+
     /// Retain a PID only when its provenance belongs to this VM.
     #[doc(hidden)]
     pub fn canonical_local_pid(&self, pid: &Pid) -> Option<Pid> {
@@ -6445,24 +6496,6 @@ impl ProcessTable {
         }
     }
 
-    /// Cancel one monitor setup which has not left this scheduler yet.
-    ///
-    /// Once a worker has handed the entry to its distribution coordinator the
-    /// queue no longer contains it; watcher cleanup must then enqueue the
-    /// matching demonitor behind the published setup instead.
-    fn cancel_pending_dist_monitor(
-        &mut self,
-        watcher: &Pid,
-        target: &DistMonitorTarget,
-        ref_: &DreamRef,
-    ) -> bool {
-        let before = self.pending_dist_monitors.len();
-        self.pending_dist_monitors.retain(|monitor| {
-            !(monitor.watcher == *watcher && monitor.target == *target && monitor.ref_ == *ref_)
-        });
-        self.pending_dist_monitors.len() != before
-    }
-
     /// Queue one off-VM channel monitor for distribution establishment.
     pub fn queue_off_vm_remote_channel_monitor(
         &mut self,
@@ -6643,39 +6676,6 @@ impl ProcessTable {
                     .is_some_and(|target| target == &entry.target)
             })
             .collect()
-    }
-
-    /// Cancel a distributed gen_call that has not reached the daemon yet.
-    /// Returns `true` when the matching monitor was still pending and removes
-    /// both that monitor and its correlated request send. Once the monitor has
-    /// drained, the caller must use the ordinary distributed demonitor path.
-    pub fn cancel_pending_dist_gen_call(
-        &mut self,
-        caller: &Pid,
-        server: &FiberCallTarget,
-        reply_ref: &DreamRef,
-    ) -> bool {
-        let before = self.pending_dist_monitors.len();
-        self.pending_dist_monitors.retain(|monitor| {
-            let target_matches = match (&monitor.target, server) {
-                (DistMonitorTarget::Pid(target), FiberCallTarget::Pid(pid)) => target == pid,
-                (
-                    DistMonitorTarget::Name {
-                        node: target_node,
-                        name: target_name,
-                    },
-                    FiberCallTarget::RemoteName { name, node },
-                ) => target_node == node.atom() && target_name == name.atom(),
-                _ => false,
-            };
-            !(monitor.watcher == *caller && target_matches && monitor.ref_ == *reply_ref)
-        });
-        let removed = self.pending_dist_monitors.len() != before;
-        if removed {
-            self.pending_dist_sends
-                .retain(|send| !pending_gen_call_matches(send, caller, server, reply_ref));
-        }
-        removed
     }
 
     /// Drain accumulated `PendingDistLink` entries. Daemon-side counterpart to
@@ -8958,166 +8958,6 @@ impl ProcessTable {
         };
         self.fold_staged(pid, staged);
         true
-    }
-
-    /// Clean up queued relationship signals after process exit begins.
-    ///
-    /// A fatal signal can leave later link/monitor operations in the same
-    /// arrival-ordered inbox. OTP 29.0.5 handles those in
-    /// `erts_proc_sig_handle_exit`: queued Monitor and Link operations report
-    /// `noproc`, Unlink replies with its correlated ack, and
-    /// Demonitor/UnlinkAck are released. Process them in that order here rather
-    /// than
-    /// folding them into the exiting process's relationship snapshots.
-    /// `Signal::Link` and `Signal::Monitor` carry no priority or registered-name
-    /// metadata: priority state lives on the observer/source half, while named
-    /// monitors use the table's direct name-monitor path rather than this signal.
-    fn clean_up_exit_relationship_signals(&mut self, pid: &Pid) {
-        let dying_pid = self
-            .get(pid)
-            .map(|process| process.pid.clone())
-            .unwrap_or_else(|| pid.clone());
-        let signals: Vec<Signal> = self
-            .get(pid)
-            .map(|process| {
-                process
-                    .inbox
-                    .signal_iter()
-                    .filter(|signal| {
-                        matches!(
-                            signal,
-                            Signal::Link { .. }
-                                | Signal::Unlink { .. }
-                                | Signal::UnlinkAck { .. }
-                                | Signal::Monitor { .. }
-                                | Signal::Demonitor { .. }
-                        )
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for signal in signals {
-            match signal {
-                Signal::Link { from } => {
-                    if from.local_parts(&self.identity_domain).is_none() {
-                        self.pending_dist_relationship_noprocs.push(
-                            PendingDistRelationshipNoproc::Link {
-                                local: dying_pid.clone(),
-                                remote: from.clone(),
-                            },
-                        );
-                        continue;
-                    }
-                    let noproc = Term::atom_indexed(
-                        self.atom_table.intern("noproc").expect("atom table cap"),
-                    );
-                    let exit = CrossSchedSignal::Exit {
-                        target: from.clone(),
-                        from: dying_pid.clone(),
-                        reason: OffHeapTerm::detach(&noproc),
-                        link_exit: true,
-                        priority: false,
-                    };
-                    if self.try_route_cross_sched(exit) {
-                        continue;
-                    }
-                    let should_wake = if let Some(process) = self.get_mut(&from) {
-                        process.push_signal(Signal::Exit {
-                            from: dying_pid.clone(),
-                            reason: ExitReason::Abnormal(noproc),
-                            link_exit: true,
-                            normal_kills: false,
-                            trace_token: None,
-                            priority: false,
-                        });
-                        process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
-                    } else {
-                        false
-                    };
-                    if should_wake {
-                        self.pending_wakeups.push(from);
-                    }
-                }
-                Signal::Unlink { from, id } => {
-                    let unlinking_back = self.get(pid).is_some_and(|process| {
-                        process
-                            .rare_opt()
-                            .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
-                    });
-                    if !unlinking_back && let Some(process) = self.get_mut(pid) {
-                        let rare = process.rare_mut();
-                        rare.links.remove(&from);
-                        rare.priority_links.remove(&from);
-                    }
-
-                    let ack = CrossSchedSignal::UnlinkAck {
-                        target: from.clone(),
-                        from: dying_pid.clone(),
-                        id,
-                    };
-                    if self.try_route_cross_sched(ack) {
-                        continue;
-                    }
-                    let should_wake = if let Some(process) = self.get_mut(&from) {
-                        process.push_signal(Signal::UnlinkAck {
-                            from: dying_pid.clone(),
-                            id,
-                        });
-                        process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
-                    } else {
-                        false
-                    };
-                    if should_wake {
-                        self.pending_wakeups.push(from);
-                    }
-                }
-                Signal::UnlinkAck { .. } => {}
-                Signal::Monitor { ref_id, by } => {
-                    if by.local_parts(&self.identity_domain).is_none() {
-                        self.pending_dist_relationship_noprocs.push(
-                            PendingDistRelationshipNoproc::Monitor {
-                                local: dying_pid.clone(),
-                                watcher: by.clone(),
-                                ref_: ref_id.clone(),
-                            },
-                        );
-                        continue;
-                    }
-                    let noproc = Term::atom_indexed(
-                        self.atom_table.intern("noproc").expect("atom table cap"),
-                    );
-                    let down = CrossSchedSignal::MonitorDown {
-                        target: by.clone(),
-                        mref: ref_id.clone(),
-                        watched: dying_pid.clone(),
-                        reason: OffHeapTerm::detach(&noproc),
-                    };
-                    if self.try_route_cross_sched(down) {
-                        continue;
-                    }
-                    let should_wake = if let Some(process) = self.get_mut(&by) {
-                        // See `Process::settle_io_reply_on_down`: a trap-parked
-                        // io_request caller resolves through its slot.
-                        process.settle_io_reply_on_down(&ref_id);
-                        process.push_signal(Signal::Down {
-                            ref_id,
-                            object: crate::MonitorObject::Pid(dying_pid.clone()),
-                            reason: noproc,
-                        });
-                        process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
-                    } else {
-                        false
-                    };
-                    if should_wake {
-                        self.pending_wakeups.push(by);
-                    }
-                }
-                Signal::Demonitor { .. } => {}
-                _ => unreachable!("relationship filter admitted another signal"),
-            }
-        }
     }
 
     fn fold_staged(&mut self, pid: &Pid, staged: Vec<StagedEntry>) -> bool {
@@ -12015,893 +11855,7 @@ impl ProcessTable {
     /// reply-tag atom for each failed system task from a `&'static str`
     /// constant, which [`erly_symbols::Atom::from_utf8`] cannot reject.
     pub fn exit_process(&mut self, pid: &Pid, reason: ExitReason) {
-        let Some(exact_pid) = self.get(pid).map(|process| process.pid.clone()) else {
-            return;
-        };
-        self.queue_fiber_apply_cancel(pid);
-        // Fold sibling-staged delivery before capturing unfinished system
-        // tasks. If the target exits before executing one, OTP notifies the
-        // requester with `false` rather than dropping the request.
-        if self.inbox_directory.is_some() {
-            self.close_inbox_and_ingest(pid);
-        }
-        self.resolve_pending_introspect_on_exit(pid);
-        self.clean_up_exit_relationship_signals(pid);
-        // A fiber can be dropped while its remote gen_call is parked but before
-        // the daemon drains the monitor/request queues. Cancel those unsent
-        // halves together. Once the queues have drained, DreamNode's ordinary
-        // watcher-exit walk owns the distributed DEMONITOR_P cleanup instead.
-        let abandoned_remote_calls: Vec<_> = self
-            .get(pid)
-            .and_then(|proc| proc.fiber_park())
-            .map(|park| match park {
-                FiberPark::GenCall { reply_ref, server } if !self.is_local_node(&server.node()) => {
-                    vec![(reply_ref.clone(), server.clone())]
-                }
-                FiberPark::MultiCall { pending, .. } => pending
-                    .iter()
-                    .filter(|(_, _, server)| !self.is_local_node(&server.node_atom()))
-                    .map(|(_, reply_ref, server)| {
-                        (reply_ref.clone(), FiberCallTarget::Pid(server.clone()))
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            })
-            .unwrap_or_default();
-        let mut handled_remote_monitor_cleanup: Vec<LocalRefIdentityKey> = Vec::new();
-        for (reply_ref, server) in abandoned_remote_calls {
-            reply_ref
-                .local_parts(&self.identity_domain)
-                .expect("a parked local call retains a ref from this VM");
-            let reply_key = reply_ref
-                .exact_local_identity_key()
-                .expect("a parked local call retains exact local ref identity");
-            if self.cancel_pending_dist_gen_call(&exact_pid, &server, &reply_ref) {
-                handled_remote_monitor_cleanup.push(reply_key);
-                continue;
-            }
-            // The setup already reached the daemon. Use the canonical
-            // distributed demonitor queue; the daemon removes the
-            // connection-side local-monitor entry and emits DEMONITOR_P.
-            let target = match server {
-                FiberCallTarget::Pid(pid) => DistMonitorTarget::Pid(pid.clone()),
-                FiberCallTarget::RemoteName { name, node } => DistMonitorTarget::Name {
-                    node: node.atom().clone(),
-                    name: name.atom().clone(),
-                },
-            };
-            self.pending_dist_demonitors.push(PendingDistDemonitor {
-                watcher: exact_pid.clone(),
-                target,
-                ref_: reply_ref.clone(),
-            });
-            handled_remote_monitor_cleanup.push(reply_key);
-        }
-
-        // Cancel spawn requests that never left this scheduler. Sent requests
-        // with link/monitor setup transfer to a VM-shared cold registry: a late
-        // successful reply must still reject the target-side link with this
-        // process's actual exit reason and/or remove the target-side monitor.
-        // OTP moves the same pending monitors into `pend_spawn_monitors` for
-        // `handle_dist_spawn_reply_exiting`.
-        let identity_domain = self.identity_domain.clone();
-        let mut unsent_spawn_refs: Vec<LocalRefIdentityKey> = Vec::new();
-        self.pending_dist_spawn_requests.retain(|request| {
-            if request.from == exact_pid {
-                request
-                    .request_ref
-                    .local_parts(&identity_domain)
-                    .expect("a pending local spawn retains a ref from this VM");
-                unsent_spawn_refs.push(
-                    request
-                        .request_ref
-                        .exact_local_identity_key()
-                        .expect("a pending local spawn retains exact local ref identity"),
-                );
-                false
-            } else {
-                true
-            }
-        });
-        let pending_spawn_state = self
-            .get_mut(pid)
-            .and_then(Process::rare_opt_mut)
-            .map(|rare| rare.dist_spawn_reply_state.drain().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let exit_reason = dreamvm_term::OffHeapTerm::detach(&reason.term_clone(&self.atom_table));
-        for (request_ref, state) in pending_spawn_state {
-            request_ref
-                .local_parts(&identity_domain)
-                .expect("a pending spawn reply retains a ref from this VM");
-            let request_key = request_ref
-                .exact_local_identity_key()
-                .expect("a pending spawn reply retains exact local ref identity");
-            if unsent_spawn_refs.contains(&request_key) || !(state.link || state.monitor) {
-                continue;
-            }
-            self.record_dist_spawn_cleanup(
-                exact_pid.clone(),
-                request_ref,
-                DistSpawnCleanupState {
-                    peer_node: state.peer_node,
-                    link: state.link,
-                    monitor: state.monitor,
-                    abandoned: false,
-                    exit_reason: Some(exit_reason.clone()),
-                },
-            );
-        }
-
-        // Collect links and monitors before mutating other processes.
-        let (
-            links,
-            monitors_in,
-            name_monitors_in,
-            monitors_out,
-            suspended_by,
-            exit_pid_term,
-            is_normal,
-            exit_seq_token,
-            failed_system_tasks,
-        ) = {
-            let proc = match self.get_mut(pid) {
-                Some(p) => p,
-                None => return, // already gone
-            };
-            proc.transition_to_exiting(reason.as_exit_status());
-            // Capture the dying process's active seq_trace token for its exit
-            // signal, with the serial bump OTP's `send_gen_exit_signal` applies
-            // (`erl_proc_sig_queue.c:1700-1703`: `seq_trace = c_p &&
-            // have_seqtrace(token); if (seq_trace) seq_trace_update_serial(c_p)`).
-            // A trapping linked receiver installs this token on receiving the
-            // `{'EXIT', From, Reason}` message (its `From` field is the dying
-            // process). A tokenless dying process leaves this `None`, and the
-            // link-exit signal carries `MsgToken::Nil` (RESET) unchanged.
-            //
-            // The label is detached off-heap: the dying process's arena is freed
-            // before a linked receiver drains the queued signal, so a bare clone
-            // would dangle.
-            let exit_seq_token: Option<SeqTraceToken> =
-                proc.advance_seq_trace_for_send().map(|token| {
-                    let mut captured = token;
-                    captured.detach_label_off_heap();
-                    captured
-                });
-            // Capture the monitor/link cluster up front (it lives behind the
-            // lazily-allocated rare box now). A process with no monitors/links
-            // -- the common case -- has `rare_opt() == None` and we collect
-            // empty Vecs without forcing the heap allocation. A process that
-            // holds monitors/links materialised the box on first use; we walk
-            // the live sets here.
-            //
-            // OTP: `erts_continue_exit_process` (erl_process.c:14559) walks
-            // the exiting process's monitor tree and calls
-            // `erts_proc_exit_handle_monitor`; in the `origin` arm (the
-            // dying process WAS the watcher) it issues a demonitor to the
-            // target so both halves come down atomically. We mirror that
-            // local half here.
-            // Sort the transient snapshot by BEAM pid order. The retained
-            // authority set itself uses lifecycle-stable private keys because
-            // wrapper ordering may change when the local wire identity
-            // activates.
-            let links: Vec<Pid> = proc
-                .rare_opt()
-                .map_or(Vec::new(), |r| r.links.sorted_values());
-            // monitors_in is keyed by ref (value = observer PID).
-            let monitors_in: Vec<(DreamRef, Pid)> = proc.rare_opt().map_or(Vec::new(), |r| {
-                r.monitors_in
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            });
-            // The name-target override map (ADR 0015 C10 / C5 GAP 2): a ref
-            // here delivers `{Name, node()}` as the DOWN object instead of the
-            // pid. Empty for every pid-target monitor.
-            let name_monitors_in: Vec<(LocalRefIdentityKey, AtomIndex)> =
-                proc.rare_opt().map_or(Vec::new(), |r| {
-                    r.name_monitors_in
-                        .iter()
-                        .map(|(reference, name)| {
-                            reference
-                                .local_parts(&identity_domain)
-                                .expect("a resident name-monitor ref belongs to this VM");
-                            (
-                                reference.exact_local_identity_key().expect(
-                                    "an internal name-monitor ref retains exact local identity",
-                                ),
-                                name.clone(),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                });
-            // Capture typed outgoing targets so local pid relationships can
-            // remove their symmetric `monitors_in` entry and remote
-            // relationships can retire their exact connection half.
-            let monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)> =
-                proc.rare_opt().map_or(Vec::new(), |r| {
-                    r.monitors_out
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect()
-                });
-            // Suspend monitors, target half: the pids currently suspending the
-            // dying process.
-            let suspended_by: Vec<Pid> = proc
-                .rare_opt()
-                .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
-            let exit_pid_term = proc.pid.clone();
-            let is_normal = reason.is_normal();
-            let mut failed_system_tasks: Vec<(Pid, Term, &'static str)> = proc
-                .inbox
-                .signal_iter()
-                .filter_map(|signal| match signal {
-                    Signal::SystemTask {
-                        requester,
-                        request_id,
-                        kind,
-                    } => Some((
-                        requester.clone(),
-                        request_id.clone(),
-                        match kind {
-                            SystemTaskKind::GarbageCollect { .. } => "garbage_collect",
-                            SystemTaskKind::CheckProcessCode { .. } => "check_process_code",
-                        },
-                    )),
-                    _ => None,
-                })
-                .collect();
-            failed_system_tasks.extend(proc.drain_pending_system_gc().into_iter().map(|request| {
-                (
-                    request.requester,
-                    request.request_id.into_term(),
-                    "garbage_collect",
-                )
-            }));
-            failed_system_tasks.extend(proc.drain_pending_system_code_checks().into_iter().map(
-                |request| {
-                    (
-                        request.requester,
-                        request.request_id.into_term(),
-                        "check_process_code",
-                    )
-                },
-            ));
-            (
-                links,
-                monitors_in,
-                name_monitors_in,
-                monitors_out,
-                suspended_by,
-                exit_pid_term,
-                is_normal,
-                exit_seq_token,
-                failed_system_tasks,
-            )
-        };
-
-        for (requester, request_id, tag) in failed_system_tasks {
-            let reply = Term::tuple(vec![
-                Term::atom(erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("static atom")),
-                request_id,
-                Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("static atom")),
-            ]);
-            let _ = self.deliver_send(pid, &Term::pid(requester), &reply, true);
-        }
-
-        // The selected process is gone, so no later DEMONITOR_P should target
-        // it through the scheduler-side ref binding. The connection table owns
-        // the reverse MONITOR_P_EXIT and retires its corresponding entries.
-        self.inbound_dist_name_monitors
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|_, target| target != &exact_pid);
-
-        // A remote monitor's connection half must not outlive its watcher.
-        // If setup is still scheduler-local, cancel it. If a worker already
-        // published setup to the coordinator (or the coordinator sent it), the
-        // queue is absent, so append DEMONITOR_P to the same worker FIFO. This
-        // closes the publication/exit race without sharing the peer pool.
-        for (ref_id, monitor_target) in &monitors_out {
-            let handled_cleanup = ref_id
-                .local_parts(&self.identity_domain)
-                .and_then(|_| ref_id.exact_local_identity_key())
-                .is_some_and(|key| handled_remote_monitor_cleanup.contains(&key));
-            if monitor_target
-                .process_pid()
-                .is_some_and(|pid| pid.local_parts(&self.identity_domain).is_some())
-                || handled_cleanup
-            {
-                continue;
-            }
-            let target = match monitor_target {
-                OutgoingMonitorTarget::Pid(target_pid) => {
-                    DistMonitorTarget::Pid(target_pid.clone())
-                }
-                OutgoingMonitorTarget::Name { name, node, .. } => DistMonitorTarget::Name {
-                    node: node.atom().clone(),
-                    name: name.atom().clone(),
-                },
-            };
-            if !self.cancel_pending_dist_monitor(&exact_pid, &target, ref_id) {
-                self.pending_dist_demonitors.push(PendingDistDemonitor {
-                    watcher: exact_pid.clone(),
-                    target,
-                    ref_: ref_id.clone(),
-                });
-            }
-        }
-
-        // Symmetric cleanup of monitors_out: the dying process was the
-        // watcher; each target's monitors_in still references this
-        // about-to-die pid. Drop those entries now so a later exit on the
-        // target does not iterate a stale ref + dead-watcher tuple. The
-        // ProcessTable holds the canonical state for in-VM monitors. Remote
-        // origin monitors are connection-owned after their setup queue drains;
-        // the parked fiber-call case above queues its DEMONITOR_P explicitly,
-        // while DreamNode owns the general watcher-exit connection walk.
-        for (ref_id, monitor_target) in &monitors_out {
-            if let Some(target_pid) = monitor_target.process_pid()
-                && let Some(target_proc) = self.get_mut(target_pid)
-            {
-                target_proc
-                    .rare_opt_mut()
-                    .map(|r| r.monitors_in.remove(ref_id));
-            }
-            // Drop any custom DOWN tag for a monitor the exiting observer held
-            // (it can never fire now -- the observer is gone).
-            self.monitor_tags.remove(ref_id);
-        }
-
-        // Symmetric cleanup of suspend monitors (erlang:suspend_process/1,2):
-        //
-        //  - Origin half: the dying process may have been suspending other
-        //    processes. Release every outstanding suspend it held so no target
-        //    is wedged off the run queue by a dead suspender (resumes targets
-        //    whose total thereby reaches zero). Mirrors OTP collapsing the
-        //    exiting process's origin `ERTS_MON_TYPE_SUSPEND` monitors.
-        //
-        //  - Target half: the dying process may itself have been suspended by
-        //    others. Its `suspenders` map dies with it, but each suspender's
-        //    `suspending` set still names this now-dead pid; drop those stale
-        //    origin entries so a later resume_process/exit does not iterate a
-        //    dangling target. OTP demonitors the target half on exit.
-        self.release_suspends_by(&exact_pid);
-        // Origin half, SIBLING-owned targets: release the suspends the dying
-        // process held on targets owned by other schedulers (the count lives on
-        // those owners' tables, unreachable from here -- route a fire-and-forget
-        // release to each). #138: OTP's DOWN auto-resume reaches any scheduler.
-        self.release_remote_suspends_by(&exact_pid);
-        // Dist-port parks (`busy_dist_port` back-pressure): drop the dying sender
-        // from every busy distribution port's parked set so a later
-        // `resume_dist_port` never iterates a dangling pid.
-        self.release_dist_parks_of(&exact_pid);
-        for suspender_pid in &suspended_by {
-            if let Some(suspender_proc) = self.get_mut(suspender_pid)
-                && let Some(r) = suspender_proc.rare_opt_mut()
-            {
-                r.suspending.remove(&exact_pid);
-            }
-        }
-
-        // Propagate exit signal to each linked process by ENQUEUEING a
-        // `Signal::Exit { link_exit: true }` into the linked process's signal
-        // queue -- NOT by applying `deliver_exit_signal` synchronously.
-        //
-        // A.15 (trap_exit flag race): the F_TRAP_EXIT flag must be read when the
-        // RECEIVING process handles the signal from its queue, not when the
-        // dying process sends it. OTP reads the flag late
-        // (`erl_proc_sig_queue.c:4738` -- the `c_p->flags & F_TRAP_EXIT` check
-        // is in `handle_exit_signal`, driven by the receiver). Applying
-        // `deliver_exit_signal` here would bind the trap_exit decision at the
-        // sender's exit instant, so a linked process that sets `trap_exit` after
-        // the partner died (but before its own next receive) could not trap the
-        // exit. Enqueuing the signal defers the decision to the interpreter's
-        // signal-drain at the receiver's next `LoopRec` boundary, where the
-        // up-to-date flag is read (same path already exercised by
-        // `dreamvm-sched/tests/signal_drain.rs` for `exit/2` signals).
-        //
-        // We then push the linked PID into `pending_wakeups` so the scheduler
-        // re-enqueues it (`erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`
-        // wakes a Waiting process when a new signal lands in its outer queue).
-        // Without this wakeup, a trap_exit supervisor parked in its gen_server
-        // receive loop never observes the EXIT signal from a crashing linked
-        // worker. (G1f bug: `exit_process` woke monitor observers but not link
-        // recipients.)
-        // Lift name lookup BEFORE the loop: the borrow of `self.id_to_name`
-        // would clash with the per-link `processes.get_mut` in the loop body.
-        // Exit-to trace: link-propagation leg of `exit_process`. Walks the
-        // exiting process's links and emits an event per link whose
-        // registered name matches `DREAMVM_TRACE_EXIT_TO`. Gated on
-        // `tracing::enabled!` so the name lookups + Vec build compile away
-        // when no subscriber is active at TRACE. Enable with:
-        //   DREAM_LOG=dreamvm_process::exit_to=trace \
-        //   DREAMVM_TRACE_EXIT_TO=<registered-name>
-        if tracing::enabled!(target: "dreamvm_process::exit_to", tracing::Level::TRACE)
-            && let Ok(target) = std::env::var("DREAMVM_TRACE_EXIT_TO")
-        {
-            let names = self
-                .name_registry
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let matches: Vec<(Pid, Pid)> = links
-                .iter()
-                .filter_map(|link_pid| {
-                    let exact = self.get(link_pid)?.pid.clone();
-                    names
-                        .name_of(&RegisteredId::Pid(exact.clone()))
-                        .map(|n| n.atom().as_str() == target.as_str())
-                        .unwrap_or(false)
-                        .then(|| (link_pid.clone(), exact))
-                })
-                .collect();
-            if !matches.is_empty() {
-                let from_label = names
-                    .name_of(&RegisteredId::Pid(exact_pid.clone()))
-                    .map(|n| format!("{pid:?}:{}", n.atom().as_str()))
-                    .unwrap_or_else(|| format!("{pid:?}"));
-                for (link_pid, exact_link_pid) in &matches {
-                    let to_label = names
-                        .name_of(&RegisteredId::Pid(exact_link_pid.clone()))
-                        .map(|n| format!("{link_pid:?}:{}", n.atom().as_str()))
-                        .unwrap_or_else(|| format!("{link_pid:?}"));
-                    tracing::trace!(
-                        target: "dreamvm_process::exit_to",
-                        from = %from_label,
-                        to = %to_label,
-                        reason = ?reason,
-                        is_normal,
-                        via = "link-prop",
-                        "exit_to",
-                    );
-                }
-            }
-        }
-        // Reverse-DOP_EXIT (link-death) back-propagation: a dying process that a
-        // remote node linked to must send `{DOP_EXIT, DeadPid, RemoteLinker,
-        // Reason}` to each peer that linked to it.
-        //
-        // The authoritative remote-linker set is the per-connection `dist_links`
-        // table (populated by the inbound `DOP_LINK` handler), NOT the dying
-        // process's `proc.links`: when the target is killed while a `Signal::Link`
-        // still sits unprocessed in its signal queue (e.g. it exits straight out
-        // of a `receive` without crossing a `LoopRec` signal-drain), `proc.links`
-        // never recorded the remote linker, yet `dist_links` did. So
-        // `exit_process` (scheduler layer, no access to `dist_links`) parks a
-        // single `PendingDistLinkExit` carrying the dying pid, the reason, and
-        // the dying process's seq-trace token; the daemon's
-        // `flush_local_link_exit` resolves the fan-out from each peer's
-        // `dist_links` (a no-op when the dead pid had no remote linker).
-        //
-        // OTP: `erts_proc_exit_handle_link` (`erl_process.c:14068`) ->
-        // `erts_dsig_send_exit_tt` (`dist.c:1715`, reached at
-        // `erl_process.c:14030` / `erl_process.c:14131`), which emits
-        // `{DOP_EXIT, ...}` -- NOT `DOP_EXIT2`, which `exit/2` uses -- or the
-        // `_TT` variant when the dying process holds a token.
-        for link_pid in &links {
-            // Cross-scheduler link-exit (multi-scheduler K-A 5b): a linked peer
-            // owned by a *sibling* scheduler is not in `self.processes`, so the
-            // bare `get_mut(link_pid)` below would MISS and silently drop the
-            // EXIT -- a trapping supervisor on another scheduler thread would
-            // never learn its child crashed. Route through the same
-            // `try_route_cross_sched` seam `op_send` / the io seam use: enqueue a
-            // `CrossSchedSignal::Exit` (carrying a heap-independent off-heap
-            // reason term, since it crosses to a sibling thread that GCs
-            // independently) onto the peer's home inbox, where the owning
-            // scheduler converts it back to `ExitReason` and applies it under its
-            // own `&mut` (`apply_local_cross_sched_signal`). At N=1 no outbox is
-            // installed, so `try_route_cross_sched` returns false and this takes
-            // the byte-identical local path.
-            // The reason term carried both locally and across the inbox: a
-            // normal exit becomes the `normal` atom (the drain's
-            // `term_to_exit_reason_sched` maps it back to `ExitReason::Normal`),
-            // any other reason is the cloned reason term.
-            let reason_term = if is_normal {
-                ExitReason::Normal.term_clone(&self.atom_table)
-            } else {
-                reason.term_clone(&self.atom_table)
-            };
-            let exit_signal = CrossSchedSignal::Exit {
-                target: link_pid.clone(),
-                from: exit_pid_term.clone(),
-                reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
-                // Link propagation: the receiver applies link-exit trap
-                // semantics (a `normal` link-exit is inert against a
-                // non-trapping partner).
-                link_exit: true,
-                // Link-exit priority is re-derived at the receiver from its own
-                // `priority_links` half (EEP-76 `link(Peer, [priority])`); it is
-                // not carried on the envelope.
-                priority: false,
-            };
-            // The directory is the live-placement authority. Check it before
-            // the base-home route so a peer admitted to a non-base sibling still
-            // receives the linked EXIT. The base resolver can report this table
-            // as home while the process is physically resident on a sibling; a
-            // direct lookup then misses and would silently lose the signal. Keep
-            // the older route as the fallback for N>1 unit configurations
-            // without a directory.
-            if self.try_route_cross_sched(exit_signal) {
-                continue;
-            }
-            // ADR 0022 point 4 (single visibility point): fold any cross-scheduler
-            // entries already staged for this linked peer BEFORE the resident
-            // signal push, so this link-EXIT lands in per-sender arrival order
-            // behind an earlier still-staged message/signal. Without it, a sender
-            // that reached this peer cross-scheduler (staged, un-ingested) and
-            // then took a local resident push would have the EXIT folded ahead
-            // of the earlier staged entry, the same class fixed for messages in
-            // deliver_to_local_pid_routed). N>1-gated (+S1 stages nothing, so this
-            // is skipped and byte-identical). See the signal/message FIFO note
-            // below.
-            if self.inbox_directory.is_some() {
-                self.ingest(link_pid);
-            }
-            if let Some(linked_proc) = self.get_mut(link_pid) {
-                let signal_reason: ExitReason = if is_normal {
-                    ExitReason::Normal
-                } else {
-                    reason_term.into()
-                };
-                // Signal/message FIFO ordering (the gen:call-reply-vs-linked-EXIT
-                // divergence): a linked process must observe this link-propagated
-                // EXIT in arrival order relative to any message a third process
-                // delivers to it after the dying process exited. The unified inbox
-                // (`Process::inbox`) holds signals and messages in ONE arrival-
-                // ordered queue and folds a queued `Signal::Exit` into the message
-                // stream AT ITS ARRIVAL SLOT at the target's next `LoopRec`
-                // (`drain_signals`), matching OTP's single arrival-ordered outer
-                // queue (`erl_proc_sig_queue.c`). So a supervisor processes a dead
-                // child's EXIT before a later `which_children` / `delete_child`
-                // `gen_server:call` issued by the `gen_server:stop` caller it just
-                // replied to -- the EXIT is enqueued here, ahead of that later call.
-                //
-                // This is the SINGLE path for every linked target, parked or not:
-                // the unified drain delivers in arrival order regardless of the
-                // target's run state, so no parked-case special case is needed.
-                // A.15 (the late `trap_exit` read) is preserved -- the flag is read
-                // at the target's `LoopRec`, exactly where the non-parked case
-                // always read it; the drain also applies the link-active gate
-                // (`erl_proc_sig_queue.c:4674-4685`), discarding a stale or
-                // `unlinking` link.
-                linked_proc.push_signal(Signal::Exit {
-                    from: exit_pid_term.clone(),
-                    reason: signal_reason,
-                    link_exit: true,
-                    // Link propagation never sets NORMAL_KILLS: a normal exit
-                    // from a dying linked process is inert against a
-                    // non-trapping partner (`erl_proc_sig_queue.c:4758`).
-                    normal_kills: false,
-                    // The dying process's captured token (serial-bumped, label
-                    // detached off-heap). A trapping receiver installs it; a
-                    // tokenless dying process leaves this `None` -> the exit hop
-                    // carries `MsgToken::Nil` (RESET) via `from_exit_token`.
-                    //
-                    // Residual: OTP calls `send_gen_exit_signal` -- and thus
-                    // `seq_trace_update_serial` -- once PER recipient, so with
-                    // multiple linked trappers each installs a monotonically
-                    // higher serial. We bump once and share the captured token
-                    // across every local link, so multiple trappers see the same
-                    // serial. The absolute serial is implementation-fragile
-                    // (it reflects each VM's internal send count) and is not a
-                    // robust cross-VM observable; the single-link case (the
-                    // norm, and the `procexit_diff` rig) matches OTP exactly.
-                    trace_token: exit_seq_token.clone(),
-                    // Link-exit priority is re-derived at the receiver from its
-                    // own `priority_links` half, not carried on the signal.
-                    priority: false,
-                });
-                // A parked receiver needs an explicit wakeup. Waiting processes
-                // are flipped runnable here. TrapWaiting processes stay parked,
-                // but enter the scheduler's signal-wakeup drain so an observable
-                // exit can interrupt the trap (or, for fibers, become a mailbox
-                // lifecycle delivery). Runnable/Running processes are already
-                // scheduled; waking them again would double-enqueue their pid.
-                if linked_proc.wake_eligible() {
-                    linked_proc.status = ProcessStatus::Runnable;
-                    self.pending_wakeups.push(link_pid.clone());
-                } else if linked_proc.status == ProcessStatus::TrapWaiting {
-                    self.pending_wakeups.push(link_pid.clone());
-                }
-            }
-        }
-        // Park the reverse link-death intent for the daemon. We cannot tell here
-        // whether this pid had a remote linker (that lives in the connection
-        // `dist_links`), so on a DISTRIBUTED node we always queue: the daemon's
-        // flush is a no-op when `dist_links` holds no entry for this pid, and the
-        // queue is drained every loop iteration. A normal exit still propagates
-        // DOP_EXIT with reason `normal` (inert against a non-trapping remote
-        // linker), matching C BEAM walking the link set on every exit.
-        //
-        // BUT gate on distribution being UP. A truly non-distributed domain
-        // projects `nonode@nohost` and has no active incarnation, so
-        // `dist_links` is provably empty everywhere and this parked entry can
-        // NEVER route -- it is dead weight. The shared identity domain is the
-        // authoritative evidence that distribution is up.
-        // Worse, on the non-daemon drive paths (escript / `-eval` / Gleam / mix
-        // via `boot_executor`) NOTHING drains `pending_dist_*`, so the entries
-        // accumulate forever (a slow leak) and get folded into the GC rootset
-        // every slot. Skipping the park when un-distributed is SOUND (no peer =>
-        // no remote linker; unlike `proc.links`, node-aliveness is authoritative)
-        // and closes both the leak and the per-slot rootset cost. A named node
-        // still queues, so the daemon/dist path is byte-identical.
-        if self.has_distribution_identity() {
-            let reason = detach_remote_msg(&reason.term_clone(&self.state.atom_table));
-            self.pending_dist_link_exits.push(PendingDistLinkExit {
-                pid: exact_pid.clone(),
-                // Detach off-heap: this runs at process exit, which drops the
-                // dying process's heap; the daemon drains + encodes this reason
-                // AFTER, so a reason term still pointing into the (now-freed) heap
-                // would be a use-after-free under the flip (the dist-churn UAF
-                // class). See `detach_remote_msg`.
-                reason,
-                // The dying process's active token, already serial-bumped by
-                // the `exit_seq_token` capture above (OTP bumps once per exit
-                // signal it emits; DREAM captures one bump for the whole
-                // fan-out, the same token the local `{'EXIT', ...}` receivers
-                // install). `to_token_tuple` renders the canonical wire
-                // 5-tuple with `Sender` = the dying pid, which is what
-                // `seq_trace_update_serial` stamps before
-                // `erts_dsig_send_exit_tt` builds the control tuple.
-                //
-                // Detached off-heap for the same reason as `reason`: the label
-                // may be an arbitrary term and the daemon encodes it after the
-                // dying process's arena is freed.
-                trace_token: exit_seq_token
-                    .as_ref()
-                    .map(|token| detach_remote_msg(&token.to_token_tuple(&exact_pid))),
-            });
-        }
-
-        // Deliver DOWN notifications to monitors-in observers via the signal
-        // queue, NOT directly to the mailbox.
-        //
-        // # Why the signal queue, not the mailbox?
-        //
-        // Enqueuing `Signal::Down` interleaves correctly with other signals
-        // (Exit, Link, Unlink) already queued for the observer: the drain loop
-        // processes them in FIFO order at the observer's next `LoopRec`.
-        // Direct mailbox injection bypasses that ordering -- a DOWN arriving
-        // before a queued Exit was consumed could be seen before the process
-        // died, an observable race in multi-scheduler scenarios.
-        //
-        // OTP `ERTS_SIG_Q_OP_MONITOR_DOWN` (op 2) is itself a signal in the
-        // outer queue, consumed by `handle_monitor_down` inside the signal
-        // drain at `erl_proc_sig_queue.c:1720-1770`. Routing through the
-        // signal queue mirrors this faithfully.
-        //
-        // The observer still has the monitor in `monitors_out` at this point
-        // (exit_process has not yet removed it), so the `still_subscribed`
-        // gate in `drain_signals` passes and the DOWN is delivered. If the
-        // observer called `demonitor(Ref, [flush])` BEFORE this exit, it
-        // already cleared `monitors_out[ref_id]`; the drain's `still_subscribed`
-        // check then discards the in-flight signal, which is correct (the
-        // caller explicitly cancelled the monitor).
-        //
-        // Wake semantics: a `Waiting` observer must be re-enqueued now, just
-        // as it was on the direct-mailbox path, because `Signal::Down` in the
-        // signal queue does not automatically wake it (no wakeup hook on signal
-        // enqueue in the single-scheduler model; `erts_proc_notify_new_sig` is
-        // the OTP analogue). The observer re-drains at `LoopRec` on its next
-        // slot.
-        let reason_term = reason.term_clone(&self.atom_table);
-        let local_node = self.local_node().clone();
-        for (monitor_ref, observer_pid) in &monitors_in {
-            // Name-target monitor (ADR 0015 C10 / C5 GAP 2): a ref placed on a
-            // *registered name* delivers `{Name, node()}` as the DOWN object,
-            // not the resolved pid -- the monitor is conceptually on the name.
-            // The name -> object resolution needs the registered name, which the
-            // pid-target `Signal::Down` does not carry; rather than widen that
-            // signal (a cross-crate ripple through every Down producer +
-            // consumer), the name-target DOWN is built here and delivered as a
-            // direct mailbox message. This is BEAM-faithful for the substrate's
-            // usage: a name-target monitor's DOWN is the only signal the host
-            // delivers to that observer on this exit, so the
-            // signal-queue-ordering interleave the pid path needs does not
-            // apply. The common pid-target path (`name_monitors_in` empty) is
-            // untouched.
-            if let Some(name_idx) = monitor_ref
-                .local_parts(&self.identity_domain)
-                .and_then(|_| monitor_ref.exact_local_identity_key())
-                .and_then(|key| {
-                    name_monitors_in
-                        .iter()
-                        .find_map(|(candidate, name)| (candidate == &key).then_some(name))
-                })
-            {
-                let object = crate::signal_queue::name_node_object(name_idx, &local_node);
-                // OTP 24+ `{tag, T}`: take the custom DOWN tag (one-shot) for this
-                // ref; absent -> default `'DOWN'`.
-                let down = match self.monitor_tags.remove(monitor_ref) {
-                    Some(tag) => crate::signal_queue::down_message_with_object_tagged(
-                        monitor_ref,
-                        tag.into_term(),
-                        object,
-                        reason_term.clone(),
-                        &self.atom_table,
-                    ),
-                    None => crate::signal_queue::down_message_with_object(
-                        monitor_ref,
-                        object,
-                        reason_term.clone(),
-                        &self.atom_table,
-                    ),
-                };
-                let mut deactivate_alias = false;
-                let mut trace_receive = false;
-                if let Some(observer_proc) = self.get_mut(observer_pid) {
-                    // Gate on the monitor still being live (the observer may have
-                    // demonitored), mirroring the interp B1 `still_subscribed`
-                    // check the pid path applies at LoopRec.
-                    if observer_proc
-                        .rare_opt()
-                        .is_some_and(|r| r.monitors_out.contains_key(monitor_ref))
-                    {
-                        trace_receive = observer_proc.flags.trace_flags != 0;
-                        // EEP-76: a `[priority]` name-target monitor inserts its
-                        // DOWN ahead of ordinary mailbox traffic. The name-target
-                        // DOWN is delivered directly (not via `Signal::Down`), so
-                        // the priority routing lives here rather than at the interp
-                        // conversion the pid-target path takes.
-                        if observer_proc
-                            .rare_mut()
-                            .priority_monitors_out
-                            .remove(monitor_ref)
-                        {
-                            observer_proc
-                                .push_priority_msg_token(down.clone(), MsgToken::Undefined);
-                        } else {
-                            observer_proc.push_with_token(down.clone(), None);
-                        }
-                        observer_proc.rare_mut().monitors_out.remove(monitor_ref);
-                        // A `{alias, demonitor}` / `{alias, reply_demonitor}`
-                        // name-target monitor deactivates its alias on DOWN, exactly
-                        // like the pid-target interp-drain path
-                        // (`erl_proc_sig_queue.c:6476-6483`). Deferred to after the
-                        // process borrow ends (the alias table is a sibling field).
-                        deactivate_alias = observer_proc
-                            .rare_mut()
-                            .alias_monitors_out
-                            .remove(monitor_ref)
-                            .is_some();
-                        if observer_proc.wake_eligible() {
-                            observer_proc.status = ProcessStatus::Runnable;
-                            self.pending_wakeups.push(observer_pid.clone());
-                        }
-                    }
-                }
-                if deactivate_alias {
-                    self.remove_alias(monitor_ref);
-                }
-                if trace_receive {
-                    self.trace_message_enqueued(observer_pid, &down);
-                }
-                continue;
-            }
-            // Cross-scheduler monitor-DOWN (multi-scheduler K-A 5b): a watcher
-            // owned by a *sibling* scheduler is absent from `self.processes`, so
-            // the bare `get_mut(observer_pid)` below would MISS and silently drop
-            // the DOWN -- a watcher on another scheduler thread never learns its
-            // monitored process died. Route the `Signal::Down` through the same
-            // cross-scheduler seam (the off-heap reason term crosses to a sibling
-            // thread that GCs independently). At N=1 no outbox is installed, so
-            // this takes the byte-identical local path.
-            if self.try_route_cross_sched(CrossSchedSignal::MonitorDown {
-                target: observer_pid.clone(),
-                mref: monitor_ref.clone(),
-                watched: exit_pid_term.clone(),
-                reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
-            }) {
-                continue;
-            }
-            // ADR 0022 point 4 (single visibility point): fold staged cross-
-            // scheduler entries for this observer BEFORE the resident DOWN push, so
-            // the monitor-DOWN keeps per-sender arrival order behind an earlier
-            // still-staged message or signal from a sibling delivery path.
-            // N>1-gated (+S1 byte-identical). Mirrors the link-EXIT site above.
-            if self.inbox_directory.is_some() {
-                self.ingest(observer_pid);
-            }
-            if let Some(observer_proc) = self.get_mut(observer_pid) {
-                // A caller parked on a synchronous io_request to this now-dead
-                // io-server resolves through its trap slot, not its mailbox:
-                // see `Process::settle_io_reply_on_down`. The DOWN is still
-                // queued so the ordinary monitor bookkeeping is unchanged.
-                observer_proc.settle_io_reply_on_down(monitor_ref);
-                observer_proc.push_signal(Signal::Down {
-                    ref_id: monitor_ref.clone(),
-                    object: crate::MonitorObject::Pid(exit_pid_term.clone()),
-                    reason: reason_term.clone(),
-                });
-                // Re-enqueue Waiting observers: they are parked at a receive
-                // and need a slot to drain the newly-queued signal.
-                // (`TrapWaiting` must NOT be woken here -- same rule as for
-                // arriving messages: only the trap-completion path wakes it.
-                // `wake_eligible()` encodes that rule: a plain I/O trap stays
-                // non-eligible; only a mailbox-await trap would wake here.)
-                if observer_proc.wake_eligible() {
-                    observer_proc.status = ProcessStatus::Runnable;
-                    self.pending_wakeups.push(observer_pid.clone());
-                }
-            }
-        }
-
-        // Drain alias_table entries owned by the dying process.
-        //
-        // `alias_table` maps ErlRef -> ErlPid (the process that created the
-        // alias). Entries are normally removed by `erlang:unalias/1` or by
-        // demonitoring with flush. Without this sweep, entries for dead pids
-        // accumulate forever and `send_to` (the Repr::Ref arm) will hit them
-        // on every subsequent alias send, find that `self.send(&owner_pid, ..)
-        // returns false, and silently drop the message -- but the entry stays
-        // in the map, leaking memory and causing repeated false lookups.
-        //
-        // OTP: `erts_continue_exit_process` (erl_process.c) calls
-        // `erts_cleanup_offheap` which releases alias monitor nodes; the alias
-        // ref itself is removed from the alias hash table at that point. The
-        // alias table is node-global (K-A chunk 5e), so the sweep removes the
-        // dying pid's aliases from the shared registry under its write lock.
-        let (off_vm_callers, closing_pid) = {
-            let mut aliases = self
-                .alias_table
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let callers = aliases.take_channel_monitors(&exact_pid);
-            aliases.remove_owned_by(&exact_pid);
-
-            // Keep monitor registration and exit atomic across sibling
-            // schedulers: registration checks this live set while holding the
-            // same alias lock. Removing it also scrubs the shared route under
-            // the pid's publication shard. Once the pid leaves the set, a later
-            // call reports `noproc` instead of installing a monitor that can
-            // never fire.
-            let closing = self.pid_directory.begin_close(&exact_pid);
-            (callers, closing)
-        };
-
-        // Unregister any name held by the dying process.
-        //
-        // Ordered AFTER the live-set removal above, and that order is load
-        // bearing: `register_name` reads the live set while holding this same
-        // registry write lock, so a sibling scheduler either sees the pid
-        // still live and inserts a name this call then removes, or sees it
-        // gone and refuses. Unregistering first would leave the window where
-        // a registration lands on an already-cleaned pid and the name sticks
-        // to a dead process forever.
-        //
-        // OTP: `erl_process.c::erts_continue_exit_process` calls
-        // `erts_unregister_name` (via `unregister_process`) which clears
-        // `proc->common.u.alive.reg`. The shared node-global registry frees
-        // the entry by reverse-lookup so no full scan is needed.
-        self.name_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
-
-        for caller in off_vm_callers {
-            caller.server_down(reason_term.clone());
-        }
-
-        // Remove the process from the table.
-        let pid_key = self
-            .packed_local_pid_key(pid)
-            .expect("an exiting resident retains this VM's PID authority");
-        if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
-            proc.transition_to_exited();
-        }
-        self.pending_work_limited_processes.remove(&pid_key);
-        let retired = self
-            .processes
-            .remove_by_key(pid_key)
-            .expect("an exiting resident remains seated until cleanup");
-        if let Err(payload) = drop_resident_then_finish_close(
-            retired,
-            ResidentCloseClaim::from_closing(
-                closing_pid.expect("an exiting resident retains exact close authority"),
-            ),
-            "resident cleanup completes its exact PID close",
-        ) {
-            std::panic::resume_unwind(payload);
-        }
+        exit_process(self, pid, reason);
     }
 
     /// Remove a halt-caller process from the table WITHOUT delivering exit
@@ -14327,6 +13281,1123 @@ impl From<Term> for ExitReason {
 // `ProcessState` directly. `ProcessTable` keeps a thin inherent wrapper for
 // each so its several hundred existing callers are untouched, which is what
 // lets the walk move one body at a time with the suite green throughout.
+
+/// Exit a process: send the exit signal to `pid`, propagate to links, deliver
+/// DOWN to monitors, and retire it from its owner.
+///
+/// This implements the BEAM exit sequence:
+///
+/// 1. Mark the process `Exiting`.
+/// 2. Propagate exit signal along all links (BEAM semantics via
+///    `deliver_exit_signal`).
+/// 3. Deliver `{'DOWN', Ref, process, Pid, Reason}` to each monitor-in
+///    observer.
+/// 4. Retire the process from its owner (set to `Exited`, then drop).
+///
+/// OTP citation: `erl_process.c::erts_continue_exit_process` -- the exit
+/// sequence walks the link set and monitor table in order.
+///
+/// The walk interleaves state effects (distribution queues, the name registry,
+/// aliases) with resident effects (signal pushes, wake nominations) and that
+/// interleaving is BEAM-observable, so it is preserved exactly: this is the
+/// body that lived on `ProcessTable`, with its resident touches routed through
+/// [`ResidentOwner`] and its state touches reaching `ProcessState` directly.
+/// Nothing is deferred into a second pass.
+///
+/// # Panics
+///
+/// Never in practice. The exit walk asserts several same-VM invariants
+/// while unwinding `pid`'s own retained state -- parked remote-call
+/// refs, pending distributed-spawn request/reply refs, resident
+/// name-monitor refs, and `pid`'s own resident key -- each `expect`ing
+/// that the ref or pid carries this owner's identity-domain local
+/// parts. Every one of these values was minted by this VM and stored
+/// on a process that was, by construction, resident in this exact
+/// owner, so none can carry a foreign domain. It also reconstructs a
+/// reply-tag atom for each failed system task from a `&'static str`
+/// constant, which [`erly_symbols::Atom::from_utf8`] cannot reject.
+pub(crate) fn exit_process(owner: &mut impl ResidentOwner, pid: &Pid, reason: ExitReason) {
+    let Some(exact_pid) = owner.resident_pid(pid) else {
+        return;
+    };
+    queue_fiber_apply_cancel(owner, pid);
+    // Fold sibling-staged delivery before capturing unfinished system
+    // tasks. If the target exits before executing one, OTP notifies the
+    // requester with `false` rather than dropping the request.
+    if owner.state().inbox_directory.is_some() {
+        owner.close_inbox_and_ingest(pid);
+    }
+    resolve_pending_introspect_on_exit(owner, pid);
+    clean_up_exit_relationship_signals(owner, pid);
+    // A fiber can be dropped while its remote gen_call is parked but before
+    // the daemon drains the monitor/request queues. Cancel those unsent
+    // halves together. Once the queues have drained, DreamNode's ordinary
+    // watcher-exit walk owns the distributed DEMONITOR_P cleanup instead.
+    // The parked call targets are captured under the resident visitor and the
+    // node predicate is applied outside it. `FiberCallTarget::Pid(p).node()` is
+    // `p.node_atom()`, so filtering after the capture selects exactly what the
+    // per-arm guards selected.
+    let parked_call_targets: Vec<(DreamRef, FiberCallTarget)> = owner
+        .with_resident(pid, |proc| {
+            proc.fiber_park().map_or(Vec::new(), |park| match park {
+                FiberPark::GenCall { reply_ref, server } => {
+                    vec![(reply_ref.clone(), server.clone())]
+                }
+                FiberPark::MultiCall { pending, .. } => pending
+                    .iter()
+                    .map(|(_, reply_ref, server)| {
+                        (reply_ref.clone(), FiberCallTarget::Pid(server.clone()))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+        })
+        .unwrap_or_default();
+    let abandoned_remote_calls: Vec<_> = parked_call_targets
+        .into_iter()
+        .filter(|(_, server)| !owner.state().is_local_node(&server.node()))
+        .collect();
+    let mut handled_remote_monitor_cleanup: Vec<LocalRefIdentityKey> = Vec::new();
+    for (reply_ref, server) in abandoned_remote_calls {
+        reply_ref
+            .local_parts(&owner.state().identity_domain)
+            .expect("a parked local call retains a ref from this VM");
+        let reply_key = reply_ref
+            .exact_local_identity_key()
+            .expect("a parked local call retains exact local ref identity");
+        if owner
+            .state_mut()
+            .cancel_pending_dist_gen_call(&exact_pid, &server, &reply_ref)
+        {
+            handled_remote_monitor_cleanup.push(reply_key);
+            continue;
+        }
+        // The setup already reached the daemon. Use the canonical
+        // distributed demonitor queue; the daemon removes the
+        // connection-side local-monitor entry and emits DEMONITOR_P.
+        let target = match server {
+            FiberCallTarget::Pid(pid) => DistMonitorTarget::Pid(pid.clone()),
+            FiberCallTarget::RemoteName { name, node } => DistMonitorTarget::Name {
+                node: node.atom().clone(),
+                name: name.atom().clone(),
+            },
+        };
+        owner
+            .state_mut()
+            .pending_dist_demonitors
+            .push(PendingDistDemonitor {
+                watcher: exact_pid.clone(),
+                target,
+                ref_: reply_ref.clone(),
+            });
+        handled_remote_monitor_cleanup.push(reply_key);
+    }
+
+    // Cancel spawn requests that never left this scheduler. Sent requests
+    // with link/monitor setup transfer to a VM-shared cold registry: a late
+    // successful reply must still reject the target-side link with this
+    // process's actual exit reason and/or remove the target-side monitor.
+    // OTP moves the same pending monitors into `pend_spawn_monitors` for
+    // `handle_dist_spawn_reply_exiting`.
+    let identity_domain = owner.state().identity_domain.clone();
+    let mut unsent_spawn_refs: Vec<LocalRefIdentityKey> = Vec::new();
+    owner
+        .state_mut()
+        .pending_dist_spawn_requests
+        .retain(|request| {
+            if request.from == exact_pid {
+                request
+                    .request_ref
+                    .local_parts(&identity_domain)
+                    .expect("a pending local spawn retains a ref from this VM");
+                unsent_spawn_refs.push(
+                    request
+                        .request_ref
+                        .exact_local_identity_key()
+                        .expect("a pending local spawn retains exact local ref identity"),
+                );
+                false
+            } else {
+                true
+            }
+        });
+    let pending_spawn_state = owner
+        .with_resident_mut(pid, |proc| {
+            proc.rare_opt_mut()
+                .map(|rare| rare.dist_spawn_reply_state.drain().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let exit_reason =
+        dreamvm_term::OffHeapTerm::detach(&reason.term_clone(&owner.state().atom_table));
+    for (request_ref, state) in pending_spawn_state {
+        request_ref
+            .local_parts(&identity_domain)
+            .expect("a pending spawn reply retains a ref from this VM");
+        let request_key = request_ref
+            .exact_local_identity_key()
+            .expect("a pending spawn reply retains exact local ref identity");
+        if unsent_spawn_refs.contains(&request_key) || !(state.link || state.monitor) {
+            continue;
+        }
+        owner.state_mut().record_dist_spawn_cleanup(
+            exact_pid.clone(),
+            request_ref,
+            DistSpawnCleanupState {
+                peer_node: state.peer_node,
+                link: state.link,
+                monitor: state.monitor,
+                abandoned: false,
+                exit_reason: Some(exit_reason.clone()),
+            },
+        );
+    }
+
+    // Collect links and monitors before mutating other processes.
+    let Some((
+        links,
+        monitors_in,
+        name_monitors_in,
+        monitors_out,
+        suspended_by,
+        exit_pid_term,
+        is_normal,
+        exit_seq_token,
+        failed_system_tasks,
+    )) = owner.with_resident_mut(pid, |proc| {
+        proc.transition_to_exiting(reason.as_exit_status());
+        // Capture the dying process's active seq_trace token for its exit
+        // signal, with the serial bump OTP's `send_gen_exit_signal` applies
+        // (`erl_proc_sig_queue.c:1700-1703`: `seq_trace = c_p &&
+        // have_seqtrace(token); if (seq_trace) seq_trace_update_serial(c_p)`).
+        // A trapping linked receiver installs this token on receiving the
+        // `{'EXIT', From, Reason}` message (its `From` field is the dying
+        // process). A tokenless dying process leaves this `None`, and the
+        // link-exit signal carries `MsgToken::Nil` (RESET) unchanged.
+        //
+        // The label is detached off-heap: the dying process's arena is freed
+        // before a linked receiver drains the queued signal, so a bare clone
+        // would dangle.
+        let exit_seq_token: Option<SeqTraceToken> =
+            proc.advance_seq_trace_for_send().map(|token| {
+                let mut captured = token;
+                captured.detach_label_off_heap();
+                captured
+            });
+        // Capture the monitor/link cluster up front (it lives behind the
+        // lazily-allocated rare box now). A process with no monitors/links
+        // -- the common case -- has `rare_opt() == None` and we collect
+        // empty Vecs without forcing the heap allocation. A process that
+        // holds monitors/links materialised the box on first use; we walk
+        // the live sets here.
+        //
+        // OTP: `erts_continue_exit_process` (erl_process.c:14559) walks
+        // the exiting process's monitor tree and calls
+        // `erts_proc_exit_handle_monitor`; in the `origin` arm (the
+        // dying process WAS the watcher) it issues a demonitor to the
+        // target so both halves come down atomically. We mirror that
+        // local half here.
+        // Sort the transient snapshot by BEAM pid order. The retained
+        // authority set itself uses lifecycle-stable private keys because
+        // wrapper ordering may change when the local wire identity
+        // activates.
+        let links: Vec<Pid> = proc
+            .rare_opt()
+            .map_or(Vec::new(), |r| r.links.sorted_values());
+        // monitors_in is keyed by ref (value = observer PID).
+        let monitors_in: Vec<(DreamRef, Pid)> = proc.rare_opt().map_or(Vec::new(), |r| {
+            r.monitors_in
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        });
+        // The name-target override map (ADR 0015 C10 / C5 GAP 2): a ref
+        // here delivers `{Name, node()}` as the DOWN object instead of the
+        // pid. Empty for every pid-target monitor.
+        let name_monitors_in: Vec<(LocalRefIdentityKey, AtomIndex)> =
+            proc.rare_opt().map_or(Vec::new(), |r| {
+                r.name_monitors_in
+                    .iter()
+                    .map(|(reference, name)| {
+                        reference
+                            .local_parts(&identity_domain)
+                            .expect("a resident name-monitor ref belongs to this VM");
+                        (
+                            reference.exact_local_identity_key().expect(
+                                "an internal name-monitor ref retains exact local identity",
+                            ),
+                            name.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+        // Capture typed outgoing targets so local pid relationships can
+        // remove their symmetric `monitors_in` entry and remote
+        // relationships can retire their exact connection half.
+        let monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)> =
+            proc.rare_opt().map_or(Vec::new(), |r| {
+                r.monitors_out
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
+        // Suspend monitors, target half: the pids currently suspending the
+        // dying process.
+        let suspended_by: Vec<Pid> = proc
+            .rare_opt()
+            .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
+        let exit_pid_term = proc.pid.clone();
+        let is_normal = reason.is_normal();
+        let mut failed_system_tasks: Vec<(Pid, Term, &'static str)> = proc
+            .inbox
+            .signal_iter()
+            .filter_map(|signal| match signal {
+                Signal::SystemTask {
+                    requester,
+                    request_id,
+                    kind,
+                } => Some((
+                    requester.clone(),
+                    request_id.clone(),
+                    match kind {
+                        SystemTaskKind::GarbageCollect { .. } => "garbage_collect",
+                        SystemTaskKind::CheckProcessCode { .. } => "check_process_code",
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        failed_system_tasks.extend(proc.drain_pending_system_gc().into_iter().map(|request| {
+            (
+                request.requester,
+                request.request_id.into_term(),
+                "garbage_collect",
+            )
+        }));
+        failed_system_tasks.extend(proc.drain_pending_system_code_checks().into_iter().map(
+            |request| {
+                (
+                    request.requester,
+                    request.request_id.into_term(),
+                    "check_process_code",
+                )
+            },
+        ));
+        (
+            links,
+            monitors_in,
+            name_monitors_in,
+            monitors_out,
+            suspended_by,
+            exit_pid_term,
+            is_normal,
+            exit_seq_token,
+            failed_system_tasks,
+        )
+    })
+    else {
+        return; // already gone
+    };
+
+    for (requester, request_id, tag) in failed_system_tasks {
+        let reply = Term::tuple(vec![
+            Term::atom(erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("static atom")),
+            request_id,
+            Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("static atom")),
+        ]);
+        let _ = owner.deliver_send(pid, &Term::pid(requester), &reply, true);
+    }
+
+    // The selected process is gone, so no later DEMONITOR_P should target
+    // it through the scheduler-side ref binding. The connection table owns
+    // the reverse MONITOR_P_EXIT and retires its corresponding entries.
+    owner
+        .state()
+        .inbound_dist_name_monitors
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|_, target| target != &exact_pid);
+
+    // A remote monitor's connection half must not outlive its watcher.
+    // If setup is still scheduler-local, cancel it. If a worker already
+    // published setup to the coordinator (or the coordinator sent it), the
+    // queue is absent, so append DEMONITOR_P to the same worker FIFO. This
+    // closes the publication/exit race without sharing the peer pool.
+    for (ref_id, monitor_target) in &monitors_out {
+        let handled_cleanup = ref_id
+            .local_parts(&owner.state().identity_domain)
+            .and_then(|_| ref_id.exact_local_identity_key())
+            .is_some_and(|key| handled_remote_monitor_cleanup.contains(&key));
+        if monitor_target
+            .process_pid()
+            .is_some_and(|pid| pid.local_parts(&owner.state().identity_domain).is_some())
+            || handled_cleanup
+        {
+            continue;
+        }
+        let target = match monitor_target {
+            OutgoingMonitorTarget::Pid(target_pid) => DistMonitorTarget::Pid(target_pid.clone()),
+            OutgoingMonitorTarget::Name { name, node, .. } => DistMonitorTarget::Name {
+                node: node.atom().clone(),
+                name: name.atom().clone(),
+            },
+        };
+        if !owner
+            .state_mut()
+            .cancel_pending_dist_monitor(&exact_pid, &target, ref_id)
+        {
+            owner
+                .state_mut()
+                .pending_dist_demonitors
+                .push(PendingDistDemonitor {
+                    watcher: exact_pid.clone(),
+                    target,
+                    ref_: ref_id.clone(),
+                });
+        }
+    }
+
+    // Symmetric cleanup of monitors_out: the dying process was the
+    // watcher; each target's monitors_in still references this
+    // about-to-die pid. Drop those entries now so a later exit on the
+    // target does not iterate a stale ref + dead-watcher tuple. The
+    // ProcessTable holds the canonical state for in-VM monitors. Remote
+    // origin monitors are connection-owned after their setup queue drains;
+    // the parked fiber-call case above queues its DEMONITOR_P explicitly,
+    // while DreamNode owns the general watcher-exit connection walk.
+    for (ref_id, monitor_target) in &monitors_out {
+        if let Some(target_pid) = monitor_target.process_pid() {
+            owner.with_resident_mut(target_pid, |target_proc| {
+                target_proc
+                    .rare_opt_mut()
+                    .map(|r| r.monitors_in.remove(ref_id));
+            });
+        }
+        // Drop any custom DOWN tag for a monitor the exiting observer held
+        // (it can never fire now -- the observer is gone).
+        owner.take_monitor_tag(ref_id);
+    }
+
+    // Symmetric cleanup of suspend monitors (erlang:suspend_process/1,2):
+    //
+    //  - Origin half: the dying process may have been suspending other
+    //    processes. Release every outstanding suspend it held so no target
+    //    is wedged off the run queue by a dead suspender (resumes targets
+    //    whose total thereby reaches zero). Mirrors OTP collapsing the
+    //    exiting process's origin `ERTS_MON_TYPE_SUSPEND` monitors.
+    //
+    //  - Target half: the dying process may itself have been suspended by
+    //    others. Its `suspenders` map dies with it, but each suspender's
+    //    `suspending` set still names this now-dead pid; drop those stale
+    //    origin entries so a later resume_process/exit does not iterate a
+    //    dangling target. OTP demonitors the target half on exit.
+    release_suspends_by(owner, &exact_pid);
+    // Origin half, SIBLING-owned targets: release the suspends the dying
+    // process held on targets owned by other schedulers (the count lives on
+    // those owners' tables, unreachable from here -- route a fire-and-forget
+    // release to each). #138: OTP's DOWN auto-resume reaches any scheduler.
+    release_remote_suspends_by(owner, &exact_pid);
+    // Dist-port parks (`busy_dist_port` back-pressure): drop the dying sender
+    // from every busy distribution port's parked set so a later
+    // `resume_dist_port` never iterates a dangling pid.
+    release_dist_parks_of(owner, &exact_pid);
+    for suspender_pid in &suspended_by {
+        owner.with_resident_mut(suspender_pid, |suspender_proc| {
+            if let Some(r) = suspender_proc.rare_opt_mut() {
+                r.suspending.remove(&exact_pid);
+            }
+        });
+    }
+
+    // Propagate exit signal to each linked process by ENQUEUEING a
+    // `Signal::Exit { link_exit: true }` into the linked process's signal
+    // queue -- NOT by applying `deliver_exit_signal` synchronously.
+    //
+    // A.15 (trap_exit flag race): the F_TRAP_EXIT flag must be read when the
+    // RECEIVING process handles the signal from its queue, not when the
+    // dying process sends it. OTP reads the flag late
+    // (`erl_proc_sig_queue.c:4738` -- the `c_p->flags & F_TRAP_EXIT` check
+    // is in `handle_exit_signal`, driven by the receiver). Applying
+    // `deliver_exit_signal` here would bind the trap_exit decision at the
+    // sender's exit instant, so a linked process that sets `trap_exit` after
+    // the partner died (but before its own next receive) could not trap the
+    // exit. Enqueuing the signal defers the decision to the interpreter's
+    // signal-drain at the receiver's next `LoopRec` boundary, where the
+    // up-to-date flag is read (same path already exercised by
+    // `dreamvm-sched/tests/signal_drain.rs` for `exit/2` signals).
+    //
+    // We then push the linked PID into `pending_wakeups` so the scheduler
+    // re-enqueues it (`erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`
+    // wakes a Waiting process when a new signal lands in its outer queue).
+    // Without this wakeup, a trap_exit supervisor parked in its gen_server
+    // receive loop never observes the EXIT signal from a crashing linked
+    // worker. (G1f bug: `exit_process` woke monitor observers but not link
+    // recipients.)
+    // Lift the name lookup BEFORE the loop: the registry read guard is held
+    // across the per-link resident visits.
+    // Exit-to trace: link-propagation leg of `exit_process`. Walks the
+    // exiting process's links and emits an event per link whose
+    // registered name matches `DREAMVM_TRACE_EXIT_TO`. Gated on
+    // `tracing::enabled!` so the name lookups + Vec build compile away
+    // when no subscriber is active at TRACE. Enable with:
+    //   DREAM_LOG=dreamvm_process::exit_to=trace \
+    //   DREAMVM_TRACE_EXIT_TO=<registered-name>
+    if tracing::enabled!(target: "dreamvm_process::exit_to", tracing::Level::TRACE)
+        && let Ok(target) = std::env::var("DREAMVM_TRACE_EXIT_TO")
+    {
+        let names = owner
+            .state()
+            .name_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches: Vec<(Pid, Pid)> = links
+            .iter()
+            .filter_map(|link_pid| {
+                let exact = owner.resident_pid(link_pid)?;
+                names
+                    .name_of(&RegisteredId::Pid(exact.clone()))
+                    .map(|n| n.atom().as_str() == target.as_str())
+                    .unwrap_or(false)
+                    .then(|| (link_pid.clone(), exact))
+            })
+            .collect();
+        if !matches.is_empty() {
+            let from_label = names
+                .name_of(&RegisteredId::Pid(exact_pid.clone()))
+                .map(|n| format!("{pid:?}:{}", n.atom().as_str()))
+                .unwrap_or_else(|| format!("{pid:?}"));
+            for (link_pid, exact_link_pid) in &matches {
+                let to_label = names
+                    .name_of(&RegisteredId::Pid(exact_link_pid.clone()))
+                    .map(|n| format!("{link_pid:?}:{}", n.atom().as_str()))
+                    .unwrap_or_else(|| format!("{link_pid:?}"));
+                tracing::trace!(
+                    target: "dreamvm_process::exit_to",
+                    from = %from_label,
+                    to = %to_label,
+                    reason = ?reason,
+                    is_normal,
+                    via = "link-prop",
+                    "exit_to",
+                );
+            }
+        }
+    }
+    // Reverse-DOP_EXIT (link-death) back-propagation: a dying process that a
+    // remote node linked to must send `{DOP_EXIT, DeadPid, RemoteLinker,
+    // Reason}` to each peer that linked to it.
+    //
+    // The authoritative remote-linker set is the per-connection `dist_links`
+    // table (populated by the inbound `DOP_LINK` handler), NOT the dying
+    // process's `proc.links`: when the target is killed while a `Signal::Link`
+    // still sits unprocessed in its signal queue (e.g. it exits straight out
+    // of a `receive` without crossing a `LoopRec` signal-drain), `proc.links`
+    // never recorded the remote linker, yet `dist_links` did. So
+    // `exit_process` (scheduler layer, no access to `dist_links`) parks a
+    // single `PendingDistLinkExit` carrying the dying pid, the reason, and
+    // the dying process's seq-trace token; the daemon's
+    // `flush_local_link_exit` resolves the fan-out from each peer's
+    // `dist_links` (a no-op when the dead pid had no remote linker).
+    //
+    // OTP: `erts_proc_exit_handle_link` (`erl_process.c:14068`) ->
+    // `erts_dsig_send_exit_tt` (`dist.c:1715`, reached at
+    // `erl_process.c:14030` / `erl_process.c:14131`), which emits
+    // `{DOP_EXIT, ...}` -- NOT `DOP_EXIT2`, which `exit/2` uses -- or the
+    // `_TT` variant when the dying process holds a token.
+    for link_pid in &links {
+        // Cross-scheduler link-exit (multi-scheduler K-A 5b): a linked peer
+        // owned by a *sibling* scheduler is not resident here, so the
+        // bare resident visit below would MISS and silently drop the
+        // EXIT -- a trapping supervisor on another scheduler thread would
+        // never learn its child crashed. Route through the same
+        // `try_route_cross_sched` seam `op_send` / the io seam use: enqueue a
+        // `CrossSchedSignal::Exit` (carrying a heap-independent off-heap
+        // reason term, since it crosses to a sibling thread that GCs
+        // independently) onto the peer's home inbox, where the owning
+        // scheduler converts it back to `ExitReason` and applies it under its
+        // own `&mut` (`apply_local_cross_sched_signal`). At N=1 no outbox is
+        // installed, so `try_route_cross_sched` returns false and this takes
+        // the byte-identical local path.
+        // The reason term carried both locally and across the inbox: a
+        // normal exit becomes the `normal` atom (the drain's
+        // `term_to_exit_reason_sched` maps it back to `ExitReason::Normal`),
+        // any other reason is the cloned reason term.
+        let reason_term = if is_normal {
+            ExitReason::Normal.term_clone(&owner.state().atom_table)
+        } else {
+            reason.term_clone(&owner.state().atom_table)
+        };
+        let exit_signal = CrossSchedSignal::Exit {
+            target: link_pid.clone(),
+            from: exit_pid_term.clone(),
+            reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
+            // Link propagation: the receiver applies link-exit trap
+            // semantics (a `normal` link-exit is inert against a
+            // non-trapping partner).
+            link_exit: true,
+            // Link-exit priority is re-derived at the receiver from its own
+            // `priority_links` half (EEP-76 `link(Peer, [priority])`); it is
+            // not carried on the envelope.
+            priority: false,
+        };
+        // The directory is the live-placement authority. Check it before
+        // the base-home route so a peer admitted to a non-base sibling still
+        // receives the linked EXIT. The base resolver can report this table
+        // as home while the process is physically resident on a sibling; a
+        // direct lookup then misses and would silently lose the signal. Keep
+        // the older route as the fallback for N>1 unit configurations
+        // without a directory.
+        if owner.try_route_cross_sched(exit_signal) {
+            continue;
+        }
+        // ADR 0022 point 4 (single visibility point): fold any cross-scheduler
+        // entries already staged for this linked peer BEFORE the resident
+        // signal push, so this link-EXIT lands in per-sender arrival order
+        // behind an earlier still-staged message/signal. Without it, a sender
+        // that reached this peer cross-scheduler (staged, un-ingested) and
+        // then took a local resident push would have the EXIT folded ahead
+        // of the earlier staged entry, the same class fixed for messages in
+        // deliver_to_local_pid_routed). N>1-gated (+S1 stages nothing, so this
+        // is skipped and byte-identical). See the signal/message FIFO note
+        // below.
+        if owner.state().inbox_directory.is_some() {
+            owner.ingest(link_pid);
+        }
+        let wake_linked = owner.with_resident_mut(link_pid, |linked_proc| {
+            let signal_reason: ExitReason = if is_normal {
+                ExitReason::Normal
+            } else {
+                reason_term.into()
+            };
+            // Signal/message FIFO ordering (the gen:call-reply-vs-linked-EXIT
+            // divergence): a linked process must observe this link-propagated
+            // EXIT in arrival order relative to any message a third process
+            // delivers to it after the dying process exited. The unified inbox
+            // (`Process::inbox`) holds signals and messages in ONE arrival-
+            // ordered queue and folds a queued `Signal::Exit` into the message
+            // stream AT ITS ARRIVAL SLOT at the target's next `LoopRec`
+            // (`drain_signals`), matching OTP's single arrival-ordered outer
+            // queue (`erl_proc_sig_queue.c`). So a supervisor processes a dead
+            // child's EXIT before a later `which_children` / `delete_child`
+            // `gen_server:call` issued by the `gen_server:stop` caller it just
+            // replied to -- the EXIT is enqueued here, ahead of that later call.
+            //
+            // This is the SINGLE path for every linked target, parked or not:
+            // the unified drain delivers in arrival order regardless of the
+            // target's run state, so no parked-case special case is needed.
+            // A.15 (the late `trap_exit` read) is preserved -- the flag is read
+            // at the target's `LoopRec`, exactly where the non-parked case
+            // always read it; the drain also applies the link-active gate
+            // (`erl_proc_sig_queue.c:4674-4685`), discarding a stale or
+            // `unlinking` link.
+            linked_proc.push_signal(Signal::Exit {
+                from: exit_pid_term.clone(),
+                reason: signal_reason,
+                link_exit: true,
+                // Link propagation never sets NORMAL_KILLS: a normal exit
+                // from a dying linked process is inert against a
+                // non-trapping partner (`erl_proc_sig_queue.c:4758`).
+                normal_kills: false,
+                // The dying process's captured token (serial-bumped, label
+                // detached off-heap). A trapping receiver installs it; a
+                // tokenless dying process leaves this `None` -> the exit hop
+                // carries `MsgToken::Nil` (RESET) via `from_exit_token`.
+                //
+                // Residual: OTP calls `send_gen_exit_signal` -- and thus
+                // `seq_trace_update_serial` -- once PER recipient, so with
+                // multiple linked trappers each installs a monotonically
+                // higher serial. We bump once and share the captured token
+                // across every local link, so multiple trappers see the same
+                // serial. The absolute serial is implementation-fragile
+                // (it reflects each VM's internal send count) and is not a
+                // robust cross-VM observable; the single-link case (the
+                // norm, and the `procexit_diff` rig) matches OTP exactly.
+                trace_token: exit_seq_token.clone(),
+                // Link-exit priority is re-derived at the receiver from its
+                // own `priority_links` half, not carried on the signal.
+                priority: false,
+            });
+            // A parked receiver needs an explicit wakeup. Waiting processes
+            // are flipped runnable here. TrapWaiting processes stay parked,
+            // but enter the scheduler's signal-wakeup drain so an observable
+            // exit can interrupt the trap (or, for fibers, become a mailbox
+            // lifecycle delivery). Runnable/Running processes are already
+            // scheduled; waking them again would double-enqueue their pid.
+            if linked_proc.wake_eligible() {
+                linked_proc.status = ProcessStatus::Runnable;
+                return true;
+            }
+            linked_proc.status == ProcessStatus::TrapWaiting
+        });
+        if wake_linked == Some(true) {
+            owner.queue_wakeup(link_pid.clone());
+        }
+    }
+    // Park the reverse link-death intent for the daemon. We cannot tell here
+    // whether this pid had a remote linker (that lives in the connection
+    // `dist_links`), so on a DISTRIBUTED node we always queue: the daemon's
+    // flush is a no-op when `dist_links` holds no entry for this pid, and the
+    // queue is drained every loop iteration. A normal exit still propagates
+    // DOP_EXIT with reason `normal` (inert against a non-trapping remote
+    // linker), matching C BEAM walking the link set on every exit.
+    //
+    // BUT gate on distribution being UP. A truly non-distributed domain
+    // projects `nonode@nohost` and has no active incarnation, so
+    // `dist_links` is provably empty everywhere and this parked entry can
+    // NEVER route -- it is dead weight. The shared identity domain is the
+    // authoritative evidence that distribution is up.
+    // Worse, on the non-daemon drive paths (escript / `-eval` / Gleam / mix
+    // via `boot_executor`) NOTHING drains `pending_dist_*`, so the entries
+    // accumulate forever (a slow leak) and get folded into the GC rootset
+    // every slot. Skipping the park when un-distributed is SOUND (no peer =>
+    // no remote linker; unlike `proc.links`, node-aliveness is authoritative)
+    // and closes both the leak and the per-slot rootset cost. A named node
+    // still queues, so the daemon/dist path is byte-identical.
+    if owner.state().has_distribution_identity() {
+        let reason = detach_remote_msg(&reason.term_clone(&owner.state().atom_table));
+        owner
+            .state_mut()
+            .pending_dist_link_exits
+            .push(PendingDistLinkExit {
+                pid: exact_pid.clone(),
+                // Detach off-heap: this runs at process exit, which drops the
+                // dying process's heap; the daemon drains + encodes this reason
+                // AFTER, so a reason term still pointing into the (now-freed) heap
+                // would be a use-after-free under the flip (the dist-churn UAF
+                // class). See `detach_remote_msg`.
+                reason,
+                // The dying process's active token, already serial-bumped by
+                // the `exit_seq_token` capture above (OTP bumps once per exit
+                // signal it emits; DREAM captures one bump for the whole
+                // fan-out, the same token the local `{'EXIT', ...}` receivers
+                // install). `to_token_tuple` renders the canonical wire
+                // 5-tuple with `Sender` = the dying pid, which is what
+                // `seq_trace_update_serial` stamps before
+                // `erts_dsig_send_exit_tt` builds the control tuple.
+                //
+                // Detached off-heap for the same reason as `reason`: the label
+                // may be an arbitrary term and the daemon encodes it after the
+                // dying process's arena is freed.
+                trace_token: exit_seq_token
+                    .as_ref()
+                    .map(|token| detach_remote_msg(&token.to_token_tuple(&exact_pid))),
+            });
+    }
+
+    // Deliver DOWN notifications to monitors-in observers via the signal
+    // queue, NOT directly to the mailbox.
+    //
+    // # Why the signal queue, not the mailbox?
+    //
+    // Enqueuing `Signal::Down` interleaves correctly with other signals
+    // (Exit, Link, Unlink) already queued for the observer: the drain loop
+    // processes them in FIFO order at the observer's next `LoopRec`.
+    // Direct mailbox injection bypasses that ordering -- a DOWN arriving
+    // before a queued Exit was consumed could be seen before the process
+    // died, an observable race in multi-scheduler scenarios.
+    //
+    // OTP `ERTS_SIG_Q_OP_MONITOR_DOWN` (op 2) is itself a signal in the
+    // outer queue, consumed by `handle_monitor_down` inside the signal
+    // drain at `erl_proc_sig_queue.c:1720-1770`. Routing through the
+    // signal queue mirrors this faithfully.
+    //
+    // The observer still has the monitor in `monitors_out` at this point
+    // (exit_process has not yet removed it), so the `still_subscribed`
+    // gate in `drain_signals` passes and the DOWN is delivered. If the
+    // observer called `demonitor(Ref, [flush])` BEFORE this exit, it
+    // already cleared `monitors_out[ref_id]`; the drain's `still_subscribed`
+    // check then discards the in-flight signal, which is correct (the
+    // caller explicitly cancelled the monitor).
+    //
+    // Wake semantics: a `Waiting` observer must be re-enqueued now, just
+    // as it was on the direct-mailbox path, because `Signal::Down` in the
+    // signal queue does not automatically wake it (no wakeup hook on signal
+    // enqueue in the single-scheduler model; `erts_proc_notify_new_sig` is
+    // the OTP analogue). The observer re-drains at `LoopRec` on its next
+    // slot.
+    let reason_term = reason.term_clone(&owner.state().atom_table);
+    let local_node = owner.state().local_node().clone();
+    for (monitor_ref, observer_pid) in &monitors_in {
+        // Name-target monitor (ADR 0015 C10 / C5 GAP 2): a ref placed on a
+        // *registered name* delivers `{Name, node()}` as the DOWN object,
+        // not the resolved pid -- the monitor is conceptually on the name.
+        // The name -> object resolution needs the registered name, which the
+        // pid-target `Signal::Down` does not carry; rather than widen that
+        // signal (a cross-crate ripple through every Down producer +
+        // consumer), the name-target DOWN is built here and delivered as a
+        // direct mailbox message. This is BEAM-faithful for the substrate's
+        // usage: a name-target monitor's DOWN is the only signal the host
+        // delivers to that observer on this exit, so the
+        // signal-queue-ordering interleave the pid path needs does not
+        // apply. The common pid-target path (`name_monitors_in` empty) is
+        // untouched.
+        if let Some(name_idx) = monitor_ref
+            .local_parts(&owner.state().identity_domain)
+            .and_then(|_| monitor_ref.exact_local_identity_key())
+            .and_then(|key| {
+                name_monitors_in
+                    .iter()
+                    .find_map(|(candidate, name)| (candidate == &key).then_some(name))
+            })
+        {
+            let object = crate::signal_queue::name_node_object(name_idx, &local_node);
+            // OTP 24+ `{tag, T}`: take the custom DOWN tag (one-shot) for this
+            // ref; absent -> default `'DOWN'`.
+            let down = match owner.take_monitor_tag(monitor_ref) {
+                Some(tag) => crate::signal_queue::down_message_with_object_tagged(
+                    monitor_ref,
+                    tag.into_term(),
+                    object,
+                    reason_term.clone(),
+                    &owner.state().atom_table,
+                ),
+                None => crate::signal_queue::down_message_with_object(
+                    monitor_ref,
+                    object,
+                    reason_term.clone(),
+                    &owner.state().atom_table,
+                ),
+            };
+            let mut deactivate_alias = false;
+            let mut trace_receive = false;
+            let mut wake_observer = false;
+            owner.with_resident_mut(observer_pid, |observer_proc| {
+                // Gate on the monitor still being live (the observer may have
+                // demonitored), mirroring the interp B1 `still_subscribed`
+                // check the pid path applies at LoopRec.
+                if observer_proc
+                    .rare_opt()
+                    .is_some_and(|r| r.monitors_out.contains_key(monitor_ref))
+                {
+                    trace_receive = observer_proc.flags.trace_flags != 0;
+                    // EEP-76: a `[priority]` name-target monitor inserts its
+                    // DOWN ahead of ordinary mailbox traffic. The name-target
+                    // DOWN is delivered directly (not via `Signal::Down`), so
+                    // the priority routing lives here rather than at the interp
+                    // conversion the pid-target path takes.
+                    if observer_proc
+                        .rare_mut()
+                        .priority_monitors_out
+                        .remove(monitor_ref)
+                    {
+                        observer_proc.push_priority_msg_token(down.clone(), MsgToken::Undefined);
+                    } else {
+                        observer_proc.push_with_token(down.clone(), None);
+                    }
+                    observer_proc.rare_mut().monitors_out.remove(monitor_ref);
+                    // A `{alias, demonitor}` / `{alias, reply_demonitor}`
+                    // name-target monitor deactivates its alias on DOWN, exactly
+                    // like the pid-target interp-drain path
+                    // (`erl_proc_sig_queue.c:6476-6483`). Deferred to after the
+                    // process borrow ends (the alias table is a sibling field).
+                    deactivate_alias = observer_proc
+                        .rare_mut()
+                        .alias_monitors_out
+                        .remove(monitor_ref)
+                        .is_some();
+                    if observer_proc.wake_eligible() {
+                        observer_proc.status = ProcessStatus::Runnable;
+                        wake_observer = true;
+                    }
+                }
+            });
+            if wake_observer {
+                owner.queue_wakeup(observer_pid.clone());
+            }
+            if deactivate_alias {
+                owner.state_mut().remove_alias(monitor_ref);
+            }
+            if trace_receive {
+                owner.trace_message_enqueued(observer_pid, &down);
+            }
+            continue;
+        }
+        // Cross-scheduler monitor-DOWN (multi-scheduler K-A 5b): a watcher
+        // owned by a *sibling* scheduler is not resident here, so
+        // the bare resident visit below would MISS and silently drop
+        // the DOWN -- a watcher on another scheduler thread never learns its
+        // monitored process died. Route the `Signal::Down` through the same
+        // cross-scheduler seam (the off-heap reason term crosses to a sibling
+        // thread that GCs independently). At N=1 no outbox is installed, so
+        // this takes the byte-identical local path.
+        if owner.try_route_cross_sched(CrossSchedSignal::MonitorDown {
+            target: observer_pid.clone(),
+            mref: monitor_ref.clone(),
+            watched: exit_pid_term.clone(),
+            reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
+        }) {
+            continue;
+        }
+        // ADR 0022 point 4 (single visibility point): fold staged cross-
+        // scheduler entries for this observer BEFORE the resident DOWN push, so
+        // the monitor-DOWN keeps per-sender arrival order behind an earlier
+        // still-staged message or signal from a sibling delivery path.
+        // N>1-gated (+S1 byte-identical). Mirrors the link-EXIT site above.
+        if owner.state().inbox_directory.is_some() {
+            owner.ingest(observer_pid);
+        }
+        let wake_observer = owner.with_resident_mut(observer_pid, |observer_proc| {
+            // A caller parked on a synchronous io_request to this now-dead
+            // io-server resolves through its trap slot, not its mailbox:
+            // see `Process::settle_io_reply_on_down`. The DOWN is still
+            // queued so the ordinary monitor bookkeeping is unchanged.
+            observer_proc.settle_io_reply_on_down(monitor_ref);
+            observer_proc.push_signal(Signal::Down {
+                ref_id: monitor_ref.clone(),
+                object: crate::MonitorObject::Pid(exit_pid_term.clone()),
+                reason: reason_term.clone(),
+            });
+            // Re-enqueue Waiting observers: they are parked at a receive
+            // and need a slot to drain the newly-queued signal.
+            // (`TrapWaiting` must NOT be woken here -- same rule as for
+            // arriving messages: only the trap-completion path wakes it.
+            // `wake_eligible()` encodes that rule: a plain I/O trap stays
+            // non-eligible; only a mailbox-await trap would wake here.)
+            if observer_proc.wake_eligible() {
+                observer_proc.status = ProcessStatus::Runnable;
+                return true;
+            }
+            false
+        });
+        if wake_observer == Some(true) {
+            owner.queue_wakeup(observer_pid.clone());
+        }
+    }
+
+    // Drain alias_table entries owned by the dying process.
+    //
+    // `alias_table` maps ErlRef -> ErlPid (the process that created the
+    // alias). Entries are normally removed by `erlang:unalias/1` or by
+    // demonitoring with flush. Without this sweep, entries for dead pids
+    // accumulate forever and `send_to` (the Repr::Ref arm) will hit them
+    // on every subsequent alias send, find that the send to the owner
+    // returns false, and silently drop the message -- but the entry stays
+    // in the map, leaking memory and causing repeated false lookups.
+    //
+    // OTP: `erts_continue_exit_process` (erl_process.c) calls
+    // `erts_cleanup_offheap` which releases alias monitor nodes; the alias
+    // ref itself is removed from the alias hash table at that point. The
+    // alias table is node-global (K-A chunk 5e), so the sweep removes the
+    // dying pid's aliases from the shared registry under its write lock.
+    let (off_vm_callers, closing_pid) = {
+        let mut aliases = owner
+            .state()
+            .alias_table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let callers = aliases.take_channel_monitors(&exact_pid);
+        aliases.remove_owned_by(&exact_pid);
+
+        // Keep monitor registration and exit atomic across sibling
+        // schedulers: registration checks this live set while holding the
+        // same alias lock. Removing it also scrubs the shared route under
+        // the pid's publication shard. Once the pid leaves the set, a later
+        // call reports `noproc` instead of installing a monitor that can
+        // never fire.
+        let closing = owner.state().pid_directory.begin_close(&exact_pid);
+        (callers, closing)
+    };
+
+    // Unregister any name held by the dying process.
+    //
+    // Ordered AFTER the live-set removal above, and that order is load
+    // bearing: `register_name` reads the live set while holding this same
+    // registry write lock, so a sibling scheduler either sees the pid
+    // still live and inserts a name this call then removes, or sees it
+    // gone and refuses. Unregistering first would leave the window where
+    // a registration lands on an already-cleaned pid and the name sticks
+    // to a dead process forever.
+    //
+    // OTP: `erl_process.c::erts_continue_exit_process` calls
+    // `erts_unregister_name` (via `unregister_process`) which clears
+    // `proc->common.u.alive.reg`. The shared node-global registry frees
+    // the entry by reverse-lookup so no full scan is needed.
+    owner
+        .state()
+        .name_registry
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
+
+    for caller in off_vm_callers {
+        caller.server_down(reason_term.clone());
+    }
+
+    // Retire the resident from its owner and settle the exact directory close.
+    owner.retire_exited_resident(
+        pid,
+        ResidentCloseClaim::from_closing(
+            closing_pid.expect("an exiting resident retains exact close authority"),
+        ),
+    );
+}
+
+/// Clean up queued relationship signals after process exit begins.
+///
+/// A fatal signal can leave later link/monitor operations in the same
+/// arrival-ordered inbox. OTP 29.0.5 handles those in
+/// `erts_proc_sig_handle_exit`: queued Monitor and Link operations report
+/// `noproc`, Unlink replies with its correlated ack, and Demonitor/UnlinkAck
+/// are released. Process them in that order here rather than folding them into
+/// the exiting process's relationship snapshots. `Signal::Link` and
+/// `Signal::Monitor` carry no priority or registered-name metadata: priority
+/// state lives on the observer/source half, while named monitors use the
+/// owner's direct name-monitor path rather than this signal.
+pub(crate) fn clean_up_exit_relationship_signals(owner: &mut impl ResidentOwner, pid: &Pid) {
+    let dying_pid = owner.resident_pid(pid).unwrap_or_else(|| pid.clone());
+    let signals: Vec<Signal> = owner
+        .with_resident(pid, |process| {
+            process
+                .inbox
+                .signal_iter()
+                .filter(|signal| {
+                    matches!(
+                        signal,
+                        Signal::Link { .. }
+                            | Signal::Unlink { .. }
+                            | Signal::UnlinkAck { .. }
+                            | Signal::Monitor { .. }
+                            | Signal::Demonitor { .. }
+                    )
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for signal in signals {
+        match signal {
+            Signal::Link { from } => {
+                if from.local_parts(&owner.state().identity_domain).is_none() {
+                    owner.state_mut().pending_dist_relationship_noprocs.push(
+                        PendingDistRelationshipNoproc::Link {
+                            local: dying_pid.clone(),
+                            remote: from.clone(),
+                        },
+                    );
+                    continue;
+                }
+                let noproc = Term::atom_indexed(
+                    owner
+                        .state()
+                        .atom_table
+                        .intern("noproc")
+                        .expect("atom table cap"),
+                );
+                let exit = CrossSchedSignal::Exit {
+                    target: from.clone(),
+                    from: dying_pid.clone(),
+                    reason: OffHeapTerm::detach(&noproc),
+                    link_exit: true,
+                    priority: false,
+                };
+                if owner.try_route_cross_sched(exit) {
+                    continue;
+                }
+                let should_wake = owner
+                    .with_resident_mut(&from, |process| {
+                        process.push_signal(Signal::Exit {
+                            from: dying_pid.clone(),
+                            reason: ExitReason::Abnormal(noproc),
+                            link_exit: true,
+                            normal_kills: false,
+                            trace_token: None,
+                            priority: false,
+                        });
+                        process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
+                    })
+                    .unwrap_or(false);
+                if should_wake {
+                    owner.queue_wakeup(from);
+                }
+            }
+            Signal::Unlink { from, id } => {
+                let unlinking_back = owner
+                    .with_resident(pid, |process| {
+                        process
+                            .rare_opt()
+                            .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
+                    })
+                    .unwrap_or(false);
+                if !unlinking_back {
+                    owner.with_resident_mut(pid, |process| {
+                        let rare = process.rare_mut();
+                        rare.links.remove(&from);
+                        rare.priority_links.remove(&from);
+                    });
+                }
+
+                let ack = CrossSchedSignal::UnlinkAck {
+                    target: from.clone(),
+                    from: dying_pid.clone(),
+                    id,
+                };
+                if owner.try_route_cross_sched(ack) {
+                    continue;
+                }
+                let should_wake = owner
+                    .with_resident_mut(&from, |process| {
+                        process.push_signal(Signal::UnlinkAck {
+                            from: dying_pid.clone(),
+                            id,
+                        });
+                        process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
+                    })
+                    .unwrap_or(false);
+                if should_wake {
+                    owner.queue_wakeup(from);
+                }
+            }
+            Signal::UnlinkAck { .. } => {}
+            Signal::Monitor { ref_id, by } => {
+                if by.local_parts(&owner.state().identity_domain).is_none() {
+                    owner.state_mut().pending_dist_relationship_noprocs.push(
+                        PendingDistRelationshipNoproc::Monitor {
+                            local: dying_pid.clone(),
+                            watcher: by.clone(),
+                            ref_: ref_id.clone(),
+                        },
+                    );
+                    continue;
+                }
+                let noproc = Term::atom_indexed(
+                    owner
+                        .state()
+                        .atom_table
+                        .intern("noproc")
+                        .expect("atom table cap"),
+                );
+                let down = CrossSchedSignal::MonitorDown {
+                    target: by.clone(),
+                    mref: ref_id.clone(),
+                    watched: dying_pid.clone(),
+                    reason: OffHeapTerm::detach(&noproc),
+                };
+                if owner.try_route_cross_sched(down) {
+                    continue;
+                }
+                let should_wake = owner
+                    .with_resident_mut(&by, |process| {
+                        // See `Process::settle_io_reply_on_down`: a trap-parked
+                        // io_request caller resolves through its slot.
+                        process.settle_io_reply_on_down(&ref_id);
+                        process.push_signal(Signal::Down {
+                            ref_id,
+                            object: crate::MonitorObject::Pid(dying_pid.clone()),
+                            reason: noproc,
+                        });
+                        process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
+                    })
+                    .unwrap_or(false);
+                if should_wake {
+                    owner.queue_wakeup(by);
+                }
+            }
+            Signal::Demonitor { .. } => {}
+            _ => unreachable!("relationship filter admitted another signal"),
+        }
+    }
+}
 
 /// Release one suspend `suspender` holds over `target`, resuming the target
 /// when that was its last hold.
@@ -18388,6 +18459,113 @@ mod tests {
                     .to_owned(),
             ],
             "wakes={wakes:?}"
+        );
+    }
+
+    /// The name-target DOWN arm, pinned end to end.
+    ///
+    /// This is the arm the exit walk restructured most when it moved onto the
+    /// owner seam: the observer's mailbox push, its monitor bookkeeping, the
+    /// one-shot custom DOWN tag, the EEP-76 priority insertion, and the wake
+    /// all happened inside one `&mut Process` borrow, and now happen inside a
+    /// scoped visitor whose wake nomination is published after the visit.
+    /// Nothing in the suite covered it, so a dropped tag, a DOWN that stopped
+    /// jumping the queue, or a lost wake would all have passed silently.
+    #[test]
+    fn exit_delivers_name_target_downs_with_their_tags_priority_and_wake() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atoms));
+        let dying = table.spawn(SpawnOpts::default());
+        // `plain` watches by name with a custom tag and is parked in receive.
+        // `prioritised` watches by name with EEP-76 priority and already holds
+        // an ordinary message, so the DOWN has somewhere to jump ahead of.
+        let plain = table.spawn(SpawnOpts::default());
+        let prioritised = table.spawn(SpawnOpts::default());
+        let name = atoms.intern("named_server").expect("atom table capacity");
+        table
+            .register_name(name.clone(), dying.clone())
+            .expect("the name is free");
+
+        let plain_ref = table.mint_ref();
+        let priority_ref = table.mint_ref();
+        table.monitor_tags.insert(
+            plain_ref.clone(),
+            OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("watching"))),
+        );
+        assert!(table.monitor_by_name(&plain, &name, plain_ref.clone()));
+        assert!(table.monitor_by_name(&prioritised, &name, priority_ref.clone()));
+        table
+            .get_mut(&prioritised)
+            .expect("resident")
+            .rare_mut()
+            .priority_monitors_out
+            .insert(priority_ref.clone());
+        assert!(table.send(
+            &prioritised,
+            Term::atom(erly_symbols::Atom::known("earlier"))
+        ));
+        table.get_mut(&plain).expect("resident").status = ProcessStatus::Waiting;
+        let _ = table.take_pending_wakeups();
+
+        table.exit_process(
+            &dying,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+        );
+
+        assert_eq!(
+            table.take_pending_wakeups(),
+            vec![plain.clone()],
+            "only the parked watcher is nominated for a wake"
+        );
+        assert!(
+            table.monitor_tags.is_empty(),
+            "the custom DOWN tag is a one-shot and the exit consumes it"
+        );
+
+        let plain_proc = table.get(&plain).expect("the watcher survives");
+        assert_eq!(plain_proc.status, ProcessStatus::Runnable);
+        assert!(
+            plain_proc.inbox.signal_iter().next().is_none(),
+            "a name-target DOWN is a mailbox message, not a queued signal"
+        );
+        assert!(
+            !plain_proc
+                .rare_opt()
+                .expect("the watcher retains its monitor cluster")
+                .monitors_out
+                .contains_key(&plain_ref),
+            "the fired monitor is retired from the observer half"
+        );
+        let plain_mailbox = plain_proc.inbox.peek_all();
+        assert_eq!(plain_mailbox.len(), 1);
+        assert_eq!(
+            format!("{:?}", plain_mailbox[0]),
+            format!(
+                "{:?}",
+                Term::tuple(vec![
+                    Term::atom(erly_symbols::Atom::known("watching")),
+                    Term::reference(plain_ref.clone()),
+                    Term::atom(erly_symbols::Atom::known("process")),
+                    Term::tuple(vec![
+                        Term::atom_indexed(name.clone()),
+                        Term::atom(table.local_node().clone()),
+                    ]),
+                    Term::atom(erly_symbols::Atom::known("boom")),
+                ])
+            ),
+            "the DOWN carries the custom tag and the {{Name, node()}} object"
+        );
+
+        let priority_mailbox = table
+            .get(&prioritised)
+            .expect("the prioritised watcher survives")
+            .inbox
+            .peek_all();
+        assert_eq!(priority_mailbox.len(), 2);
+        assert!(
+            format!("{:?}", priority_mailbox[0]).contains("DOWN"),
+            "an EEP-76 priority name monitor inserts its DOWN ahead of ordinary \
+             mailbox traffic, got {priority_mailbox:?}"
         );
     }
 
