@@ -52,6 +52,13 @@
 //!   `badarg` instead. The in-VM IP trace driver keeps its supported `$p`
 //!   get-listen-port control.
 //!
+//! - **Busy-port watermarks span a whole machine word.** OTP reads
+//!   `busy_limits_port` / `busy_limits_msgq` with `term_to_Uint`, so a
+//!   watermark may be a bignum, and bounds it by `ERL_DRV_BUSY_MSGQ_LIM_MIN`
+//!   (`1`) and `ERL_DRV_BUSY_MSGQ_LIM_MAX` (one below the `~0` `disabled`
+//!   sentinel). A reversed `{Low, High}` pair is clamped, not refused. OTP:
+//!   `erl_bif_port.c:920-975`; `erl_driver.h:320-323`.
+//!
 //! Why differential, not golden: the message shapes + exit_status are the port
 //! contract; we assert DREAM emits the *same* bytes as OTP-29 on the same
 //! script, so the test tracks OTP if it shifts. Every spawned external program
@@ -525,5 +532,51 @@ fn exit_status_precedes_bounded_trailing_line_units() {
          \x20\x20\x20\x20\x20\x20\x20\x20{P, eof} -> collect(P, [eof | Acc], N - 1)\n\
          \x20\x20\x20\x20after 1500 -> lists:reverse(Acc)\n\
          \x20\x20\x20\x20end.\n",
+    );
+}
+
+/// The `busy_limits_port` / `busy_limits_msgq` watermark band spans a whole
+/// machine word, so most legal values are bignums rather than small integers.
+///
+/// OTP reads each watermark with `term_to_Uint` (`big.c:2312`), which takes a
+/// non-negative small OR a non-negative bignum of at most one machine word,
+/// and then bounds it by `ERL_DRV_BUSY_MSGQ_LIM_MIN` / `_LIM_MAX`
+/// (`erl_driver.h:320-323`, where `_DISABLED` is `~0` and `_LIM_MAX` is one
+/// below it). This pins all six edges of that band in both directions --
+/// `0` refused, `1` accepted, `(1 bsl 64) - 2` accepted, `(1 bsl 64) - 1`
+/// (the `disabled` sentinel spelled as an integer) refused, a negative
+/// refused, and a reversed pair silently clamped rather than refused -- plus
+/// the `disabled` atom as the control.
+///
+/// DREAM used to read only the small-integer arm, whose ceiling is `2^60 - 1`,
+/// so every watermark above that was refused as `badarg`.
+#[test]
+fn busy_limit_watermark_band_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: busy_limit_watermark_band_matches_otp requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "busy-limits",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20Max = (1 bsl 64) - 2,\n\
+         \x20\x20\x20\x20Sentinel = (1 bsl 64) - 1,\n\
+         \x20\x20\x20\x20Cases = [{\"disabled\", disabled},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20{\"below_min\", {0, 4096}},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20{\"min\", {1, 1}},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20{\"max\", {Max, Max}},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20{\"above_max\", {Sentinel, Sentinel}},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20{\"negative\", {-1, 4096}},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20{\"reversed\", {4096, 1024}}],\n\
+         \x20\x20\x20\x20[io:format(\"~w_~s=~p~n\", [Key, Label, probe(Key, Value)])\n\
+         \x20\x20\x20\x20\x20|| Key <- [busy_limits_port, busy_limits_msgq], {Label, Value} <- Cases],\n\
+         \x20\x20\x20\x20halt(0).\n\
+         probe(Key, Value) ->\n\
+         \x20\x20\x20\x20try open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio, {Key, Value}]) of\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20P -> port_close(P), accepted\n\
+         \x20\x20\x20\x20catch C:E -> {C, E} end.\n",
     );
 }

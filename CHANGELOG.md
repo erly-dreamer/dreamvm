@@ -11,6 +11,15 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`open_port/2` now accepts the whole legal `busy_limits_port` /
+`busy_limits_msgq` watermark band. OTP takes any integer from `1` to
+`16#FFFFFFFFFFFFFFFE` (one below the `disabled` sentinel) for each of `Low` and
+`High`, and most of that band does not fit a DREAM small integer, so every
+watermark above `2^60 - 1` used to raise `badarg`. Both spellings are read now,
+and the edges match OTP exactly: `0` and the sentinel itself are still refused,
+a negative watermark is still refused, and a `Low` above `High` is still
+clamped down to `High` rather than refused.
+
 Large maps (more than 32 associations) now enumerate in their internal
 representation order instead of ascending term order. `maps:keys/1`,
 `maps:values/1`, `maps:to_list/1`, `maps:iterator/1`, `maps:fold/3`,

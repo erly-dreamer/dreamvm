@@ -2350,6 +2350,7 @@ dependencies = [
  "dreamvm-test-harness",
  "dreamvm-test-toolchain",
  "erly-symbols",
+ "num-bigint",
  "rustix",
  "serde",
  "tokio",

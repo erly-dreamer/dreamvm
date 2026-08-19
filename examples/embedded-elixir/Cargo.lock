@@ -1499,6 +1499,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",
+ "num-bigint",
  "rustix",
  "tokio",
 ]

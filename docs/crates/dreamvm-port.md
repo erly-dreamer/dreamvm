@@ -107,7 +107,11 @@ explicit argument vector. The supported option set includes:
 - `binary`, `eof`, `exit_status`, `stream`, `in`, and `out`;
 - `{packet, 1 | 2 | 4}`, `line`, and `{line, Maximum}`;
 - `use_stdio`, `nouse_stdio`, and `stderr_to_stdout`;
-- `{busy_limits_port, ...}` and `{busy_limits_msgq, ...}`; and
+- `{busy_limits_port, Limits}` and `{busy_limits_msgq, Limits}`, where
+  `Limits` is the atom `disabled` or a `{Low, High}` pair of integers in
+  `[1, 16#FFFFFFFFFFFFFFFE]`, the whole machine-word band OTP accepts, so
+  most legal watermarks are bignums rather than small integers. A `Low`
+  above `High` is clamped down to `High` rather than refused; and
 - the validated platform or driver hints `hide`, `overlapped_io`, and
   `{parallelism, true | false}`.
 

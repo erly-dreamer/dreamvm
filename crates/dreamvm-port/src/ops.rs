@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort, ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
+use num_bigint::Sign;
 
 use crate::port::{BusyLimits, Direction, PacketMode, PortConfig, SpawnIo};
 use crate::table::{PortIdentityError, PortTable};
@@ -834,14 +835,20 @@ fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
 /// `Value` is either the atom `disabled` or a `{Low, High}` 2-tuple of
 /// non-negative integers in `[ERL_DRV_BUSY_MSGQ_LIM_MIN, LIM_MAX]`. The bounds
 /// mirror OTP exactly: `MIN = 1`, `MAX = ~0 - 1` (one below the `disabled`
-/// sentinel), so `0` is out of range. A `Low > High` pair is not an error:
-/// OTP silently clamps `low = high`, and DREAM applies the same clamp.
+/// sentinel), so `0` is out of range and so is the sentinel itself. A
+/// `Low > High` pair is not an error: OTP silently clamps `low = high`, and
+/// DREAM applies the same clamp.
+///
+/// The band spans the whole machine word, so most legal watermarks do not fit
+/// a DREAM small integer and arrive as bignums. Both spellings are read, the
+/// way OTP's `term_to_Uint` reads either.
 ///
 /// Returns [`BusyLimits::DISABLED`] for `disabled` (the `~0` sentinel band, so
 /// the port never goes busy) and `BusyLimits { low, high }` otherwise.
 ///
-/// OTP: `am_busy_limits_port` / `am_busy_limits_msgq` option parsing;
-/// `ERL_DRV_BUSY_MSGQ_*` constants in `erl_driver.h`.
+/// OTP: `am_busy_limits_port` / `am_busy_limits_msgq` option parsing
+/// (`erts/emulator/beam/erl_bif_port.c:920-975`); `ERL_DRV_BUSY_MSGQ_*`
+/// constants in `erl_driver.h:320-323`.
 fn parse_busy_limits(value: &Term) -> Result<BusyLimits, Exception> {
     // `LIM_MAX = ERL_DRV_BUSY_MSGQ_DISABLED - 1`, where the sentinel is the
     // all-ones machine word (`~0`). On any host that is `usize::MAX`.
@@ -865,12 +872,7 @@ fn parse_busy_limits(value: &Term) -> Result<BusyLimits, Exception> {
     }
     let mut vals = [0u64; 2];
     for (slot, elem) in vals.iter_mut().zip(pair.iter()) {
-        let n = match elem.view() {
-            // `term_to_Uint` rejects negatives (an Erlang integer must be a
-            // non-negative bignum/small to convert to `Uint`).
-            ReprView::Int(n) if n >= 0 => n as u64,
-            _ => return Err(badarg()),
-        };
+        let n = term_to_uint(elem).ok_or_else(badarg)?;
         if !(LIM_MIN..=LIM_MAX).contains(&n) {
             return Err(badarg());
         }
@@ -880,6 +882,40 @@ fn parse_busy_limits(value: &Term) -> Result<BusyLimits, Exception> {
     let (low, high) = (vals[0], vals[1]);
     let low = low.min(high);
     Ok(BusyLimits { low, high })
+}
+
+/// Read a non-negative Erlang integer that fits a machine word, small or
+/// bignum alike. `None` for a negative value, a wider magnitude, or a
+/// non-integer.
+///
+/// The bignum arm is what makes a whole-machine-word option band reachable:
+/// DREAM's small integers stop at `2^60 - 1`, so a watermark anywhere above
+/// that -- most of the legal `[1, LIM_MAX]` range -- is a bignum term, and
+/// reading only the small arm rejected every one of them.
+///
+/// OTP: `term_to_Uint` (`erts/emulator/beam/big.c:2312`), which takes a
+/// non-negative small or a non-negative bignum of at most `sizeof(Uint)*8`
+/// bits and answers `BADARG` / `SYSTEM_LIMIT` for everything else.
+fn term_to_uint(t: &Term) -> Option<u64> {
+    match t.view() {
+        ReprView::Int(n) => u64::try_from(n).ok(),
+        ReprView::BigInt(b) => {
+            let (sign, digits) = b.to_u64_digits();
+            match (sign, digits.as_slice()) {
+                // OTP's `big_sign(term)` arm.
+                (Sign::Minus, _) => None,
+                // Zero never reaches here (DREAM stores it as a small), but the
+                // reading is total for the same reason OTP's is.
+                (_, []) => Some(0),
+                // One machine-word digit is exactly what OTP's
+                // `xl*D_EXP > sizeof(Uint)*8` guard admits.
+                (_, [word]) => Some(*word),
+                // Wider than a machine word: OTP's `SYSTEM_LIMIT`.
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3968,6 +4004,69 @@ mod tests {
         assert!(parse_busy_limits(&pair(0, 4096)).is_err());
         assert!(parse_busy_limits(&Term::tuple(vec![Term::from(1024)])).is_err());
         assert!(parse_busy_limits(&atom_term("foo")).is_err());
+    }
+
+    /// Both edges of the legal band, in the spellings a real caller uses.
+    ///
+    /// The band is `[1, ~0 - 1]` over a machine word, so its top three
+    /// quarters do not fit a DREAM small integer (`2^60 - 1`) and arrive as
+    /// bignums. Reading only the small arm refused every one of them; OTP
+    /// reads either with `term_to_Uint` (`erts/emulator/beam/big.c:2312`) and
+    /// then bounds the value, which is what these six edges pin.
+    #[test]
+    fn parse_busy_limits_spans_the_whole_machine_word() {
+        let big = |n: u128| Term::bigint_or_int(num_bigint::BigInt::from(n));
+        let pair = |a: Term, b: Term| Term::tuple(vec![a, b]);
+        let lim_max = u128::from(u64::MAX) - 1;
+
+        // LIM_MIN and LIM_MAX are both IN the band, and LIM_MAX only exists as
+        // a bignum term.
+        assert_eq!(
+            parse_busy_limits(&pair(Term::from(1), Term::from(1))).unwrap(),
+            BusyLimits { low: 1, high: 1 }
+        );
+        assert_eq!(
+            parse_busy_limits(&pair(big(lim_max), big(lim_max))).unwrap(),
+            BusyLimits {
+                low: u64::MAX - 1,
+                high: u64::MAX - 1
+            }
+        );
+        // A watermark just past DREAM's small-integer ceiling is ordinary, not
+        // exotic: this is the value class the small-only read used to refuse.
+        let past_small = 1u128 << 60;
+        assert_eq!(
+            parse_busy_limits(&pair(big(past_small), big(past_small))).unwrap(),
+            BusyLimits {
+                low: 1 << 60,
+                high: 1 << 60
+            }
+        );
+
+        // One below LIM_MIN, and the `disabled` sentinel spelled as an integer
+        // (one above LIM_MAX), are both out.
+        assert!(parse_busy_limits(&pair(Term::from(0), Term::from(0))).is_err());
+        let sentinel = u128::from(u64::MAX);
+        assert!(parse_busy_limits(&pair(big(sentinel), big(sentinel))).is_err());
+        // Wider than a machine word is OTP's `SYSTEM_LIMIT`, refused the same way.
+        assert!(parse_busy_limits(&pair(big(1u128 << 64), big(1u128 << 64))).is_err());
+        // A negative is refused by `term_to_Uint` itself, in either spelling.
+        assert!(parse_busy_limits(&pair(Term::from(-1), Term::from(4096))).is_err());
+        assert!(
+            parse_busy_limits(&pair(
+                Term::bigint_or_int(-num_bigint::BigInt::from(1u128 << 61)),
+                Term::from(4096)
+            ))
+            .is_err()
+        );
+        // The clamp still applies at the top of the band.
+        assert_eq!(
+            parse_busy_limits(&pair(big(lim_max), Term::from(4096))).unwrap(),
+            BusyLimits {
+                low: 4096,
+                high: 4096
+            }
+        );
     }
 
     #[test]

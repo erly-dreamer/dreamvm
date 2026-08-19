@@ -16,6 +16,9 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
+# `busy_limits_port` / `busy_limits_msgq` watermarks span a whole machine word,
+# so most legal values arrive as bignum terms rather than DREAM small integers.
+num-bigint = { workspace = true }
 # `io-std`: `tokio::io::{stdin, stdout, stderr}` for the `open_port({fd, In,
 # Out})` port type -- the only safe (no-`unsafe`) wrappers for the inherited
 # standard descriptors.
