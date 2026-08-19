@@ -697,19 +697,21 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
-- **`compile:forms/2` under an embedded OTP profile costs ~46s for a 58-line
-  module.** Instrumented on an idle host in a debug build: the two
-  `SHUTDOWN_ORDER_PROBE` compiles in
-  `crates/dreamvm-host-runtime/tests/embedded_application_boot.rs` measured
-  45.4s and 47.6s, and they are most of that test's 107s. For comparison,
-  `embedded_elixir_code_can_compile_a_module` in the same file runs
-  `Code.compile_string/1` over a three-line Elixir module comfortably inside
-  10s. The deadline was raised to match the measurement so the test stops
-  failing deterministically, but that is the symptom: 46s to compile one small
-  Erlang module is worth profiling on its own, and until it comes down this
-  test binary needs a scoped nextest cap to stay inside any sweep. Whether the
-  cost is the embedded-bytes code path, first-load of the compiler modules, or
-  the interpreter itself is not yet established.
+- **Test binaries that run the safe collector arm cannot be timed against
+  shipped-arm numbers.** Attributing the ~46s `compile:forms/2` in
+  `crates/dreamvm-host-runtime/tests/embedded_application_boot.rs` found that the
+  same compile takes 293ms in the shipped release build, and that almost all of
+  the difference is `unsafe-arena`: with the JIT off on both sides, dropping the
+  arena costs 56x instructions and 30x task-clock on this workload, because a
+  safe-arm `Term::clone` deep-copies where an arena clone shares and a compiler
+  passes large nested terms between every pass. `dreamvm-host-runtime`'s default
+  feature set is `["beam"]`, so every one of its test binaries measures the safe
+  arm. Nothing is broken; what is missing is that no crate's scope doc says which
+  arm its tests measure, so the next person sizing a budget or reading a timing
+  in one of those crates has no way to know the shipped number is fifty times
+  smaller. The attribution and its counters are in
+  `docs/perf/runs/erlang-compile-forms-attribution-2026-08-19.md`; the compile
+  itself needed no fix and got none.
 
 - **Nine tests keep an internal deadline that nextest's cap can never let
   fire.** When a test's sequential internal budgets sum past the cap that

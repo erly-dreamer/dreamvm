@@ -17,6 +17,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-08
 
+- [`compile:forms/2` on an embedded OTP profile: 2026-08-19](erlang-compile-forms-attribution-2026-08-19.md)
 - [Safe ArrivalIngress physical choice: 2026-08-11](arrival-ingress-choice-2026-08-11.md)
 - [Safe resident-store and run-lease physical choice: 2026-08-11](resident-store-run-lease-choice-2026-08-11.md)
 - [Scaled native instruction-front-end attribution: 2026-08-11](scaled-native-front-end-attribution-2026-08-11.md)

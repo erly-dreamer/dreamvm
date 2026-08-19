@@ -321,6 +321,16 @@ only its build directory is removed. The separate 45 ms DREAM versus 106 ms
 OTP boot proxy runs different subjects and cannot subtract that surrounding
 Elixir/Mix work.
 
+A single Erlang module through `compile:forms/2` is the same gap without the
+surrounding flow. In a warm VM on an embedded OTP profile, with boot and
+compiler-chain first-load subtracted, one 58-line module costs 2.738 billion
+instructions against OTP's 41.7 million: a 65.6x instruction ratio, 45.8x on
+cycles and 41x on task-clock. That sits inside the interpreted-library-code band
+rather than above it, so the compiler is not a distinct problem from ordinary
+Erlang throughput. First-load of the compiler chain out of the embedded archive
+is 2.97x OTP's off the filesystem and pays once. The record is
+[erlang-compile-forms-attribution-2026-08-19.md](runs/erlang-compile-forms-attribution-2026-08-19.md).
+
 The maintained sampler now interleaves DREAM and OTP, retains raw samples,
 pins matching scheduler counts, verifies the exact generated module and
 artifact set, and measures an already-built fresh-VM no-op through the same

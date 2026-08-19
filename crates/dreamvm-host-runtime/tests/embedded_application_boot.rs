@@ -175,14 +175,24 @@ fn elixir_profile() -> RuntimeBundle {
 ///
 /// 120s is about 2.5x the measured cost, which is the spread this workspace's
 /// differentials show between an idle host and a saturated whole-workspace
-/// sweep. It is a flat constant rather than a build-scaled one because the
-/// release cost of this path has not been measured; scaling it from an assumed
-/// debug-to-release ratio would be inventing the number this comment exists to
-/// report. The scoped `slow-timeout` in `.config/nextest.toml` keeps the whole
-/// test bounded either way.
+/// sweep. It is deliberately a flat constant rather than a build-scaled one:
+/// the ratio between this build and the shipped one is not a build ratio at
+/// all, and assuming one would invent the number this comment exists to report.
+/// The scoped `slow-timeout` in `.config/nextest.toml` keeps the whole test
+/// bounded either way.
 ///
-/// That 45s is itself worth a look: it is a 58-line Erlang module through
-/// `compile:forms/2`, while the Elixir probe compiles three lines.
+/// The 45s was attributed rather than left as a mystery, because it looks like
+/// a compiler problem and is not one. The same compile takes 293ms in the
+/// shipped release build. What separates the two is mostly this crate's feature
+/// set: `dreamvm-host-runtime` defaults to `["beam"]`, so its test binaries run
+/// the safe snapshot collector arm, where `Term::clone` deep-copies rather than
+/// sharing -- and a compiler passes large nested terms between every pass. With
+/// the JIT off on both sides, dropping `unsafe-arena` costs 56x instructions and
+/// 30x task-clock on exactly this workload; `opt-level = 0` supplies the rest.
+/// The embedded-bytes path is not implicated (zlib is 1.3% of the profile) and
+/// neither is first-load of the compiler chain (1.4s of the 45s, measured by
+/// making a cold VM's first compile a three-line module). Counters in
+/// `docs/perf/runs/erlang-compile-forms-attribution-2026-08-19.md`.
 const EMBEDDED_COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const SHUTDOWN_ORDER_PROBE: &str = r#"
