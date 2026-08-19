@@ -13123,7 +13123,14 @@ impl From<Term> for ExitReason {
 ///
 /// Written against [`ResidentOwner`] for the same reason as the exit walk -
 /// one body, either owner.
-pub(crate) fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
+///
+/// # Panics
+///
+/// Never in practice, and for the same reason as [`exit_process`]: it asserts
+/// same-VM invariants while unwinding `pid`'s own retained state, and every
+/// value it checks was minted by this VM and stored on a process that was, by
+/// construction, resident in this exact owner.
+pub fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
     let Some(exact_pid) = owner.resident_pid(pid) else {
         return;
     };
@@ -13272,7 +13279,7 @@ pub(crate) fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
 /// owner, so none can carry a foreign domain. It also reconstructs a
 /// reply-tag atom for each failed system task from a `&'static str`
 /// constant, which [`erly_symbols::Atom::from_utf8`] cannot reject.
-pub(crate) fn exit_process(owner: &mut impl ResidentOwner, pid: &Pid, reason: ExitReason) {
+pub fn exit_process(owner: &mut impl ResidentOwner, pid: &Pid, reason: ExitReason) {
     let Some(exact_pid) = owner.resident_pid(pid) else {
         return;
     };

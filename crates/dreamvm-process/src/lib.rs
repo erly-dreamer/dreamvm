@@ -267,3 +267,15 @@ pub use table::{
     ResidentStateClose, RuntimeAdmissionMismatch, RuntimePidPublication, RuntimeResidentCandidate,
     RuntimeResidentPhase, TableDetachedRootAuthority,
 };
+/// The two complete removal walks, written once against [`ResidentOwner`].
+///
+/// Both physical owners of a scheduler's residents run these exact bodies, so
+/// the semantics of an exit cannot drift between them. They are exported for
+/// the scheduler that owns residents in a slot arena; a `ProcessTable` reaches
+/// the same bodies through its own inherent methods.
+///
+/// Calling either one directly bypasses the resource-owner revocation the
+/// scheduler performs before a process is removed. `check-process-exit-callers`
+/// is what keeps that sequencing honest.
+#[doc(hidden)]
+pub use table::{exit_process, remove_process_halted};

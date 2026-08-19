@@ -33,8 +33,8 @@ use dreamvm_process::{
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken,
     NameRegError, PendingWorkDefaultsStore, PendingWorkLimits, ProcessLimit, ProcessServices,
-    ProcessState, ProcessStatus, ProcessTable, RegName, ResidentMessageAdmission, SignalDispatch,
-    SpawnDefaultsStore, SpawnOpts,
+    ProcessState, ProcessStatus, ProcessTable, RegName, ResidentCloseClaim,
+    ResidentMessageAdmission, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::{
     CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
@@ -275,6 +275,46 @@ impl ResidentAccess<'_> {
         }
     }
 
+    fn queue_fiber_apply_cancel(&mut self, runner: DreamPid) {
+        match self {
+            Self::Current(lease) => lease.queue_fiber_apply_cancel(runner),
+            Self::Unleased(store) => store.queue_fiber_apply_cancel(runner),
+        }
+    }
+
+    /// Complete the terminal close of one exiting resident.
+    ///
+    /// A removal walk reaches its last statement through a `&mut` owner, so
+    /// neither arm may consume itself here. The leased arm closes its lease in
+    /// place and is left disarmed, which is why every later use of it panics
+    /// rather than resurrecting a retired resident; the unleased arm leases
+    /// the dying resident for the close alone, which is the shape every
+    /// boundary removal takes -- a cascade, a kill, or a shutdown sweep runs
+    /// with no resident of its own.
+    ///
+    /// Reaching a noncurrent resident from a leased owner is not expressible:
+    /// a peer is withdrawn beneath the current lease and has to be given back.
+    /// A run slice exits its own resident, so that combination is a scheduler
+    /// bug rather than a runtime condition.
+    fn retire_resident(&mut self, pid: &DreamPid, closing: ResidentCloseClaim) {
+        match self {
+            Self::Current(lease) if lease.is_current_pid(pid) => {
+                lease.begin_close_with_claim_in_place(closing).finish();
+            }
+            Self::Current(_) => {
+                panic!("a leased owner retires its own resident, not a peer it withdrew")
+            }
+            Self::Unleased(store) => {
+                assert!(
+                    store
+                        .retire_resident(pid, closing)
+                        .expect("a retiring resident observes a coherent store"),
+                    "a retiring resident remains seated until cleanup"
+                );
+            }
+        }
+    }
+
     fn has_pending_wakeups(&self) -> bool {
         match self {
             Self::Current(lease) => lease.has_pending_wakeups(),
@@ -418,6 +458,31 @@ struct ResidentCallbackContext<'context, 'store> {
 enum CurrentLeaseDisposition {
     Restore,
     Queued,
+}
+
+/// Whether one status transition made a resident newly runnable.
+///
+/// A resident that was already `Runnable` needs no schedule: it either holds
+/// lane membership already or is the leased resident, whose disposition its
+/// own slice owns.
+fn became_runnable(before: &ProcessStatus, after: &ProcessStatus) -> bool {
+    *after == ProcessStatus::Runnable && *before != ProcessStatus::Runnable
+}
+
+/// The run-lane membership one status transition implies.
+///
+/// Under the store the run lanes *are* the scheduling state, so a write that
+/// changes a resident's status has to name where the resident belongs
+/// afterwards. See [`ResidentCallbackContext::write_process_by_status`] for
+/// why the transition is the only thing available to derive it from.
+fn membership_for_status(before: &ProcessStatus, after: &ProcessStatus) -> PeerDisposition {
+    if became_runnable(before, after) {
+        return PeerDisposition::Queued { front: false };
+    }
+    if *before == ProcessStatus::Runnable && *after != ProcessStatus::Runnable {
+        return PeerDisposition::Parked;
+    }
+    PeerDisposition::Restore
 }
 
 #[allow(dead_code)]
@@ -648,6 +713,78 @@ impl ResidentCallbackContext<'_, '_> {
             output = Some(write.take().expect("one resident write runs once")(process));
         });
         output.expect("one resident write runs once")
+    }
+
+    /// Write one resident of this owner and derive its run-lane membership
+    /// from the status the write left behind.
+    ///
+    /// This is what `ResidentOwner::with_resident_mut` means under the store.
+    /// It deliberately is NOT `ResidentStore::with_resident_mut`: the removal
+    /// walks flip a peer to `Runnable` inside the visit and nominate its wake
+    /// on the statement after it, and that primitive's tripwire rejects
+    /// exactly such a write, correctly -- republishing prior membership around
+    /// a status flip leaves a runnable resident on no lane, which is a wake
+    /// that is lost rather than late.
+    ///
+    /// A closure the walk supplies is opaque, so the only thing to derive the
+    /// membership from is the transition it produced:
+    ///
+    /// - not runnable -> runnable: the walk owes it a slot, so it takes the
+    ///   membership the pool's drain would have given it. The walk also
+    ///   nominates the same resident through `queue_wakeup`; under the store
+    ///   that nomination is an already-honoured request, so the pair is
+    ///   idempotent rather than a double schedule.
+    /// - runnable -> not runnable: it must leave every lane, or a dequeue
+    ///   hands the scheduler a resident that is no longer eligible to run.
+    /// - unchanged: its exact prior membership is republished.
+    ///
+    /// The leased resident has no lane membership to name while it is out of
+    /// the arena, so its flip is recorded as the lease disposition the run
+    /// loop applies at the end of the slice instead.
+    fn write_process_by_status<R>(
+        &mut self,
+        pid: &DreamPid,
+        write: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.write_process_disposed(pid, |process| {
+            let before = process.status.clone();
+            let value = write(process);
+            (value, membership_for_status(&before, &process.status))
+        })
+    }
+
+    /// Write one resident of this owner -- current or not -- and name its
+    /// exact run-lane membership.
+    ///
+    /// The peer surfaces reject the current resident, because a lease cannot
+    /// withdraw itself. That makes `is_current_pid(a)` an incomplete guard
+    /// whenever an operation names two residents: an operation between a peer
+    /// and the leased resident selects the peer path and then asks the peer
+    /// path for the leased resident, which is a hard error rather than an
+    /// answer. Routing through here instead lets an operation name the
+    /// resident it means and leave the arm to the access.
+    ///
+    /// The leased resident holds no lane membership while it is out of the
+    /// arena, so `Queued` becomes the lease disposition its own slice applies
+    /// and the two parked dispositions are already what returning it does.
+    fn write_process_disposed<R>(
+        &mut self,
+        pid: &DreamPid,
+        write: impl FnOnce(&mut dreamvm_process::Process) -> (R, PeerDisposition),
+    ) -> Option<R> {
+        if self.residents.is_current_pid(pid) {
+            let outcome = self.write_process(pid, |process| Some(write(process?)));
+            return outcome.map(|(value, disposition)| {
+                if matches!(disposition, PeerDisposition::Queued { .. }) {
+                    self.current_disposition
+                        .set(CurrentLeaseDisposition::Queued);
+                }
+                value
+            });
+        }
+        self.residents
+            .with_noncurrent_process_mut(pid, |_, process| write(process))
+            .expect("an owner write observes a coherent resident address")
     }
 
     fn is_alive(&self, pid: &DreamPid) -> bool {
@@ -2349,41 +2486,38 @@ impl ResidentCallbackContext<'_, '_> {
             return 0;
         }
         if !self.residents.is_current_pid(suspender) {
-            // Neither endpoint is the leased resident. The target's park and
-            // the origin's bookkeeping are two separate withdrawals, because
-            // only the target changes membership - the same non-atomic order
-            // the table backend applies.
-            let total = self
-                .residents
-                .with_noncurrent_process_mut(target, |_current, target| {
-                    let total = target.add_suspender(suspender.clone());
-                    let mut disposition = crate::resident_store::PeerDisposition::Restore;
-                    if total == 1
-                        && matches!(
-                            target.status,
-                            ProcessStatus::Created
-                                | ProcessStatus::Runnable
-                                | ProcessStatus::Running
-                                | ProcessStatus::Waiting
-                        )
-                    {
-                        target.status = ProcessStatus::Suspended;
-                        disposition = crate::resident_store::PeerDisposition::Parked;
-                    }
-                    (total, disposition)
-                })
-                .expect("suspend endpoints retain coherent resident addresses");
+            // The suspender is not the leased resident. The target's park and
+            // the origin's bookkeeping are two separate writes, because only
+            // the target changes membership - the same non-atomic order the
+            // table backend applies. Either one may still name the leased
+            // resident: a process is suspended by a peer, so the target is the
+            // one running its slice as often as not.
+            let suspender_pid = suspender.clone();
+            let total = self.write_process_disposed(target, |target| {
+                let total = target.add_suspender(suspender_pid.clone());
+                let mut disposition = crate::resident_store::PeerDisposition::Restore;
+                if total == 1
+                    && matches!(
+                        target.status,
+                        ProcessStatus::Created
+                            | ProcessStatus::Runnable
+                            | ProcessStatus::Running
+                            | ProcessStatus::Waiting
+                    )
+                {
+                    target.status = ProcessStatus::Suspended;
+                    disposition = crate::resident_store::PeerDisposition::Parked;
+                }
+                (total, disposition)
+            });
             let Some(total) = total else {
                 return 0;
             };
             let suspended = target.clone();
-            let _ = self
-                .residents
-                .with_noncurrent_process_mut(suspender, |_current, origin| {
-                    origin.rare_mut().suspending.insert(suspended.clone());
-                    ((), crate::resident_store::PeerDisposition::Restore)
-                })
-                .expect("suspend endpoints retain coherent resident addresses");
+            let _ = self.write_process_disposed(suspender, |origin| {
+                origin.rare_mut().suspending.insert(suspended.clone());
+                ((), crate::resident_store::PeerDisposition::Restore)
+            });
             return total;
         }
         self.residents
@@ -2418,8 +2552,7 @@ impl ResidentCallbackContext<'_, '_> {
         if !self.residents.is_current_pid(suspender) {
             let suspender = suspender.clone();
             let outcome = self
-                .residents
-                .with_noncurrent_process_mut(target, |_current, target| {
+                .write_process_disposed(target, |target| {
                     let Some(total) = target.remove_suspender(&suspender) else {
                         return (None, crate::resident_store::PeerDisposition::Restore);
                     };
@@ -2437,20 +2570,16 @@ impl ResidentCallbackContext<'_, '_> {
                         crate::resident_store::PeerDisposition::Restore,
                     )
                 })
-                .expect("resume endpoints retain coherent resident addresses")
                 .flatten();
             let (total, fully_clear, target, still_suspending) = outcome?;
             if !still_suspending {
                 let target = target.clone();
-                let _ = self
-                    .residents
-                    .with_noncurrent_process_mut(&suspender, |_current, origin| {
-                        if let Some(rare) = origin.rare_opt_mut() {
-                            rare.suspending.remove(&target);
-                        }
-                        ((), crate::resident_store::PeerDisposition::Restore)
-                    })
-                    .expect("resume endpoints retain coherent resident addresses");
+                let _ = self.write_process_disposed(&suspender, |origin| {
+                    if let Some(rare) = origin.rare_opt_mut() {
+                        rare.suspending.remove(&target);
+                    }
+                    ((), crate::resident_store::PeerDisposition::Restore)
+                });
             }
             if fully_clear {
                 self.residents.queue_wakeup(target);
@@ -2655,6 +2784,106 @@ impl ResidentCallbackContext<'_, '_> {
         self.state
             .timers_mut()
             .start_abs(deadline, destination, message, delivery)
+    }
+}
+
+/// The store-backed half of the resident-owner seam.
+///
+/// `ProcessTable` and this context are the two physical owners of a
+/// scheduler's residents, and the removal walks -- `exit_process` and
+/// `remove_process_halted` -- are written once against
+/// [`ResidentOwner`](dreamvm_process::ResidentOwner) so both run the same
+/// body. Nothing here is a second implementation of exit semantics: every
+/// method either forwards to the same semantic callback the run slice already
+/// uses, or names the store's own membership.
+///
+/// The context is the natural owner because the walks need both halves at
+/// once. Delivery, ingest, routing and tracing reach `ProcessState` and the
+/// residents together, and a value that borrowed only the resident fields
+/// could not produce them at all.
+impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
+    fn state(&self) -> &ProcessState {
+        self.state
+    }
+
+    fn state_mut(&mut self) -> &mut ProcessState {
+        self.state
+    }
+
+    fn with_resident<R>(
+        &self,
+        pid: &DreamPid,
+        visit: impl FnOnce(&dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.read_process(pid, |process| process.map(visit))
+    }
+
+    fn with_resident_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        visit: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.write_process_by_status(pid, visit)
+    }
+
+    fn queue_wakeup(&mut self, pid: DreamPid) {
+        self.residents.queue_wakeup(pid);
+    }
+
+    fn queue_fiber_apply_cancel(&mut self, runner: DreamPid) {
+        self.residents.queue_fiber_apply_cancel(runner);
+    }
+
+    fn take_monitor_tag(
+        &mut self,
+        observer: &DreamPid,
+        monitor_ref: &DreamRef,
+    ) -> Option<OffHeapTerm> {
+        self.residents.take_monitor_tag_of(observer, monitor_ref)
+    }
+
+    fn home_is_local(&self, target: &DreamPid) -> bool {
+        Self::target_is_home_local(self, target)
+    }
+
+    fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
+        Self::route_cross_sched(self, signal)
+    }
+
+    fn deliver_send(
+        &mut self,
+        caller: &DreamPid,
+        to: &Term,
+        msg: &Term,
+        wake_target_on_success: bool,
+    ) -> Result<Option<DreamPid>, dreamvm_process::SendError> {
+        Self::deliver_send(self, caller, to, msg, wake_target_on_success)
+    }
+
+    fn ingest(&mut self, pid: &DreamPid) {
+        Self::ingest(self, pid);
+    }
+
+    fn close_inbox_and_ingest(&mut self, pid: &DreamPid) -> bool {
+        Self::seal_ingress_and_ingest(self, pid)
+    }
+
+    fn trace_message_enqueued(&mut self, target: &DreamPid, msg: &Term) {
+        Self::trace_message_enqueued(self, target, msg);
+    }
+
+    fn route_or_deliver_introspect_reply(
+        &self,
+        requester: &DreamPid,
+        req_ref: &DreamRef,
+        result: Term,
+        cell: &dreamvm_resources::cross_sched::IntrospectReply,
+    ) {
+        Self::route_or_deliver_introspect_reply(self, requester, req_ref, result, cell);
+    }
+
+    fn retire_exited_resident(&mut self, pid: &DreamPid, closing: ResidentCloseClaim) {
+        self.residents.retire_resident(pid, closing);
     }
 }
 
@@ -7423,6 +7652,53 @@ mod tests {
         Unleased,
     }
 
+    /// A complete removal walk applied to the fixture's resident 0 after the
+    /// script, through the owner seam rather than through `ResidentOps`.
+    ///
+    /// `exit_process` and `remove_process_halted` are the two bodies the
+    /// switch has to run under a different physical owner, and they are the
+    /// largest and most interleaved in the crate. Running them here is what
+    /// proves the store-side `ResidentOwner` implementation, and in particular
+    /// that its peer write derives the same run-lane membership the reference
+    /// expresses as a wake nomination.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Removal {
+        /// The script is the whole comparison.
+        None,
+        /// `exit_process` with an abnormal reason.
+        Exit,
+        /// `remove_process_halted`.
+        Halted,
+    }
+
+    fn apply_removal(
+        owner: &mut impl dreamvm_process::ResidentOwner,
+        removal: Removal,
+        pid: &DreamPid,
+    ) {
+        match removal {
+            Removal::None => {}
+            Removal::Exit => dreamvm_process::exit_process(
+                owner,
+                pid,
+                ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+            ),
+            Removal::Halted => dreamvm_process::remove_process_halted(owner, pid),
+        }
+    }
+
+    /// Render one fixture resident, or say it is gone.
+    fn observable_or_gone(
+        process: Option<&dreamvm_process::Process>,
+        pids: &[DreamPid],
+        refs: &[DreamRef],
+    ) -> String {
+        process.map_or_else(
+            || "gone".to_owned(),
+            |process| observable(process, pids, refs),
+        )
+    }
+
     fn assert_backends_agree(
         residents: usize,
         monitor_refs: usize,
@@ -7453,13 +7729,44 @@ mod tests {
         tags: impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
         script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
     ) {
+        assert_backends_agree_through(
+            residents,
+            monitor_refs,
+            prepare,
+            tags,
+            |_, _, _| {},
+            script,
+            Removal::None,
+        );
+    }
+
+    /// As [`assert_backends_agree_with_tags`], with a post-ref body seeding
+    /// hook and a complete removal walk run through the owner seam after the
+    /// script.
+    ///
+    /// `seed` exists because the fixture mints its monitor refs after
+    /// `prepare` has run, so relationship state that is keyed by a ref -- an
+    /// EEP-76 priority monitor, a recorded name-monitor object -- cannot be
+    /// established until both exist. It writes through `Process` fields, which
+    /// live in the same place under both owners, so it seeds identically.
+    fn assert_backends_agree_through(
+        residents: usize,
+        monitor_refs: usize,
+        prepare: impl Fn(usize, &mut dreamvm_process::Process),
+        tags: impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
+        seed: impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef]),
+        script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
+        removal: Removal,
+    ) {
         assert_binding_backends_agree(
             ResidentBinding::Current,
             residents,
             monitor_refs,
             &prepare,
             &tags,
+            &seed,
             &script,
+            removal,
         );
         assert_binding_backends_agree(
             ResidentBinding::Unleased,
@@ -7467,17 +7774,22 @@ mod tests {
             monitor_refs,
             &prepare,
             &tags,
+            &seed,
             &script,
+            removal,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assert_binding_backends_agree(
         binding: ResidentBinding,
         residents: usize,
         monitor_refs: usize,
         prepare: &impl Fn(usize, &mut dreamvm_process::Process),
         tags: &impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
+        seed: &impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef]),
         script: &impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
+        removal: Removal,
     ) {
         // Reference: the production table backend.
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
@@ -7498,6 +7810,13 @@ mod tests {
                     .insert(monitor_ref, dreamvm_term::OffHeapTerm::detach(&tag));
             }
         }
+        for (at, pid) in table_pids.iter().enumerate() {
+            seed(
+                at,
+                table.get_mut(pid).expect("the fixture resident is seated"),
+                &table_refs,
+            );
+        }
         let current_key = table
             .local_pid_key(&table_pids[0])
             .expect("the fixture pid is local");
@@ -7510,6 +7829,7 @@ mod tests {
         };
         let mut residents_ops = ResidentOps::bind(&mut table, table_current);
         let table_returns = script(&mut residents_ops, &table_pids, &table_refs);
+        apply_removal(&mut table, removal, &table_pids[0]);
         let mut table_wakes: Vec<String> = table
             .take_pending_wakeups()
             .iter()
@@ -7524,13 +7844,7 @@ mod tests {
         table_wakes.dedup();
         let table_state: Vec<String> = table_pids
             .iter()
-            .map(|pid| {
-                observable(
-                    table.get(pid).expect("the fixture resident stays seated"),
-                    &table_pids,
-                    &table_refs,
-                )
-            })
+            .map(|pid| observable_or_gone(table.get(pid), &table_pids, &table_refs))
             .collect();
 
         // Candidate: the lease-backed callback context.
@@ -7573,6 +7887,14 @@ mod tests {
             for (monitor_ref, tag) in seeded {
                 lease.insert_monitor_tag(monitor_ref, dreamvm_term::OffHeapTerm::detach(&tag));
             }
+            lease.finish_parked();
+        }
+        for (at, pid) in store_pids.iter().enumerate() {
+            let mut lease = store
+                .lease_pid(pid)
+                .expect("the store observes its own resident")
+                .expect("the fixture resident is seated");
+            seed(at, lease.process_mut(), &store_refs);
             lease.finish_parked();
         }
         let current_key =
@@ -7618,16 +7940,23 @@ mod tests {
                     )),
                     |ops| script(ops, &store_pids, &store_refs),
                 );
+                // The removal runs on the owner rather than through
+                // `ResidentOps`, and under this binding the resident it
+                // retires is the leased one -- which is the production shape:
+                // a run slice exits the process whose slice it is.
+                apply_removal(&mut context, removal, &store_pids[0]);
                 let disposition = context.current_disposition.get();
                 let ResidentAccess::Current(lease) = context.residents else {
                     unreachable!("a current binding keeps its lease for the whole call")
                 };
                 // The store expresses a wake as queue membership, not as a
                 // pending list, so the lease's own disposition is part of the
-                // answer.
-                match disposition {
-                    CurrentLeaseDisposition::Restore => lease.finish_parked(),
-                    CurrentLeaseDisposition::Queued => lease.finish_queued(false),
+                // answer. A retired resident has no membership left to name,
+                // and its disarmed lease drops without touching the store.
+                match (removal, disposition) {
+                    (Removal::None, CurrentLeaseDisposition::Restore) => lease.finish_parked(),
+                    (Removal::None, CurrentLeaseDisposition::Queued) => lease.finish_queued(false),
+                    _ => drop(lease),
                 }
                 returns
             }
@@ -7637,12 +7966,14 @@ mod tests {
                     residents: ResidentAccess::Unleased(&mut store),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                 };
-                ResidentOps::with_callbacks(
+                let returns = ResidentOps::with_callbacks(
                     &mut context,
                     &ResidentCallbackContext::CALLBACKS,
                     None,
                     |ops| script(ops, &store_pids, &store_refs),
-                )
+                );
+                apply_removal(&mut context, removal, &store_pids[0]);
+                returns
             }
         };
         let _ = &current_key;
@@ -7664,11 +7995,13 @@ mod tests {
         let store_state: Vec<String> = store_pids
             .iter()
             .map(|pid| {
-                let lease = store
+                let Some(lease) = store
                     .lease_pid(pid)
                     .expect("the store observes its own resident")
-                    .expect("the resident returned to its slot");
-                let rendered = observable(lease.process(), &store_pids, &store_refs);
+                else {
+                    return "gone".to_owned();
+                };
+                let rendered = observable_or_gone(Some(lease.process()), &store_pids, &store_refs);
                 lease.finish_parked();
                 rendered
             })
@@ -8054,6 +8387,164 @@ mod tests {
                 out.push(format!("names={}", ops.registered_names().len()));
                 out
             },
+        );
+    }
+
+    /// The rich relationship fixture the exit walk is pinned against.
+    ///
+    /// Resident 0 is simultaneously a linker, a monitored target, a watcher, a
+    /// suspender, a suspend target, and a registered name; 3 is parked in a
+    /// receive so the DOWN it is owed has to schedule it. Every relationship
+    /// the walk touches is present, so a walk that drops one, delivers one
+    /// twice, or leaves a woken resident off every run lane cannot agree with
+    /// the reference.
+    fn exit_relationship_script(
+        ops: &mut ResidentOps<'_>,
+        pids: &[DreamPid],
+        refs: &[DreamRef],
+    ) -> Vec<String> {
+        let name = dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("dying"), 0, 0);
+        let mut out = Vec::new();
+        out.push(format!("l1={}", ops.link(&pids[0], &pids[1])));
+        out.push(format!("l2={}", ops.link(&pids[0], &pids[2])));
+        out.push(format!(
+            "m_in={}",
+            ops.monitor(&pids[3], &pids[0], refs[0].clone()).is_some()
+        ));
+        out.push(format!(
+            "m_out={}",
+            ops.monitor(&pids[0], &pids[4], refs[1].clone()).is_some()
+        ));
+        out.push(format!("s_of={}", ops.suspend_target(&pids[5], &pids[0])));
+        out.push(format!("s_by={}", ops.suspend_target(&pids[0], &pids[6])));
+        out.push(format!(
+            "reg={:?}",
+            ops.register_name(name.clone(), pids[0].clone())
+        ));
+        out
+    }
+
+    fn exit_relationship_prepare(at: usize, process: &mut dreamvm_process::Process) {
+        // 1 traps its EXIT and keeps the link half until it drains; 3 is
+        // parked at a receive and is owed a wake by its DOWN.
+        if at == 1 {
+            process.flags.trap_exit = true;
+        }
+        if at == 3 {
+            process.status = ProcessStatus::Waiting;
+        }
+    }
+
+    /// The complete exit walk runs identically under both resident owners.
+    ///
+    /// `exit_process` is the largest interleaved body in `dreamvm-process` and
+    /// the one the switch cannot compile without. It is written once against
+    /// the owner seam, so the risk is not that the two owners run different
+    /// code -- they cannot -- but that the store's implementation of the seam
+    /// answers differently: a peer write that republishes stale run-lane
+    /// membership around a status flip, a monitor tag looked up in the wrong
+    /// resident's body, a terminal close that leaves the slot seated.
+    #[test]
+    fn backends_agree_on_the_whole_exit_walk() {
+        assert_backends_agree_through(
+            7,
+            2,
+            exit_relationship_prepare,
+            |_, _| Vec::new(),
+            |_, _, _| {},
+            exit_relationship_script,
+            Removal::Exit,
+        );
+    }
+
+    /// The halt walk runs identically under both resident owners.
+    ///
+    /// `remove_process_halted` reuses everything the exit walk built -- the
+    /// suspend trio, the fiber-apply runner, the parked-introspect resolution,
+    /// the dist-park sweep, the tag lookups, and the terminal close -- but
+    /// pushes no DOWN or EXIT, so it is the arm where a dropped relationship
+    /// is silent rather than loud.
+    #[test]
+    fn backends_agree_on_the_whole_halt_walk() {
+        assert_backends_agree_through(
+            7,
+            2,
+            exit_relationship_prepare,
+            |_, _| Vec::new(),
+            |_, _, _| {},
+            exit_relationship_script,
+            Removal::Halted,
+        );
+    }
+
+    /// The exit walk's name-target DOWN arm runs identically under both owners.
+    ///
+    /// This is the arm the walk restructured most when it moved onto the owner
+    /// seam, and the one whose state is owner-dependent: the one-shot custom
+    /// `{tag, T}` lives in a scheduler-global map under `ProcessTable` and in
+    /// the observing resident's own body under the store, and the observer is
+    /// never the resident the store has leased. The EEP-76 priority insertion
+    /// rides the same visit, so a DOWN that stopped jumping the queue shows up
+    /// in the mailbox rendering.
+    #[test]
+    fn backends_agree_on_the_exit_walks_name_target_downs() {
+        let watching = Term::atom(erly_symbols::Atom::known("watching"));
+        assert_backends_agree_through(
+            3,
+            2,
+            |at, process| {
+                // 1 is parked at a receive: its DOWN owes it a wake.
+                if at == 1 {
+                    process.status = ProcessStatus::Waiting;
+                }
+            },
+            move |at, refs| {
+                if at == 1 {
+                    vec![(refs[0].clone(), watching.clone())]
+                } else {
+                    Vec::new()
+                }
+            },
+            |at, process, refs| {
+                // 2 watches by name with EEP-76 priority, so its DOWN inserts
+                // ahead of the ordinary message the script sends it.
+                if at == 2 {
+                    process
+                        .rare_mut()
+                        .priority_monitors_out
+                        .insert(refs[1].clone());
+                }
+            },
+            |ops, pids, refs| {
+                let name =
+                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("named_server"), 0, 0);
+                let mut out = Vec::new();
+                out.push(format!(
+                    "reg={:?}",
+                    ops.register_name(name.clone(), pids[0].clone())
+                ));
+                for (observer, monitor_ref) in [(1, &refs[0]), (2, &refs[1])] {
+                    out.push(format!(
+                        "m{observer}={}",
+                        ops.monitor(&pids[observer], &pids[0], monitor_ref.clone())
+                            .is_some()
+                    ));
+                    out.push(format!(
+                        "n{observer}={}",
+                        ops.record_incoming_name_monitor(
+                            &pids[0],
+                            monitor_ref.clone(),
+                            name.clone()
+                        )
+                    ));
+                }
+                out.push(format!(
+                    "earlier={}",
+                    ops.send(&pids[2], Term::atom(erly_symbols::Atom::known("earlier")))
+                ));
+                out
+            },
+            Removal::Exit,
         );
     }
 

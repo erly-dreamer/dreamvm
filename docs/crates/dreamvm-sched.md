@@ -154,6 +154,22 @@ only its own body out of the arena, so every other resident is reachable
 through the shared store borrow, and a read therefore cannot disturb queue
 membership. Neither surface is movement; residency is fixed.
 
+The scheduler's resident callback context is the store-backed half of
+`dreamvm-process`'s `ResidentOwner` seam, so the exit and halt walks run under
+it as the same body `ProcessTable` runs. Three of its answers are store-shaped
+rather than forwarded. Writing one resident derives its run-lane membership
+from the status the write leaves behind, because under the store the run lanes
+*are* the scheduling state and the walks flip a peer to runnable inside an
+opaque visitor: not-runnable to runnable takes queued membership, runnable to
+not-runnable leaves every lane, and an unchanged status republishes exactly the
+prior membership. The leased resident holds no lane membership while it is out
+of the arena, so its flip becomes the lease disposition its own slice applies.
+The terminal step closes the lease in place rather than consuming it, since the
+seam hands the walk a `&mut` owner; what remains is a disarmed lease whose
+destructor is a no-op and whose every other method panics. Most removals reach
+the store with no resident of its own (a cascade, a kill, a shutdown sweep), and
+those lease the dying resident for the close alone.
+
 The production switch still must prove VM, PID, directory, route, lifecycle,
 resident, slot, and lease generations, attachment recovery, and final-thread
 terminalization. The arena grows by checked geometric growth and recycles

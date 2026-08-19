@@ -1094,6 +1094,17 @@ impl ResidentStore {
         std::mem::take(&mut self.pending_fiber_apply_cancels)
     }
 
+    /// Queue one BEAM runner abandoned by an exiting fiber.
+    ///
+    /// The runner is a resident of this owner that has to be cancelled from
+    /// outside the walk that discovered it, because the walk holds the dying
+    /// resident. This is the owner-side buffer the removal walks nominate
+    /// into; the scheduler drains it with
+    /// [`Self::take_pending_fiber_apply_cancels`].
+    pub(crate) fn queue_fiber_apply_cancel(&mut self, runner: Pid) {
+        self.pending_fiber_apply_cancels.push(runner);
+    }
+
     fn require_home(&self) -> Result<(), ResidentSeatError> {
         match self.home_thread {
             None => Err(ResidentSeatError::HomeUnclaimed),
@@ -1746,6 +1757,28 @@ impl ResidentStore {
             }
         }
         Ok(Some(value))
+    }
+
+    /// Retire one resident of this owner while no resident is leased.
+    ///
+    /// This is the lease-less counterpart to
+    /// [`RunLease::begin_close_with_claim_in_place`]. Most removals reach the
+    /// store from a slot boundary rather than from inside the dying
+    /// resident's own slice -- a cascade, a kill, a shutdown sweep -- so the
+    /// resident is leased for the close alone. Answers `false` when the pid
+    /// names no resident, leaving the caller's claim unspent.
+    pub(crate) fn retire_resident(
+        &mut self,
+        pid: &Pid,
+        directory_claim: ResidentCloseClaim,
+    ) -> Result<bool, ResidentSeatError> {
+        let Some(mut lease) = self.lease_pid(pid)? else {
+            return Ok(false);
+        };
+        lease
+            .begin_close_with_claim_in_place(directory_claim)
+            .finish();
+        Ok(true)
     }
 
     /// Mutate two residents as one operation, with no lease held.
@@ -3537,6 +3570,10 @@ impl<'store> RunLease<'store> {
         self.store_mut().queue_wakeup(pid);
     }
 
+    pub(crate) fn queue_fiber_apply_cancel(&mut self, runner: Pid) {
+        self.store_mut().queue_fiber_apply_cancel(runner);
+    }
+
     pub(crate) fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
         self.body_mut().monitor_tags.insert(monitor_ref, tag);
     }
@@ -3768,6 +3805,25 @@ impl<'store> RunLease<'store> {
     /// runnable membership.
     pub(crate) fn begin_close_with_claim(
         mut self,
+        directory_claim: ResidentCloseClaim,
+    ) -> CloseTransaction<'store> {
+        self.begin_close_with_claim_in_place(directory_claim)
+    }
+
+    /// Join an already claimed exact PID-directory close without consuming the
+    /// lease value.
+    ///
+    /// The removal walks reach their terminal step through a `&mut` owner
+    /// rather than by consuming one, because that step is a method on the
+    /// owner seam both physical owners implement. A store-backed owner holds
+    /// the dying resident's lease inside itself and cannot hand it out, so the
+    /// close takes the body and the store out of the lease in place. What
+    /// remains is a disarmed lease: it owns no body and retains no store, and
+    /// its destructor is therefore a no-op. Every other lease method
+    /// prevalidates and will panic on it, which is the intended fail-fast
+    /// answer to using a resident after its close.
+    pub(crate) fn begin_close_with_claim_in_place(
+        &mut self,
         directory_claim: ResidentCloseClaim,
     ) -> CloseTransaction<'store> {
         let body = self.body.take().expect("an armed lease owns its body");
@@ -5021,6 +5077,31 @@ mod tests {
                 .reserve_direct_process(SpawnOpts::default(), 0)
                 .is_ok(),
             "false publication restores exact +P capacity"
+        );
+    }
+
+    /// D1's density reading, taken with the switch fresh rather than only at
+    /// the density slice.
+    #[test]
+    fn one_live_resident_costs_one_slot_plus_one_boxed_body() {
+        let slot = size_of::<ResidentSlot>();
+        let body = size_of::<ResidentBody>();
+        eprintln!(
+            "density: Process={} ResidentBody={body} ResidentSlot={slot} \
+             ResidentExecution={} live={} vacant={slot}",
+            size_of::<Process>(),
+            size_of::<ResidentExecution>(),
+            slot + body,
+        );
+        assert!(
+            slot + body <= 1232,
+            "a live resident costs {} bytes of store structure, over the \
+             recorded 1232-byte baseline",
+            slot + body
+        );
+        assert!(
+            slot <= 80,
+            "a vacant slot costs {slot} bytes, over the recorded 80-byte baseline"
         );
     }
 

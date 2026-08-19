@@ -85,6 +85,12 @@ without delivering anything. Both are free functions over
 each, so existing callers are untouched. Where both owners run the same body,
 they cannot answer differently.
 
+Both walks are exported for a store-backed owner, which lives in
+`dreamvm-sched` and cannot reach a `pub(crate)` item. Calling either one
+directly bypasses the resource-owner revocation the scheduler performs before a
+process is removed, so `check-process-exit-callers` rejects the free-function
+spelling and its import everywhere except the kernel that owns the seam.
+
 One seam operation carries an owner the reference implementation does not
 need. A custom monitor DOWN tag belongs to the resident that established the
 monitor. The standalone table keeps one scheduler-global map and finds a tag
