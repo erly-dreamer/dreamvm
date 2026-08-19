@@ -4958,6 +4958,12 @@ impl ReservedProcess {
     }
 
     /// Configure one root native fiber before its active publication.
+    ///
+    /// This is a runtime-admission preparation only. The parked status it
+    /// selects survives [`Self::into_runtime_admission`], which carries the
+    /// prepared process through unchanged; [`Self::publish`], the standalone
+    /// bare-table path, derives status from the publication phase instead and
+    /// would discard it. A fiber therefore never seats through `publish`.
     #[doc(hidden)]
     pub fn prepare_native_fiber(&mut self) {
         self.process.flags.message_queue_data_off_heap = true;
@@ -5082,6 +5088,18 @@ impl ReservedProcess {
             publication_phase,
             table_seat_authority: _,
         } = self;
+        // A reservation stays `Created` and intent-free until it publishes.
+        // `prepare_native_fiber` is the one preparation that selects a status,
+        // and it is admissible only through `into_runtime_admission`.
+        debug_assert_eq!(
+            process.status,
+            ProcessStatus::Created,
+            "a reserved process publishes from its private Created status"
+        );
+        debug_assert!(
+            process.spawn_intent.is_none(),
+            "a reserved process carries no spawn intent before publication"
+        );
         process.status = match publication_phase {
             PublicationPhase::Active => ProcessStatus::Runnable,
             PublicationPhase::PendingSpawn => ProcessStatus::Created,

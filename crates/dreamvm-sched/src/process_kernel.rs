@@ -2404,13 +2404,18 @@ impl NativeFiberRegistry {
         pid.local_parts(&self.identity_domain)
     }
 
-    /// Allocate the next independent attachment generation.
-    fn next_attachment(&mut self) -> FiberAttachmentGeneration {
+    /// Allocate the next independent attachment generation, or answer `None`
+    /// once the counter is exhausted. An exhausted counter does not advance.
+    fn try_allocate_attachment(&mut self) -> Option<FiberAttachmentGeneration> {
         let attachment = self.next_attachment;
-        self.next_attachment = attachment
-            .checked_next()
-            .expect("one VM cannot exhaust 2^64 fiber attachments");
-        attachment
+        self.next_attachment = attachment.checked_next()?;
+        Some(attachment)
+    }
+
+    /// Allocate for a caller that has no exhaustion path.
+    fn allocate_attachment(&mut self) -> FiberAttachmentGeneration {
+        self.try_allocate_attachment()
+            .expect("one VM cannot exhaust 2^64 fiber attachments")
     }
 
     fn insert(
@@ -2422,7 +2427,7 @@ impl NativeFiberRegistry {
         let key = self
             .key(&pid)
             .expect("a native fiber belongs to this process kernel's VM");
-        let attachment = self.next_attachment();
+        let attachment = self.allocate_attachment();
         self.entries
             .insert(
                 key,
@@ -2478,9 +2483,8 @@ impl NativeFiberRegistry {
         self.entries
             .try_reserve(1)
             .map_err(|_| ResidentSeatError::Allocation)?;
-        let attachment = self.next_attachment;
-        self.next_attachment = attachment
-            .checked_next()
+        let attachment = self
+            .try_allocate_attachment()
             .ok_or(ResidentSeatError::AttachmentGenerationExhausted)?;
         let key = FiberAttachmentKey::validated(&self.identity_domain, &pid, directory, attachment)
             .ok_or(ResidentSeatError::ProcessIdentity)?;
