@@ -458,9 +458,8 @@ fn main() {
             exit_on_err(corpus::cmd_corpus_status(check, only.as_deref()))
         }
         Some("corpus") => {
-            let action = args.next();
-            let suite = args.next();
-            exit_on_err(corpus::cmd_corpus(action.as_deref(), suite.as_deref()))
+            let rest: Vec<String> = args.collect();
+            exit_on_err(corpus::cmd_corpus(&rest))
         }
         Some("upstream-corpus") => {
             let action = args.next();
@@ -617,7 +616,8 @@ fn usage() {
     );
     eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
     eprintln!(
-        "  corpus reap [--check]  kill (or report) corpus processes left running by an          interrupted run"
+        "  corpus reap [--check] [--all-slots | DIR...]  kill (or report) corpus processes \
+         left running by an interrupted run"
     );
     eprintln!(
         "  corpus-status [CORPUS|--check]  regenerate the per-corpus status pages under \

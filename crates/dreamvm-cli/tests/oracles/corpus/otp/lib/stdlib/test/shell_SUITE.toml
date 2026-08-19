@@ -51,9 +51,30 @@ budget_secs = 693
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM cannot finish a suite C BEAM finishes: DREAM recorded 30 cases and then
+wedged.
 
+Same signature as `efile_SUITE`: the recorded detail is
+`render_process_snapshot` output, reachable only from `DriveOutcome::Wedged` in
+`crates/dreamvm-sched/src/controllers/boot_executor.rs`, so the escript driver
+gave up on a drained run queue and exited non-zero. Every process is
+`status=Waiting`, `test_server_sup:timetrap/4` among them -- a bare
+`receive after` in OTP-29.0.5, so a pending timer was the only thing left that
+could move the node. The runner was stalled in `shell_SUITE:t0/2` under
+`shell_SUITE:otp_10302/1`.
+
+NOT isolated: this run shared a host with a whole-corpus harvest. That matters
+more here than it looks, because seven of the drive loop's eight `wedged()`
+returns fire on an exhausted IDLE budget, so a loaded host can in principle
+produce a wedge report for a run that was still moving. Separating the two needs
+the waiter, which the harness truncated away -- the wedge names it on the first
+line and only the tail was kept. The trim now keeps both ends. The next step is
+a serial re-record, which will either name an unconditional
+`BootWaiter::Quiescent` (a real wedge, as `efile_SUITE`'s serial re-record
+already showed for that suite) or a budget-bounded waiter (a threshold to size
+against measurement).
 """
 
 [[incomplete.abort]]

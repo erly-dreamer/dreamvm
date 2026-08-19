@@ -25,9 +25,14 @@
 //!    `cargo xtask`, so killing the pid the launcher printed leaves this
 //!    process running with a new parent. Noticing that turns an orphaning into
 //!    a shutdown.
-//! 4. [`orphans_under`] finds leftovers by their WORK DIRECTORY rather than by
-//!    parentage, which is the only thing that still identifies a process that
-//!    called `setsid` (`run_erl`, `erl -detached`) and was reparented away.
+//! 4. [`orphans_under_any`] finds leftovers by their WORK DIRECTORY -- from
+//!    `/proc/<pid>/cwd` as well as from the argv -- rather than by parentage,
+//!    which is the only thing that still identifies a process that called
+//!    `setsid` (`run_erl`, `erl -detached`) and was reparented away. It takes
+//!    several roots, and [`work_roots_named`] discovers them the same way,
+//!    because the host is shared: an agent-pool slot's leftovers are charged to
+//!    every other slot on the box and no slot can read another's target
+//!    directory.
 //!
 //! What is deliberately not covered: `SIGKILL` of `xtask` itself. Nothing a
 //! process can install survives that, and closing it would need
@@ -297,7 +302,7 @@ fn watch_for_a_dead_parent() {
 ///
 /// Parent links only: a process that called `setsid` has already been
 /// reparented to init and cannot be found this way, which is what
-/// [`orphans_under`] is for.
+/// [`orphans_under_any`] is for.
 fn descendants_of(root: u32) -> Vec<i32> {
     let mut by_parent: std::collections::BTreeMap<i32, Vec<i32>> =
         std::collections::BTreeMap::new();
@@ -322,6 +327,24 @@ fn descendants_of(root: u32) -> Vec<i32> {
         }
     }
     found
+}
+
+/// This process, every process it started, and every process that started it.
+///
+/// Ancestors matter as much as descendants, and finding that out cost a real
+/// scare: a sweep is normally invoked from a shell whose own command line
+/// names the directory being swept, so the shell matches the signature, and
+/// killing it kills the sweep. An ancestor cannot be a leftover in any case --
+/// it is running this sweep.
+fn own_process_tree() -> BTreeSet<i32> {
+    let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    let mut tree: BTreeSet<i32> = descendants_of(std::process::id()).into_iter().collect();
+    tree.insert(self_pid);
+    let mut walker = Some(self_pid);
+    while let Some(pid) = walker {
+        walker = parent_of(pid).filter(|parent| *parent > 0 && tree.insert(*parent));
+    }
+    tree
 }
 
 /// The parent pid recorded in `/proc/<pid>/stat`.
@@ -362,15 +385,26 @@ impl std::fmt::Display for Orphan {
     }
 }
 
-/// Every live process's pid and command line, from `/proc`.
+/// Every live process's pid, command line, and working directory, from
+/// `/proc`.
 ///
 /// Read once and filtered twice, because the second filter's needles come out
 /// of the first filter's results.
-fn command_lines() -> Vec<(i32, String)> {
+///
+/// The working directory is read as well as the argv because it is the
+/// stronger handle and, for a whole class of leftover, the ONLY one. Five
+/// emulators found alive on the host between four and eight hours after their
+/// runs ended -- `erl -noinput -sname a1@b -eval net_adm:ping(...)`,
+/// `erl -noshell -heart -sname heart_SUITE-reboot-50-...`, a bare
+/// `erl -eval code:get_mode()` probe -- named no path at all in their argv,
+/// while every one of them was still SITTING in its run's work directory. A
+/// process cannot shed its cwd the way it sheds a parent link, so this reaches
+/// the peers a suite starts, which are exactly the ones that outlive it.
+fn process_signatures() -> Vec<ProcessSignature> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
-    let mut lines = Vec::new();
+    let mut found = Vec::new();
     for entry in entries.flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
             continue;
@@ -385,15 +419,82 @@ fn command_lines() -> Vec<(i32, String)> {
         if raw.is_empty() {
             continue;
         }
-        lines.push((
+        found.push(ProcessSignature {
             pid,
-            String::from_utf8_lossy(&raw)
+            command: String::from_utf8_lossy(&raw)
                 .replace('\0', " ")
                 .trim_end()
                 .to_owned(),
-        ));
+            // Unreadable for another user's process, and gone for one that
+            // exited mid-scan. Either way the argv is still a signature.
+            cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
+        });
     }
-    lines
+    found
+}
+
+/// What a live process publishes about where it is working.
+struct ProcessSignature {
+    pid: i32,
+    command: String,
+    /// Its working directory, when `/proc` will say.
+    cwd: Option<std::path::PathBuf>,
+}
+
+/// The programs a corpus run starts, for which SITTING in a work directory is
+/// evidence of belonging to it.
+///
+/// The argv signature needs no such list: a process that names a path is
+/// working on it whatever it is. A working directory is weaker evidence --
+/// anyone can `cd` anywhere, and the first host-wide sweep with cwd matching
+/// turned up a `tmux` session and two interactive shells parked in a dead run's
+/// log directory alongside the five emulators. Killing a person's shell to
+/// reclaim a core is not a trade this makes, so the cwd signature is trusted
+/// only for the emulator and the programs it spawns.
+const BEAM_PROGRAMS: &[&str] = &[
+    "beam",
+    "beam.smp",
+    // The DREAM side of a corpus run. Its own invocation names the work
+    // directory, but the peers a suite starts under it inherit `progname` and
+    // come out as bare `dreamvm -sname ...`, which is the same shape as the
+    // `erl` peers below and needs the same handle.
+    "dreamvm",
+    "epmd",
+    "erl",
+    "erl_call",
+    "erl_child_setup",
+    "erlexec",
+    "escript",
+    "heart",
+    "inet_gethost",
+    "run_erl",
+    "to_erl",
+];
+
+impl ProcessSignature {
+    /// Whether this process is working under `directory`.
+    fn works_under(&self, directory: &str) -> bool {
+        names_directory(&self.command, directory) || self.sits_in(directory)
+    }
+
+    /// Whether this process's working directory is under `directory` AND it is
+    /// a program a run starts. See [`BEAM_PROGRAMS`].
+    fn sits_in(&self, directory: &str) -> bool {
+        self.is_beam_program()
+            && self
+                .cwd
+                .as_ref()
+                .is_some_and(|cwd| names_directory(&cwd.to_string_lossy(), directory))
+    }
+
+    /// Whether `argv[0]` is one of [`BEAM_PROGRAMS`].
+    fn is_beam_program(&self) -> bool {
+        self.command
+            .split_whitespace()
+            .next()
+            .and_then(|program| program.rsplit('/').next())
+            .is_some_and(|program| BEAM_PROGRAMS.contains(&program))
+    }
 }
 
 /// The private `epmd` port a corpus child was launched with, from its own
@@ -412,60 +513,65 @@ fn epmd_port_of(command: &str) -> Option<&str> {
     None
 }
 
-/// Processes whose command line names a path under `dir`, excluding this
-/// process's own tree, plus the private `epmd` daemons they name.
+/// The same, across several work-directory roots at once.
 ///
 /// Identifies leftovers by the directory they are working in rather than by
 /// parentage, because that is the only handle left on a process that called
-/// `setsid`. `dir` is a per-worktree target path, so a sweep here cannot reach
-/// another worktree's run.
+/// `setsid`. Each root is a target path, and a target path belongs to one
+/// worktree -- so a sweep of one root cannot reach another worktree's run, and
+/// reaching those is exactly why a caller passes several.
 ///
 /// The `epmd` pass exists because a private daemon's argv is only `epmd -port
 /// <ephemeral>` -- nothing in it says "corpus". A stale one keeps answering for
 /// the node names of a run that is gone, and the next run to be handed that
 /// port fails its handshake with a message about cookies rather than about
 /// `epmd`, which the harness already calls out as expensive to diagnose.
-pub(crate) fn orphans_under(dir: &Path) -> Vec<Orphan> {
-    let needle = dir.to_string_lossy().into_owned();
-    let mine: BTreeSet<i32> = descendants_of(std::process::id()).into_iter().collect();
-    let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
-    let lines = command_lines();
+pub(crate) fn orphans_under_any(dirs: &[std::path::PathBuf]) -> Vec<Orphan> {
+    let needles: Vec<String> = dirs
+        .iter()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect();
+    let mine = own_process_tree();
+    let lines = process_signatures();
 
     let mut found: Vec<Orphan> = Vec::new();
     let mut epmd_ports: BTreeSet<&str> = BTreeSet::new();
-    for (pid, command) in &lines {
-        if *pid == self_pid || mine.contains(pid) || !names_directory(command, &needle) {
+    for process in &lines {
+        if mine.contains(&process.pid) || !needles.iter().any(|needle| process.works_under(needle))
+        {
             continue;
         }
-        if let Some(port) = epmd_port_of(command) {
+        if let Some(port) = epmd_port_of(&process.command) {
             epmd_ports.insert(port);
         }
         found.push(Orphan {
-            pid: *pid,
-            age: process_age(*pid),
-            command: command.clone(),
+            pid: process.pid,
+            age: process_age(process.pid),
+            command: process.command.clone(),
         });
     }
 
     if !epmd_ports.is_empty() {
-        for (pid, command) in &lines {
-            if *pid == self_pid || mine.contains(pid) {
+        for process in &lines {
+            if mine.contains(&process.pid) {
                 continue;
             }
-            let is_epmd = command
+            let is_epmd = process
+                .command
                 .split_whitespace()
                 .next()
                 .is_some_and(|program| program.rsplit('/').next() == Some("epmd"));
-            let names_our_port = command
+            let names_our_port = process
+                .command
                 .split_whitespace()
                 .skip_while(|word| *word != "-port")
                 .nth(1)
                 .is_some_and(|port| epmd_ports.contains(port));
             if is_epmd && names_our_port {
                 found.push(Orphan {
-                    pid: *pid,
-                    age: process_age(*pid),
-                    command: command.clone(),
+                    pid: process.pid,
+                    age: process_age(process.pid),
+                    command: process.command.clone(),
                 });
             }
         }
@@ -490,34 +596,66 @@ fn names_directory(command: &str, directory: &str) -> bool {
     })
 }
 
-/// How long a process has been running, from the mtime of its `/proc` entry.
+/// How long a process has been running: `starttime` from `/proc/<pid>/stat`
+/// against `/proc/uptime`.
 ///
-/// Linux stamps `/proc/<pid>` at process creation. A clock that cannot answer
-/// yields zero rather than an error: the age is reported alongside the command
-/// line, and a missing age does not change what is killed.
+/// NOT the mtime of `/proc/<pid>`, which this used to read on the belief that
+/// Linux stamps it at process creation. It does not. Ten leftovers found on one
+/// host, started between four and eight hours apart, all reported the same
+/// 56m40s, because the directory inode carries an unrelated timestamp that is
+/// identical across every entry. The age is the evidence that a process belongs
+/// to a previous run, so an age that is wrong -- and wrong in the direction of
+/// looking recent -- is worse than no age at all.
+///
+/// `starttime` is in USER_HZ ticks, which the `/proc` ABI fixes at 100 on Linux
+/// regardless of the kernel's own tick rate. A clock that cannot answer yields
+/// zero rather than an error: the age is reported alongside the command line
+/// and does not change what is killed.
 fn process_age(pid: i32) -> std::time::Duration {
-    std::fs::metadata(format!("/proc/{pid}"))
-        .and_then(|meta| meta.modified())
+    const USER_HZ: f64 = 100.0;
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime")
         .ok()
-        .and_then(|started| std::time::SystemTime::now().duration_since(started).ok())
-        .unwrap_or_default()
+        .and_then(|text| text.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0.0);
+    let started: f64 = process_start_ticks(pid).unwrap_or(0.0);
+    std::time::Duration::from_secs_f64((uptime - started / USER_HZ).max(0.0))
 }
 
-/// Report and kill everything [`orphans_under`] finds, loudly.
+/// Field 22 of `/proc/<pid>/stat`, counted from the last `)` for the same
+/// reason [`parent_of`] counts from there.
+fn process_start_ticks(pid: i32) -> Option<f64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = &stat[stat.rfind(')')? + 1..];
+    // After `)`: state, ppid, pgrp, session, tty_nr, tpgid, flags, minflt,
+    // cminflt, majflt, cmajflt, utime, stime, cutime, cstime, priority, nice,
+    // num_threads, itrealvalue, starttime.
+    after_comm.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Report and kill everything [`orphans_under_any`] finds, loudly.
 ///
 /// Loudly on purpose. A leftover emulator is invisible until someone reads a
 /// process table, and its whole cost lands on whoever measures next. Returns
 /// how many were killed.
 pub(crate) fn reap_orphans_under(dir: &Path) -> usize {
-    let orphans = orphans_under(dir);
+    reap_orphans_under_any(&[dir.to_path_buf()])
+}
+
+/// The same, across several work-directory roots at once.
+pub(crate) fn reap_orphans_under_any(dirs: &[std::path::PathBuf]) -> usize {
+    let orphans = orphans_under_any(dirs);
     if orphans.is_empty() {
         return 0;
     }
+    let where_ = dirs
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     eprintln!(
-        "xtask: {} process(es) from an earlier run are still running under {}; killing them \
-         before starting:",
+        "xtask: {} process(es) from an earlier run are still running under {where_}; killing \
+         them before starting:",
         orphans.len(),
-        dir.display()
     );
     for orphan in &orphans {
         eprintln!("  {orphan}");
@@ -525,6 +663,60 @@ pub(crate) fn reap_orphans_under(dir: &Path) -> usize {
         kill_pid(orphan.pid);
     }
     orphans.len()
+}
+
+/// Every distinct directory that a live process names and whose last component
+/// is `component`.
+///
+/// The host-wide answer to "where is work of this kind running", for a caller
+/// that cannot enumerate the roots itself. A pool slot's target directory is
+/// private to that slot -- this process cannot read another slot's Cargo
+/// configuration, and hard-coding the pool's naming convention would go stale
+/// the first time somebody ran outside it. What every such run DOES publish is
+/// the directory in its own argv, which is already how a leftover is
+/// identified, so the roots come from the same place the leftovers do.
+///
+/// A root appears here only while something is running under it, which is the
+/// only case a sweep cares about.
+pub(crate) fn work_roots_named(component: &str) -> Vec<std::path::PathBuf> {
+    let marker = format!("/{component}");
+    let mine = own_process_tree();
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    for process in process_signatures() {
+        if mine.contains(&process.pid) {
+            continue;
+        }
+        // Same asymmetry as `ProcessSignature::works_under`: a cwd is a root
+        // only for a program a run starts.
+        let cwd = process
+            .is_beam_program()
+            .then(|| {
+                process
+                    .cwd
+                    .as_ref()
+                    .map(|cwd| cwd.to_string_lossy().into_owned())
+            })
+            .flatten();
+        for text in [Some(process.command), cwd].into_iter().flatten() {
+            for (at, _) in text.match_indices(&marker) {
+                let end = at + marker.len();
+                // The same boundary rule `names_directory` uses: `corpus-run`
+                // must be a whole path component, not the head of
+                // `corpus-run-old`.
+                if !matches!(text[end..].chars().next(), None | Some('/' | ' ')) {
+                    continue;
+                }
+                let word_start = text[..at].rfind(' ').map_or(0, |space| space + 1);
+                let word = &text[word_start..end];
+                // `--work=/path/corpus-run` is one argv word carrying a path;
+                // the path starts at its first `/`.
+                if let Some(slash) = word.find('/') {
+                    roots.insert(word[slash..].to_owned());
+                }
+            }
+        }
+    }
+    roots.into_iter().map(std::path::PathBuf::from).collect()
 }
 
 #[cfg(test)]
@@ -617,6 +809,219 @@ mod tests {
         ));
     }
 
+    /// The class of leftover that names NOTHING in its argv. A suite's peer
+    /// emulators -- `erl -noinput -sname a1@b -eval net_adm:ping(...)`,
+    /// `erl -noshell -heart -sname heart_SUITE-reboot-50-...` -- carry no path
+    /// at all, and five of them were found alive on one host between four and
+    /// eight hours after their runs ended. Every one was still sitting in its
+    /// run's work directory.
+    #[test]
+    #[cfg(unix)]
+    fn a_leftover_that_names_no_path_is_found_by_its_working_directory() {
+        let work = tempfile::tempdir().expect("temp dir");
+        // `sleep` stands in for the emulator and, unlike `tail -f <path>`,
+        // names nothing: the cwd is the only handle on it. The directory is
+        // handed over as the launcher's own working directory rather than
+        // written into its argv, or the launcher would be found by the argv
+        // signature and prove nothing.
+        let launcher = Command::new("sh")
+            .current_dir(work.path())
+            .arg("-c")
+            .arg("setsid sh -c 'exec -a erl sleep 30' >/dev/null 2>&1 & exit 0")
+            .status()
+            .expect("launch a detached sleeper");
+        assert!(launcher.success(), "the launcher shell failed: {launcher}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let roots = [work.path().to_path_buf()];
+        let found = orphans_under_any(&roots);
+        assert_eq!(
+            found.len(),
+            1,
+            "expected the sleeper sitting in {}, got {:?}",
+            work.path().display(),
+            found.iter().map(ToString::to_string).collect::<Vec<_>>()
+        );
+        assert_eq!(reap_orphans_under_any(&roots), 1);
+    }
+
+    /// A working directory is weaker evidence than a named path: anyone can
+    /// `cd` anywhere. The first host-wide sweep with cwd matching turned up a
+    /// `tmux` session and two interactive shells parked in a dead run's log
+    /// directory, and killing a person's shell to reclaim a core is not a trade
+    /// this makes.
+    #[test]
+    #[cfg(unix)]
+    fn sitting_in_a_work_directory_only_counts_for_a_program_a_run_starts() {
+        let emulator = ProcessSignature {
+            pid: 1,
+            command: "/tmp/dreamvm-runtime-x/bin/erl -noshell -heart -sname heart_SUITE-reboot"
+                .to_owned(),
+            cwd: Some(std::path::PathBuf::from("/t/corpus-run/heart-SUITE/logs")),
+        };
+        let shell = ProcessSignature {
+            pid: 2,
+            command: "-bash".to_owned(),
+            cwd: Some(std::path::PathBuf::from("/t/corpus-run/heart-SUITE/logs")),
+        };
+        assert!(emulator.works_under("/t/corpus-run/heart-SUITE"));
+        assert!(!shell.works_under("/t/corpus-run/heart-SUITE"));
+    }
+
+    /// The age is the evidence that a process belongs to a previous run, and it
+    /// used to come from the mtime of `/proc/<pid>`, which is not process
+    /// creation time: ten leftovers started hours apart all reported the same
+    /// 56m40s. Wrong, and wrong in the direction of looking recent.
+    #[test]
+    #[cfg(unix)]
+    fn a_process_age_is_its_real_age() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn a sleeper");
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let age = process_age(i32::try_from(child.id()).expect("pid fits"));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            age >= std::time::Duration::from_millis(700)
+                && age <= std::time::Duration::from_secs(30),
+            "a process started ~1.2s ago must not read as {age:?}"
+        );
+    }
+
+    /// The sweep is normally launched from a shell whose own command line
+    /// names the directory being swept -- `xtask corpus reap <dir>` is exactly
+    /// that shape. Matching an ancestor means killing the launcher, and in the
+    /// `--all-slots` form it would also mean DISCOVERING a root from this
+    /// process's own argv and then sweeping it.
+    #[test]
+    #[cfg(unix)]
+    fn the_sweep_never_matches_its_own_ancestors() {
+        let tree = own_process_tree();
+        let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+        assert!(tree.contains(&self_pid), "the sweep must exclude itself");
+        let mut seen = BTreeSet::new();
+        let mut walker = parent_of(self_pid);
+        while let Some(pid) = walker.filter(|pid| *pid > 0 && seen.insert(*pid)) {
+            assert!(
+                tree.contains(&pid),
+                "ancestor pid {pid} is missing from the sweep's own tree, so a sweep launched \
+                 from it would kill it"
+            );
+            walker = parent_of(pid);
+        }
+        assert!(
+            !seen.is_empty(),
+            "the walk must climb at least to the parent that launched this test"
+        );
+    }
+
+    /// One host, several worktrees, and no worktree can read another's target
+    /// directory -- so a sweep that takes one root can only ever clear its own
+    /// slot's leftovers while the rest keep a core apiece.
+    #[test]
+    #[cfg(unix)]
+    fn a_sweep_of_several_roots_finds_a_leftover_in_each() {
+        let first = tempfile::tempdir().expect("temp dir");
+        let second = tempfile::tempdir().expect("temp dir");
+        for work in [first.path(), second.path()] {
+            let marker = work.join("held-open");
+            std::fs::write(&marker, b"").expect("marker file");
+            let launcher = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "setsid tail -f {} >/dev/null 2>&1 & exit 0",
+                    marker.display()
+                ))
+                .status()
+                .expect("launch a detached reader");
+            assert!(launcher.success(), "the launcher shell failed: {launcher}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let roots = [first.path().to_path_buf(), second.path().to_path_buf()];
+        assert_eq!(
+            orphans_under_any(&roots[..1]).len(),
+            1,
+            "one root sees only its own"
+        );
+        assert_eq!(
+            orphans_under_any(&roots).len(),
+            2,
+            "both roots see both, which is the whole point of the wider sweep"
+        );
+        assert_eq!(reap_orphans_under_any(&roots), 2);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            orphans_under_any(&roots).is_empty(),
+            "the reaper left something behind"
+        );
+    }
+
+    /// A slot cannot name a sibling's target directory, so `--all-slots`
+    /// recognises a root by its last component and takes the rest of the path
+    /// from the argv of whatever is running there.
+    #[test]
+    #[cfg(unix)]
+    fn a_work_root_is_discovered_from_a_running_process_argv() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let root = base.path().join("corpus-run");
+        std::fs::create_dir_all(&root).expect("work root");
+        let marker = root.join("held-open");
+        std::fs::write(&marker, b"").expect("marker file");
+        let launcher = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "setsid tail -f {} >/dev/null 2>&1 & exit 0",
+                marker.display()
+            ))
+            .status()
+            .expect("launch a detached reader");
+        assert!(launcher.success(), "the launcher shell failed: {launcher}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let discovered = work_roots_named("corpus-run");
+        assert!(
+            discovered.contains(&root),
+            "expected {} among the discovered roots, got {discovered:?}",
+            root.display()
+        );
+        assert_eq!(reap_orphans_under_any(&[root]), 1);
+    }
+
+    /// Discovery has to read the cwd too, and for the same reason the sweep
+    /// does: the leftovers that matter name no path. The first version tested
+    /// "is this a program a run starts" by asking whether its cwd was under
+    /// `/`, which `names_directory` answers NO for every ordinary path, so
+    /// `--all-slots` silently discovered nothing from a working directory and
+    /// found only what the argv already named.
+    #[test]
+    #[cfg(unix)]
+    fn a_work_root_is_discovered_from_a_working_directory_alone() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let root = base.path().join("corpus-run");
+        let inside = root.join("otp-lib-kernel-test-heart-SUITE-erl-dream");
+        std::fs::create_dir_all(&inside).expect("work root");
+        let launcher = Command::new("sh")
+            .current_dir(&inside)
+            .arg("-c")
+            .arg("setsid sh -c 'exec -a erl sleep 30' >/dev/null 2>&1 & exit 0")
+            .status()
+            .expect("launch a detached sleeper");
+        assert!(launcher.success(), "the launcher shell failed: {launcher}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let discovered = work_roots_named("corpus-run");
+        assert!(
+            discovered.contains(&root),
+            "nothing named {} in an argv, so only the cwd could find it; got \
+             {discovered:?}",
+            root.display()
+        );
+        assert_eq!(reap_orphans_under_any(&[root]), 1);
+    }
+
     /// The signature scan matches on the working path, so it finds a process
     /// that has been reparented away from us -- and skips one that has not.
     #[test]
@@ -642,7 +1047,7 @@ mod tests {
         assert!(launcher.success(), "the launcher shell failed: {launcher}");
         std::thread::sleep(std::time::Duration::from_millis(300));
 
-        let found = orphans_under(work.path());
+        let found = orphans_under_any(&[work.path().to_path_buf()]);
         assert_eq!(
             found.len(),
             1,
@@ -659,7 +1064,7 @@ mod tests {
         assert_eq!(reap_orphans_under(work.path()), 1);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
-            orphans_under(work.path()).is_empty(),
+            orphans_under_any(&[work.path().to_path_buf()]).is_empty(),
             "the reaper left something behind"
         );
     }

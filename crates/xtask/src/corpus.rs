@@ -299,6 +299,32 @@ impl AbortReason {
     }
 }
 
+/// Both ends of an over-long abort detail, with the gap named.
+///
+/// Named rather than silently cut, because a reader who cannot tell an elision
+/// from the whole message will read the head as the entire error.
+fn trim_abort_detail(detail: &str) -> String {
+    let total = detail.chars().count();
+    if total <= ABORT_DETAIL_HEAD + ABORT_DETAIL_TAIL {
+        return detail.to_owned();
+    }
+    let head_end = detail
+        .char_indices()
+        .nth(ABORT_DETAIL_HEAD)
+        .map_or(detail.len(), |(at, _)| at);
+    let tail_start = detail
+        .char_indices()
+        .rev()
+        .nth(ABORT_DETAIL_TAIL)
+        .map_or(0, |(at, _)| at);
+    let elided = total - ABORT_DETAIL_HEAD - ABORT_DETAIL_TAIL;
+    format!(
+        "{}\n\n[... {elided} characters elided ...]\n\n{}",
+        detail[..head_end].trim_end(),
+        detail[tail_start..].trim_start()
+    )
+}
+
 /// One engine's run that did not finish.
 ///
 /// Carried out of the runner as a VALUE rather than raised as an error, because
@@ -312,26 +338,33 @@ pub(crate) struct Abort {
     detail: String,
 }
 
-/// How much of a killed run's output is worth keeping in the baseline.
+/// How much of the END of a killed run's output is worth keeping.
 ///
-/// The tail rather than the head: a suite that dies after twenty minutes prints
-/// megabytes of progress first, and the interesting part is the last thing it
-/// managed to say.
+/// A suite that dies after twenty minutes prints megabytes of progress first,
+/// and the last thing it managed to say is where it got to.
 const ABORT_DETAIL_TAIL: usize = 2000;
+
+/// How much of the BEGINNING is worth keeping.
+///
+/// The tail alone threw away the one line that named the cause. DREAM's
+/// boot-eval wedge renders as `driver wedged after the run queue drained,
+/// waiting on <waiter>` followed by a snapshot of every live process -- the
+/// waiter is the whole diagnosis and the snapshot is a process table that reads
+/// nearly identically from one wedged suite to the next. Three recorded aborts
+/// spent their entire 2000-character tail on that table and dropped the waiter,
+/// so each says a suite wedged without saying on what.
+///
+/// Smaller than the tail because a head is worth having, not worth much: what
+/// it has to cover is a first line or two, not a run.
+const ABORT_DETAIL_HEAD: usize = 600;
 
 impl Abort {
     fn new(engine: Engine, reason: AbortReason, detail: impl Into<String>) -> Self {
         let detail: String = detail.into();
-        let detail = detail.trim();
-        let tail = detail
-            .char_indices()
-            .rev()
-            .nth(ABORT_DETAIL_TAIL)
-            .map_or(detail, |(at, _)| &detail[at..]);
         Self {
             engine,
             reason,
-            detail: tail.trim().to_owned(),
+            detail: trim_abort_detail(detail.trim()),
         }
     }
 
@@ -355,8 +388,10 @@ const UNBUDGETED_CEILING: Duration = Duration::from_secs(45 * 60);
 /// Floor for a recorded budget, so a fast suite still tolerates a loaded host.
 const MIN_BUDGET: Duration = Duration::from_secs(120);
 
-pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<(), String> {
+pub(crate) fn cmd_corpus(args: &[String]) -> Result<(), String> {
     let root = workspace_root()?;
+    let action = args.first().map(String::as_str);
+    let suite = args.get(1).map(String::as_str);
     match action {
         Some("run") => {
             let suite = suite.ok_or("usage: cargo xtask corpus run <suite>")?;
@@ -406,8 +441,12 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
         // survives the run that made it: the runs sweep their OWN work
         // directory, and this sweeps every one of them at once, which is what
         // someone looking at an unexplained load average needs.
-        Some("reap") => cmd_corpus_reap(&root, suite == Some("--check")),
-        _ => Err("usage: cargo xtask corpus <run|regen|reap> <suite>".to_owned()),
+        Some("reap") => cmd_corpus_reap(&root, &args[1..]),
+        _ => Err(
+            "usage: cargo xtask corpus <run|regen> <suite> | corpus reap [--check] \
+                  [--all-slots | <dir>...]"
+                .to_owned(),
+        ),
     }
 }
 
@@ -416,8 +455,15 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
 /// The whole identity of a corpus child, for the signature scan: it is a
 /// per-worktree target path, so a sweep cannot reach another worktree's run.
 fn corpus_run_dir(root: &Path) -> PathBuf {
-    crate::target_dir(root).join("corpus-run")
+    crate::target_dir(root).join(CORPUS_RUN_DIR_NAME)
 }
+
+/// The component every corpus work tree sits under, in every worktree.
+///
+/// Named once because `corpus reap --all-slots` recognises another worktree's
+/// root by this component alone; the two uses have to agree or the host-wide
+/// sweep quietly finds nothing.
+const CORPUS_RUN_DIR_NAME: &str = "corpus-run";
 
 /// Report -- and by default kill -- corpus processes left by an earlier run.
 ///
@@ -428,16 +474,58 @@ fn corpus_run_dir(root: &Path) -> PathBuf {
 /// charged to whoever measures next. `--check` reports without killing, for a
 /// caller that wants to look before acting.
 ///
-/// Whole-directory, so it does not distinguish a leftover from a corpus run
-/// this worktree is deliberately running right now. Two concurrent corpus
-/// commands in one worktree already collide over the work trees themselves, so
-/// there is nothing here for this to make worse; `--check` is the form to reach
-/// for when that is in doubt.
-fn cmd_corpus_reap(root: &Path, check_only: bool) -> Result<(), String> {
-    let dir = corpus_run_dir(root);
-    let orphans = crate::reaper::orphans_under(&dir);
+/// # Scope
+///
+/// With no directory named, this worktree's own `corpus-run`. That is the right
+/// default and the wrong ceiling: the leftovers are charged to the whole host,
+/// and a worktree cannot read a sibling's target directory to name it. So
+/// `--all-slots` discovers every `corpus-run` directory a live process names,
+/// wherever it is, and explicit directories cover the case where someone has
+/// read a process table and knows exactly which root to clear.
+///
+/// # What this cannot tell apart
+///
+/// Whole-directory, so a leftover and a corpus run somebody is deliberately
+/// running right now look identical. Within one worktree that was already true
+/// and cost nothing, because two concurrent corpus commands there collide over
+/// the work trees anyway. Across slots it is a real hazard: `--all-slots` will
+/// kill a sibling's live run. Look with `--check` first whenever another slot
+/// might be working.
+fn cmd_corpus_reap(root: &Path, args: &[String]) -> Result<(), String> {
+    let check_only = args.iter().any(|arg| arg == "--check");
+    let all_slots = args.iter().any(|arg| arg == "--all-slots");
+    let named: Vec<PathBuf> = args
+        .iter()
+        .filter(|arg| !arg.starts_with("--"))
+        .map(PathBuf::from)
+        .collect();
+    if all_slots && !named.is_empty() {
+        return Err(
+            "corpus reap: --all-slots discovers the roots, so it cannot also be given them"
+                .to_owned(),
+        );
+    }
+    let dirs = if all_slots {
+        let discovered = crate::reaper::work_roots_named(CORPUS_RUN_DIR_NAME);
+        if discovered.is_empty() {
+            eprintln!("corpus reap: no live process names a {CORPUS_RUN_DIR_NAME} directory");
+            return Ok(());
+        }
+        discovered
+    } else if named.is_empty() {
+        vec![corpus_run_dir(root)]
+    } else {
+        named
+    };
+    let where_ = dirs
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let orphans = crate::reaper::orphans_under_any(&dirs);
     if orphans.is_empty() {
-        eprintln!("corpus reap: nothing left over under {}", dir.display());
+        eprintln!("corpus reap: nothing left over under {where_}");
         return Ok(());
     }
     if check_only {
@@ -447,13 +535,13 @@ fn cmd_corpus_reap(root: &Path, check_only: bool) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join("\n");
         return Err(format!(
-            "{} corpus process(es) from an earlier run are still running under {}:\n{listed}\n\
+            "{} corpus process(es) from an earlier run are still running under \
+             {where_}:\n{listed}\n\
              Run `cargo xtask corpus reap` to kill them.",
             orphans.len(),
-            dir.display()
         ));
     }
-    let killed = crate::reaper::reap_orphans_under(&dir);
+    let killed = crate::reaper::reap_orphans_under_any(&dirs);
     eprintln!("corpus reap: killed {killed} leftover process(es)");
     Ok(())
 }
@@ -4295,6 +4383,45 @@ mod tests {
     /// engine stopped and why, and has to keep the cases that DID run. Before
     /// this, `corpus regen` wrote nothing at all and the suite had no entry in
     /// the corpus to hold any of it.
+    /// The line that names the cause is the FIRST one. DREAM's boot-eval wedge
+    /// prints `waiting on <waiter>` and then a snapshot of every live process,
+    /// and a tail-only trim spent its whole budget on the snapshot: three
+    /// committed partial records say a suite wedged without saying on what.
+    #[test]
+    fn an_over_long_abort_keeps_the_line_that_names_the_cause() {
+        let detail = format!(
+            "boot script: driver wedged after the run queue drained, waiting on a quiescent \
+             node\nlive processes:\n{}\n  pid=884 kind=task status=Waiting",
+            "  pid=91 kind=task status=Waiting module=test_server:run_test_case_msgloop/1\n"
+                .repeat(200)
+        );
+        let abort = Abort::new(Engine::Dream, AbortReason::Exit, detail);
+
+        assert!(
+            abort.detail.contains("waiting on a quiescent node"),
+            "the waiter must survive the trim, got: {}",
+            abort.detail
+        );
+        assert!(
+            abort.detail.contains("pid=884"),
+            "the end of the run must survive too, got: {}",
+            abort.detail
+        );
+        assert!(
+            abort.detail.contains("characters elided"),
+            "an elision must say it happened, got: {}",
+            abort.detail
+        );
+    }
+
+    /// A detail that fits is kept whole, with no elision marker to read as a
+    /// cut that did not happen.
+    #[test]
+    fn a_short_abort_detail_is_kept_whole() {
+        let abort = Abort::new(Engine::Dream, AbortReason::Exit, "boot script: halted");
+        assert_eq!(abort.detail, "boot script: halted");
+    }
+
     #[test]
     fn an_aborted_run_records_what_happened_and_what_survived() {
         let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");

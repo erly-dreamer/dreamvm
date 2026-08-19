@@ -51,9 +51,34 @@ budget_secs = 8117
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM ran 45 minutes without finishing and was killed by the regen ceiling,
+having recorded 76 cases; OTP completed the suite.
 
+A timeout is the abort most easily blamed on the host, and this one was
+genuinely unisolated -- the harvest ran alongside other suites, and five orphan
+emulators from earlier suites (`erl_distribution_SUITE`, `heart_SUITE`,
+`init_SUITE`, started from 09:30 onward) were found still running on the host
+hours later, so they were burning cores throughout this run.
+
+But the recorded tail is not a slow run, it is a stuck one. Five `large_heap`
+system-monitor reports from ONE process (`<0.92.0>`), for GCs at 10:10:33.206,
+.458, .692, .996 and 10:10:34.419, each reporting `old_heap_size = 20276820`
+words with `heap_size = 0`. The old heap does not shrink across five collections
+roughly 250-400 ms apart: the process is holding ~20M words that GC is not
+reclaiming. All five were PRINTED at 10:38:02-03, some 27 minutes after the
+events they describe, so the reports also sat undelivered or unlogged for most
+of the run.
+
+Measured on the shipped `dreamvm` release binary, so the arena collector
+(`unsafe-arena`), not the safe snapshot arm.
+
+Next step is a re-record on a quiet host with the orphans reaped
+(`cargo xtask corpus reap --all-slots` now finds the ones that name no path in
+their argv). If the large-heap plateau survives that, it is a collector or
+retention gap in `socket_SUITE`'s workload rather than a scheduling one, and the
+27-minute reporting lag is a second question on its own.
 """
 
 [[incomplete.abort]]

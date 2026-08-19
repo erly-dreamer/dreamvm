@@ -329,11 +329,19 @@ unmodified, on both engines, and compare them per case:
 - `corpus-run-all` / `corpus-regen-all`: the same, across the whole corpus,
   `--jobs` at a time. `corpus-regen-all --rerecord` re-records suites that
   already have a baseline, which is what a toolchain bump needs.
-- `corpus reap [--check]`: kill, or with `--check` only report, corpus
-  processes still running under this worktree's `corpus-run` directory. A run
+- `corpus reap [--check] [--all-slots | DIR...]`: kill, or with `--check` only
+  report, corpus processes still running under a `corpus-run` directory. A run
   the harness no longer owns is a leftover by construction, and the emulators
   it started keep a core apiece. The runs sweep for their own leftovers
-  automatically, so this is for looking at a host directly.
+  automatically, so this is for looking at a host directly. With no directory
+  named it sweeps this worktree's; `--all-slots` sweeps every `corpus-run`
+  directory a live process names, wherever it is, because the leftovers are
+  charged to the whole host and a worktree cannot read a sibling's target
+  directory to name it. Explicit directories cover the case where someone has
+  read a process table and knows which root to clear. The sweep cannot tell a
+  leftover from a run somebody is deliberately doing right now, which across
+  slots means `--all-slots` will kill a sibling's live run: look with `--check`
+  first whenever another slot might be working.
 - `corpus-status [CORPUS|--check]`: regenerate the per-corpus status pages
   under `docs/reference/conformance/` from the baselines. `--check` is in the
   integrity tier, so a stale page is a gate failure.
@@ -617,11 +625,26 @@ Four mechanisms, because no one of them covers every escape:
   `cargo xtask ...` does reach this process; a `just` recipe is `just` -> a
   generated `bash` -> `cargo xtask`, and killing the pid the launcher printed
   leaves the xtask below it running with a new parent.
-- `corpus reap` finds leftovers by the work directory in their argv, which is
-  the only handle left on a process that called `setsid` (`run_erl`,
-  `erl -detached`) and was reparented away. It also reaps the private `epmd`
-  those leftovers name, since a stale one keeps answering for the node names
-  of a run that no longer exists. The corpus commands sweep before they start.
+- `corpus reap` finds leftovers by the work directory they are running in,
+  which is the only handle left on a process that called `setsid` (`run_erl`,
+  `erl -detached`) and was reparented away. Two signatures: a path named in the
+  argv, and `/proc/<pid>/cwd`. The second is there because a suite's peer
+  emulators name no path at all (`erl -noinput -sname a1@b -eval
+  net_adm:ping(...)`, `erl -noshell -heart -sname heart_SUITE-reboot-50-...`)
+  while still sitting in the run's directory. A cwd is weaker evidence than a
+  named path, so it counts only for the emulator and the programs it spawns;
+  otherwise a sweep would kill a shell somebody had `cd`'d in to read logs. It
+  also reaps the private `epmd` those leftovers name, since a stale one keeps
+  answering for the node names of a run that no longer exists. The corpus
+  commands sweep before they start. The sweep takes several roots at once and
+  can discover them, since a slot cannot read a sibling's target directory but
+  every run publishes its work directory. It excludes this process's ANCESTORS
+  as well as its descendants: a sweep is normally launched from a shell whose
+  command line names the very directory being swept, so without that the sweep
+  kills its own launcher. The reported age comes from `starttime` in
+  `/proc/<pid>/stat` against `/proc/uptime`, not from the mtime of
+  `/proc/<pid>`, which is not process creation time and read the same for every
+  leftover regardless of when it started.
 
 `SIGKILL` of xtask itself is not covered: nothing a process installs survives
 it, and closing that would need `PR_SET_PDEATHSIG` through an `unsafe`

@@ -51,9 +51,31 @@ budget_secs = 647
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM cannot finish a suite C BEAM finishes: OTP recorded four cases, DREAM one.
 
+The abort is a boot-eval WEDGE, not a kill. The recorded detail is the
+`render_process_snapshot` output, which is only reachable from
+`DriveOutcome::Wedged` in `crates/dreamvm-sched/src/controllers/boot_executor.rs`,
+so DREAM's escript driver decided the run queue had drained with the target
+still alive and exited non-zero. Every process in the snapshot is
+`status=Waiting`, including `test_server_sup:timetrap/4`, which in OTP-29.0.5 is
+a bare `receive after TruncTO -> kill_the_process(...)` -- a pending timer and
+nothing else. The runner was stalled in `erpc:call/5` under
+`rpc:call/5 <- efile_SUITE:iter_max_files_1/1`.
+
+Reproducible, not a load artifact: it aborts the same way on a serial
+re-record. That rules out the contention story but not the mechanism, because
+the drive loop has eight `wedged()` returns and seven of them fire on an
+exhausted idle budget while only `BootWaiter::Quiescent` is unconditional. WHICH
+one this was is not recoverable from this record: the waiter is named on the
+first line of the wedge message and the harness kept only the tail. That trim
+now keeps both ends, so the next re-record names the waiter and this note can
+say what it was waiting on rather than what it was not.
+
+Same signature as `shell_SUITE`, and the same family as the eldap escript
+boot-eval wedge already tracked in the backlog.
 """
 
 [[incomplete.abort]]

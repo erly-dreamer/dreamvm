@@ -360,7 +360,29 @@ register classification, exactly as a divergence does.
 
 - `dream` stopped: **exit**, after 1 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** DREAM cannot finish a suite C BEAM finishes: OTP recorded four cases, DREAM one.
+
+The abort is a boot-eval WEDGE, not a kill. The recorded detail is the
+`render_process_snapshot` output, which is only reachable from
+`DriveOutcome::Wedged` in `crates/dreamvm-sched/src/controllers/boot_executor.rs`,
+so DREAM's escript driver decided the run queue had drained with the target
+still alive and exited non-zero. Every process in the snapshot is
+`status=Waiting`, including `test_server_sup:timetrap/4`, which in OTP-29.0.5 is
+a bare `receive after TruncTO -> kill_the_process(...)` — a pending timer and
+nothing else. The runner was stalled in `erpc:call/5` under
+`rpc:call/5 <- efile_SUITE:iter_max_files_1/1`.
+
+Reproducible, not a load artifact: it aborts the same way on a serial
+re-record. That rules out the contention story but not the mechanism, because
+the drive loop has eight `wedged()` returns and seven of them fire on an
+exhausted idle budget while only `BootWaiter::Quiescent` is unconditional. WHICH
+one this was is not recoverable from this record: the waiter is named on the
+first line of the wedge message and the harness kept only the tail. That trim
+now keeps both ends, so the next re-record names the waiter and this note can
+say what it was waiting on rather than what it was not.
+
+Same signature as `shell_SUITE`, and the same family as the eldap escript
+boot-eval wedge already tracked in the backlog.
 ### `port_SUITE.erl`
 
 `erts/emulator/test/port_SUITE.erl`
@@ -539,7 +561,32 @@ that way. The agreement is real; those cases are not exercised.
 
 - `dream` stopped: **timeout**, after 76 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** DREAM ran 45 minutes without finishing and was killed by the regen ceiling,
+having recorded 76 cases; OTP completed the suite.
+
+A timeout is the abort most easily blamed on the host, and this one was
+genuinely unisolated — the harvest ran alongside other suites, and five orphan
+emulators from earlier suites (`erl_distribution_SUITE`, `heart_SUITE`,
+`init_SUITE`, started from 09:30 onward) were found still running on the host
+hours later, so they were burning cores throughout this run.
+
+But the recorded tail is not a slow run, it is a stuck one. Five `large_heap`
+system-monitor reports from ONE process (`<0.92.0>`), for GCs at 10:10:33.206,
+.458, .692, .996 and 10:10:34.419, each reporting `old_heap_size = 20276820`
+words with `heap_size = 0`. The old heap does not shrink across five collections
+roughly 250-400 ms apart: the process is holding ~20M words that GC is not
+reclaiming. All five were PRINTED at 10:38:02-03, some 27 minutes after the
+events they describe, so the reports also sat undelivered or unlogged for most
+of the run.
+
+Measured on the shipped `dreamvm` release binary, so the arena collector
+(`unsafe-arena`), not the safe snapshot arm.
+
+Next step is a re-record on a quiet host with the orphans reaped
+(`cargo xtask corpus reap --all-slots` now finds the ones that name no path in
+their argv). If the large-heap plateau survives that, it is a collector or
+retention gap in `socket_SUITE`'s workload rather than a scheduling one, and the
+27-minute reporting lag is a second question on its own.
 ### `ets_SUITE.erl`
 
 `lib/stdlib/test/ets_SUITE.erl`
@@ -631,7 +678,28 @@ the run measured nothing end to end.
 
 - `dream` stopped: **exit**, after 30 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** DREAM cannot finish a suite C BEAM finishes: DREAM recorded 30 cases and then
+wedged.
+
+Same signature as `efile_SUITE`: the recorded detail is
+`render_process_snapshot` output, reachable only from `DriveOutcome::Wedged` in
+`crates/dreamvm-sched/src/controllers/boot_executor.rs`, so the escript driver
+gave up on a drained run queue and exited non-zero. Every process is
+`status=Waiting`, `test_server_sup:timetrap/4` among them — a bare
+`receive after` in OTP-29.0.5, so a pending timer was the only thing left that
+could move the node. The runner was stalled in `shell_SUITE:t0/2` under
+`shell_SUITE:otp_10302/1`.
+
+NOT isolated: this run shared a host with a whole-corpus harvest. That matters
+more here than it looks, because seven of the drive loop's eight `wedged()`
+returns fire on an exhausted IDLE budget, so a loaded host can in principle
+produce a wedge report for a run that was still moving. Separating the two needs
+the waiter, which the harness truncated away — the wedge names it on the first
+line and only the tail was kept. The trim now keeps both ends. The next step is
+a serial re-record, which will either name an unconditional
+`BootWaiter::Quiescent` (a real wedge, as `efile_SUITE`'s serial re-record
+already showed for that suite) or a budget-bounded waiter (a threshold to size
+against measurement).
 ### `zip_SUITE.erl`
 
 `lib/stdlib/test/zip_SUITE.erl`
