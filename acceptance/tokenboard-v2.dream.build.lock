@@ -1043,6 +1043,7 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",
+ "dreamvm-native-code",
  "dreamvm-persistent-term",
  "dreamvm-resources",
  "dreamvm-sched",
@@ -1162,6 +1163,7 @@ dependencies = [
  "dreamvm-trace",
  "erly-beam-format",
  "erly-etf",
+ "erly-file-host-core",
  "erly-io-lib",
  "erly-symbols",
  "fancy-regex",
@@ -1176,8 +1178,10 @@ dependencies = [
  "regex",
  "rustc-hash",
  "rustix",
+ "sha2",
  "smallvec",
  "terminfo",
+ "thiserror",
  "tokio",
  "tracing",
 ]
@@ -1277,7 +1281,6 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-term",
  "erly-symbols",
- "imbl",
  "inventory",
  "num-bigint",
  "num-traits",
@@ -1401,6 +1404,7 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
+ "dreamvm-bif-inet",
  "dreamvm-bif-traits",
  "dreamvm-boot-image",
  "dreamvm-build",
@@ -1464,6 +1468,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-native-code",
  "dreamvm-persistent-term",
  "dreamvm-process",
  "dreamvm-resources",
@@ -1711,10 +1716,14 @@ dependencies = [
  "dreamvm-native-statepoint",
  "dreamvm-resources",
  "dreamvm-term",
+ "memmap2",
+ "object 0.39.1",
+ "page_size",
  "sha2",
  "smallvec",
  "stacker",
  "thiserror",
+ "wasmtime-internal-jit-icache-coherence",
 ]
 
 [[package]]
@@ -1821,6 +1830,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-loader",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -1928,6 +1938,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",
+ "num-bigint",
  "rustix",
  "tokio",
 ]
@@ -1947,6 +1958,7 @@ dependencies = [
  "dreamvm-timer",
  "erly-symbols",
  "inventory",
+ "loom",
  "tracing",
 ]
 
@@ -1963,7 +1975,6 @@ dependencies = [
  "num-bigint",
  "tokio",
  "tracing",
- "yoke",
 ]
 
 [[package]]
@@ -2005,6 +2016,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-mailbox",
+ "dreamvm-native-code",
  "dreamvm-nif",
  "dreamvm-node-substrate",
  "dreamvm-persistent-term",
@@ -2036,6 +2048,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -4188,6 +4201,16 @@ dependencies = [
  "primeorder",
  "rand_core 0.6.4",
  "sha2",
+]
+
+[[package]]
+name = "page_size"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30d5b2194ed13191c1999ae0704b7839fb18384fa22e49b57eeaa97d79ce40da"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]
