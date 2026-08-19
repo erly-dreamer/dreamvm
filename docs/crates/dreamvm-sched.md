@@ -182,6 +182,46 @@ long as the seated task lives; the nonresident file-device service, which
 borrows a table rather than a kernel and converts with its own boundary; and
 the semantic operations that reach the resident half through `ResidentOps`.
 
+Reading resident-independent state names the state half rather than the
+resident owner it is reached through, because `ProcessTable` and `ProcessState`
+share about a hundred method names and inherent resolution silently picks the
+table's. Most of those pairs are the same body reaching the same field, since
+the table shares no field name with the state and every `self.<field>` in its
+copies is already an autoderef. Three are not, and the differing arity is the
+tell in each: child name registration asks its residents whether the child is
+alive before writing the registry, because OTP answers `notalive` for a process
+the live set still lists; and both private reservers grow the resident map and
+the pending-work-limited set before `+P` admission, derive the physical resident
+home from the owner's own routing, and bind the reservation to that owner's
+unforgeable seat authority. A store-backed owner owes all four of those, and
+none of them is a rename.
+
+The scheduler-owned operations that are neither a resident visit nor a state
+read fall into four groups, each of which has to name what the store owes it
+before the field is cut. Publication of pending work (traps, spawn intents,
+parked introspection) is already the store's `PendingResidentKind`, but the
+publication key changes from an exact pid to a generation-checked resident
+address, so a retired slot can no longer be handed back at all while a resident
+that left the work between publication and drain still can: the drains keep
+their own validation either way. The two publishers that also mutate are a
+scheduling write plus a publication rather than one call, and the introspection
+refusal has to stay inside the visit, because refusing an `Exiting` target is
+the acceptance guarantee that closes the exit-after-drain race. Await timers and
+fiber wake arming need no new store primitive at all; they are compositions
+whose order is load-bearing, arming the wheel before retaining the minted ref so
+a vanished resident leaves a lazy tombstone rather than a retained ref for a
+timer that was never armed, and clearing a fiber wake is a plain resident write
+that was never scheduler-owned. Pending-work limits are mostly present as
+`limited_residents`, but the store still owes a membership-emptiness predicate:
+the obvious substitute allocates a pid vector on the path the table
+deliberately keeps allocation-free, and resolving one effective limit has to
+read the cached defaults and answer from them before reaching any resident. Wake
+nomination and the fiber-apply cancel queue are present except for the drained
+buffer's return, which exists inside the store's own drain but not as an
+operation the run loop can call; and that run-loop drain stays where it is,
+because the store's same-named drain queues any parked nominee without the
+eligibility translation the pool applies.
+
 The production switch still must prove VM, PID, directory, route, lifecycle,
 resident, slot, and lease generations, attachment recovery, and final-thread
 terminalization. The arena grows by checked geometric growth and recycles

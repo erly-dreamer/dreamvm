@@ -9246,6 +9246,20 @@ impl ProcessTable {
         self.reserve_private_process(opts, PublicationPhase::PendingSpawn)
     }
 
+    /// Retain resident capacity and this table's seat before admitting a pid.
+    ///
+    /// RESIDENT-AWARE: the state method of the same name reserves the `+P` seat
+    /// and builds the process, and nothing more. This owner wraps it with three
+    /// things only a resident owner can supply, which is why both public
+    /// reservers here take one argument fewer than their state counterparts:
+    /// the resident map and pending-work-limited set are grown BEFORE `+P`
+    /// admission so a retained seat cannot be stranded by a later allocation
+    /// failure; the physical resident home is derived from this owner's own
+    /// routing rather than named by the caller; and the reservation is bound to
+    /// this table's unforgeable seat authority, so a sibling cannot seat it.
+    ///
+    /// A store-backed owner owes all three: arena and limited-set capacity, its
+    /// configured home, and its own seating authority.
     fn reserve_private_process(
         &mut self,
         opts: SpawnOpts,
@@ -11955,6 +11969,15 @@ impl ProcessTable {
 
     /// Register one admitted child while atomically retaining a collision
     /// owner for the typed host-runtime startup terminal.
+    ///
+    /// RESIDENT-AWARE: this is not a pass-through to the state method of the
+    /// same name, and the differing arity is why. The registry itself is
+    /// resident-independent state, but the liveness question is resident work:
+    /// [`Self::is_alive_observed`] reads the child's own record and its queued
+    /// fatal exit, which is what makes OTP answer `notalive` for a process the
+    /// live set still lists. A resident owner therefore has to ask its residents
+    /// first and hand the observation to the registry write, rather than let
+    /// the registry re-derive it from the live set alone.
     #[doc(hidden)]
     pub fn register_child_name(
         &mut self,
