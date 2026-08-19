@@ -263,6 +263,26 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
     // line is grep-stable across DREAM's banner and Elixir's locale warning.
     let probe = "IO.puts(\"EEX_WHICH=\" <> inspect(:code.which(:\"Elixir.EEx.Engine\")))";
 
+    // Deadline ordering. This test runs by default, so nextest's whole-test cap
+    // applies, and the cap must never fire before one of the deadlines below:
+    // the cap SIGKILLs and prints "test timed out", where these panic with the
+    // child's stdout and stderr. The two legs are sequential, so what has to fit
+    // under the 180s cap is their SUM.
+    //
+    // Measured in a debug build -- the profile every ordinary sweep runs -- on a
+    // host under parallel load: oracle 1.7s, DREAM 5.4s, 7.8s for the whole test.
+    // The previous flat 90s on both legs summed to exactly the cap, so neither
+    // leg's diagnostic could fire.
+    //
+    // The oracle shells out to the pinned Elixir, which DREAM's build profile
+    // does not touch, so a flat constant is the honest description. The DREAM leg
+    // runs the same `mix run` on DREAM's interpreter and does pay the debug
+    // penalty, so it takes `scaled`, sized from the debug measurement rather than
+    // from a release one. That lands at 35s in a debug build and 17s in a release
+    // one.
+    let oracle_timeout = Duration::from_secs(15);
+    let dream_timeout = support::scaled(Duration::from_secs(2));
+
     let run_mix_run = |project: &std::path::Path, dream: bool| -> Run {
         copy_tree(&fixture, project);
         if dream {
@@ -273,7 +293,7 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
                 .env("DREAM_ELIXIR_ROOT", &elixir_root)
                 .env("ELIXIR_ERL_OPTIONS", "+fnu")
                 .env("RUST_LOG", "off");
-            run_bounded(cmd, Duration::from_secs(90))
+            run_bounded(cmd, dream_timeout)
         } else {
             let elixir_bin = elixir_root.join("bin");
             let mut cmd = Command::new(elixir_bin.join("elixir"));
@@ -285,7 +305,7 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
                     prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
                 )
                 .env("ELIXIR_ERL_OPTIONS", "+fnu");
-            run_bounded(cmd, Duration::from_secs(90))
+            run_bounded(cmd, oracle_timeout)
         }
     };
 

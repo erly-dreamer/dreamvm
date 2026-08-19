@@ -167,6 +167,25 @@ fn dream_concurrent_stderr_capture_matches_oracle() {
         return;
     };
 
+    // Deadline ordering. This test runs by default, so nextest's whole-test cap
+    // applies, and the cap must never fire before one of the deadlines below:
+    // the cap SIGKILLs and prints "test timed out", where these panic with the
+    // child's stdout and stderr. The two legs are sequential, so what has to fit
+    // under the 180s cap is their SUM.
+    //
+    // Measured in a debug build -- the profile every ordinary sweep runs -- on a
+    // host under parallel load: oracle 1.7s, DREAM 28.6s, 31.0s for the whole
+    // test. The previous 60/180 pair summed to exactly the cap, so neither leg's
+    // diagnostic could fire.
+    //
+    // The oracle shells out to the pinned Elixir, which DREAM's build profile
+    // does not touch, so a flat constant is the honest description. The DREAM leg
+    // runs the same script on DREAM's interpreter and does pay the debug penalty,
+    // so it takes `scaled`, sized from the debug measurement rather than from a
+    // release one. That lands at 90s in a debug build and 27s in a release one.
+    let oracle_timeout = Duration::from_secs(20);
+    let dream_timeout = support::scaled(Duration::from_secs(7));
+
     let scratch = support::tempdir("capture-io-device");
     let script = scratch.join("capture_device_test.exs");
     std::fs::write(&script, CAPTURE_SCRIPT).expect("write script");
@@ -179,7 +198,7 @@ fn dream_concurrent_stderr_capture_matches_oracle() {
             prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
         )
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oracle = run_bounded(oracle_cmd, Duration::from_secs(60));
+    let oracle = run_bounded(oracle_cmd, oracle_timeout);
     assert!(
         !oracle.timed_out,
         "oracle elixir timed out after {:?}; stderr:\n{}",
@@ -193,7 +212,7 @@ fn dream_concurrent_stderr_capture_matches_oracle() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(180));
+    let dream = run_bounded(dream_cmd, dream_timeout);
     assert!(
         !dream.timed_out,
         "dreamvm elixir timed out after {:?}; stderr:\n{}\nstdout:\n{}",

@@ -713,44 +713,63 @@ flake means the isolation is incomplete.
   `docs/perf/runs/erlang-compile-forms-attribution-2026-08-19.md`; the compile
   itself needed no fix and got none.
 
-- **Nine tests keep an internal deadline that nextest's cap can never let
-  fire.** When a test's sequential internal budgets sum past the cap that
-  applies to it, the cap wins: nextest SIGKILLs and prints "test timed out",
-  where the test's own deadline panics with the child's stdout and stderr. The
-  diagnostic is unreachable code, and it is unreachable exactly when it would
-  be most useful. `dream_rebar3_compile_and_eunit_matches_otp` (840s of budget
-  against 6.5s of measured work) and `dream_protocol_consolidation_matches_otp`
-  (a live case: 97s measured under a 180s cap) are fixed; a scan of all 5375
-  non-`#[ignore]` tests found these nine left, none of which has a nextest
-  override, all against the 180s default cap. Measured in a debug build with
-  all eleven running together:
+- **Two tests still declare more sequential budget than their cap allows, and
+  both want a look rather than a number.** `session_cookie_round_trip_returns_200`
+  is the interesting one. It does not run: it needs
+  `acceptance/phoenix_app/_build/prod/lib`, which only `just acceptance-fixtures`
+  produces, so under the workspace nextest sweep it prints its skip and returns
+  in 0.4s. (`just acceptance-fixtures` currently fails at its `mix hex.audit`
+  step on advisories in the pinned deps, which is a separate problem but is why
+  no measurement of the real path is recorded here.) And its 245s is 240s of
+  HTTPS `GET /` deadlines over localhost plus a 5s connect wait -- the two
+  cheapest legs it has -- while the leg that can actually wedge, booting the
+  acceptance Phoenix app on DREAM's interpreter through `BootExecutor::run`, has
+  no deadline at all. Sizing the two request legs down would clear the scan and
+  leave the real hazard exactly as unbounded as it is now, so the fix wants a
+  bound on the boot leg and a measurement of the whole test with the fixture
+  built, before any constant is chosen. It also ends with `std::process::exit(0)`
+  to beat its driver thread, which is worth replacing while someone is in there.
+  `memsup_largest_process_spans_every_scheduler` is the marginal one: three uses
+  of a 60s `CONTENDED_VM_TIMEOUT` sum to exactly the 180s cap, which is the same
+  tie `dream_protocol_consolidation_matches_otp` was fixed for.
 
-  | test | measured | summed budget |
-  | --- | --- | --- |
-  | `dream_plug_bandit_http_cycle_matches_oracle` | 59.3s | 300s |
-  | `dream_mix_test_exunit_suite_matches_otp` | 37.6s | 630s |
-  | `dream_concurrent_stderr_capture_matches_oracle` | 31.2s | 240s |
-  | `code_reload_matches_otp` | 19.3s | 180s |
-  | `dream_elixirc_doctest_matches_oracle` | 15.6s | 360s |
-  | `dream_exunit_assertion_failures_match_oracle` | 14.8s | 180s |
-  | `r6_distributed_app_failover_and_takeover_matching_c_beam` | 8.1s | 181s |
-  | `dream_mix_keeps_eex_on_code_path_matching_oracle` | 5.8s | 180s |
-  | `session_cookie_round_trip_returns_200` | 0.4s | 245s |
+  The rest are done. Eight in `crates/dreamvm-cli/tests/` were sized from per-leg
+  measurements taken in a debug build under parallel load, following the pattern
+  `dream_rebar3_compile_and_eunit_matches_otp` established: legs that shell out to
+  the pinned OTP or Elixir toolchain take flat constants, because DREAM's build
+  profile does not touch them, and legs that run BEAM code on DREAM's interpreter
+  take `scaled`, sized from the debug measurement rather than from a release one
+  divided by ten. `scaled` and `timeout_scale` moved from `integration.rs` into
+  `tests/support/mod.rs` so the other six binaries can reach them. The eighth,
+  `compat_path_erlang_frontends_match_pinned_otp_smokes`, surfaced only after the
+  scan learned to count named bindings per use: eight frontend smoke calls that
+  finish in 6.0s together were sharing one 30s constant, for 240s of budget.
+  Four more got
+  a scoped nextest cap instead of resized legs, because in each case the legs
+  were already sized to measurement and tightening them would buy flakes rather
+  than diagnosis: `r6_distributed_app_failover_and_takeover_matching_c_beam`
+  (five 60s live-cluster placement windows) and the three Elixir batteries
+  `elixir_concurrency_battery_matches_otp`,
+  `elixir_metaprogramming_battery_matches_otp` and
+  `dream_mix_test_otp_zoo_matches_oracle`, whose 300s DREAM ceilings each carry a
+  comment recording the runs that sized them.
 
-  Fix each the way the rebar3 one was fixed: size the legs that shell out to
-  the pinned OTP as flat constants, since DREAM's build profile does not touch
-  them, and put `scaled` on the legs that run BEAM code on DREAM's interpreter,
-  since those pay the debug penalty. Raise the cap with a scoped override only
-  where measurement says the work needs it, as
-  `dream_protocol_consolidation_matches_otp` did. `session_cookie_round_trip_returns_200`
-  wants a look before it is sized: 0.4s against a 245s budget suggests it is
-  returning early rather than doing the work its deadlines describe.
-
-  The scan is a per-`#[test]` walk summing `Duration::from_secs` in each body
-  and dropping `#[ignore]`d tests, which run through `cargo test -- --ignored`
-  in the acceptance suite under no cap at all. It belongs in `cargo xtask` as a
-  check so the class cannot return; that crate was held by another lane when
-  this was found.
+- **The deadline-inversion scan wants to be a `cargo xtask` check.**
+  `scripts/scan_test_deadline_inversion.py` is the working scan, ready to port:
+  it reads the `slow-timeout` overrides out of `.config/nextest.toml`, resolves
+  same-file `const` and `scaled(..)` wrappers, counts `scaled` at its debug
+  value, drops `#[ignore]`d tests, and takes `--check` for CI. It lives in
+  `scripts/` only because `crates/xtask` was held by another lane. Its known
+  weakness is documented in its own docstring and should be fixed in the port:
+  the sum counts each `Duration::from_secs` literal once, so a helper invoked
+  several times is undercounted -- `dream_plug_bandit_http_cycle_matches_oracle`
+  scanned at 300s and really carried 660s, and
+  `r6_distributed_app_failover_and_takeover_matching_c_beam` scanned at 181s
+  against a real 300s. A finding is worth acting on; a clean scan is not proof.
+  Two earlier gaps are already closed and are worth keeping in the port: a budget
+  reaching a call site as a bare `const` name rather than a literal was invisible
+  (that alone hid four tests, one of them a 300s leg behind a 60s one), and a sum
+  exactly equal to the cap counts as an inversion because the cap wins the tie.
 
 - **Two `process_kernel` HTTP-builder tests are red, and they are not ours.**
   `on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy` asserts

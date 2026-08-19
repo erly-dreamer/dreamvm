@@ -158,6 +158,25 @@ fn dream_exunit_assertion_failures_match_oracle() {
         return;
     };
 
+    // Deadline ordering. This test runs by default, so nextest's whole-test cap
+    // applies, and the cap must never fire before one of the deadlines below:
+    // the cap SIGKILLs and prints "test timed out", where these panic with the
+    // child's stdout and stderr. The two legs are sequential, so what has to fit
+    // under the 180s cap is their SUM.
+    //
+    // Measured in a debug build -- the profile every ordinary sweep runs -- on a
+    // host under parallel load: oracle 0.7s, DREAM 17.6s, 18.6s for the whole
+    // test. The previous 60/120 pair summed to exactly the cap, so neither leg's
+    // diagnostic could fire.
+    //
+    // The oracle shells out to the pinned Elixir, which DREAM's build profile
+    // does not touch, so a flat constant is the honest description. The DREAM leg
+    // runs the same script on DREAM's interpreter and does pay the debug penalty,
+    // so it takes `scaled`, sized from the debug measurement rather than from a
+    // release one. That lands at 65s in a debug build and 20s in a release one.
+    let oracle_timeout = Duration::from_secs(15);
+    let dream_timeout = support::scaled(Duration::from_secs(5));
+
     let scratch = support::tempdir("exunit-assertions");
     let script = scratch.join("assert_diff_test.exs");
     std::fs::write(&script, FAILING_SCRIPT).expect("write script");
@@ -171,7 +190,7 @@ fn dream_exunit_assertion_failures_match_oracle() {
             prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
         )
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oracle = run_bounded(oracle_cmd, Duration::from_secs(60));
+    let oracle = run_bounded(oracle_cmd, oracle_timeout);
     assert!(
         !oracle.timed_out,
         "oracle elixir timed out after {:?}; stderr:\n{}",
@@ -186,7 +205,7 @@ fn dream_exunit_assertion_failures_match_oracle() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(120));
+    let dream = run_bounded(dream_cmd, dream_timeout);
     assert!(
         !dream.timed_out,
         "dreamvm elixir timed out after {:?}; stderr:\n{}\nstdout:\n{}",
@@ -254,6 +273,28 @@ fn dream_elixirc_doctest_matches_oracle() {
         return;
     };
 
+    // Deadline ordering. This test runs by default, so nextest's whole-test cap
+    // applies, and the cap must never fire before one of the deadlines below:
+    // the cap SIGKILLs and prints "test timed out", where these panic with the
+    // child's stdout and stderr. The four legs are sequential, so what has to fit
+    // under the 180s cap is their SUM.
+    //
+    // Measured in a debug build -- the profile every ordinary sweep runs -- on a
+    // host under parallel load: oracle compile 0.40s and oracle run 0.40s, DREAM
+    // compile 3.7s and DREAM run 11.8s, 16.5s for the whole test. The previous
+    // 60/60/120/120 budgets summed to 360s, twice the cap, so no leg's diagnostic
+    // could fire.
+    //
+    // The oracle legs shell out to the pinned Elixir, which DREAM's build profile
+    // does not touch, so flat constants are the honest description. The DREAM legs
+    // run `elixirc` and the doctest runner on DREAM's interpreter and do pay the
+    // debug penalty, so they take `scaled`, sized from the debug measurements
+    // rather than from release ones. That lands at 70s in a debug build and 34s
+    // in a release one.
+    let oracle_timeout = Duration::from_secs(15);
+    let dream_compile_timeout = support::scaled(Duration::from_secs(1));
+    let dream_run_timeout = support::scaled(Duration::from_secs(3));
+
     let scratch = support::tempdir("elixirc-doctest");
     let module_src = scratch.join("doctest_mod.ex");
     let runner = scratch.join("doctest_mod_test.exs");
@@ -274,7 +315,7 @@ fn dream_elixirc_doctest_matches_oracle() {
         ])
         .env("PATH", &oracle_path)
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oc = run_bounded(oracle_compile, Duration::from_secs(60));
+    let oc = run_bounded(oracle_compile, oracle_timeout);
     assert!(
         !oc.timed_out,
         "oracle elixirc timed out; stderr:\n{}",
@@ -295,7 +336,7 @@ fn dream_elixirc_doctest_matches_oracle() {
         ])
         .env("PATH", &oracle_path)
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oracle = run_bounded(oracle_run, Duration::from_secs(60));
+    let oracle = run_bounded(oracle_run, oracle_timeout);
     assert!(
         !oracle.timed_out,
         "oracle doctest run timed out; stderr:\n{}",
@@ -322,7 +363,7 @@ fn dream_elixirc_doctest_matches_oracle() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dc = run_bounded(dream_compile, Duration::from_secs(120));
+    let dc = run_bounded(dream_compile, dream_compile_timeout);
     assert!(
         !dc.timed_out,
         "dreamvm elixirc timed out; stderr:\n{}",
@@ -350,7 +391,7 @@ fn dream_elixirc_doctest_matches_oracle() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_run, Duration::from_secs(120));
+    let dream = run_bounded(dream_run, dream_run_timeout);
     assert!(
         !dream.timed_out,
         "dream doctest run timed out; stderr:\n{}\nstdout:\n{}",

@@ -174,6 +174,26 @@ fn code_reload_matches_otp() {
         return;
     };
 
+    // Deadline ordering. This test runs by default, so nextest's whole-test cap
+    // applies, and the cap must never fire before one of the deadlines below:
+    // the cap SIGKILLs and prints "test timed out", where these panic with the
+    // child's stdout and stderr. The two legs are sequential, so what has to fit
+    // under the 180s cap is their SUM.
+    //
+    // Measured in a debug build -- the profile every ordinary sweep runs -- on a
+    // host under parallel load: reference 2.1s, DREAM 43.5s, 46.3s for the whole
+    // test. The previous 60/120 pair summed to exactly the cap, so neither leg's
+    // diagnostic could fire.
+    //
+    // The reference shells out to the pinned Elixir, which DREAM's build profile
+    // does not touch, so a flat constant is the honest description. The DREAM leg
+    // runs the same battery on DREAM's interpreter and does pay the debug
+    // penalty, so it takes `scaled`, sized from the debug measurement rather than
+    // from a release one. That lands at 130s in a debug build and 31s in a
+    // release one.
+    let reference_timeout = Duration::from_secs(20);
+    let dream_timeout = support::scaled(Duration::from_secs(11));
+
     let script_path = support::tempfile("code-reload", ".exs", BATTERY);
 
     // Reference: pinned OTP + Elixir.
@@ -181,7 +201,7 @@ fn code_reload_matches_otp() {
     sys.arg(&script_path)
         .env("PATH", oracle_path(&otp_root, &elixir_root))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let reference = run_bounded(sys, Duration::from_secs(60));
+    let reference = run_bounded(sys, reference_timeout);
     assert!(!reference.timed_out, "system elixir timed out");
     assert_eq!(
         reference.code, 0,
@@ -198,7 +218,7 @@ fn code_reload_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(120));
+    let actual = run_bounded(dream, dream_timeout);
 
     assert!(
         !actual.timed_out,

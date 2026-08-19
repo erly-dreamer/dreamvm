@@ -214,3 +214,46 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 [[profile.default.overrides]]
 filter = 'test(closing_a_tls_socket_ends_its_receives_like_otp)'
 slow-timeout = { period = "60s", terminate-after = 4 }
+
+# r6_distributed_app_failover_and_takeover_matching_c_beam drives two live
+# `dreamvm daemon` processes through kill/restart and waits on five distributed
+# app-placement transitions, each with its own 60s window. Those windows are
+# polling bounds, so a healthy run returns immediately -- 8.1s measured for the
+# whole test in a debug build -- and only a genuine wedge spends one. But a wedge
+# is exactly when the diagnostic matters, and five 60s windows plus the 0.75s
+# stagger sum to 300s against the 180s default cap, so the cap would always fire
+# first and report "test timed out" instead of which step failed to place.
+#
+# Shrinking the windows is the wrong lever here: they bound net_tick plus a
+# dist_ac re-election plus an application_controller start on a host that may be
+# saturated, and a tighter bound buys flakes rather than diagnosis. 60s x 6
+# clears the 300s sum and is still 44x the measured run.
+[[profile.default.overrides]]
+filter = 'test(r6_distributed_app_failover_and_takeover_matching_c_beam)'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
+# Three Elixir batteries carry a deliberately generous DREAM-leg ceiling and are
+# the reason the default cap has to move rather than the ceiling. Each one runs a
+# battery on the pinned Elixir and then the same battery on DREAM's interpreter,
+# and each DREAM ceiling was sized to measurement by whoever last blew it:
+#
+#   elixir_concurrency_battery_matches_otp       71-95s, 123s loaded, 300s ceiling
+#   elixir_metaprogramming_battery_matches_otp   68-96s, 121-126s loaded, 300s
+#   dream_mix_test_otp_zoo_matches_oracle        ~80s baseline, 123.8s loaded, 300s
+#
+# Those ceilings exist to fail a HUNG `dreamvm elixir`, not to police how busy the
+# host is, which is why they sit at five minutes against an ~80s baseline. But
+# each test also has a 20-60s reference leg on the pinned toolchain, so the sums
+# are 330s, 320s and 360s against a 180s cap: the cap fires first every time, and
+# it reports "test timed out" where the ceiling would name which engine hung.
+#
+# Tightening the ceilings would undo three separate measured decisions and put
+# the bound back inside the observed spread, which is what the comments on those
+# constants exist to prevent. Moving the cap is the honest lever. 60s x 7 = 420s
+# clears the largest sum and is still 3.3x the slowest loaded run any of them has
+# recorded.
+[[profile.default.overrides]]
+filter = '''test(elixir_concurrency_battery_matches_otp)
+| test(elixir_metaprogramming_battery_matches_otp)
+| test(dream_mix_test_otp_zoo_matches_oracle)'''
+slow-timeout = { period = "60s", terminate-after = 7 }

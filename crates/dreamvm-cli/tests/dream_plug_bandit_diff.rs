@@ -166,6 +166,28 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         return;
     };
 
+    // Deadline ordering. This test runs by default, so nextest's whole-test cap
+    // applies, and the cap must never fire before one of the deadlines below:
+    // the cap SIGKILLs and prints "test timed out", where these panic with the
+    // child's stdout and stderr. Six legs run sequentially -- `provision` is two
+    // `mix` calls and it runs for both the oracle tree and the DREAM tree -- so
+    // what has to fit under the 180s cap is their SUM.
+    //
+    // Measured in a debug build -- the profile every ordinary sweep runs -- on a
+    // host under parallel load: the four provision legs 0.70s, 4.9s, 0.70s and
+    // 5.3s, the oracle run 0.90s, the DREAM run 30.4s, 44.5s for the whole test.
+    // The previous budgets were 120s per provision leg, 60s for the oracle and
+    // 120s for DREAM: 660s against a 180s cap, so no leg's diagnostic could fire.
+    //
+    // Provisioning and the oracle run both shell out to the pinned Elixir, which
+    // DREAM's build profile does not touch, so flat constants are the honest
+    // description. Only the DREAM run executes on DREAM's interpreter and pays
+    // the debug penalty, so only it takes `scaled`, sized from the debug
+    // measurement rather than from a release one. That lands at 155s in a debug
+    // build and 83s in a release one, leaving the cap a real bound.
+    let toolchain_timeout = Duration::from_secs(15);
+    let dream_timeout = support::scaled(Duration::from_secs(8));
+
     let scratch = support::tempdir("plug-bandit");
 
     let elixir_bin = elixir_root.join("bin");
@@ -192,7 +214,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     };
     let provision = |dir: &Path| {
         for args in [["deps.get"].as_slice(), ["compile"].as_slice()] {
-            let run = mix(dir, args, Duration::from_secs(120));
+            let run = mix(dir, args, toolchain_timeout);
             assert!(
                 !run.timed_out && run.code == 0,
                 "offline `mix {}` failed (code {}, timed_out {}):\nstdout:\n{}\nstderr:\n{}\n\
@@ -225,7 +247,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "dev");
-    let oracle = run_bounded(oracle_cmd, Duration::from_secs(60));
+    let oracle = run_bounded(oracle_cmd, toolchain_timeout);
     assert!(
         !oracle.timed_out,
         "oracle mix run timed out after {:?}; stderr:\n{}",
@@ -258,7 +280,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "dev")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(120));
+    let dream = run_bounded(dream_cmd, dream_timeout);
     assert!(
         !dream.timed_out,
         "dreamvm mix run timed out after {:?}; stderr:\n{}\nstdout:\n{}",

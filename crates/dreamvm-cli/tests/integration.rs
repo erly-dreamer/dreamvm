@@ -29,43 +29,6 @@ struct CapturedOutput {
     stderr: String,
 }
 
-/// Multiply a deadline written for a release build on an idle host by
-/// [`timeout_scale`].
-#[cfg(unix)]
-fn scaled(base: std::time::Duration) -> std::time::Duration {
-    base.mul_f64(timeout_scale())
-}
-
-/// How much slower this build and this machine are than the release build on an
-/// idle host that a scaled deadline is written for.
-///
-/// A test that drives the `dreamvm` binary runs whatever profile the test
-/// binary itself was built with, and for anything that executes BEAM code the
-/// gap between the profiles is not subtle. Measured on the cold `mix test`
-/// below: 3.1s release against 32-35s debug, so roughly ten to one. A deadline
-/// written as one constant therefore describes only one of the two builds, and
-/// the debug build is the one that actually runs in every ordinary sweep.
-///
-/// Load is the second multiplier and the one this cannot know: the same cold
-/// `mix test` measured 33s alone and 85s inside a saturated whole-workspace
-/// run. So the build is handled here, where it is knowable, and
-/// `DREAM_TEST_TIMEOUT_SCALE` (a positive multiplier) covers the host. Raise it
-/// on a loaded CI runner rather than editing the constants, so the numbers keep
-/// describing the work instead of the worst environment anyone has run them in.
-///
-/// This deliberately does NOT scale [`command_output_with_timeout`] for every
-/// caller. A test that makes several subprocess calls has to fit all of them
-/// inside nextest's whole-test cap, so how much of that budget one call may
-/// take is a per-test judgment; only tests that opt in call [`scaled`].
-#[cfg(unix)]
-fn timeout_scale() -> f64 {
-    std::env::var("DREAM_TEST_TIMEOUT_SCALE")
-        .ok()
-        .and_then(|value| value.trim().parse::<f64>().ok())
-        .filter(|scale| scale.is_finite() && *scale > 0.0)
-        .unwrap_or(if cfg!(debug_assertions) { 10.0 } else { 1.0 })
-}
-
 #[cfg(unix)]
 fn command_output_with_timeout(
     mut command: std::process::Command,
@@ -5001,7 +4964,25 @@ fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
 
     let symlinks = compat_path_symlink_dir();
     let path = path_with_prepended(symlinks.path());
-    let timeout = std::time::Duration::from_secs(30);
+    // Deadline ordering. This test runs by default, so nextest's whole-test cap
+    // applies, and the cap must never fire before one of the deadlines below:
+    // the cap SIGKILLs and prints "test timed out", where these panic with the
+    // child's stdout and stderr. Eight legs run sequentially -- four frontends on
+    // each engine -- so what has to fit under the 180s cap is their SUM.
+    //
+    // Measured in a debug build -- the profile every ordinary sweep runs -- on a
+    // host under parallel load: 6.0s for the whole test, so under a second a leg.
+    // These are smoke calls: `erl -eval halt()`, `erlc --version`, `escript -h`,
+    // and one small compile. One shared 30s constant across all eight summed to
+    // 240s against the 180s cap, so no leg's diagnostic could fire.
+    //
+    // The C BEAM legs shell out to the pinned OTP frontends, which DREAM's build
+    // profile does not touch, so a flat constant is the honest description. The
+    // DREAM legs run the same four frontends on DREAM's own launcher and do pay
+    // the debug penalty, so they take `scaled`. That lands at 80s in a debug
+    // build and 44s in a release one.
+    let c_beam_smoke_timeout = std::time::Duration::from_secs(10);
+    let dream_smoke_timeout = support::scaled(std::time::Duration::from_secs(1));
     let mut eval_args: Vec<std::ffi::OsString> =
         vec!["-noshell".into(), "-eval".into(), "halt().".into()];
     for ebin in collect_ebins_from_root(&otp_root) {
@@ -5011,24 +4992,31 @@ fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
 
     let mut c_erl = std::process::Command::new(&real_erl);
     c_erl.args(&eval_args);
-    let c_erl = command_output_with_timeout(c_erl, timeout, "C BEAM erl -eval halt");
+    let c_erl = command_output_with_timeout(c_erl, c_beam_smoke_timeout, "C BEAM erl -eval halt");
 
     let mut dream_erl = dream_path_command("erl", &path);
     dream_erl.args(&eval_args);
-    let dream_erl = command_output_with_timeout(dream_erl, timeout, "DREAM erl -eval halt");
+    let dream_erl =
+        command_output_with_timeout(dream_erl, dream_smoke_timeout, "DREAM erl -eval halt");
     assert_eq!(dream_erl.status.code(), c_erl.status.code());
     assert_eq!(dream_erl.stdout, c_erl.stdout);
     assert_eq!(dream_erl.stderr, c_erl.stderr);
 
     let mut c_erlc_version = std::process::Command::new(&real_erlc);
     c_erlc_version.arg("--version");
-    let c_erlc_version =
-        command_output_with_timeout(c_erlc_version, timeout, "C BEAM erlc --version");
+    let c_erlc_version = command_output_with_timeout(
+        c_erlc_version,
+        c_beam_smoke_timeout,
+        "C BEAM erlc --version",
+    );
 
     let mut dream_erlc_version = dream_path_command("erlc", &path);
     dream_erlc_version.arg("--version");
-    let dream_erlc_version =
-        command_output_with_timeout(dream_erlc_version, timeout, "DREAM erlc --version");
+    let dream_erlc_version = command_output_with_timeout(
+        dream_erlc_version,
+        dream_smoke_timeout,
+        "DREAM erlc --version",
+    );
     assert_eq!(
         dream_erlc_version.status.code(),
         c_erlc_version.status.code()
@@ -5038,12 +5026,13 @@ fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
 
     let mut c_escript_help = std::process::Command::new(&real_escript);
     c_escript_help.arg("-h");
-    let c_escript_help = command_output_with_timeout(c_escript_help, timeout, "C BEAM escript -h");
+    let c_escript_help =
+        command_output_with_timeout(c_escript_help, c_beam_smoke_timeout, "C BEAM escript -h");
 
     let mut dream_escript_help = dream_path_command("escript", &path);
     dream_escript_help.arg("-h");
     let dream_escript_help =
-        command_output_with_timeout(dream_escript_help, timeout, "DREAM escript -h");
+        command_output_with_timeout(dream_escript_help, dream_smoke_timeout, "DREAM escript -h");
     assert_eq!(
         dream_escript_help.status.code(),
         c_escript_help.status.code()
@@ -5065,11 +5054,13 @@ fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
 
     let mut c_compile = std::process::Command::new(&real_erlc);
     c_compile.arg("-o").arg(&c_out).arg(&source);
-    let c_compile = command_output_with_timeout(c_compile, timeout, "C BEAM erlc compile");
+    let c_compile =
+        command_output_with_timeout(c_compile, c_beam_smoke_timeout, "C BEAM erlc compile");
 
     let mut dream_compile = dream_path_command("erlc", &path);
     dream_compile.arg("-o").arg(&dream_out).arg(&source);
-    let dream_compile = command_output_with_timeout(dream_compile, timeout, "DREAM erlc compile");
+    let dream_compile =
+        command_output_with_timeout(dream_compile, dream_smoke_timeout, "DREAM erlc compile");
     assert_eq!(dream_compile.status.code(), c_compile.status.code());
     assert_eq!(dream_compile.stdout, c_compile.stdout);
     assert_eq!(dream_compile.stderr, c_compile.stderr);
@@ -7368,7 +7359,7 @@ fn dream_mix_compile_fresh_project_succeeds() {
     // inside this test's nextest slow-timeout.
     let dream = command_output_with_timeout(
         dream,
-        scaled(std::time::Duration::from_secs(15)),
+        support::scaled(std::time::Duration::from_secs(15)),
         "DREAM mix compile fresh project",
     );
 
@@ -7474,7 +7465,7 @@ fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
         .env("HEX_HOME", tmp.path().join("hex-home"));
     let output = command_output_with_timeout(
         command,
-        scaled(COLD_MIX_TEST_BUDGET),
+        support::scaled(COLD_MIX_TEST_BUDGET),
         "DREAM public mix symlink cold test",
     );
 
@@ -7532,6 +7523,27 @@ fn dream_mix_test_exunit_suite_matches_otp() {
         return;
     }
 
+    // Deadline ordering. This test runs by default, so nextest's whole-test cap
+    // applies, and the cap must never fire before one of the deadlines below:
+    // the cap SIGKILLs and prints "test timed out", where these panic with the
+    // child's stdout and stderr. The five legs are sequential, so what has to fit
+    // under the 180s cap is their SUM.
+    //
+    // Measured in a debug build -- the profile every ordinary sweep runs -- on a
+    // host under parallel load: `mix new` 0.35s, C BEAM green 0.75s, DREAM green
+    // 12.5s, C BEAM failing 0.50s, DREAM failing 14.9s, 29.0s for the whole test.
+    // The previous 30/60/240/60/240 budgets summed to 630s, three and a half
+    // times the cap, so no leg's diagnostic could ever fire.
+    //
+    // The three C BEAM legs shell out to the pinned Mix, which DREAM's build
+    // profile does not touch, so flat constants are the honest description. The
+    // two DREAM legs run the same suite on DREAM's interpreter and do pay the
+    // debug penalty, so they take `scaled`, sized from the debug measurements
+    // rather than from release ones. That lands at 145s in a debug build and 55s
+    // in a release one.
+    let c_beam_timeout = std::time::Duration::from_secs(15);
+    let dream_timeout = support::scaled(std::time::Duration::from_secs(5));
+
     // `mix new` the skeleton with the pinned toolchain, then overwrite lib +
     // test with a calculator that exercises a doctest, `assert`, `refute`, and
     // `assert_raise`. The point is the RUN on DREAM, so the skeleton itself is
@@ -7541,11 +7553,7 @@ fn dream_mix_test_exunit_suite_matches_otp() {
 
     let mut mix_new = std::process::Command::new(&real_mix);
     mix_new.arg("new").arg(project_dir.as_os_str());
-    let mix_new = command_output_with_timeout(
-        mix_new,
-        std::time::Duration::from_secs(30),
-        "C BEAM mix new my_calc",
-    );
+    let mix_new = command_output_with_timeout(mix_new, c_beam_timeout, "C BEAM mix new my_calc");
     assert!(
         mix_new.status.success(),
         "system mix new must succeed\nstdout:\n{}\nstderr:\n{}",
@@ -7623,11 +7631,7 @@ fn dream_mix_test_exunit_suite_matches_otp() {
         .arg("--seed")
         .arg("0")
         .current_dir(&project_dir);
-    let otp = command_output_with_timeout(
-        otp_mix,
-        std::time::Duration::from_secs(60),
-        "C BEAM mix test (green)",
-    );
+    let otp = command_output_with_timeout(otp_mix, c_beam_timeout, "C BEAM mix test (green)");
     assert!(
         otp.status.success(),
         "OTP mix test oracle must pass\nstdout:\n{}\nstderr:\n{}",
@@ -7652,11 +7656,7 @@ fn dream_mix_test_exunit_suite_matches_otp() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("DREAM_LOG", "warn");
-    let dream = command_output_with_timeout(
-        dream_mix,
-        std::time::Duration::from_secs(240),
-        "DREAM mix test (green)",
-    );
+    let dream = command_output_with_timeout(dream_mix, dream_timeout, "DREAM mix test (green)");
     assert!(
         dream.status.success(),
         "DREAM mix test must pass the whole ExUnit suite\nstdout:\n{}\nstderr:\n{}",
@@ -7717,11 +7717,8 @@ fn dream_mix_test_exunit_suite_matches_otp() {
         .arg("--seed")
         .arg("0")
         .current_dir(&project_dir);
-    let otp_fail = command_output_with_timeout(
-        otp_fail,
-        std::time::Duration::from_secs(60),
-        "C BEAM mix test (failing)",
-    );
+    let otp_fail =
+        command_output_with_timeout(otp_fail, c_beam_timeout, "C BEAM mix test (failing)");
     assert!(
         !otp_fail.status.success(),
         "OTP mix test with a failing case must exit non-zero\nstdout:\n{}",
@@ -7743,11 +7740,8 @@ fn dream_mix_test_exunit_suite_matches_otp() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("DREAM_LOG", "warn");
-    let dream_fail = command_output_with_timeout(
-        dream_fail,
-        std::time::Duration::from_secs(240),
-        "DREAM mix test (failing)",
-    );
+    let dream_fail =
+        command_output_with_timeout(dream_fail, dream_timeout, "DREAM mix test (failing)");
     assert!(
         !dream_fail.status.success(),
         "DREAM mix test with a failing case must exit non-zero (ExUnit failure code)\nstdout:\n{}\nstderr:\n{}",
@@ -8104,7 +8098,7 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
     // take `scaled`. That lands at 140s in a debug build and 68s in a release
     // one, leaving the cap a real bound with room for process startup.
     let otp_eunit_timeout = std::time::Duration::from_secs(30);
-    let dream_eunit_timeout = scaled(std::time::Duration::from_secs(4));
+    let dream_eunit_timeout = support::scaled(std::time::Duration::from_secs(4));
 
     // Hand-write the tiniest viable rebar3 project. We do NOT `rebar3 new` --
     // that pulls bbmustache templates and is slower; a literal project is
