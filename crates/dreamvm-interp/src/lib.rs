@@ -30318,6 +30318,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// module table; an unresolvable one signals an autoload or raises
     /// `error:undef`, never an interpreter fault.
     /// Opcode helper for [`Instruction::Apply`].
+    /// Insert the synthetic tail-trace return frame for a tail call whose
+    /// callee-entry breakpoint armed `{return_trace}` / `return_to`.
+    ///
+    /// A tail call pushes no frame of its own, so the return event has nothing
+    /// to hang off; OTP keeps the trace continuation on the stack instead
+    /// (`erts/emulator/beam/beam_common.c`'s `return_trace` continuation
+    /// pointer). `return_module` is set non-`None` so the frame is never
+    /// re-stamped, and the sentinel path re-returns without consuming it.
+    ///
+    /// The `call_ext_only` arm open-codes this same block because its `ctx`
+    /// borrow is live across it and a `&mut self` method call would conflict.
+    fn push_tail_trace_return_frame(&mut self, mark: Option<Box<ReturnTraceMark>>) {
+        let Some(mut mark) = mark else {
+            return;
+        };
+        // OTP `return_to` collapse across a stacked (cross-module) tail chain:
+        // suppress a duplicate `return_to` when the chain already carries one,
+        // and push no frame if nothing is left to emit.
+        if mark.return_to && Self::tail_chain_has_return_to(&self.process.call_stack) {
+            mark.return_to = false;
+        }
+        if !(mark.return_from || mark.return_to) {
+            return;
+        }
+        let cur_mod = Arc::clone(&self.cur_module);
+        self.process.call_stack.push(ReturnFrame {
+            return_ip: TAIL_TRACE_RETURN_SENTINEL,
+            return_module: Some(cur_mod),
+            caller_y_top: self.process.y_top,
+            caller_stack_words: self.process.stack_words,
+            return_trace: Some(mark),
+        });
+    }
+
     fn op_apply(&mut self, arity: &u32, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let arity_usize = *arity as usize;
         // M/F live at X[arity]/X[arity+1] (placed by the caller); read via
@@ -30411,6 +30445,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 DispatchOutcome::UserModule,
                             );
                             let cross_module = mod_idx != module.name;
+                            // Chain B (f): OTP's callee-entry breakpoint. The
+                            // `apply` opcode jumps straight into the target
+                            // body, so this site is the only one that sees the
+                            // entry; without the seam a callee reached as
+                            // `M:F(Args)` with a run-time `F` was neither
+                            // counted nor reported. Run before the frame push
+                            // so `{caller}` resolves the CALLING position.
+                            let return_trace = self.call_entry_trace(&target_mod_arc, entry_ip);
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
                                 return_module: if cross_module {
@@ -30420,7 +30462,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 },
                                 caller_y_top: self.process.y_top,
                                 caller_stack_words: self.process.stack_words,
-                                return_trace: None,
+                                return_trace,
                             });
                             if cross_module {
                                 self.cur_module = target_mod_arc;
@@ -30606,12 +30648,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             *arity,
                             DispatchOutcome::UserModule,
                         );
+                        // Chain B (f): the tail form of the same callee-entry
+                        // breakpoint. Run before `cur_module` and `ip` move so
+                        // `{caller}` still resolves the CALLING position.
+                        let mark = self.call_entry_trace(&target_mod_arc, entry_ip);
                         if mod_idx != module.name {
                             // Cross-module tail apply: no frame is pushed, so stamp
                             // the current module onto the top frame (C16) before the
-                            // swap -- a `None` frame from a local `call` must restore
-                            // the right module on the eventual return.
+                            // swap. A `None` frame from a local `call` must restore
+                            // the right module on the eventual return. Done BEFORE
+                            // the optional tail-trace frame push so the stamp
+                            // repairs the REAL caller frame, not the synthetic one.
                             self.stamp_caller_return_module();
+                        }
+                        self.push_tail_trace_return_frame(mark);
+                        if mod_idx != module.name {
                             self.cur_module = target_mod_arc;
                         }
                         self.process.ip = entry_ip;

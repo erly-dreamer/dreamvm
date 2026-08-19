@@ -46,6 +46,21 @@ holder count that crosses OTP's outstanding-kill bound so the kill phase takes
 more than one batch, are locked by a real-BEAM differential against pinned OTP
 29.0.5.
 
+A function called as `M:F(Args)` with a run-time function name is now traced.
+The compiler emits the `apply` opcode for that shape, not `call_ext`, and the
+opcode jumps straight into the callee's labelled entry; OTP's breakpoint sits on
+that entry and fires whatever route reached it. DREAM's `Apply` and `ApplyLast`
+opcodes ran no call-entry seam on their user-module arm, so the callee was
+invisible to every tracer: no `call_count`, no `call` event, no
+`{return_trace}`. It is an ordinary shape, reached by behaviour dispatch, plugin
+tables, and any `lists:foreach(fun(I) -> Mod:F(I) end, L)` whose function name
+arrives as a parameter. A parity-register row had attributed the symptom to the
+JIT's callee-entry hooks under a forced-inline compile shape; it reproduces cold
+at three calls with no compilation involved, so that diagnosis was wrong and the
+row now records only the JIT coverage that genuinely remains. A real-BEAM
+differential locks the cold arm, a JIT-warm arm, and both the counter and the
+`call` message surface against pinned OTP 29.0.5.
+
 A traced function is now reported however DREAM's dispatch reached it. OTP has
 ONE breakpoint per function, on the callee's code entry, and it fires whatever
 route control took; a traced BIF export is re-dispatched through the export

@@ -95,8 +95,9 @@ A traced function is reported however dispatch reached it. OTP has one
 breakpoint, on the callee's code entry, and a traced BIF export is re-dispatched
 through that entry rather than called directly. DREAM has no single export
 entry: an MFA resolves through the static BIF table, the process-BIF table, the
-ETS and ETS higher-order tables, the ordered intercept chain, or the fun-apply a
-higher-order caller drives, and each is a separate arrival at the same callee.
+ETS and ETS higher-order tables, the ordered intercept chain, the fun-apply a
+higher-order caller drives, or the `apply` opcode a run-time function name
+compiles to, and each is a separate arrival at the same callee.
 Every one of them runs the call-entry seam, so which internal table happens to
 own a function is not something a tracer can observe. The intercept chain is the
 one route whose seam fires after the body rather than before, because which arm
