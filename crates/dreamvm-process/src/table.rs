@@ -5350,6 +5350,34 @@ impl ProcessState {
     /// concrete scheduler callback owns the residency-first decision and calls
     /// this operation only for the absent branch.
     #[doc(hidden)]
+    /// Resolve the scheduler that owns coordination for a local pid.
+    ///
+    /// A generation-stamped `PendingSpawn` or `Active` PID-directory row wins
+    /// because admission publishes it before a BEAM child pid escapes. Static
+    /// placement can follow at the spawn-intent drain tail. When no such live
+    /// row exists, coordination falls back to the installed static/base
+    /// placement policy so dead-pid protocols and bare routing compositions
+    /// retain their prior behavior. The inactive moving precursor is excluded:
+    /// fixed residency has no production consumer for its source/destination
+    /// transition.
+    ///
+    /// This differs deliberately from [`Self::resolve_home`], which exposes
+    /// placement policy alone so admission can decide whether to publish an
+    /// override.
+    #[doc(hidden)]
+    pub fn coordination_owner_home(&self, pid: &Pid) -> Option<usize> {
+        let outbox = self.cross_sched.as_ref()?;
+        pid.local_parts(&self.identity_domain)?;
+        match self.pid_directory.resolve_route(pid) {
+            Ok(route) => match route.state() {
+                ResolvedPidRouteState::PendingSpawn { home }
+                | ResolvedPidRouteState::Active { home } => Some(home),
+                ResolvedPidRouteState::Moving { .. } => None,
+            },
+            Err(_) => Some((outbox.home_of)(pid)),
+        }
+    }
+
     pub fn try_route_nonresident_cross_sched(&self, signal: CrossSchedSignal) -> bool {
         self.route_nonresident_cross_sched(signal).handled()
     }
@@ -5366,7 +5394,15 @@ impl ProcessState {
             outbox.record_activity();
             return self.deliver_nonresident_via_producer(outbox, &signal);
         }
-        let home = (outbox.home_of)(target);
+        // Coordination acts on scheduler-owned process state, so it follows the
+        // live directory row rather than static placement: a `PendingSpawn`
+        // publishes its exact home before the override, and a sibling must
+        // forward to that owner instead of answering against an absent local
+        // record. A live row with no selected fixed owner is consumed
+        // fail-closed rather than routed by placement.
+        let Some(home) = self.coordination_owner_home(target) else {
+            return CrossSchedRouteOutcome::HandledWithoutTransfer;
+        };
         if home == outbox.home {
             return CrossSchedRouteOutcome::NotRouted;
         }
@@ -8351,34 +8387,6 @@ impl ProcessTable {
             ResolvedPidRouteState::PendingSpawn { home }
             | ResolvedPidRouteState::Active { home }
             | ResolvedPidRouteState::Moving { source: home, .. } => Some(home),
-        }
-    }
-
-    /// Resolve the scheduler that owns coordination for a local pid.
-    ///
-    /// A generation-stamped `PendingSpawn` or `Active` PID-directory row wins
-    /// because admission publishes it before a BEAM child pid escapes. Static
-    /// placement can follow at the spawn-intent drain tail. When no such live
-    /// row exists, coordination falls back to the installed static/base
-    /// placement policy so dead-pid protocols and bare routing compositions
-    /// retain their prior behavior. The inactive moving precursor is excluded:
-    /// fixed residency has no production consumer for its source/destination
-    /// transition.
-    ///
-    /// This differs deliberately from [`Self::resolve_home`], which exposes
-    /// placement policy alone so admission can decide whether to publish an
-    /// override.
-    #[doc(hidden)]
-    pub fn coordination_owner_home(&self, pid: &Pid) -> Option<usize> {
-        let outbox = self.cross_sched.as_ref()?;
-        pid.local_parts(&self.identity_domain)?;
-        match self.pid_directory.resolve_route(pid) {
-            Ok(route) => match route.state() {
-                ResolvedPidRouteState::PendingSpawn { home }
-                | ResolvedPidRouteState::Active { home } => Some(home),
-                ResolvedPidRouteState::Moving { .. } => None,
-            },
-            Err(_) => Some((outbox.home_of)(pid)),
         }
     }
 
