@@ -148,8 +148,11 @@ publication. The owner must restore or close that state before another lease.
 One resident close is a two-phase `CloseTransaction`: the lease claims
 `Closing`, the body's fields are destroyed under per-field containment, the
 directory publishes `Dead`, and the `+P` seat is released exactly once. Peer
-withdrawal is same-owner body access under the current lease with exact queue
-restore. Neither is movement; residency is fixed.
+withdrawal is same-owner *mutable* body access under the current lease with
+exact queue restore. Reading a peer needs no withdrawal at all: the lease holds
+only its own body out of the arena, so every other resident is reachable
+through the shared store borrow, and a read therefore cannot disturb queue
+membership. Neither surface is movement; residency is fixed.
 
 The production switch still must prove VM, PID, directory, route, lifecycle,
 resident, slot, and lease generations, attachment recovery, and final-thread

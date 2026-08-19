@@ -3040,8 +3040,14 @@ impl<'store> RunLease<'store> {
         }
     }
 
+    /// Read any resident of this owner without withdrawing its body.
+    ///
+    /// A lease holds the current body out of the arena, so every other slot is
+    /// reachable through the shared store borrow. Reads therefore need neither
+    /// the withdrawal ledger nor a mutable lease, which is what lets shared
+    /// `ResidentOps` callbacks observe a peer under `&self`.
     pub(crate) fn visit_any_process(
-        &mut self,
+        &self,
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
@@ -3056,11 +3062,7 @@ impl<'store> RunLease<'store> {
             visit(None);
             return;
         };
-        self.with_peer_mut(peer, |_, peer| {
-            visit(Some(&peer.process));
-            ((), PeerDisposition::Restore)
-        })
-        .expect("an active resident callback restores its exact peer");
+        visit(Some(&self.read_peer_body(peer).process));
     }
 
     pub(crate) fn visit_any_process_mut(
@@ -3086,8 +3088,10 @@ impl<'store> RunLease<'store> {
         .expect("an active resident callback restores its exact peer");
     }
 
+    /// Read any resident of this owner by packed local key, without a
+    /// withdrawal. See [`RunLease::visit_any_process`].
     pub(crate) fn visit_any_process_by_key(
-        &mut self,
+        &self,
         key: &dreamvm_process::LocalPidKey,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
@@ -3102,11 +3106,25 @@ impl<'store> RunLease<'store> {
             visit(None);
             return;
         };
-        self.with_peer_mut(peer, |_, peer| {
-            visit(Some(&peer.process));
-            ((), PeerDisposition::Restore)
-        })
-        .expect("an active resident callback restores its exact peer");
+        visit(Some(&self.read_peer_body(peer).process));
+    }
+
+    /// Borrow one noncurrent resident body for the duration of a shared read.
+    ///
+    /// The address is revalidated first, so a stale coordinate cannot alias a
+    /// recycled slot.
+    fn read_peer_body(&self, peer: ResidentAddress) -> &ResidentBody {
+        assert_ne!(
+            peer.slot, self.address.slot,
+            "a peer read never addresses the leased slot"
+        );
+        self.store()
+            .prevalidate_address(peer)
+            .expect("an active resident callback observes a live peer");
+        self.store().arena[peer.slot.index()]
+            .body
+            .as_deref()
+            .expect("a nonleased resident slot retains its body")
     }
 
     pub(crate) fn visit_any_process_by_key_mut(
@@ -4985,6 +5003,60 @@ mod tests {
                 .expect("valid restored queue")
                 .expect("all residents remain runnable");
             assert_eq!(lease.body().process.pid, expected);
+            lease.finish_parked();
+        }
+    }
+
+    #[test]
+    fn a_shared_peer_read_disturbs_neither_membership_nor_lane_order() {
+        let mut fixture = Fixture::new();
+        let (first, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let (second, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let (third, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let second_key =
+            dreamvm_process::LocalPidKey::validated(&fixture.store.identity_domain, &second)
+                .expect("the fixture pid belongs to the store domain");
+
+        let lease = fixture
+            .store
+            .dequeue()
+            .expect("valid queue")
+            .expect("first resident");
+        assert_eq!(lease.process().pid, first);
+        let before = (lease.store().lanes, lease.store().arena[1].membership);
+
+        let mut seen = None;
+        lease.visit_any_process(&second, &mut |process| {
+            seen = process.map(|process| process.pid.clone());
+        });
+        assert_eq!(seen.as_ref(), Some(&second));
+
+        let mut seen_by_key = None;
+        lease.visit_any_process_by_key(&second_key, &mut |process| {
+            seen_by_key = process.map(|process| process.pid.clone());
+        });
+        assert_eq!(seen_by_key.as_ref(), Some(&second));
+
+        let mut absent = Some(second.clone());
+        lease.visit_any_process(&third, &mut |process| {
+            absent = process.map(|process| process.pid.clone());
+        });
+        assert_eq!(absent.as_ref(), Some(&third));
+
+        assert_eq!(
+            (lease.store().lanes, lease.store().arena[1].membership),
+            before,
+            "a read borrows the peer in place instead of withdrawing it"
+        );
+        lease.finish_queued(false);
+
+        for expected in [second, third, first] {
+            let lease = fixture
+                .store
+                .dequeue()
+                .expect("valid queue")
+                .expect("every resident stays runnable");
+            assert_eq!(lease.process().pid, expected);
             lease.finish_parked();
         }
     }
