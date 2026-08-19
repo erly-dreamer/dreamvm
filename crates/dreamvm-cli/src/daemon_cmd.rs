@@ -12104,6 +12104,11 @@ async fn bring_up_on_demand_dist(
     // Honour the resolved `+zdbbl` limit on the on-demand distribution
     // bring-up path too (task #105).
     .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+    // The tick time the caller asked `net_kernel:start` for, so the wire tick
+    // matches what `net_kernel:get_net_ticktime/0` reports. Milliseconds, not
+    // seconds: OTP's tick time is already rounded to a whole multiple of the
+    // tick intensity by this point and need not be a whole number of seconds.
+    .with_net_ticktime(std::time::Duration::from_millis(req.opts.net_ticktime_ms))
     // Outgoing handshakes read the VM cookie store at dial time, so
     // `erlang:set_cookie/{1,2}` reaches the wire.
     .with_cookie_resolver(Arc::new(dreamvm_node::VmCookieResolver::new(
@@ -12143,8 +12148,8 @@ async fn bring_up_on_demand_dist(
     let (supervisor_pid, net_kernel_lifecycle) = match install_net_kernel_host_with_lifecycle(
         scheduler,
         name_atom.clone(),
-        60,
-        req.longnames,
+        req.opts.net_ticktime_ms,
+        req.opts.longnames,
         handle,
     ) {
         Ok(installed) => installed,
@@ -12169,7 +12174,11 @@ async fn bring_up_on_demand_dist(
     // distributed at runtime has no `-name`/`-sname` to read back, so
     // `net_kernel:longnames/0` would answer `ignored` for a live node and
     // `slave:start/3,5` would `exit(not_alive)` (`lib/stdlib/src/slave.erl`).
-    dreamvm_bif_erlang::lifecycle::seed_node_name_domain(&vm_regs, Some(req.longnames));
+    dreamvm_bif_erlang::lifecycle::seed_node_name_domain(&vm_regs, Some(req.opts.longnames));
+    // `dist_listen` / `hidden`, when the caller stated them. An absent option
+    // leaves this node's boot-derived flag alone, matching OTP's fallback to
+    // the `-dist_listen` / `-hidden` command-line arguments.
+    dreamvm_bif_erlang::lifecycle::apply_net_kernel_start_node_flags(&vm_regs, &req.opts);
     let _ = scheduler.run_one();
 
     // The start reply is held until every worker installs the live capability
@@ -12187,7 +12196,7 @@ async fn bring_up_on_demand_dist(
     daemon_note!(
         "dreamvm daemon: net_kernel:start brought up distribution \
          (node={node_name}, longnames={}, supervisor {supervisor_pid:?})",
-        req.longnames
+        req.opts.longnames
     );
 
     Ok((
@@ -15825,7 +15834,10 @@ mod tests {
         let (reply, _reply_rx) = tokio::sync::oneshot::channel();
         let request = dreamvm_bif_erlang::NetKernelStartReq {
             name: "rejected".to_owned(),
-            longnames: false,
+            opts: dreamvm_bif_erlang::NetKernelStartOpts {
+                longnames: false,
+                ..Default::default()
+            },
             reply,
         };
 

@@ -758,6 +758,14 @@ runtime-owned OTP services:
 | `install_erpc_host` | Supervised host endpoint for erpc spawn requests |
 | `PgHostHandle` | Optional pg compatibility host and peer-event bridge |
 
+The two `net_kernel` installers take the tick time in different units, and the
+split is deliberate. `install_net_kernel_host` takes whole seconds, the unit
+`-kernel net_ticktime` and `sys.config` use, and serves boot paths that have no
+option map. `install_net_kernel_host_with_lifecycle` takes milliseconds,
+because a tick time that came through `net_kernel:start/1,2` has already been
+rounded up to a whole multiple of the tick intensity and need not be a whole
+number of seconds. Seconds would silently truncate it.
+
 The root adapters use one typed scheduler admission instead of publishing a
 bare process and installing its host later. The file, code, I/O, global,
 net-kernel, and erpc adapters admit an unnamed resident and prepared Active

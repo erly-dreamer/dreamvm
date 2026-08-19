@@ -1427,6 +1427,74 @@ pub fn bif_dreamvm_internal_connect_node(node: Term) -> Result<NativeOutcome, Ex
 // net_kernel:start/1,2 -- on-demand distribution bring-up
 // ---------------------------------------------------------------------------
 
+/// The validated option set behind one `net_kernel:start/1,2` call.
+///
+/// Every field is already normalised to the value OTP's
+/// `net_kernel:make_init_opts/1` would compute
+/// (`lib/kernel/src/net_kernel.erl`), so the drive loop applies these
+/// directly and never re-derives a default. Validation and normalisation both
+/// happen once, in the `dreamvm-interp` intercept that builds this; an option
+/// map that would not survive OTP's own `maps:foreach` guard never reaches
+/// here at all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NetKernelStartOpts {
+    /// `true` for the `longnames` name domain (FQDN host part), `false` for
+    /// `shortnames` (short hostname). OTP default when unspecified is longnames.
+    pub longnames: bool,
+    /// Net tick time in MILLISECONDS, already rounded up to a whole multiple of
+    /// `net_tickintensity`.
+    ///
+    /// OTP keeps this in milliseconds internally even though the option is
+    /// given in seconds (`make_init_opts/1`: `NTT0*1000`, then round up so
+    /// `NTT rem NTI =:= 0`), because the ticker's period is
+    /// `NetTicktime div NetTickIntensity` (`net_kernel:init/1`). Whole seconds
+    /// cannot express that: the default 60s at the default intensity 4 is a
+    /// 15 000 ms tick interval, and an intensity of 7 divides 60 000 ms into
+    /// periods that are not whole seconds at all.
+    pub net_ticktime_ms: u64,
+    /// Net tick intensity: how many tick periods make up one net tick time.
+    /// OTP constrains this to `4..1000` and defaults it to 4.
+    pub net_tickintensity: u32,
+    /// `Some(false)` when the caller explicitly asked NOT to listen for
+    /// incoming connections; `None` when the option was absent and the node's
+    /// own boot-derived flag stands (OTP: `dist_listen_argument()`).
+    pub dist_listen: Option<bool>,
+    /// `Some(_)` when the caller explicitly asked for (or against) hidden mode;
+    /// `None` when the option was absent and the node's own boot-derived flag
+    /// stands (OTP: `hidden_argument()`).
+    ///
+    /// The intercept has already applied OTP's implication that
+    /// `dist_listen => false` forces `hidden => true`.
+    pub hidden: Option<bool>,
+}
+
+impl NetKernelStartOpts {
+    /// OTP's default net tick time, in milliseconds.
+    ///
+    /// `make_init_opts/1` reads `application:get_env(kernel, net_ticktime)`
+    /// when the option is absent and falls back to 60 000 ms when that is unset
+    /// or not an integer. DREAM has no kernel `net_ticktime` application
+    /// variable, so the fallback is the only default.
+    pub const DEFAULT_NET_TICKTIME_MS: u64 = 60_000;
+
+    /// OTP's default net tick intensity (`make_init_opts/1`).
+    pub const DEFAULT_NET_TICKINTENSITY: u32 = 4;
+}
+
+impl Default for NetKernelStartOpts {
+    /// The option set `net_kernel:start(Name, #{})` produces: OTP's defaults,
+    /// with both node flags left to this node's boot-derived values.
+    fn default() -> Self {
+        Self {
+            longnames: true,
+            net_ticktime_ms: Self::DEFAULT_NET_TICKTIME_MS,
+            net_tickintensity: Self::DEFAULT_NET_TICKINTENSITY,
+            dist_listen: None,
+            hidden: None,
+        }
+    }
+}
+
 /// A pending `net_kernel:start/1,2` request queued by the `net_kernel:start`
 /// trap intercept in `dreamvm-interp`.
 ///
@@ -1442,13 +1510,49 @@ pub struct NetKernelStartReq {
     /// The requested node name (bare, e.g. `n1`, or already `name@host`). The
     /// drive loop qualifies a bare name with the local hostname.
     pub name: String,
-    /// `true` for the `longnames` name domain (FQDN host part), `false` for
-    /// `shortnames` (short hostname). OTP default when unspecified is longnames.
-    pub longnames: bool,
+    /// The caller's validated, OTP-normalised options.
+    pub opts: NetKernelStartOpts,
     /// The reply channel: the drive loop sends the started `net_kernel`
     /// supervisor pid on success (the trap resolves to `{ok, Pid}`), or an error
     /// reason string on failure (resolves to `{error, Reason}`).
     pub reply: tokio::sync::oneshot::Sender<Result<Pid, String>>,
+}
+
+/// Apply the `dist_listen` / `hidden` options of one `net_kernel:start/1,2`
+/// call to the freshly started node.
+///
+/// Only options the caller stated explicitly are applied. An absent option
+/// leaves this node's own boot-derived flag standing, which is what OTP does:
+/// `make_init_opts/1` falls back to `dist_listen_argument()` /
+/// `hidden_argument()`, the `-dist_listen` and `-hidden` command-line flags,
+/// exactly the values DREAM already seeded into this VM's node flags at boot.
+///
+/// OTP's rule that `dist_listen => false` implies `hidden => true` has already
+/// been applied by the interpreter intercept that built the options, so this
+/// applies what it is given without re-deriving it.
+///
+/// The queued [`NodeFlagChange`]s are drained by the distribution driver, which
+/// stops the listener and clears `DFLAG_PUBLISHED` on the live node.
+pub fn apply_net_kernel_start_node_flags(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+    opts: &NetKernelStartOpts,
+) {
+    if let Some(hidden) = opts.hidden {
+        if let Ok(mut flags) = vm.node_flags.write() {
+            flags.hidden = hidden;
+        }
+        if let Ok(mut queue) = vm.node_flag_queue.lock() {
+            queue.push(NodeFlagChange::Hidden(hidden));
+        }
+    }
+    if let Some(listen) = opts.dist_listen {
+        if let Ok(mut flags) = vm.node_flags.write() {
+            flags.listen = listen;
+        }
+        if let Ok(mut queue) = vm.node_flag_queue.lock() {
+            queue.push(NodeFlagChange::Listen(listen));
+        }
+    }
 }
 
 /// Pending on-demand distribution starts owned by one VM.
@@ -1493,12 +1597,12 @@ impl Default for NetKernelStartQueue {
 pub fn request_net_kernel_start(
     queue: &NetKernelStartQueue,
     name: &str,
-    longnames: bool,
+    opts: NetKernelStartOpts,
 ) -> Option<tokio::sync::oneshot::Receiver<Result<Pid, String>>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let req = NetKernelStartReq {
         name: name.to_owned(),
-        longnames,
+        opts,
         reply: tx,
     };
     if let Ok(mut q) = queue.requests.lock() {
@@ -2167,19 +2271,33 @@ mod tests {
         assert_eq!(vm_b.connect_state.depth(), 1);
     }
 
+    /// OTP's defaults with the `shortnames` name domain -- the option set
+    /// `net_kernel:start(Name, #{name_domain => shortnames})` produces.
+    fn shortnames_opts() -> NetKernelStartOpts {
+        NetKernelStartOpts {
+            longnames: false,
+            ..NetKernelStartOpts::default()
+        }
+    }
+
     #[test]
     fn net_kernel_start_queues_and_replies_are_vm_owned() {
         let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
         let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
         let mut waiter_a =
-            request_net_kernel_start(&vm_a.net_kernel_start_queue, "a", false).expect("A request");
-        let mut waiter_b =
-            request_net_kernel_start(&vm_b.net_kernel_start_queue, "b", true).expect("B request");
+            request_net_kernel_start(&vm_a.net_kernel_start_queue, "a", shortnames_opts())
+                .expect("A request");
+        let mut waiter_b = request_net_kernel_start(
+            &vm_b.net_kernel_start_queue,
+            "b",
+            NetKernelStartOpts::default(),
+        )
+        .expect("B request");
 
         let requests_a = drain_net_kernel_start_requests(&vm_a.net_kernel_start_queue);
         assert_eq!(requests_a.len(), 1);
         assert_eq!(requests_a[0].name, "a");
-        assert!(!requests_a[0].longnames);
+        assert!(!requests_a[0].opts.longnames);
         assert!(vm_a.net_kernel_start_queue.is_empty());
         assert_eq!(vm_b.net_kernel_start_queue.len(), 1);
         assert!(matches!(
@@ -2212,7 +2330,7 @@ mod tests {
         let requests_b = drain_net_kernel_start_requests(&vm_b.net_kernel_start_queue);
         assert_eq!(requests_b.len(), 1);
         assert_eq!(requests_b[0].name, "b");
-        assert!(requests_b[0].longnames);
+        assert!(requests_b[0].opts.longnames);
     }
 
     #[test]
@@ -2220,7 +2338,8 @@ mod tests {
         let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
         crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
         let mut waiter =
-            request_net_kernel_start(&vm.net_kernel_start_queue, "ctx", false).expect("request");
+            request_net_kernel_start(&vm.net_kernel_start_queue, "ctx", shortnames_opts())
+                .expect("request");
         crate::vm_registries::clear_current_vm();
 
         let request = drain_net_kernel_start_requests(&vm.net_kernel_start_queue)

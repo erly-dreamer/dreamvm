@@ -332,8 +332,15 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 /// Install the VM-local `net_kernel` host and return its supervisor pid.
 ///
 /// `node_name` is this node's Erlang node name atom (e.g. `dream@host`),
-/// `net_ticktime` is the configured tick time in seconds (OTP default: 60),
-/// and `longnames` records whether this node uses long names.
+/// `net_ticktime_secs` is the configured tick time in whole seconds (OTP
+/// default: 60), and `longnames` records whether this node uses long names.
+///
+/// Boot paths configure the tick time in whole seconds because that is the unit
+/// `-kernel net_ticktime` and `sys.config` use. A caller that has a tick time
+/// OTP has already normalised -- one that came through
+/// `net_kernel:start/1,2`'s options, where the tick intensity can make it a
+/// non-whole number of seconds -- must use
+/// [`install_net_kernel_host_with_lifecycle`] and pass milliseconds directly.
 ///
 /// The host is additive: it registers `net_kernel`, answers node-state queries,
 /// parks `{connect, _, Node}` on the VM's dial queue, and parks
@@ -354,12 +361,18 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 pub fn install_net_kernel_host(
     sched: &mut Scheduler,
     node_name: Atom,
-    net_ticktime: u32,
+    net_ticktime_secs: u32,
     longnames: bool,
     runtime: &Handle,
 ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
-    install_net_kernel_host_with_lifecycle(sched, node_name, net_ticktime, longnames, runtime)
-        .map(|(pid, _lifecycle)| pid)
+    install_net_kernel_host_with_lifecycle(
+        sched,
+        node_name,
+        u64::from(net_ticktime_secs) * 1_000,
+        longnames,
+        runtime,
+    )
+    .map(|(pid, _lifecycle)| pid)
 }
 
 /// Install a native `net_kernel` and retain its task-completion lifecycle.
@@ -367,17 +380,24 @@ pub fn install_net_kernel_host(
 /// This is the restartable counterpart to [`install_net_kernel_host`]. The
 /// on-demand distribution owner must stop the returned lifecycle and drain the
 /// resulting host ops before resetting or publishing a new incarnation.
+///
+/// `net_ticktime_ms` is the net tick time in MILLISECONDS, which is the unit
+/// OTP keeps it in (`net_kernel:make_init_opts/1` stores `NTT0*1000`, rounded
+/// up to a whole multiple of the tick intensity, and `net_kernel:init/1`
+/// derives the ticker period as `NetTicktime div NetTickIntensity`). Whole
+/// seconds cannot express a tick time an intensity has rounded, so callers that
+/// honour `net_kernel:start/2` options pass milliseconds here.
 #[doc(hidden)]
 pub fn install_net_kernel_host_with_lifecycle(
     sched: &mut Scheduler,
     node_name: Atom,
-    net_ticktime: u32,
+    net_ticktime_ms: u64,
     longnames: bool,
     runtime: &Handle,
 ) -> Result<(DreamPid, NetKernelHostLifecycle), dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let net_ticktime_state = sched.net_ticktime_state();
-    net_ticktime_state.publish_stable(u64::from(net_ticktime) * 1_000);
+    net_ticktime_state.publish_stable(net_ticktime_ms);
     let supervisor_pid = sched
         .admit_root_rust_host(
             supervised,

@@ -94,7 +94,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use smallvec::SmallVec;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{ProcessBifKind, ProcessBifTable};
+use dreamvm_bif_erlang::{NetKernelStartOpts, ProcessBifKind, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_lists::{
     resume_lists_filtermap, resume_lists_merge, resume_lists_sort, resume_lists_zipwith,
@@ -4993,43 +4993,218 @@ fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>
     }
 }
 
+/// Round a net tick time up to a whole multiple of the tick intensity.
+///
+/// OTP: "Net tick time needs to be a multiple of net tick intensity; round net
+/// tick time upwards if not" (`net_kernel:make_init_opts/1`). The ticker's
+/// period is `NetTicktime div NetTickIntensity` (`net_kernel:init/1`), so a
+/// remainder would silently shorten every tick.
+/// Returns `None` when the rounded value would not fit, so an absurd tick time
+/// is declined and falls through to OTP rather than being silently clamped.
+fn round_ticktime_to_intensity(ticktime_ms: u64, intensity: u32) -> Option<u64> {
+    let intensity = u64::from(intensity);
+    if ticktime_ms.is_multiple_of(intensity) {
+        Some(ticktime_ms)
+    } else {
+        ((ticktime_ms / intensity) + 1).checked_mul(intensity)
+    }
+}
+
+/// Apply OTP's `dist_listen => false` implies `hidden => true` rule.
+///
+/// `make_init_opts/1` computes `DL` first and then derives `H` from it: when
+/// `DL` is `false`, `H` is forced to `true` regardless of what the caller asked
+/// for. Normalising here means every consumer of [`NetKernelStartOpts`] sees the
+/// implication already applied.
+fn apply_dist_listen_implies_hidden(
+    dist_listen: Option<bool>,
+    hidden: Option<bool>,
+) -> (Option<bool>, Option<bool>) {
+    if dist_listen == Some(false) {
+        (dist_listen, Some(true))
+    } else {
+        (dist_listen, hidden)
+    }
+}
+
+/// Read a strictly positive integer option value.
+///
+/// Returns `None` for a non-integer, a non-positive integer, or a bignum. OTP's
+/// guards are `is_integer(Val), Val > 0`, so a bignum is a legal net tick time
+/// there; DREAM declines to intercept one rather than truncating it, which
+/// hands the call to real `net_kernel.beam` exactly as any other option DREAM
+/// cannot honour precisely.
+fn positive_integer_option(value: &Term) -> Option<u64> {
+    match value.view() {
+        ReprView::Int(i) if i > 0 => u64::try_from(i).ok(),
+        _ => None,
+    }
+}
+
+/// Read a `boolean()` option value.
+fn boolean_option(value: &Term) -> Option<bool> {
+    match value.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Read a `shortnames | longnames` option value as "is longnames".
+fn name_domain_option(value: &Term) -> Option<bool> {
+    match value.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "shortnames" => Some(false),
+            "longnames" => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Parse the deprecated list form of `net_kernel:start/1`:
 /// `[Name]` / `[Name, NameDomain]` / `[Name, NameDomain, TickTime]`.
 ///
-/// Returns `(name, longnames)`. OTP `net_kernel:start([Name])` defaults the
-/// name domain to `longnames` (`lib/kernel/src/net_kernel.erl::start/1`); an
-/// explicit `shortnames` / `longnames` second element overrides it. A malformed
-/// argument (non-list, non-atom head, unknown domain) returns `None`, letting
-/// the call fall through to normal dispatch.
-fn parse_net_kernel_start_list(arg: &Term) -> Option<(String, bool)> {
-    let ReprView::Cons(head, tail) = arg.view() else {
-        return None;
-    };
-    let name = match head.view() {
+/// OTP has exactly three clauses and no others
+/// (`lib/kernel/src/net_kernel.erl::start/1`), each fully guarded:
+///
+/// ```erlang
+/// start([Name]) when is_atom(Name) -> start([Name, longnames, 15000]);
+/// start([Name, ND]) when is_atom(Name), is_atom(ND) -> start([Name, ND, 15000]);
+/// start([Name, ND, TickTime]) when is_atom(Name), is_atom(ND),
+///                                  is_integer(TickTime), TickTime > 0 ->
+///     NetTickTime = ((TickTime*4-1) div 1000)+1,
+///     start(Name, #{name_domain => ND, net_ticktime => NetTickTime,
+///                   net_tickintensity => 4}).
+/// ```
+///
+/// So `TickTime` is NOT a net tick time: it is the time between ticks at
+/// intensity 4, and OTP converts it upwards into whole seconds of net tick
+/// time. Anything the three clauses do not match -- a four-element list, an
+/// empty list, a non-atom name, a zero or non-integer tick time -- raises
+/// `function_clause`, which is why this returns `None` for those and lets the
+/// call fall through to real `net_kernel.beam` to raise it.
+///
+/// An unrecognised `NameDomain` atom also returns `None`, but for a different
+/// reason: OTP's guard admits any atom and the rejection happens later, in
+/// `start/2`'s option validation, as `{invalid_option, name_domain, ND}`.
+/// Falling through produces that error rather than `function_clause`.
+fn parse_net_kernel_start_list(arg: &Term) -> Option<(String, NetKernelStartOpts)> {
+    let elements = bounded_proper_list_elements(arg, MAX_NET_KERNEL_START_LIST)?;
+    let (name_term, rest) = elements.split_first()?;
+    let name = match name_term.view() {
         ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return None,
     };
-    // OTP default for the bare `[Name]` form is longnames.
-    let mut longnames = true;
-    if let ReprView::Cons(domain, _) = tail.view()
-        && let ReprView::Atom(d) = domain.view()
-    {
-        longnames = match d.atom().as_str() {
-            "shortnames" => false,
-            "longnames" => true,
-            _ => return None,
-        };
-    }
-    Some((name, longnames))
+    // OTP default for the bare `[Name]` form is longnames; `[Name, ND, _]`
+    // overrides it. A fourth element matches no clause.
+    let (longnames, tick_time_ms) = match rest {
+        [] => (true, 15_000_u64),
+        [domain] => (name_domain_option(domain)?, 15_000_u64),
+        [domain, tick_time] => (
+            name_domain_option(domain)?,
+            positive_integer_option(tick_time)?,
+        ),
+        _ => return None,
+    };
+    // OTP: `NetTickTime = ((TickTime*4-1) div 1000)+1`, in seconds. Checked
+    // throughout: an absurd tick time is declined rather than wrapped, and
+    // falls through to OTP like any other value DREAM will not intercept.
+    let net_ticktime_secs = (tick_time_ms.checked_mul(4)? - 1) / 1000 + 1;
+    let intensity = NetKernelStartOpts::DEFAULT_NET_TICKINTENSITY;
+    Some((
+        name,
+        NetKernelStartOpts {
+            longnames,
+            net_ticktime_ms: round_ticktime_to_intensity(
+                net_ticktime_secs.checked_mul(1000)?,
+                intensity,
+            )?,
+            net_tickintensity: intensity,
+            dist_listen: None,
+            hidden: None,
+        },
+    ))
 }
 
-/// Parse the map form of `net_kernel:start/2`:
-/// `start(Name, #{name_domain => shortnames | longnames, ...})`.
+/// The longest `net_kernel:start/1` list worth reading.
 ///
-/// Returns `(name, longnames)`. The `name_domain` key defaults to `longnames`
-/// when absent (`net_kernel.erl::make_init_opts` -> `ND` default). A non-atom
-/// name or non-map options return `None`.
-fn parse_net_kernel_start_map(name_arg: &Term, opts: &Term) -> Option<(String, bool)> {
+/// OTP's longest clause takes three elements, so a fourth is already enough to
+/// know no clause matches. Reading one more than that distinguishes "exactly
+/// three" from "more than three" without walking a list whose length is the
+/// caller's choice.
+const MAX_NET_KERNEL_START_LIST: usize = 4;
+
+/// Collect up to `limit` elements of a proper list.
+///
+/// Returns `None` for a non-list, an improper list, or a list longer than
+/// `limit`, so the walk is bounded by this function rather than by the size of
+/// the term the caller passed.
+fn bounded_proper_list_elements(term: &Term, limit: usize) -> Option<Vec<Term>> {
+    let mut elements = Vec::new();
+    let mut cursor = term.clone();
+    loop {
+        match cursor.view() {
+            ReprView::Nil => return Some(elements),
+            ReprView::Cons(head, tail) => {
+                if elements.len() == limit {
+                    return None;
+                }
+                elements.push(head.clone());
+                let next = tail.clone();
+                cursor = next;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Parse and validate the map form of `net_kernel:start/2`:
+/// `start(Name, #{name_domain => ..., net_ticktime => ..., ...})`.
+///
+/// # Every key is checked, and an invalid map is declined rather than answered
+///
+/// OTP validates the whole map before doing anything else
+/// (`lib/kernel/src/net_kernel.erl::start/2`):
+///
+/// ```erlang
+/// maps:foreach(fun (name_domain, Val) when Val == shortnames; Val == longnames -> ok;
+///                  (net_ticktime, Val) when is_integer(Val), Val > 0 -> ok;
+///                  (net_tickintensity, Val) when is_integer(Val), 4 =< Val, Val =< 1000 -> ok;
+///                  (dist_listen, Val) when is_boolean(Val) -> ok;
+///                  (hidden, Val) when is_boolean(Val) -> ok;
+///                  (Opt, Val) -> error({invalid_option, Opt, Val})
+///              end, Options),
+/// erl_distribution:start(Options#{name => Name});
+/// ```
+///
+/// This function mirrors those five guards exactly and returns `None` the
+/// moment any key or value fails one -- including a key OTP does not know at
+/// all. `None` makes the intercept decline the call, so it falls through to
+/// real `net_kernel.beam`, whose own `maps:foreach` then raises the authentic
+/// `{invalid_option, Opt, Val}`.
+///
+/// Declining is deliberately preferred over building the error term in Rust.
+/// The error shape cannot drift from OTP's, because on this path it *is*
+/// OTP's. It is also safe rather than merely tidy: `maps:foreach` runs to
+/// completion before `erl_distribution:start/1` is ever called, so a map DREAM
+/// declined can never reach real distribution bring-up by falling through.
+/// A non-atom `Name` and a non-map `Options` decline for the same reason and
+/// raise OTP's `invalid_name` / `invalid_options` on the same path.
+///
+/// # Defaults and normalisation
+///
+/// Absent keys take the defaults `make_init_opts/1` would compute, and the
+/// result is normalised the way OTP normalises it: net tick time converted to
+/// milliseconds and rounded up to a multiple of the intensity, and
+/// `dist_listen => false` forced to imply `hidden => true`.
+fn parse_net_kernel_start_map(
+    name_arg: &Term,
+    opts: &Term,
+) -> Option<(String, NetKernelStartOpts)> {
     let ReprView::Atom(a) = name_arg.view() else {
         return None;
     };
@@ -5039,21 +5214,53 @@ fn parse_net_kernel_start_map(name_arg: &Term, opts: &Term) -> Option<(String, b
         ReprView::HamtMap(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         _ => return None,
     };
-    // OTP default name domain is longnames.
+
     let mut longnames = true;
-    for (k, v) in &pairs {
-        if let ReprView::Atom(ka) = k.view()
-            && ka.atom().as_str() == "name_domain"
-            && let ReprView::Atom(va) = v.view()
-        {
-            longnames = match va.atom().as_str() {
-                "shortnames" => false,
-                "longnames" => true,
-                _ => return None,
-            };
+    let mut net_ticktime_secs: Option<u64> = None;
+    let mut net_tickintensity: Option<u32> = None;
+    let mut dist_listen: Option<bool> = None;
+    let mut hidden: Option<bool> = None;
+
+    for (key, value) in &pairs {
+        let ReprView::Atom(key_atom) = key.view() else {
+            // A non-atom key matches no clause head: `{invalid_option, K, V}`.
+            return None;
+        };
+        match key_atom.atom().as_str() {
+            "name_domain" => longnames = name_domain_option(value)?,
+            "net_ticktime" => net_ticktime_secs = Some(positive_integer_option(value)?),
+            "net_tickintensity" => {
+                let intensity = positive_integer_option(value)?;
+                // OTP: `4 =< Val, Val =< 1000`.
+                if !(4..=1000).contains(&intensity) {
+                    return None;
+                }
+                net_tickintensity = Some(u32::try_from(intensity).ok()?);
+            }
+            "dist_listen" => dist_listen = Some(boolean_option(value)?),
+            "hidden" => hidden = Some(boolean_option(value)?),
+            // Any other key is `{invalid_option, Opt, Val}` in OTP.
+            _ => return None,
         }
     }
-    Some((name, longnames))
+
+    let intensity = net_tickintensity.unwrap_or(NetKernelStartOpts::DEFAULT_NET_TICKINTENSITY);
+    let ticktime_ms = match net_ticktime_secs {
+        Some(seconds) => seconds.checked_mul(1000)?,
+        None => NetKernelStartOpts::DEFAULT_NET_TICKTIME_MS,
+    };
+    let (dist_listen, hidden) = apply_dist_listen_implies_hidden(dist_listen, hidden);
+
+    Some((
+        name,
+        NetKernelStartOpts {
+            longnames,
+            net_ticktime_ms: round_ticktime_to_intensity(ticktime_ms, intensity)?,
+            net_tickintensity: intensity,
+            dist_listen,
+            hidden,
+        },
+    ))
 }
 
 /// OTP layouts each library as `<root>/lib/<app>-<vsn>/ebin/`; walking up
@@ -19470,7 +19677,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        let (name, longnames) = if arity == 1 {
+        let (name, opts) = if arity == 1 {
             parse_net_kernel_start_list(&self.process.x_regs[0])?
         } else {
             parse_net_kernel_start_map(&self.process.x_regs[0], &self.process.x_regs[1])?
@@ -19508,9 +19715,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // definite internal error rather than process-global cross-routing.
         let queue = dreamvm_bif_erlang::vm_registries::current_vm()
             .map(|vm| std::sync::Arc::clone(&vm.net_kernel_start_queue));
-        let Some(rx) = queue.as_deref().and_then(|queue| {
-            dreamvm_bif_erlang::request_net_kernel_start(queue, &name, longnames)
-        }) else {
+        let Some(rx) = queue
+            .as_deref()
+            .and_then(|queue| dreamvm_bif_erlang::request_net_kernel_start(queue, &name, opts))
+        else {
             let value = Term::tuple(vec![
                 Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom")),
                 Term::atom(erly_symbols::Atom::from_utf8(b"internal_error").expect("static atom")),

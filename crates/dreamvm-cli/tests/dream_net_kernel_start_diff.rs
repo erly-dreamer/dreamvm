@@ -973,3 +973,220 @@ fn single_scheduler_start_serves_and_shuts_down_without_worker_bridge() {
         "+S 1:1 must start, hand off, serve, and halt without a worker bridge; got {single:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Case 6: every invalid option is REJECTED, with OTP's exact error.
+// ---------------------------------------------------------------------------
+
+/// One program, run unchanged on both engines, that asks `net_kernel:start/2`
+/// to accept a series of option maps OTP refuses.
+///
+/// Each line prints the outcome of one call. None of these calls may start
+/// distribution on either engine, so they can share a single VM: if an option
+/// is wrongly accepted, that call starts a node and every LATER line in the
+/// same VM degrades to `{error,{already_started,...}}`. The batch is therefore
+/// more sensitive than one-VM-per-case would be, not less -- a single silently
+/// accepted option corrupts the whole tail of the output.
+const INVALID_OPTION_PROGRAM: &str = concat!(
+    "spawn(fun() -> timer:sleep(20000), halt(2) end), ",
+    "spawn(fun() -> ",
+    "  F = fun(L, N, O) -> ",
+    "        R = try net_kernel:start(N, O) of V -> {value,V} ",
+    "            catch C:E -> {C,E} end, ",
+    "        io:format(\"~s=~p~n\", [L, R]) ",
+    "      end, ",
+    "  F(\"UNKNOWN_KEY\",      foo, #{bogus_key => 1}), ",
+    "  F(\"BAD_NAME_DOMAIN\",  foo, #{name_domain => middlenames}), ",
+    "  F(\"TICKTIME_ZERO\",    foo, #{net_ticktime => 0}), ",
+    "  F(\"TICKTIME_NOTINT\",  foo, #{net_ticktime => <<\"x\">>}), ",
+    "  F(\"INTENSITY_LOW\",    foo, #{net_tickintensity => 3}), ",
+    "  F(\"INTENSITY_HIGH\",   foo, #{net_tickintensity => 1001}), ",
+    "  F(\"DIST_LISTEN_ATOM\", foo, #{dist_listen => maybe_so}), ",
+    "  F(\"HIDDEN_INT\",       foo, #{hidden => 1}), ",
+    "  F(\"NONATOM_NAME\",     \"foo\", #{}), ",
+    "  F(\"NONMAP_OPTS\",      foo, [longnames]), ",
+    "  halt(0) ",
+    "end), ok."
+);
+
+/// The labels [`INVALID_OPTION_PROGRAM`] prints, in order.
+const INVALID_OPTION_LABELS: &[&str] = &[
+    "UNKNOWN_KEY",
+    "BAD_NAME_DOMAIN",
+    "TICKTIME_ZERO",
+    "TICKTIME_NOTINT",
+    "INTENSITY_LOW",
+    "INTENSITY_HIGH",
+    "DIST_LISTEN_ATOM",
+    "HIDDEN_INT",
+    "NONATOM_NAME",
+    "NONMAP_OPTS",
+];
+
+/// Collect the `LABEL=...` lines a run printed, in the order the labels expect.
+fn labelled_results(out: &str, labels: &[&str]) -> Vec<String> {
+    labels
+        .iter()
+        .map(|label| {
+            tagged_line(out, &format!("{label}="))
+                .unwrap_or_else(|| panic!("no {label}= line in output; got {out:?}"))
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn net_kernel_start_rejects_every_invalid_option_matching_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    let otp_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args(["-noshell", "-eval", INVALID_OPTION_PROGRAM])
+            .stderr(Stdio::null()),
+    );
+    let otp = labelled_results(&otp_out, INVALID_OPTION_LABELS);
+
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "+S",
+                "2:2",
+                "-eval",
+                INVALID_OPTION_PROGRAM,
+            ])
+            .stderr(Stdio::null()),
+    );
+    let dream = labelled_results(&dream_out, INVALID_OPTION_LABELS);
+
+    // Pin the OTP side too. Without this the test would still pass if BOTH
+    // engines started accepting `bogus_key`, which is the regression that
+    // motivated the case.
+    assert_eq!(
+        otp[0], "{error,{invalid_option,bogus_key,1}}",
+        "OTP 29 must reject an unknown net_kernel:start/2 option; got {:?}",
+        otp[0]
+    );
+
+    for ((label, otp_result), dream_result) in INVALID_OPTION_LABELS.iter().zip(&otp).zip(&dream) {
+        assert_eq!(
+            dream_result, otp_result,
+            "net_kernel:start/2 must reject {label} exactly as OTP does.\n  \
+             OTP:   {otp_result}\n  DREAM: {dream_result}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Case 7: net_ticktime is HONOURED, not silently dropped.
+// ---------------------------------------------------------------------------
+
+/// `net_kernel:get_net_ticktime/0` reports the tick time the start options
+/// asked for, on both the map form and the deprecated list form.
+///
+/// This is the one option whose effect the return value carries directly, which
+/// makes it the cleanest possible check that the option was applied rather than
+/// accepted and dropped: DREAM used to answer 60 for every input here because
+/// the bring-up passed a hardcoded default.
+///
+/// The list form is not a second spelling of the same number. OTP's
+/// `net_kernel:start([Name, ND, TickTime])` treats `TickTime` as the interval
+/// between ticks at intensity 4 and converts it upwards into whole seconds of
+/// net tick time (`((TickTime*4-1) div 1000)+1`), so 3000 ms means 12 seconds,
+/// not 3.
+const TICKTIME_PROGRAM: &str = concat!(
+    "spawn(fun() -> timer:sleep(20000), halt(2) end), ",
+    "spawn(fun() -> ",
+    "  {ok,_} = CALL_PLACEHOLDER, ",
+    "  io:format(\"TICKTIME=~p~n\", [net_kernel:get_net_ticktime()]), ",
+    "  halt(0) ",
+    "end), ok."
+);
+
+/// Run one start-and-read-ticktime program on both engines and compare.
+///
+/// `call` is the literal `net_kernel:start(...)` expression under test, so the
+/// map form and the list form differ only in that one substitution.
+fn assert_ticktime_matches_otp(case: &str, call: &str, expected: &str) {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    let program = TICKTIME_PROGRAM.replace("CALL_PLACEHOLDER", call);
+
+    let otp_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args(["-noshell", "-eval", &program])
+            .stderr(Stdio::null()),
+    );
+    let otp = tagged_line(&otp_out, "TICKTIME=")
+        .unwrap_or_else(|| panic!("{case}: OTP produced no TICKTIME= line; got {otp_out:?}"));
+    assert_eq!(
+        otp, expected,
+        "{case}: OTP 29 must report {expected} seconds of net tick time; got {otp:?}"
+    );
+
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .args(["erl", "-noshell", "+S", "2:2", "-eval", &program])
+            .stderr(Stdio::null()),
+    );
+    let dream = tagged_line(&dream_out, "TICKTIME=")
+        .unwrap_or_else(|| panic!("{case}: DREAM produced no TICKTIME= line; got {dream_out:?}"));
+
+    assert_eq!(
+        dream, otp,
+        "{case}: net_kernel:start must APPLY the requested net tick time, \
+         not accept it and keep the default.\n  OTP:   {otp}\n  DREAM: {dream}"
+    );
+}
+
+#[test]
+fn net_kernel_start_map_honours_net_ticktime() {
+    assert_ticktime_matches_otp(
+        "map form",
+        "net_kernel:start(tickmap, #{name_domain => shortnames, net_ticktime => 11})",
+        "11",
+    );
+}
+
+#[test]
+fn net_kernel_start_list_honours_tick_time() {
+    // 3000 ms between ticks at intensity 4 == 12 seconds of net tick time.
+    assert_ticktime_matches_otp(
+        "list form",
+        "net_kernel:start([ticklist, shortnames, 3000])",
+        "12",
+    );
+}

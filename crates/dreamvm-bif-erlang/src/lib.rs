@@ -167,12 +167,12 @@ pub use dreamvm_test::native_module_present;
 pub use export_registry::ExportRegistry;
 pub use int_fast::IntFastOp;
 pub use lifecycle::{
-    ConnectReq, ConnectedPeers, HaltAction, NetKernelStartQueue, NetKernelStartReq,
-    NetKernelStopError, NetKernelStopQueue, NetKernelStopReq, NetTicktimeReply, NetTicktimeReq,
-    NetTicktimeSnapshot, NetTicktimeState, NodeFlagChange, connected_peers_snapshot,
-    drain_net_kernel_start_requests, drain_net_kernel_stop_requests, get_default_cookie,
-    parse_halt_options, parse_halt_status, request_net_kernel_start, request_net_kernel_stop,
-    update_node_pool,
+    ConnectReq, ConnectedPeers, HaltAction, NetKernelStartOpts, NetKernelStartQueue,
+    NetKernelStartReq, NetKernelStopError, NetKernelStopQueue, NetKernelStopReq, NetTicktimeReply,
+    NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState, NodeFlagChange,
+    connected_peers_snapshot, drain_net_kernel_start_requests, drain_net_kernel_stop_requests,
+    get_default_cookie, parse_halt_options, parse_halt_status, request_net_kernel_start,
+    request_net_kernel_stop, update_node_pool,
 };
 /// The scheduler-callable OS-signal watcher arming used by `Env::trap_signal`.
 pub use stdlib::arm_signal_watcher;

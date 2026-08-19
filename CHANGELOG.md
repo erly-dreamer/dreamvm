@@ -28,6 +28,27 @@ peer first. `[noconnect]` is unchanged and still refuses to connect;
 of trying it. A node with no distribution identity is unaffected: it has no
 dialler, so it keeps answering immediately.
 
+`net_kernel:start/1,2` now applies its options instead of reading `name_domain`
+and discarding the rest. The old behaviour was not merely a dropped option:
+`net_kernel:start(foo, #{bogus_key => 1})` returned `{ok, Pid}` and brought
+distribution up, where OTP raises `{invalid_option, bogus_key, 1}` and starts
+nothing, so a node could go distributed on a configuration its own author had
+got wrong. Every key OTP validates is now validated on the same guards
+(`name_domain`, `net_ticktime`, `net_tickintensity`, `dist_listen`, `hidden`,
+and unknown keys), and an invalid option set is declined rather than answered,
+which lets `net_kernel.beam`'s own validation raise the authentic error. The
+deprecated list form is checked against OTP's three clauses the same way, so a
+four-element list or a non-integer tick time raises `function_clause` rather
+than starting a node. Accepted options now take effect: `net_ticktime` is
+carried in milliseconds and rounded up to a whole multiple of
+`net_tickintensity`, as OTP keeps it, because the tick interval is the tick
+time divided by the intensity and whole seconds cannot express it;
+`net_kernel:get_net_ticktime/0` reports what the caller asked for rather than a
+hardcoded 60. `dist_listen` and `hidden` are applied to the node's flags, with
+OTP's rule that `dist_listen => false` implies `hidden => true`. Options the
+caller omits leave the node's boot-derived flags in force, matching OTP's
+fallback to `-dist_listen` and `-hidden`.
+
 `erlang:trace_pattern(on_load, How, FlagList)` now covers the modules loaded
 after it, instead of being accepted and ignored. It is the only mechanism BEAM
 offers for reaching code that is not loaded yet (an ordinary pattern covers the

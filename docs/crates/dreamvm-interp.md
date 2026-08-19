@@ -317,6 +317,23 @@ The same init snapshot retains the CLI-resolved long/short naming mode outside
 the public flag table, allowing `net_kernel:longnames/0` to remain correct when
 native distribution deliberately withholds `-name` or `-sname` from OTP boot.
 
+The start intercept validates the whole option set before it queues anything,
+against the same guards `net_kernel:start/2` applies, and declines the call
+when any key or value fails one. Declining is what produces the error: the call
+falls through to `net_kernel.beam`, whose own validation raises the authentic
+`{invalid_option, Opt, Val}`, `invalid_name`, or `invalid_options`. Building
+the error term here instead would let it drift from OTP's, and OTP validates
+the entire map before starting distribution, so a declined map cannot reach
+distribution bring-up on the fall-through path either. The deprecated list form
+is declined the same way when it matches none of OTP's three clauses.
+
+Accepted options are normalised to what `make_init_opts/1` would compute before
+they leave the interpreter: the net tick time in milliseconds rounded up to a
+whole multiple of the tick intensity, and `dist_listen => false` forced to
+imply `hidden => true`. Options the caller did not state stay unstated rather
+than being defaulted to a literal, so the node's own boot-derived flags remain
+in force where OTP would fall back to `-dist_listen` and `-hidden`.
+
 Every dispatch site that can invoke the same MFA must preserve the same
 precedence. This includes direct external calls, tail calls, dynamic apply,
 external funs, and higher-order BIF callbacks.
