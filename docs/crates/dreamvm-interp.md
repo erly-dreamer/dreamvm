@@ -99,11 +99,15 @@ ETS and ETS higher-order tables, the ordered intercept chain, the fun-apply a
 higher-order caller drives, or the `apply` opcode a run-time function name
 compiles to, and each is a separate arrival at the same callee.
 Every one of them runs the call-entry seam, so which internal table happens to
-own a function is not something a tracer can observe. The intercept chain is the
-one route whose seam fires after the body rather than before, because which arm
-claims an MFA is only decidable by running the chain; it charges the call count
-and emits the event, and deliberately does not open the `call_time` /
-`call_memory` cursors, which would misattribute rather than merely omit.
+own a function is not something a tracer can observe, and each entry has exactly
+one owner, so nothing is counted twice. The intercept chain is the one route
+whose seam fires after the body rather than before, because which arm claims an
+MFA is only decidable by running the chain. It still charges every class: a
+cursor opened after the body would misattribute, but a finished call carries both
+ends of its own interval, so the seam charges the interval directly, flushing the
+caller as of the call's start and resuming it at the return. What remains
+ordering-sensitive is the event itself, which reaches the tracer after any event
+the body produced.
 
 A traced call's argument list is normalized once, where it is built, and that
 one list serves both the match-spec run and the delivered trace message. The

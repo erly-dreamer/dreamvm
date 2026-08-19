@@ -369,6 +369,15 @@ struct InterceptCallEntry {
     /// `true` when the intercepted call was a TAIL call, so `{caller}` names
     /// the frame below rather than `caller_module` at `caller_ip`.
     tail_call: bool,
+    /// Monotonic microseconds at the call, before the intercept chain ran.
+    ///
+    /// The seam can only fire once the body is finished, so the `call_time`
+    /// interval is charged from both of its ends rather than from a cursor
+    /// opened late. Zero when no session is tracking `call_time`.
+    entered_us: u64,
+    /// The process's cumulative allocated-word count at the same instant, the
+    /// `call_memory` analogue of `entered_us`.
+    entry_words: u64,
 }
 
 /// The running process's own caller-frame context, threaded into
@@ -22157,22 +22166,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .unwrap_or(false);
         // `apply/3` resolves its target at run time, so control lands on the
         // target's EXPORT ENTRY -- where OTP's breakpoint sits -- even when the
-        // target is itself `erlang:apply/2`. DREAM serves `erlang:apply/{2,3}`
-        // as interpreter intercepts rather than dispatch sites, so nothing
-        // downstream counts that entry (the BIF and user-module arms of
-        // `dispatch_resolved_mfa` count their own targets).
+        // target is itself `erlang:apply/2`. That entry used to be counted here,
+        // explicitly and only for `erlang:apply`, because the intercept chain
+        // that serves `erlang:apply/{2,3}` ran no call-entry seam and nothing
+        // downstream would have counted it. It does now
+        // (`intercept_call_entry_trace`), so counting here as well made a
+        // dynamic `apply(erlang, apply, [Fun, []])` report 2 where OTP reports
+        // 1. The seam inside `dispatch_resolved_mfa` below is the single owner
+        // of this entry for every MFA it serves, intercepts included.
         //
-        // Only the DYNAMIC route counts. Confirmed against OTP 29.0.5: a static
-        // `erlang:apply(F, Args)` compiles to the `i_apply_fun` instruction and
-        // never reaches the export entry, so `trace_info({erlang,apply,2},
-        // call_time)` stays `[]`; the same call reached as `apply(M, F, A)` with
-        // `M`/`F` bound at run time reports `[{Pid, 1, _, _}]`. `eprof` profiles
-        // through exactly that shape -- `eprof:profile/2` runs the workload as
-        // `erlang:apply(erlang, apply, [Fun, []])` -- so its `erlang.apply/2`
-        // row exists only because of this entry.
-        if target_mod_name == "erlang" && target_fun_name == "apply" {
-            self.count_dynamic_call_entry(&target_mod_name, &target_fun_name, eff_arity);
-        }
+        // Only the DYNAMIC route counts, and that is still true of the seam:
+        // a static `erlang:apply(F, Args)` compiles to the `i_apply_fun`
+        // instruction, never reaches the export entry and never enters the
+        // funnel, so `trace_info({erlang,apply,2}, call_time)` stays `[]`.
+        // `eprof` profiles through the dynamic shape (`eprof:profile/2` runs the
+        // workload as `erlang:apply(erlang, apply, [Fun, []])`), so its
+        // `erlang.apply/2` row still exists.
+        //
         // Splat the expanded target args into x_regs[0..eff_arity] so the shared
         // intercept chain + BIF tail read them like a direct CallExt of the
         // target MFA. The apply/3 register shape (M, F, Args at x0..x2) is
@@ -25405,6 +25415,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             caller_module: Arc::clone(&self.cur_module),
             caller_ip: self.process.ip,
             tail_call,
+            entered_us: dreamvm_bif_erlang::trace::call_time_now_if_active(),
+            entry_words: self.process.alloc_words,
         })
     }
 
@@ -25428,10 +25440,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// * `call_count` and the `call` event carry the right MFA and the right
     ///   arguments, because both come from the pre-chain snapshot.
-    /// * `call_time` / `call_memory` are NOT charged here. Their accounting is
-    ///   a per-process cursor opened at entry, so opening it after the body ran
-    ///   would attribute this call's cost to the caller and the caller's next
-    ///   span to this MFA. Absent beats misattributed; that is a separate gap.
+    /// * `call_time` / `call_memory` are charged as a COMPLETED interval rather
+    ///   than by opening a cursor. A cursor opened here would attribute this
+    ///   call's cost to the caller and the caller's next span to this MFA, but
+    ///   the seam does not need one: the snapshot recorded the opening edge
+    ///   before the chain ran, this is the closing edge, and both ends in hand
+    ///   is strictly more than an enter-side cursor knows. See
+    ///   [`dreamvm_bif_erlang::trace::call_time_charge_interval`].
     /// * The event reaches the tracer after any event the body itself produced,
     ///   where OTP would order it first.
     fn intercept_call_entry_trace(
@@ -25442,6 +25457,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         entry: InterceptCallEntry,
     ) {
         dreamvm_bif_erlang::trace::maybe_increment_call_count(module_name, func_name, arity);
+        // The two per-process cursor classes, charged from both ends of the
+        // finished call. The MFA that regains control is the running position
+        // the snapshot recorded, which is what the `call_memory` return seam
+        // re-arms onto after an ordinary call.
+        if self.process.trace_flags != 0 {
+            let caller_fi = entry.caller_module.function_at_ip(entry.caller_ip);
+            let caller = caller_fi.map(|fi| {
+                (
+                    entry.caller_module.name.atom().as_str(),
+                    fi.name.atom().as_str(),
+                    fi.arity,
+                )
+            });
+            dreamvm_bif_erlang::trace::call_time_charge_interval(
+                &self.process.pid,
+                self.process.trace_flags,
+                module_name,
+                func_name,
+                arity,
+                entry.entered_us,
+                caller,
+            );
+            dreamvm_bif_erlang::trace::call_memory_charge_interval(
+                &self.process.pid,
+                self.process.trace_flags,
+                module_name,
+                func_name,
+                arity,
+                entry.entry_words,
+                self.process.alloc_words,
+                caller,
+            );
+        }
         if self.process.trace_flags != 0
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {

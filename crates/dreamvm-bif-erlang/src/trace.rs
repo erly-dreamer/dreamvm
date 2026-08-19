@@ -4501,6 +4501,87 @@ pub fn call_memory_return(pid: &DreamPid, now_words: u64, caller: Option<(&str, 
     }
 }
 
+/// The `call_memory` analogue of [`call_time_charge_interval`]: charge a
+/// COMPLETED call's allocated-word delta to `(module, function, arity)`.
+///
+/// Same three steps, denominated in the process's cumulative allocated-word
+/// counter instead of microseconds: flush the previously-active MFA as of
+/// `entered_words`, charge `now_words - entered_words` plus one count to the
+/// callee, and re-arm the cursor onto `caller` at `now_words`.
+///
+/// Words charged here are what DREAM's `alloc_words` counter observed across
+/// the body. A native body that builds its result outside the interpreter's
+/// data-construction opcodes contributes nothing, which is the same limitation
+/// the interpreter's other `call_memory` sites carry; the per-pid COUNT is
+/// exact either way, and that is the column `tprof` folds and filters on.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the write lock panicked while holding it.
+#[allow(clippy::too_many_arguments)]
+pub fn call_memory_charge_interval(
+    pid: &DreamPid,
+    process_trace_flags: u32,
+    module: &str,
+    function: &str,
+    arity: u32,
+    entered_words: u64,
+    now_words: u64,
+    caller: Option<(&str, &str, u32)>,
+) {
+    if !any_call_memory_active() {
+        return;
+    }
+    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
+        return;
+    }
+    let concrete = MfaKey {
+        module: module.to_string(),
+        function: function.to_string(),
+        arity,
+    };
+    let caller_key = caller.map(|(m, f, a)| MfaKey {
+        module: m.to_string(),
+        function: f.to_string(),
+        arity: a,
+    });
+    let allocated = now_words.saturating_sub(entered_words);
+    let vm = trace_vm();
+    let mut map = vm.trace.write().unwrap();
+    for reg in map.0.values_mut() {
+        if !profile_patterns_have_active(&reg.call_memory_patterns) {
+            continue;
+        }
+        if !profile_pattern_is_active(&reg.call_memory_patterns, &concrete) {
+            continue;
+        }
+        call_memory_flush_cursor(reg, pid, entered_words);
+        let acc = reg
+            .call_memories
+            .entry(concrete.clone())
+            .or_default()
+            .entry(pid.clone())
+            .or_default();
+        acc.count = acc.count.saturating_add(1);
+        acc.words = acc.words.saturating_add(allocated);
+        match &caller_key {
+            Some(back) if profile_pattern_is_active(&reg.call_memory_patterns, back) => {
+                reg.call_memory_cursors.insert(
+                    pid.clone(),
+                    CallMemoryFrame {
+                        mfa: back.clone(),
+                        entered_words: now_words,
+                    },
+                );
+            }
+            _ => {
+                reg.call_memory_cursors.remove(pid);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // call_time -- per-MFA, per-pid call timing (:eprof substrate)
 // ---------------------------------------------------------------------------
@@ -4646,6 +4727,121 @@ pub fn call_time_return(pid: &DreamPid) {
         if reg.call_time_cursors.contains_key(pid) {
             call_time_flush_cursor(reg, pid, now);
             reg.call_time_cursors.remove(pid);
+        }
+    }
+}
+
+/// The monotonic microsecond reading a completed-interval charge needs at the
+/// OPENING edge of a call, or `0` when no session is tracking `call_time` (in
+/// which case [`call_time_charge_interval`] never reads it). Keeps the gate and
+/// the clock in one place, so a caller that must sample before it knows whether
+/// the call will be charged does not duplicate either.
+#[inline]
+#[must_use]
+pub fn call_time_now_if_active() -> u64 {
+    if any_call_time_active() {
+        monotonic_micros()
+    } else {
+        0
+    }
+}
+/// Charge a COMPLETED call interval to `(module, function, arity)` for `pid`.
+///
+/// The enter-side [`call_time_enter`] assumes the call is beginning now: it
+/// flushes the previous cursor at the current instant and leaves the new MFA
+/// cursor open. That is the wrong shape for a seam that can only fire once the
+/// call is already OVER, which is the situation for an MFA served by an
+/// interpreter intercept: which arm of the ordered chain claims an MFA is only
+/// decidable by running it, so the trace seam runs after the body. Opening a
+/// cursor there would charge the caller with the callee's time and then charge
+/// the callee with the caller's next span.
+///
+/// A finished call needs no cursor. Both ends of the interval are known, so
+/// this charges `now_us - entered_us` to the callee directly and repairs the
+/// surrounding attribution the way an enter/return pair would have:
+///
+/// 1. the previously-active MFA is flushed as of `entered_us`, so the caller is
+///    charged up to the moment this call began and not through it;
+/// 2. the callee's per-pid count and accumulated time are bumped;
+/// 3. the cursor is re-armed onto `caller` at the closing instant, so the
+///    caller resumes accumulating from the moment this call returned.
+///
+/// `caller` is the MFA that regains control, or `None` when it resolves to no
+/// enclosing function, in which case the cursor is cleared. Re-arming only
+/// happens when the caller MFA is itself covered by the session's patterns,
+/// matching [`call_memory_return`].
+///
+/// OTP has no separate primitive here: `erts_trace_call_acc` and
+/// `erts_call_trace_return` bracket the same interval across two breakpoint
+/// events, because OTP can arm the breakpoint before the body runs. This is the
+/// same accounting expressed as one event.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the write lock panicked while holding it.
+pub fn call_time_charge_interval(
+    pid: &DreamPid,
+    process_trace_flags: u32,
+    module: &str,
+    function: &str,
+    arity: u32,
+    entered_us: u64,
+    caller: Option<(&str, &str, u32)>,
+) {
+    if !any_call_time_active() {
+        return;
+    }
+    // The closing edge is *now*: this runs at the instant the call finished.
+    let now_us = monotonic_micros();
+    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
+        return;
+    }
+    let concrete = MfaKey {
+        module: module.to_string(),
+        function: function.to_string(),
+        arity,
+    };
+    let caller_key = caller.map(|(m, f, a)| MfaKey {
+        module: m.to_string(),
+        function: f.to_string(),
+        arity: a,
+    });
+    let elapsed = now_us.saturating_sub(entered_us);
+    let vm = trace_vm();
+    let mut map = vm.trace.write().unwrap();
+    for reg in map.0.values_mut() {
+        if !profile_patterns_have_active(&reg.call_time_patterns) {
+            continue;
+        }
+        if !profile_pattern_is_active(&reg.call_time_patterns, &concrete) {
+            continue;
+        }
+        // (1) The caller's span ends where this call began, not where it ended.
+        call_time_flush_cursor(reg, pid, entered_us);
+        // (2) The callee's own count and time.
+        let acc = reg
+            .call_times
+            .entry(concrete.clone())
+            .or_default()
+            .entry(pid.clone())
+            .or_default();
+        acc.count = acc.count.saturating_add(1);
+        acc.time_us = acc.time_us.saturating_add(elapsed);
+        // (3) The caller resumes accumulating from the return.
+        match &caller_key {
+            Some(back) if profile_pattern_is_active(&reg.call_time_patterns, back) => {
+                reg.call_time_cursors.insert(
+                    pid.clone(),
+                    CallTimeFrame {
+                        mfa: back.clone(),
+                        entered_us: now_us,
+                    },
+                );
+            }
+            _ => {
+                reg.call_time_cursors.remove(pid);
+            }
         }
     }
 }

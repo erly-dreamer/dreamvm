@@ -607,6 +607,32 @@ previous answer attributed callees to a frame that was already gone. Non-tail
 calls are unaffected, and an armed `{return_trace}` does not change the answer
 on either engine.
 
+`call_time` and `call_memory` are now charged for an MFA served by an
+interpreter intercept. `erlang:put/2`, `persistent_term:get/1`, `code:which/1`,
+`file:read_file/1` and the rest of the ordered intercept chain are ordinary
+exported functions to OTP, which arms and reports them like any other, but DREAM
+opened neither per-process cursor for them: `trace_info({erlang, put, 2},
+call_time)` answered an empty list where OTP answers a row. An empty list is not
+a small number, because `tprof` drops absent rows, so the function vanished from
+the profile rather than reporting zero. Which arm of the chain claims an MFA is
+only decidable by running it, so the seam fires after the intercept body, and a
+cursor opened there would charge the caller with the callee's cost and the
+callee with the caller's next span. A finished call needs no cursor: the seam
+now charges the interval from both of its ends, flushing the caller as of the
+call's start and resuming it at the return. Hit counts are exact; the
+allocated-word column still counts only interpreter-built data, the same
+limitation every native body already had.
+
+A dynamic `apply(M, F, A)` whose target is `erlang:apply/2` is now counted once
+rather than twice. That entry was counted by a special case in the apply/3 path,
+added when the intercept chain ran no call-entry seam and nothing else would
+have counted it. The chain grew a seam, the special case stayed, and every
+profiling class reported 2 against OTP's 1. `eprof:profile/2` runs its workload
+through exactly that shape, so its `erlang.apply/2` row carried the doubled
+figure. The seam is now the single owner of the entry. A static
+`erlang:apply(Fun, Args)` still reports nothing at all, matching OTP, because it
+compiles to an instruction that never reaches the export entry.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing
