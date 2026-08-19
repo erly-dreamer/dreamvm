@@ -4863,7 +4863,6 @@ impl ProcessKernel {
             return false;
         }
         if self
-            .table
             .activate_child_process(pid, generation, dreamvm_process::ProcessStatus::Runnable)
             .is_err()
         {
@@ -6883,6 +6882,190 @@ impl ProcessKernel {
     /// Drain the transient BEAM apply runners abandoned by exiting fibers.
     pub(crate) fn take_pending_fiber_apply_cancels(&mut self) -> Vec<DreamPid> {
         self.table.take_pending_fiber_apply_cancels()
+    }
+
+    // -----------------------------------------------------------------------
+    // Scheduler-owned pending-work publication
+    //
+    // The store already carries this as `PendingResidentKind`, but its
+    // publication key is a generation-checked resident address rather than an
+    // exact pid: a retired slot can no longer be handed back at all, while a
+    // resident that left the work between publication and drain still can. The
+    // drains keep their own validation either way.
+    // -----------------------------------------------------------------------
+
+    /// Park one resident on an async BIF trap and publish it for the next poll.
+    ///
+    /// A scheduling write plus a publication rather than one call: under the
+    /// store the status flip names the resident's new run-lane membership and
+    /// the publication is a separate `Trap` marking.
+    pub(crate) fn install_pending_trap(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> bool {
+        self.table.install_pending_trap(pid, future)
+    }
+
+    /// Drain the published trap candidates.
+    ///
+    /// The drain validates every candidate, so a stale publication is
+    /// harmless; see [`Self::with_resident_ops`]'s `publish_pending_trap` for
+    /// the opposite obligation.
+    pub(crate) fn pids_with_pending_traps(&mut self) -> Vec<DreamPid> {
+        self.table.pids_with_pending_traps()
+    }
+
+    /// Drain the published parked-introspection candidates.
+    pub(crate) fn pids_with_pending_introspect(&mut self) -> Vec<DreamPid> {
+        self.table.pids_with_pending_introspect()
+    }
+
+    /// Drain the published spawn-intent candidates.
+    pub(crate) fn pids_with_spawn_intents(&mut self) -> Vec<DreamPid> {
+        self.table.pids_with_spawn_intents()
+    }
+
+    /// Re-publish a spawn intent that could not be consumed this pass.
+    pub(crate) fn publish_spawn_intent(&mut self, pid: &DreamPid) {
+        self.table.publish_spawn_intent(pid);
+    }
+
+    /// Take one resident's pending spawn intent.
+    pub(crate) fn take_spawn_intent(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<dreamvm_process::SpawnIntent> {
+        self.with_resident_mut(pid, |process| process.spawn_intent.take())
+            .flatten()
+    }
+
+    // -----------------------------------------------------------------------
+    // Timers
+    //
+    // These need no new store primitive. They are compositions whose ORDER is
+    // load-bearing: the wheel is armed before the minted ref is retained on
+    // the resident, so a resident that vanished in between leaves a lazy
+    // tombstone rather than a retained ref for a timer that was never armed.
+    // -----------------------------------------------------------------------
+
+    /// Fire every timer due at `now`, answering how many fired.
+    pub(crate) fn expire_timers(&mut self, now: u64) -> usize {
+        self.table.expire_timers(now)
+    }
+
+    /// Arm one resident's `receive ... after` timer and retain its resume IP.
+    pub(crate) fn arm_receive_timer(&mut self, pid: &DreamPid, deadline: u64, resume_ip: usize) {
+        self.table.arm_receive_timer(pid, deadline, resume_ip);
+    }
+
+    /// Take the post-`receive` resume IP a fired receive timer left behind.
+    ///
+    /// A plain resident write: `Some(ip)` only when `expire_timers` recorded a
+    /// timeout, and taking it makes a later wakeup drain idempotent.
+    pub(crate) fn take_receive_timeout_resume_ip(&mut self, pid: &DreamPid) -> Option<usize> {
+        self.with_resident_mut(pid, |process| process.receive_timed_out.take())
+            .flatten()
+    }
+
+    /// Arm a mailbox-await deadline for one resident.
+    ///
+    /// The minted ref is retained by the caller on the resident's await state,
+    /// not on `receive_timer`, which the bytecode `receive ... after` path
+    /// owns.
+    pub(crate) fn arm_await_timeout(&mut self, pid: &DreamPid, deadline: u64) -> Option<DreamRef> {
+        self.table.arm_await_timeout(pid, deadline)
+    }
+
+    /// Arm a timer that republishes one resident's fiber trap at `deadline`.
+    pub(crate) fn arm_fiber_wake(&mut self, pid: &DreamPid, deadline: u64) -> Option<DreamRef> {
+        self.table.arm_fiber_wake(pid, deadline)
+    }
+
+    /// Disarm one resident's fiber wake.
+    ///
+    /// A plain resident write, never scheduler-owned: the wheel keeps lazy
+    /// tombstones, so expiry observes the missing ref and does nothing.
+    pub(crate) fn clear_fiber_wake(&mut self, pid: &DreamPid) {
+        self.with_resident_mut(pid, |process| {
+            process.take_fiber_wake_timer();
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Pending-work limits
+    // -----------------------------------------------------------------------
+
+    /// Whether any resident carries explicit pending-work constraints.
+    ///
+    /// The store owes a membership-emptiness predicate here: the obvious
+    /// substitute collects a pid vector on a path both owners deliberately
+    /// keep allocation-free.
+    pub(crate) fn has_pending_work_limited_residents(&self) -> bool {
+        self.table.has_pending_work_limited_processes()
+    }
+
+    /// The pending-work limit in force for one resident.
+    ///
+    /// Reads the cached VM defaults and answers from them before reaching any
+    /// resident, so the common inherit-only path costs no lookup.
+    pub(crate) fn effective_pending_work_limit(
+        &self,
+        pid: &DreamPid,
+        kind: dreamvm_process::PendingWorkKind,
+    ) -> Option<dreamvm_process::PendingWorkLimit> {
+        self.table.effective_pending_work_limit(pid, kind)
+    }
+
+    // -----------------------------------------------------------------------
+    // Resident enumeration
+    // -----------------------------------------------------------------------
+
+    /// Every resident PID this owner holds.
+    pub(crate) fn resident_pids(&self) -> Vec<DreamPid> {
+        self.table.iter_pids().collect()
+    }
+
+    /// Read every resident in turn without collecting their identities.
+    ///
+    /// The allocation-free enumeration: `ResidentStore::visit_residents` is its
+    /// store counterpart. Use [`Self::resident_pids`] only when the caller
+    /// must keep the identities past the walk.
+    pub(crate) fn visit_residents(&self, visit: impl FnMut(&dreamvm_process::Process)) {
+        self.table.visit_residents(visit);
+    }
+
+    /// A stopped-scheduler snapshot of every resident, for crash rendering.
+    pub(crate) fn resident_snapshot(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
+        self.table.process_snapshot()
+    }
+
+    /// Activate one exact direct child after its scheduler attachment is
+    /// seated.
+    pub(crate) fn activate_child_process(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        active_status: ProcessStatus,
+    ) -> Result<(), dreamvm_process::PidActivationError> {
+        self.table
+            .activate_child_process(pid, generation, active_status)
+    }
+
+    /// Snapshot this stopped owner's physical lookup and route-authority work.
+    #[cfg(feature = "test-observability")]
+    pub(crate) fn resident_authority_observation(
+        &self,
+    ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
+        self.table.authority_observation()
+    }
+
+    /// Take and reset this stopped owner's physical authority counters.
+    #[cfg(feature = "test-observability")]
+    pub(crate) fn take_resident_authority_observation(
+        &mut self,
+    ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
+        self.table.take_authority_observation()
     }
 
     /// Whether this owner holds a live resident for `pid`.

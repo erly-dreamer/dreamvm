@@ -1700,7 +1700,7 @@ impl Scheduler {
                 // reach their deadline.
                 if self.kernel.state().timers().has_scheduled_slots() {
                     let now = dreamvm_timer::now_ms();
-                    self.kernel.table.expire_timers(now);
+                    self.kernel.expire_timers(now);
                 }
 
                 // Drain any signal wakeups that were enqueued by exit_process (e.g.
@@ -2072,7 +2072,7 @@ impl Scheduler {
             //
             // With no effective cap, the queue-length work is skipped and the
             // ordinary unbounded signal behavior is unchanged.
-            let sig_limit = self.kernel.table.effective_pending_work_limit(
+            let sig_limit = self.kernel.effective_pending_work_limit(
                 &erl_pid,
                 dreamvm_process::PendingWorkKind::PendingSignals,
             );
@@ -2894,7 +2894,7 @@ impl Scheduler {
             // `long_message_queue` monitor check above. Zero disables the cap.
             // A breach terminates the owner through the normal exit cascade;
             // no message is selectively dropped.
-            let limit = self.kernel.table.effective_pending_work_limit(
+            let limit = self.kernel.effective_pending_work_limit(
                 &erl_pid,
                 dreamvm_process::PendingWorkKind::PendingMessages,
             );
@@ -4198,7 +4198,6 @@ impl Scheduler {
                     }
                     let deadline = dreamvm_timer::now_ms().saturating_add(timeout_ms);
                     self.kernel
-                        .table
                         .arm_receive_timer(&erl_pid, deadline, timeout_ip);
                     self.pool.park(&erl_pid);
                     // Wake the daemon's idle select at the timer deadline. The
@@ -4271,7 +4270,7 @@ impl Scheduler {
                     // arriving mid-trap must NOT wake it prematurely. The SOLE
                     // exit from trap-park is `resume_completed_traps`.
                     self.finish_pending_fiber_bootstrap(&erl_pid);
-                    self.kernel.table.install_pending_trap(&erl_pid, future.0);
+                    self.kernel.install_pending_trap(&erl_pid, future.0);
                     if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                         task.interp.ip = resume_ip;
                     }
@@ -4293,7 +4292,7 @@ impl Scheduler {
                     // (`trap_wants_mailbox` is in the predicate).
                     let deadline = absolute_deadline(dreamvm_timer::now_ms(), spec.deadline_ms);
                     let timeout_ref =
-                        deadline.and_then(|d| self.kernel.table.arm_await_timeout(&erl_pid, d));
+                        deadline.and_then(|d| self.kernel.arm_await_timeout(&erl_pid, d));
                     self.kernel.with_rescheduled_resident_mut(&erl_pid, |proc| {
                         let removals_snapshot = proc.inbox.removals();
                         proc.mailbox_await = Some(Box::new(dreamvm_process::MailboxAwaitState {
@@ -6591,7 +6590,7 @@ mod same_process_continuation_tests {
         //     the check to `has_scheduled_slots()` (any armed timer blocks)
         //     flips this to `false`.
         let far = dreamvm_timer::now_ms().saturating_add(30_000);
-        sched.kernel.table.arm_receive_timer(&ticker, far, 0);
+        sched.kernel.arm_receive_timer(&ticker, far, 0);
         assert!(
             sched.can_fast_resume_inline(0),
             "R2c: a far-future timer must not throttle fast resume"
@@ -6604,7 +6603,7 @@ mod same_process_continuation_tests {
         //     Removing the due-timer test flips this to `true` and lets a hot
         //     loop run past a ticker whose deadline has arrived.
         let due = dreamvm_timer::now_ms().saturating_sub(1);
-        sched.kernel.table.arm_receive_timer(&spinner, due, 0);
+        sched.kernel.arm_receive_timer(&spinner, due, 0);
         assert!(
             !sched.can_fast_resume_inline(0),
             "anti-starvation: a DUE timer must suppress fast resume"
@@ -6683,7 +6682,7 @@ mod same_process_continuation_tests {
             proc.status = ProcessStatus::Waiting;
         }
         let due = dreamvm_timer::now_ms().saturating_sub(1);
-        sched.kernel.table.arm_receive_timer(&ticker, due, 0);
+        sched.kernel.arm_receive_timer(&ticker, due, 0);
 
         let result = sched.run_one_with_same_process_continuation(true);
         assert!(
@@ -6727,7 +6726,7 @@ mod same_process_continuation_tests {
         }
         // A 5s timeout, as gen_server:call arms -- far from due during the test.
         let far = dreamvm_timer::now_ms().saturating_add(5_000);
-        sched.kernel.table.arm_receive_timer(&waiter, far, 0);
+        sched.kernel.arm_receive_timer(&waiter, far, 0);
 
         let result = sched.run_one_with_same_process_continuation(true);
         assert!(matches!(result, RunResult::Yielded(ref p) if p == &spinner));
@@ -6771,7 +6770,6 @@ mod same_process_continuation_tests {
         let armed_at = Instant::now();
         sched
             .kernel
-            .table
             .arm_receive_timer(&waiter, dreamvm_timer::now_ms() + AFTER_MS, 0);
 
         // Budget/bound are deliberately loose: this asserts a correct impl fires

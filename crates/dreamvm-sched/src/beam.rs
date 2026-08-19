@@ -2876,10 +2876,12 @@ impl Scheduler {
     /// O(n_processes) but called once per idle drive loop iteration, not per
     /// process slot.
     pub fn has_pending_traps(&self) -> bool {
-        self.kernel.table.iter_pids().any(|pid| {
-            self.kernel.with_resident(&pid, |p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
-                .unwrap_or(false)
-        })
+        let mut parked = false;
+        self.kernel.visit_residents(|process| {
+            parked |= process.status == ProcessStatus::TrapWaiting
+                && process.pending_trap.is_some();
+        });
+        parked
     }
 
     /// Whether a parked trap is currently eligible for a scheduler poll.
@@ -2990,7 +2992,7 @@ impl Scheduler {
     pub fn process_authority_observation(
         &self,
     ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
-        self.kernel.table.authority_observation()
+        self.kernel.resident_authority_observation()
     }
 
     /// Take and reset the stopped process table's physical authority counters.
@@ -2998,7 +3000,7 @@ impl Scheduler {
     pub fn take_process_authority_observation(
         &mut self,
     ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
-        self.kernel.table.take_authority_observation()
+        self.kernel.take_resident_authority_observation()
     }
 
     /// Snapshot shared source activity advances after every sibling stops.
@@ -4268,12 +4270,11 @@ impl Scheduler {
         // on the calling thread. Keep its stopped snapshot visibly distinct
         // from the cooperative live path in `crashdump.rs`, which must enter
         // resident storage through `ResidentOps` at a scheduler slot boundary.
-        let resident_pids: Vec<_> = self.kernel.table.iter_pids().collect();
+        let resident_pids = self.kernel.resident_pids();
         let current_functions = self.crashdump_current_functions(&resident_pids);
         dump.processes = self
             .kernel
-            .table
-            .process_snapshot()
+            .resident_snapshot()
             .into_iter()
             .map(|s| {
                 let current_function = current_functions.get(&s.pid).cloned();
@@ -4461,7 +4462,7 @@ impl Scheduler {
     /// instruction after `wait_timeout`) into `c_p->i` on expiry
     /// (`emu/msg_instrs.tab` `wait.src`/`wait.int`).
     pub(crate) fn resume_after_timeout(&mut self, pid: &DreamPid) {
-        if let Some(timeout_ip) = self.kernel.table.take_receive_timeout_resume_ip(pid)
+        if let Some(timeout_ip) = self.kernel.take_receive_timeout_resume_ip(pid)
             && let Some(resident_pid) = self
                 .kernel.with_resident(pid, |process| process.pid.clone())
             && let Some(task) = self.pool.get_task_mut(&resident_pid)

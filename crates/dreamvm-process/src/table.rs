@@ -10378,6 +10378,18 @@ impl ProcessTable {
         self.processes.pids()
     }
 
+    /// Read every resident in turn without collecting their identities.
+    ///
+    /// The allocation-free enumeration a per-iteration scheduler question
+    /// wants, where [`Self::iter_pids`] is for a caller that must keep the
+    /// identities past the walk. The resident-store owner answers the same
+    /// question through its own slot scan.
+    pub fn visit_residents(&self, mut visit: impl FnMut(&Process)) {
+        for (_pid, process) in self.processes.iter() {
+            visit(process);
+        }
+    }
+
     /// The number of processes parked with a pending trap future.
     ///
     /// Identified by `TrapWaiting` status AND a non-`None` `pending_trap` -- the

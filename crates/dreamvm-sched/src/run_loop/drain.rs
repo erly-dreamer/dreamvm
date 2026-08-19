@@ -201,13 +201,13 @@ impl Scheduler {
     /// scheduler boundary.
     pub(super) fn enforce_fiber_pending_work_limits(&mut self) {
         let defaults = self.kernel.state().pending_work_defaults().get();
-        if defaults.is_empty() && !self.kernel.table.has_pending_work_limited_processes() {
+        if defaults.is_empty() && !self.kernel.has_pending_work_limited_residents() {
             return;
         }
         let candidates: Vec<_> = if defaults.is_empty() {
             self.kernel.pending_work_limited_pids()
         } else {
-            self.kernel.table.iter_pids().collect()
+            self.kernel.resident_pids()
         };
         let fibers: Vec<_> = candidates
             .into_iter()
@@ -1012,7 +1012,7 @@ impl Scheduler {
         pid: &DreamPid,
         kind: dreamvm_process::PendingWorkKind,
     ) -> Option<dreamvm_process::PendingWorkLimit> {
-        let limit = self.kernel.table.effective_pending_work_limit(pid, kind)?;
+        let limit = self.kernel.effective_pending_work_limit(pid, kind)?;
         let pending = self.kernel.with_resident(pid, |process| match kind {
             dreamvm_process::PendingWorkKind::PendingMessages => process.pending_message_len(),
             dreamvm_process::PendingWorkKind::PendingSignals => process.pending_signal_len(),
@@ -1256,7 +1256,7 @@ impl Scheduler {
     pub(super) fn serve_parked_check_process_code_requests(&mut self) {
         use dreamvm_resources::cross_sched::IntrospectItems;
 
-        for pid in self.kernel.table.pids_with_pending_introspect() {
+        for pid in self.kernel.pids_with_pending_introspect() {
             // Read the target's status to decide which non-CPC introspect
             // requests are served off-slot here vs. left for its own slot. Only
             // the off-slot statuses (which never reach a dispatch slot) are
@@ -1496,7 +1496,7 @@ impl Scheduler {
     /// Route or apply a record whose observation was just classified.
     fn route_classified_pid_signal(&mut self, routed: RoutedPidSignal, force_repost: bool) {
         let target = routed.target().clone();
-        if self.kernel.table.owns(&target) {
+        if self.kernel.contains_resident(&target) {
             if force_repost {
                 let Some(home) = Self::resolved_route_home(routed.route()) else {
                     #[cfg(feature = "test-observability")]
@@ -2449,7 +2449,7 @@ impl Scheduler {
 
         let pending_work_defaults = self.kernel.state().pending_work_defaults().get();
         let queue_checks_armed = !pending_work_defaults.is_empty()
-            || self.kernel.table.has_pending_work_limited_processes();
+            || self.kernel.has_pending_work_limited_residents();
 
         // A native host has no interpreter slot where the ordinary queue-cap
         // checks can run. Enforce the same owner-termination policy around its
@@ -4297,7 +4297,7 @@ impl Scheduler {
         let Some(deadline_ms) = self.fiber_eval_deadline(&fiber) else {
             return;
         };
-        self.kernel.table.clear_fiber_wake(&fiber);
+        self.kernel.clear_fiber_wake(&fiber);
         self.kernel.with_resident_mut(&fiber, |process| {
             let outcome = if dreamvm_timer::now_ms() >= deadline_ms {
                 FiberPark::Deliver(FiberDeliver::EvalTimedOut)
@@ -4322,7 +4322,7 @@ impl Scheduler {
         let Some(deadline_ms) = self.fiber_eval_deadline(&fiber) else {
             return;
         };
-        self.kernel.table.clear_fiber_wake(&fiber);
+        self.kernel.clear_fiber_wake(&fiber);
         self.kernel.with_resident_mut(&fiber, |process| {
             let outcome = if dreamvm_timer::now_ms() >= deadline_ms {
                 FiberPark::Deliver(FiberDeliver::EvalTimedOut)
@@ -6594,7 +6594,7 @@ impl Scheduler {
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
-        for pid in self.kernel.table.pids_with_pending_traps() {
+        for pid in self.kernel.pids_with_pending_traps() {
             // A fiber trap resumes through a dedicated branch: it
             // re-polls its `FiberFuture` under the ambient channel, gated by
             // `fiber_park`, and applies its next park desire to `Process`
@@ -6822,7 +6822,7 @@ impl Scheduler {
                 });
                 match message {
                     Some(term) => {
-                        self.kernel.table.clear_fiber_wake(pid);
+                        self.kernel.clear_fiber_wake(pid);
                         self.kernel.with_resident_mut(pid, |proc| {
                             proc.trap_wants_mailbox = false;
                         });
@@ -6830,7 +6830,7 @@ impl Scheduler {
                     }
                     None => {
                         if deadline_ms.is_some_and(|d| now >= d) {
-                            self.kernel.table.clear_fiber_wake(pid);
+                            self.kernel.clear_fiber_wake(pid);
                             self.kernel.with_resident_mut(pid, |proc| {
                                 proc.trap_wants_mailbox = false;
                             });
@@ -6957,7 +6957,7 @@ impl Scheduler {
                 runner,
                 deadline_ms,
             } if now >= deadline_ms => {
-                self.kernel.table.clear_fiber_wake(pid);
+                self.kernel.clear_fiber_wake(pid);
                 if let Some(runner) = runner {
                     if let Some(key) = self.apply_result_route_key(&runner) {
                         self.io.apply_result_routes.remove(&key);
@@ -7030,7 +7030,7 @@ impl Scheduler {
                     }
                 }
                 if pending.is_empty() {
-                    self.kernel.table.clear_fiber_wake(pid);
+                    self.kernel.clear_fiber_wake(pid);
                     return Some(build_multi_call_done(
                         servers,
                         replies,
@@ -7089,7 +7089,7 @@ impl Scheduler {
                     }
                 }
                 if pending.is_empty() {
-                    self.kernel.table.clear_fiber_wake(pid);
+                    self.kernel.clear_fiber_wake(pid);
                     Some(build_multi_call_done(
                         servers,
                         replies,
@@ -7144,7 +7144,7 @@ impl Scheduler {
             }
             Desire::SleepMs(ms) => {
                 let deadline_ms = now.saturating_add(ms);
-                let _ = self.kernel.table.arm_fiber_wake(pid, deadline_ms);
+                let _ = self.kernel.arm_fiber_wake(pid, deadline_ms);
                 self.schedule_timer_wake(ms);
                 self.kernel.with_resident_mut(pid, |proc| {
                     proc.set_fiber_park(FiberPark::Sleep { deadline_ms });
@@ -7153,7 +7153,7 @@ impl Scheduler {
             Desire::MailboxAny { deadline_ms } => {
                 let deadline = deadline_ms.map(|ms| now.saturating_add(ms));
                 if let Some(deadline) = deadline {
-                    let _ = self.kernel.table.arm_fiber_wake(pid, deadline);
+                    let _ = self.kernel.arm_fiber_wake(pid, deadline);
                 }
                 if let Some(ms) = deadline_ms {
                     self.schedule_timer_wake(ms);
@@ -7171,7 +7171,7 @@ impl Scheduler {
                 // flag, which `resolve_mailbox_await` reads on the next poll.
                 let deadline = super::absolute_deadline(now, deadline_ms);
                 let timeout_ref =
-                    deadline.and_then(|d| self.kernel.table.arm_await_timeout(pid, d));
+                    deadline.and_then(|d| self.kernel.arm_await_timeout(pid, d));
                 if let Some(ms) = deadline_ms {
                     self.schedule_timer_wake(ms);
                 }
@@ -7241,7 +7241,7 @@ impl Scheduler {
                 deadline_ms,
             } => {
                 let deadline_ms = now.saturating_add(deadline_ms);
-                let _ = self.kernel.table.arm_fiber_wake(pid, deadline_ms);
+                let _ = self.kernel.arm_fiber_wake(pid, deadline_ms);
                 self.schedule_timer_wake(deadline_ms.saturating_sub(now));
                 if self
                     .kernel
@@ -7692,7 +7692,7 @@ impl Scheduler {
         // Arm the deadline and selective reference wait, then park.
         let now = dreamvm_timer::now_ms();
         let deadline = super::absolute_deadline(now, deadline_ms);
-        let timeout_ref = deadline.and_then(|d| self.kernel.table.arm_await_timeout(pid, d));
+        let timeout_ref = deadline.and_then(|d| self.kernel.arm_await_timeout(pid, d));
         if let Some(ms) = deadline_ms {
             self.schedule_timer_wake(ms);
         }
@@ -7762,7 +7762,7 @@ impl Scheduler {
         if !pending.is_empty()
             && let Some(deadline) = deadline_abs
         {
-            let _ = self.kernel.table.arm_fiber_wake(pid, deadline);
+            let _ = self.kernel.arm_fiber_wake(pid, deadline);
             self.schedule_timer_wake(deadline.saturating_sub(dreamvm_timer::now_ms()));
         }
         self.kernel.with_resident_mut(pid, |proc| {
@@ -8410,7 +8410,7 @@ impl Scheduler {
     pub(super) fn drain_spawn_intents(&mut self) {
         // Published candidates with pending spawn intents. The index is
         // mutation-driven, so the empty slot path does not scan every process.
-        let pids_with_intents: Vec<DreamPid> = self.kernel.table.pids_with_spawn_intents();
+        let pids_with_intents: Vec<DreamPid> = self.kernel.pids_with_spawn_intents();
 
         for pid in pids_with_intents {
             let Some(pid_identity) = self.kernel.resident_pid(&pid) else {
@@ -8420,13 +8420,13 @@ impl Scheduler {
                 if self
                     .kernel.with_resident(&pid, |proc| proc.spawn_intent.is_some()).unwrap_or(false)
                 {
-                    self.kernel.table.publish_spawn_intent(&pid);
+                    self.kernel.publish_spawn_intent(&pid);
                 }
                 continue;
             }
 
             // Take the intent, clearing it from the process.
-            let intent = match self.kernel.table.take_spawn_intent(&pid) {
+            let intent = match self.kernel.take_spawn_intent(&pid) {
                 Some(intent) => intent,
                 None => continue,
             };

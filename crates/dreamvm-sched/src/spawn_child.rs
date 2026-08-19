@@ -1332,7 +1332,6 @@ pub(crate) fn activate_child(
                 return Err(ChildAdmissionError::ActivationFailed);
             }
             scheduler_kernel_mut(scheduler)
-                .table
                 .activate_child_process(
                     pid,
                     generation,

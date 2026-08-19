@@ -380,8 +380,14 @@ fn scheduler_quiescent_crashdump_keeps_the_stopped_snapshot_explicit() {
     assert!(!source.contains("pub fn fill_crashdump(&self"));
 
     let body = function_body(&source, "pub fn fill_quiescent_crashdump(&self");
-    assert!(body.contains("self.kernel.table.iter_pids()"));
-    assert!(body.contains(".process_snapshot()"));
+    // Two owned reads through the owner, taken while the scheduler is stopped
+    // on this thread. Naming the owner rather than its storage is what lets the
+    // resident-store cutover leave this path alone; the guard is that it stays
+    // a snapshot, not that it stays a table.
+    assert!(body.contains("self.kernel.resident_pids()"));
+    // The receiver is on its own line once rustfmt wraps the chain, so match
+    // the method rather than the whole path.
+    assert!(body.contains(".resident_snapshot()"));
     assert!(body.contains("self.crashdump_current_functions(&resident_pids)"));
     assert!(!body.contains("ResidentOps::bind"));
 }
