@@ -836,6 +836,21 @@ flake means the isolation is incomplete.
 
   Until that lands, a `gen_sctp` regression will not be caught by anything.
 
+- **`corpus reap` cannot see another slot's orphans.** `cargo xtask corpus reap`
+  resolves its search root from the invoking worktree's own Cargo target
+  directory, so a lane can only find leftovers it produced itself. Orphans are
+  the case where that is exactly wrong: an interrupted harness reparents its
+  emulators to pid 1, they keep spinning cores under whichever slot's
+  `corpus-run` tree they were started in, and every OTHER lane on the host pays
+  for them while being structurally unable to find them. Observed on
+  2026-08-19: five `erl` processes from three separate interrupted runs, up to
+  3h45m old, invisible to a clean `reap --check` two slots away. The reaper
+  already identifies a process by the work directory in its argv rather than by
+  parentage, so the search is not the hard part; what is missing is a way to
+  name more than one root. An `--all-slots` mode over the sibling target
+  directories, or an explicit root argument, would let the integrator sweep the
+  host, which is the only position from which the whole set is visible.
+
 - **Two `process_kernel` HTTP-builder tests are red, and they are not ours.**
   `on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy` asserts
   512 young-heap words and gets 0;
@@ -889,6 +904,7 @@ flake means the isolation is incomplete.
   wrong. The missing-lock path already gets this right -- `--locked requires a
   readable <path>` names the committed file and the remedy -- so the stale path
   should say the matching thing.
+
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.
