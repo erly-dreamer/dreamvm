@@ -24,13 +24,13 @@ use dreamvm_bif_traits::{
 };
 use dreamvm_error::Exception;
 use dreamvm_process::{GcInfoSnapshot, PreparedNifSend};
-use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, OffHeapTerm, Pid as DreamPid, ReprView, ResourceRef, Term};
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
 use dreamvm_trace::registry::{
     CallMemoryFrame, CallTimeFrame, EventTracing, MatchSpecValue, MetaPattern, MetaTracer, MfaKey,
-    ProfilePatternState, SESSION_DEFAULT, SessionMap, TraceRegistry, TraceSessionHandle,
-    monotonic_micros,
+    OnLoadPattern, ProfilePatternState, SESSION_DEFAULT, SessionMap, TraceRegistry,
+    TraceSessionHandle, monotonic_micros,
 };
 use erly_symbols::Atom;
 
@@ -112,6 +112,26 @@ fn call_memory_session_delta(delta: i64) {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                     Some(v.saturating_sub((-delta) as u64))
                 });
+    }
+}
+
+/// Notify that a session's `on_load` pattern was installed (or removed).
+///
+/// Writes through to the current VM's `sessions_with_on_load` counter, which
+/// is what keeps `forget_module_breakpoints` free for a VM that traces nothing:
+/// an on-load pattern installs no breakpoint anywhere until a module loads, so
+/// none of the other four counters can stand in for it.
+fn on_load_session_delta(delta: i64) {
+    let vm = trace_vm();
+    if delta > 0 {
+        vm.sessions_with_on_load
+            .fetch_add(delta as u64, Ordering::Relaxed);
+    } else {
+        let _ = vm
+            .sessions_with_on_load
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub((-delta) as u64))
+            });
     }
 }
 
@@ -1749,21 +1769,16 @@ pub fn forget_module_breakpoints(module: &str) {
     let any_installed = vm.sessions_with_patterns.load(Ordering::Relaxed) != 0
         || vm.sessions_with_call_count.load(Ordering::Relaxed) != 0
         || vm.sessions_with_call_time.load(Ordering::Relaxed) != 0
-        || vm.sessions_with_call_memory.load(Ordering::Relaxed) != 0;
+        || vm.sessions_with_call_memory.load(Ordering::Relaxed) != 0
+        || vm.sessions_with_on_load.load(Ordering::Relaxed) != 0;
     if !any_installed {
         return;
     }
 
     let mut map = vm.trace.write().unwrap();
-    let mut ordinary_delta = 0i64;
-    let mut count_delta = 0i64;
-    let mut time_delta = 0i64;
-    let mut memory_delta = 0i64;
+    let mut transitions: Vec<(ArmedClasses, ArmedClasses)> = Vec::new();
     for reg in map.0.values_mut() {
-        let had_ordinary = ordinary_patterns_active(reg);
-        let had_count = profile_patterns_have_active(&reg.call_count_patterns);
-        let had_time = profile_patterns_have_active(&reg.call_time_patterns);
-        let had_memory = profile_patterns_have_active(&reg.call_memory_patterns);
+        let before = ArmedClasses::sample(reg);
 
         forget_module_in_ordinary_surface(&mut reg.patterns, module);
         forget_module_in_ordinary_surface(&mut reg.local_patterns, module);
@@ -1785,26 +1800,18 @@ pub fn forget_module_breakpoints(module: &str) {
         reg.call_times.retain(|key, _| key.module != module);
         reg.call_memories.retain(|key, _| key.module != module);
 
-        ordinary_delta -= i64::from(had_ordinary && !ordinary_patterns_active(reg));
-        count_delta -=
-            i64::from(had_count && !profile_patterns_have_active(&reg.call_count_patterns));
-        time_delta -= i64::from(had_time && !profile_patterns_have_active(&reg.call_time_patterns));
-        memory_delta -=
-            i64::from(had_memory && !profile_patterns_have_active(&reg.call_memory_patterns));
+        // OTP's `set_on_load_trace_pattern` runs after the staging commit, so
+        // the replay follows the prune within the same generation change: the
+        // prune says this generation starts clean, and an on-load pattern is
+        // the one thing entitled to arm it again.
+        replay_on_load_pattern(reg, module);
+
+        transitions.push((before, ArmedClasses::sample(reg)));
     }
     drop(map);
 
-    if ordinary_delta != 0 {
-        session_pattern_count_delta(ordinary_delta);
-    }
-    if count_delta != 0 {
-        call_count_session_delta(count_delta);
-    }
-    if time_delta != 0 {
-        call_time_session_delta(time_delta);
-    }
-    if memory_delta != 0 {
-        call_memory_session_delta(memory_delta);
+    for (before, after) in transitions {
+        publish_armed_deltas(before, after);
     }
 }
 
@@ -2080,6 +2087,20 @@ fn apply_trace_pattern_body_with_exports(
     }
     let msv = parse_match_spec(match_spec)?;
 
+    // `pause` and `restart` are profile operations only when a profile class
+    // is selected. On a local, meta, or global trace surface OTP installs an
+    // unconditional pattern for both atoms. Keep the raw operation available
+    // for the profile state machine while publishing `Enable` to that second
+    // surface. OTP carries the same distinction as an integer: `false` is
+    // `on = 0`, `true` / `[]` / a compiled program is `ERTS_BREAK_SET` (1), and
+    // `restart` / `pause` are the two larger `ERTS_BREAK_*` values
+    // (`beam_bp.h:106`), which the `on_load` merge below reads as
+    // "requested, but adds no profile class".
+    let is_pause = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "pause");
+    let is_restart =
+        matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "restart");
+    let is_false = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "false");
+
     // OTP validates flags first, then compiles a real match specification with
     // a dialect selected from the raw target, and only then validates and
     // dispatches the MFA, event, or on-load subject. Keep the compiler in
@@ -2169,12 +2190,31 @@ fn apply_trace_pattern_body_with_exports(
         return Ok(Term::int(1));
     }
 
-    // `on_load`: accepted without error so that callers such as
-    // `tprof:profile/4` do not crash (Gap 1 in tprof_probe.rs), but DREAM
-    // does not yet apply deferred patterns at module-load time.  Return 0
-    // (no functions matched), which is the OTP convention when the on_load
-    // pattern is set to false / no matching functions exist.
+    // `on_load` names no function, so it matches none and always answers 0
+    // (`erl_bif_trace.c`'s `MFA == am_on_load` branch sets `matches = 0`
+    // before returning). What it does instead is record the request on the
+    // session, for the module-registration seam to replay.
     if matches!(&subject, TracePatternSubject::OnLoad) {
+        let vm = trace_vm();
+        let mut map = vm.trace.write().unwrap();
+        let reg = trace_registry_mut(&mut map, session_id)?;
+        let was_on = reg.on_load.is_on;
+        change_on_load_pattern(
+            &mut reg.on_load,
+            &msv,
+            &pflags,
+            OnLoadRequest {
+                off: is_false,
+                adds_profile_classes: !is_false && !is_pause && !is_restart,
+            },
+        );
+        let now_on = reg.on_load.is_on;
+        drop(map);
+        match (was_on, now_on) {
+            (false, true) => on_load_session_delta(1),
+            (true, false) => on_load_session_delta(-1),
+            _ => {}
+        }
         return Ok(Term::int(0));
     }
 
@@ -2186,10 +2226,6 @@ fn apply_trace_pattern_body_with_exports(
     else {
         unreachable!("event and on-load subjects return above")
     };
-
-    let call_count_flag = pflags.call_count;
-    let call_time_flag = pflags.call_time;
-    let call_memory_flag = pflags.call_memory;
 
     // The subject grammar admits every BEAM small integer, but only a
     // representable concrete arity can name a loaded function. `u32::MAX` is
@@ -2254,15 +2290,279 @@ fn apply_trace_pattern_body_with_exports(
         },
     };
 
-    // `pause` and `restart` are profile operations only when a profile class
-    // is selected. On a local, meta, or global trace surface OTP installs an
-    // unconditional pattern for both atoms. Keep the raw operation available
-    // for the profile state machine while publishing `Enable` to that second
-    // surface.
-    let is_pause = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "pause");
-    let is_restart =
-        matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "restart");
-    let is_false = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "false");
+    let before = ArmedClasses::sample(reg);
+    apply_pattern_to_registry(reg, &key, &msv, &pflags, is_pause, is_restart, is_false);
+    let after = ArmedClasses::sample(reg);
+    drop(map);
+    publish_armed_deltas(before, after);
+
+    Ok(Term::int(match_count as i64))
+}
+
+/// What one `trace_pattern(on_load, How, FlagList)` call asks of the stored
+/// pattern, reduced from the raw `How` atom.
+///
+/// OTP encodes both bits in one integer `on`: `false` is 0, `true` / `[]` / a
+/// compiled program is `ERTS_BREAK_SET` (1), and `restart` / `pause` are the
+/// larger `ERTS_BREAK_*` values (`beam_bp.h:106`). The merge tests `on` for
+/// truth to decide add-vs-remove, and separately tests `on == 1` to decide
+/// whether the profile classes come along, so `pause` on an on-load pattern
+/// keeps the classes it already had and adds none.
+#[derive(Clone, Copy, Debug)]
+struct OnLoadRequest {
+    /// `How` was `false`: remove the named classes.
+    off: bool,
+    /// `How` was `true`, `[]`, or a match spec, so `call_count`, `call_time`
+    /// and `call_memory` in the flag list take effect. `pause` and `restart`
+    /// clear this while remaining "on".
+    adds_profile_classes: bool,
+}
+
+/// Merge one `trace_pattern(on_load, ...)` request into the session's stored
+/// on-load pattern.
+///
+/// A mirror of `change_on_load_trace_pattern` (`erl_bif_trace.c`), including
+/// its four-way transition table, because the observable read-back through
+/// `trace_info(on_load, _)` exposes every branch of it. The two match-spec
+/// slots are stored separately and updated on different conditions, exactly as
+/// OTP keeps `on_load_match_spec` (written when the request names `local` or
+/// the global scope) apart from `on_load_meta_match_spec` (written when it
+/// names `meta`, cleared when a global request replaces the whole pattern).
+///
+/// Measured against OTP 29.0.5; the transitions the differential pins include
+/// `[local]` with a match spec followed by `[call_count]` leaving
+/// `{traced, local}` and the spec intact while adding the counter, `pause`
+/// leaving `{call_count, true}` where `false` clears it, and a later global
+/// request replacing every breakpoint class at once.
+fn change_on_load_pattern(
+    on_load: &mut OnLoadPattern,
+    msv: &MatchSpecValue,
+    pflags: &PatternFlags,
+    request: OnLoadRequest,
+) {
+    // OTP stores the COMPILED program, which is NULL for `true`, `false`,
+    // `pause` and `restart` alike, so all four clear whichever slot they touch.
+    let source = match msv {
+        MatchSpecValue::MatchSpec(source) => Some(source.clone()),
+        MatchSpecValue::Enable | MatchSpecValue::Disable => None,
+    };
+    let wants_meta = pflags.meta_tracer.is_some();
+
+    if pflags.local || !pflags.breakpoint {
+        on_load.match_spec = source.clone();
+    }
+    if wants_meta {
+        on_load.meta_match_spec = source;
+        on_load.meta_tracer = pflags.meta_tracer.clone();
+    } else if !pflags.breakpoint {
+        on_load.meta_match_spec = None;
+        on_load.meta_tracer = None;
+    }
+
+    match (on_load.breakpoint, pflags.breakpoint) {
+        // Breakpoint trace -> breakpoint trace: merge class by class.
+        (true, true) => {
+            if request.off {
+                on_load.local &= !pflags.local;
+                on_load.meta &= !wants_meta;
+                on_load.call_count &= !pflags.call_count;
+                on_load.call_time &= !pflags.call_time;
+                on_load.call_memory &= !pflags.call_memory;
+                on_load.breakpoint = on_load.local
+                    || on_load.meta
+                    || on_load.call_count
+                    || on_load.call_time
+                    || on_load.call_memory;
+                if !on_load.breakpoint {
+                    on_load.is_on = false;
+                }
+            } else {
+                on_load.local |= pflags.local;
+                on_load.meta |= wants_meta;
+                if request.adds_profile_classes {
+                    on_load.call_count |= pflags.call_count;
+                    on_load.call_time |= pflags.call_time;
+                    on_load.call_memory |= pflags.call_memory;
+                }
+            }
+        }
+        // Global call trace -> global call trace: only the on/off bit moves.
+        (false, false) => on_load.is_on = !request.off,
+        // Breakpoint trace -> global call trace: a struct copy of the incoming
+        // (all-false) breakpoint flags. A `false` global request against a
+        // breakpoint pattern is a no-op on OTP, so it is one here.
+        (true, false) => {
+            if !request.off {
+                on_load.breakpoint = false;
+                on_load.local = false;
+                on_load.meta = false;
+                on_load.call_count = false;
+                on_load.call_time = false;
+                on_load.call_memory = false;
+                on_load.is_on = true;
+            }
+        }
+        // Global call trace -> breakpoint trace: replace outright.
+        (false, true) => {
+            if !request.off {
+                on_load.local = pflags.local;
+                on_load.meta = wants_meta;
+                on_load.call_count = request.adds_profile_classes && pflags.call_count;
+                on_load.call_time = request.adds_profile_classes && pflags.call_time;
+                on_load.call_memory = request.adds_profile_classes && pflags.call_memory;
+                on_load.breakpoint = on_load.local
+                    || on_load.meta
+                    || on_load.call_count
+                    || on_load.call_time
+                    || on_load.call_memory;
+                on_load.is_on = on_load.breakpoint;
+            }
+        }
+    }
+}
+
+/// Replay a session's stored on-load pattern over `module`, whose code has just
+/// become current.
+///
+/// This is OTP's `set_on_load_trace_pattern` (`beam_bif_load.c:944`): for every
+/// session carrying an on-load pattern it calls `erts_set_trace_pattern` with
+/// `specified = 1` -- a module-scope `{M,'_','_'}` spec -- `on = 1`, and the
+/// session's stored flags, match spec and meta tracer. It runs from
+/// `staging_epilogue` AFTER `erts_commit_staging_code_ix`, which is why the
+/// caller here runs it after the prune: the prune expresses "this generation
+/// starts with no breakpoints", and the replay is the one thing that is allowed
+/// to put some back.
+///
+/// The ordinary and meta surfaces share one match-spec value here, where OTP
+/// carries two. The session keeps both, and `trace_info(on_load,
+/// meta_match_spec)` reads the meta one back; what is collapsed is only the
+/// value handed to the per-module meta record, which nothing evaluates while
+/// meta events are retained rather than executed. When meta execution lands,
+/// this call gains the second source.
+fn replay_on_load_pattern(reg: &mut TraceRegistry, module: &str) {
+    if !reg.on_load.is_on {
+        return;
+    }
+    let on_load = reg.on_load.clone();
+    let pflags = PatternFlags {
+        call_count: on_load.call_count,
+        call_time: on_load.call_time,
+        call_memory: on_load.call_memory,
+        local: on_load.local,
+        meta_tracer: if on_load.meta {
+            on_load.meta_tracer.clone()
+        } else {
+            None
+        },
+        breakpoint: on_load.breakpoint,
+        global: !on_load.breakpoint,
+    };
+    let msv = match on_load.match_spec {
+        Some(source) => MatchSpecValue::MatchSpec(source),
+        None => MatchSpecValue::Enable,
+    };
+    apply_pattern_to_registry(
+        reg,
+        &module_scope_key(module),
+        &msv,
+        &pflags,
+        false,
+        false,
+        false,
+    );
+}
+
+/// Which breakpoint classes a session still has armed.
+///
+/// The four VM-level fast-path counters
+/// (`sessions_with_patterns`, `sessions_with_call_count`,
+/// `sessions_with_call_time`, `sessions_with_call_memory`) count SESSIONS, not
+/// patterns, so they move only on a session's 0->1 and 1->0 transitions. Every
+/// registry mutation therefore has to be bracketed by a sample rather than
+/// counted as it goes: a single `forget_module_breakpoints` call can drop a
+/// session's last pattern and then have the on-load replay install a new one,
+/// which is a net no-change that a per-step count would report as a spurious
+/// decrement followed by a spurious increment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ArmedClasses {
+    ordinary: bool,
+    call_count: bool,
+    call_time: bool,
+    call_memory: bool,
+}
+
+impl ArmedClasses {
+    fn sample(reg: &TraceRegistry) -> Self {
+        Self {
+            ordinary: ordinary_patterns_active(reg),
+            call_count: profile_patterns_have_active(&reg.call_count_patterns),
+            call_time: profile_patterns_have_active(&reg.call_time_patterns),
+            call_memory: profile_patterns_have_active(&reg.call_memory_patterns),
+        }
+    }
+}
+
+/// `1` for an off->on transition, `-1` for on->off, `0` for no change.
+fn armed_delta(before: bool, after: bool) -> i64 {
+    i64::from(after) - i64::from(before)
+}
+
+/// Publish the four session-counter transitions for one bracketed mutation.
+///
+/// Call with the write lock released: these touch VM-level atomics, not the
+/// registry map.
+fn publish_armed_deltas(before: ArmedClasses, after: ArmedClasses) {
+    for (delta, publish) in [
+        (
+            armed_delta(before.ordinary, after.ordinary),
+            session_pattern_count_delta as fn(i64),
+        ),
+        (
+            armed_delta(before.call_count, after.call_count),
+            call_count_session_delta as fn(i64),
+        ),
+        (
+            armed_delta(before.call_time, after.call_time),
+            call_time_session_delta as fn(i64),
+        ),
+        (
+            armed_delta(before.call_memory, after.call_memory),
+            call_memory_session_delta as fn(i64),
+        ),
+    ] {
+        if delta != 0 {
+            publish(delta);
+        }
+    }
+}
+
+/// Publish one resolved pattern operation into a session's registry.
+///
+/// Shared by the two callers that resolve a pattern to a concrete key: the
+/// `trace_pattern/3,4` MFA subject, which resolves `key` from the caller's
+/// MFA spec, and the `on_load` replay at the module-registration seam, which
+/// resolves it to `{M,'_','_'}` for the module whose code just became current.
+/// OTP reaches the same publication from both directions -- `set_on_load_trace_pattern`
+/// (`beam_bif_load.c`) calls `erts_set_trace_pattern` with `specified = 1` and
+/// the session's stored on-load flags -- so the surfaces, the clear-conflicting-
+/// class rules, and the fast-path session counters must not diverge between them.
+///
+/// `is_pause`, `is_restart` and `is_false` carry the raw match-spec atom that
+/// `msv` alone cannot express: `pause` and `false` both classify as
+/// [`MatchSpecValue::Disable`] but mean different things to a profile class.
+fn apply_pattern_to_registry(
+    reg: &mut TraceRegistry,
+    key: &MfaKey,
+    msv: &MatchSpecValue,
+    pflags: &PatternFlags,
+    is_pause: bool,
+    is_restart: bool,
+    is_false: bool,
+) {
+    let call_count_flag = pflags.call_count;
+    let call_time_flag = pflags.call_time;
+    let call_memory_flag = pflags.call_memory;
+
     let trace_surface_msv = if is_pause || is_restart {
         MatchSpecValue::Enable
     } else {
@@ -2283,34 +2583,17 @@ fn apply_trace_pattern_body_with_exports(
     let local_pattern_requested = pflags.local;
     let activating_breakpoint = pflags.breakpoint && !is_false;
     let clear_all_classes = global_pattern_requested && !is_false;
-    let had_active = reg
-        .patterns
-        .values()
-        .chain(reg.local_patterns.values())
-        .any(|value| !matches!(value, MatchSpecValue::Disable));
-
     if activating_breakpoint {
-        replace_pattern_coverage(&mut reg.patterns, &key, MatchSpecValue::Disable);
+        replace_pattern_coverage(&mut reg.patterns, key, MatchSpecValue::Disable);
     }
     if global_pattern_requested {
-        replace_pattern_coverage(&mut reg.patterns, &key, trace_surface_msv.clone());
+        replace_pattern_coverage(&mut reg.patterns, key, trace_surface_msv.clone());
     }
     if local_pattern_requested {
-        replace_pattern_coverage(&mut reg.local_patterns, &key, trace_surface_msv.clone());
+        replace_pattern_coverage(&mut reg.local_patterns, key, trace_surface_msv.clone());
     }
     if clear_all_classes {
-        replace_pattern_coverage(&mut reg.local_patterns, &key, MatchSpecValue::Disable);
-    }
-
-    let has_active = reg
-        .patterns
-        .values()
-        .chain(reg.local_patterns.values())
-        .any(|value| !matches!(value, MatchSpecValue::Disable));
-    match (had_active, has_active) {
-        (false, true) => session_pattern_count_delta(1),
-        (true, false) => session_pattern_count_delta(-1),
-        _ => {}
+        replace_pattern_coverage(&mut reg.local_patterns, key, MatchSpecValue::Disable);
     }
 
     // Meta tracing is a separate OTP breakpoint class
@@ -2321,7 +2604,7 @@ fn apply_trace_pattern_body_with_exports(
     if let Some(meta_tracer) = pflags.meta_tracer.clone() {
         if is_false {
             reg.meta_patterns
-                .retain(|other, _| !pattern_key_covers(&key, other));
+                .retain(|other, _| !pattern_key_covers(key, other));
         } else {
             reg.meta_patterns.insert(
                 key.clone(),
@@ -2366,22 +2649,21 @@ fn apply_trace_pattern_body_with_exports(
     // pattern with `false` does not touch those breakpoint surfaces.
     if clear_all_classes {
         reg.meta_patterns
-            .retain(|other, _| !pattern_key_covers(&key, other));
+            .retain(|other, _| !pattern_key_covers(key, other));
     }
 
     let shared = if matches!(
         breakpoint_op,
         ProfileBreakpointOp::Pause | ProfileBreakpointOp::Restart
     ) {
-        shared_breakpoint_view(reg, &key)
+        shared_breakpoint_view(reg, key)
     } else {
         Vec::new()
     };
 
-    let had_call_count = profile_patterns_have_active(&reg.call_count_patterns);
     if call_count_flag || clear_all_classes {
         apply_profile_breakpoint_op(
-            &key,
+            key,
             if call_count_flag {
                 breakpoint_op
             } else {
@@ -2392,12 +2674,6 @@ fn apply_trace_pattern_body_with_exports(
             &mut reg.call_counts,
         );
     }
-    let has_call_count = profile_patterns_have_active(&reg.call_count_patterns);
-    match (had_call_count, has_call_count) {
-        (false, true) => call_count_session_delta(1),
-        (true, false) => call_count_session_delta(-1),
-        _ => {}
-    }
 
     // call_time tracking: the `:eprof` substrate. eprof installs `[call_time]`
     // on the `{'_','_','_'}` wildcard, runs the workload, then `pause`s and
@@ -2406,10 +2682,9 @@ fn apply_trace_pattern_body_with_exports(
     // on every set (`set_function_break`'s `ERTS_BPF_TIME_TRACE` arm calls
     // `bp_hash_reset(&bp->time)`), so a second `eprof:profile/*` in the same VM
     // starts from zero rather than inheriting the first run's samples.
-    let had_call_time = profile_patterns_have_active(&reg.call_time_patterns);
     if call_time_flag || clear_all_classes {
         apply_profile_breakpoint_op(
-            &key,
+            key,
             if call_time_flag {
                 breakpoint_op
             } else {
@@ -2419,12 +2694,6 @@ fn apply_trace_pattern_body_with_exports(
             &mut reg.call_time_patterns,
             &mut reg.call_times,
         );
-    }
-    let has_call_time = profile_patterns_have_active(&reg.call_time_patterns);
-    match (had_call_time, has_call_time) {
-        (false, true) => call_time_session_delta(1),
-        (true, false) => call_time_session_delta(-1),
-        _ => {}
     }
 
     // call_memory tracking: the OTP 27+ `tprof` `call_memory` type.
@@ -2442,10 +2711,9 @@ fn apply_trace_pattern_body_with_exports(
     // Words are non-zero for allocating MFAs, so `tprof`'s `combine_trace` keeps
     // every function (it dropped them all when DREAM returned `{call_memory,
     // false}`, and the `Words > 0` filter dropped them when Words was 0).
-    let had_call_memory = profile_patterns_have_active(&reg.call_memory_patterns);
     if call_memory_flag || clear_all_classes {
         apply_profile_breakpoint_op(
-            &key,
+            key,
             if call_memory_flag {
                 breakpoint_op
             } else {
@@ -2456,14 +2724,6 @@ fn apply_trace_pattern_body_with_exports(
             &mut reg.call_memories,
         );
     }
-    let has_call_memory = profile_patterns_have_active(&reg.call_memory_patterns);
-    match (had_call_memory, has_call_memory) {
-        (false, true) => call_memory_session_delta(1),
-        (true, false) => call_memory_session_delta(-1),
-        _ => {}
-    }
-
-    Ok(Term::int(match_count as i64))
 }
 
 /// Count the functions a `trace_pattern/3` MFA-spec matches, the integer the
@@ -2878,6 +3138,17 @@ pub(crate) fn trace_info_body(
                 (true, None) => atom_named("true"),
             };
             Ok(Term::tuple(vec![atom_named("match_spec"), ms_val]))
+        }
+
+        ReprView::Atom(a) if a.atom().as_str() == "on_load" => {
+            let on_load = {
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                map.get(session_id)
+                    .map(|reg| reg.on_load.clone())
+                    .unwrap_or_default()
+            };
+            trace_info_on_load_item(item, &item_name, &on_load)
         }
 
         ReprView::Atom(_) => Ok(Term::tuple(vec![item.clone(), atom_undefined()])),
@@ -3302,6 +3573,94 @@ fn trace_info_mfa_match_spec(key: &MfaKey, session_id: u64) -> Term {
 ///
 /// OTP source: `erl_bif_trace.c::trace_info_func` `am_all` branch builds the
 /// list in this exact order via repeated CONS.
+/// `trace_info(on_load, Item)` -- read back a session's deferred pattern.
+///
+/// `on_load` is a pseudo-function, so the answers describe the stored request
+/// rather than any breakpoint. Two shapes of OTP's are load-bearing here and
+/// both are pinned by the differential:
+///
+///   - With NO on-load pattern installed, EVERY item answers `{Item, false}`,
+///     including `all` and an item name that is otherwise `badarg`.
+///     `trace_info_on_load` (`erl_bif_trace.c:2319`) returns before its
+///     `switch`, so the item is never validated on that path.
+///   - `all` reports FIVE items, not seven: `traced`, `match_spec`, `meta`,
+///     `meta_match_spec` and `call_count`. `call_time` and `call_memory` are
+///     readable individually and absent from `all`, which the same function's
+///     `am_all` arm builds by hand.
+///
+/// Measured against OTP 29.0.5 rather than inferred; the differential asserts
+/// the oracle's own answers before comparing.
+fn trace_info_on_load_item(
+    item: &Term,
+    item_name: &str,
+    on_load: &OnLoadPattern,
+) -> Result<Term, Exception> {
+    let answer = |value: Term| Ok(Term::tuple(vec![item.clone(), value]));
+    if !on_load.is_on {
+        return answer(atom_named("false"));
+    }
+
+    // A stored source is reported as its own list; an unconditional request
+    // reports `[]`, the empty match spec OTP's `true` short form stands for.
+    let source_or_empty = |source: &Option<OffHeapTerm>| match source {
+        Some(source) => source.as_term().clone(),
+        None => Term::nil(),
+    };
+    let traced = if !on_load.breakpoint {
+        atom_named("global")
+    } else if on_load.local {
+        atom_named("local")
+    } else {
+        atom_named("false")
+    };
+    let match_spec = if !on_load.breakpoint || on_load.local {
+        source_or_empty(&on_load.match_spec)
+    } else {
+        atom_named("false")
+    };
+    // OTP asserts the tracer is set whenever the meta flag is
+    // (`trace_info_on_load`'s `am_meta` arm), so a missing one is a DREAM
+    // bookkeeping bug rather than an OTP-reachable state; report `false`
+    // rather than inventing an identity.
+    let meta = match (on_load.meta, &on_load.meta_tracer) {
+        (true, Some(MetaTracer::Process(pid))) => Term::pid(pid.clone()),
+        (true, Some(MetaTracer::Port(port))) => Term::port(port.clone()),
+        (true, Some(MetaTracer::Module { module, state })) => {
+            Term::tuple(vec![Term::atom(module.clone()), state.as_term().clone()])
+        }
+        _ => atom_named("false"),
+    };
+    let meta_match_spec = if on_load.meta {
+        source_or_empty(&on_load.meta_match_spec)
+    } else {
+        atom_named("false")
+    };
+    let flag = |on: bool| atom_named(if on { "true" } else { "false" });
+
+    match item_name {
+        "traced" => answer(traced),
+        "match_spec" => answer(match_spec),
+        "meta" => answer(meta),
+        "meta_match_spec" => answer(meta_match_spec),
+        "call_count" => answer(flag(on_load.call_count)),
+        "call_time" => answer(flag(on_load.call_time)),
+        "call_memory" => answer(flag(on_load.call_memory)),
+        "all" => answer(
+            [
+                Term::tuple(vec![atom_named("traced"), traced]),
+                Term::tuple(vec![atom_named("match_spec"), match_spec]),
+                Term::tuple(vec![atom_named("meta"), meta]),
+                Term::tuple(vec![atom_named("meta_match_spec"), meta_match_spec]),
+                Term::tuple(vec![atom_named("call_count"), flag(on_load.call_count)]),
+            ]
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |tail, head| Term::cons(head, tail)),
+        ),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
 fn trace_info_mfa_all(key: &MfaKey, session_id: u64) -> Result<Term, Exception> {
     // Compute each sub-item via the existing per-item resolvers.
     let traced = trace_info_mfa_traced(key, session_id);
@@ -6311,15 +6670,108 @@ mod tests {
         }
     }
 
-    /// `apply_trace_pattern_body` with `on_load` must return `Ok(Int(0))`
-    /// without touching the pattern registry (no-op stub).
+    /// `on_load` names no function, so it reports no matches -- and yet it is
+    /// not a no-op: the request lands on the session for the load seam to
+    /// replay, and it arms the counter that keeps that seam free otherwise.
     #[test]
-    fn apply_trace_pattern_body_on_load_is_noop() {
-        let _vm = VmGuard::new();
-        let result =
-            apply_trace_pattern_body(&atom("on_load"), &atom("true"), &nil(), SESSION_DEFAULT)
-                .unwrap();
+    fn apply_trace_pattern_body_on_load_records_the_request() {
+        let vm = VmGuard::new();
+        let result = apply_trace_pattern_body(
+            &atom("on_load"),
+            &atom("true"),
+            &list1(atom("call_count")),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
         assert!(matches!(result.view(), ReprView::Int(0)));
+
+        let map = vm.registries().trace.read().unwrap();
+        let on_load = &map.get(SESSION_DEFAULT).unwrap().on_load;
+        assert!(on_load.is_on);
+        assert!(on_load.breakpoint);
+        assert!(on_load.call_count);
+        assert!(!on_load.local);
+        drop(map);
+        assert_eq!(
+            vm.registries()
+                .sessions_with_on_load
+                .load(Ordering::Relaxed),
+            1,
+            "the module-registration seam short-circuits on this counter, so an \
+             on-load pattern that does not raise it is never replayed"
+        );
+    }
+
+    /// The load seam is the only place an installed pattern reaches new code,
+    /// and it must leave the session counters describing the state it produced
+    /// rather than the transitions it passed through: here the prune drops the
+    /// session's only call-count pattern and the replay installs another, which
+    /// is a net no-change.
+    #[test]
+    fn the_load_seam_replays_an_on_load_pattern_over_the_module() {
+        let vm = VmGuard::new();
+        apply_trace_pattern_body(
+            &atom("on_load"),
+            &atom("true"),
+            &list1(atom("call_count")),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        forget_module_breakpoints("dream_late_mod");
+
+        let map = vm.registries().trace.read().unwrap();
+        let reg = map.get(SESSION_DEFAULT).unwrap();
+        assert_eq!(
+            reg.call_count_patterns
+                .get(&module_scope_key("dream_late_mod")),
+            Some(&ProfilePatternState::Active),
+            "the replayed pattern is module-scope, exactly what OTP's \
+             `set_on_load_trace_pattern` installs with `specified = 1`"
+        );
+        drop(map);
+        assert_eq!(
+            vm.registries()
+                .sessions_with_call_count
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // A second generation of the same module: prune then replay, still one.
+        forget_module_breakpoints("dream_late_mod");
+        assert_eq!(
+            vm.registries()
+                .sessions_with_call_count
+                .load(Ordering::Relaxed),
+            1,
+            "a prune-then-replay pair is a net no-change, not a decrement \
+             followed by an increment"
+        );
+    }
+
+    /// A cleared on-load pattern stops reaching new code, and the seam is free
+    /// again.
+    #[test]
+    fn clearing_the_on_load_pattern_stops_the_replay() {
+        let vm = VmGuard::new();
+        let flags = list1(atom("call_count"));
+        apply_trace_pattern_body(&atom("on_load"), &atom("true"), &flags, SESSION_DEFAULT).unwrap();
+        apply_trace_pattern_body(&atom("on_load"), &atom("false"), &flags, SESSION_DEFAULT)
+            .unwrap();
+        assert_eq!(
+            vm.registries()
+                .sessions_with_on_load
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        forget_module_breakpoints("dream_late_mod");
+        let map = vm.registries().trace.read().unwrap();
+        assert!(
+            map.get(SESSION_DEFAULT)
+                .unwrap()
+                .call_count_patterns
+                .is_empty()
+        );
     }
 
     #[test]

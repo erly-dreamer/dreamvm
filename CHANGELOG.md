@@ -11,6 +11,20 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`erlang:trace_pattern(on_load, How, FlagList)` now covers the modules loaded
+after it, instead of being accepted and ignored. It is the only mechanism BEAM
+offers for reaching code that is not loaded yet (an ordinary pattern covers the
+code that was loaded when it ran and nothing more), and `eprof` and `fprof` each
+install one on every run, beside the `{'_','_','_'}` wildcard it completes, so a
+module loaded inside a profiling window was silently missing from DREAM's
+profile. The request is recorded on the session and replayed as a module-scope
+pattern at the same seam that prunes a reloaded module's breakpoints, in that
+order: the new generation starts clean, and an on-load pattern is the one thing
+entitled to arm it again. Successive requests merge rather than replace, so
+`trace_info(on_load, Item)` now reads the merged request back across all eight
+items instead of answering `undefined`. Meta stays retained-not-executed here as
+everywhere else.
+
 `RegisteredName ! {Owner, {command, Data}}` now commands the port that name is
 registered to, instead of raising `badarg`. OTP's `do_send` reaches its port
 branch two ways: straight from a port target, and from an atom target once

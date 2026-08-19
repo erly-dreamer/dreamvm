@@ -523,6 +523,15 @@ pub struct VmRegistries {
     /// session has call_memory tracking. The `call_memory` analogue of
     /// `sessions_with_call_time` (the OTP 27+ `tprof` `call_memory` substrate).
     pub sessions_with_call_memory: AtomicU64,
+    /// Number of sessions with a `trace_pattern(on_load, ...)` pattern
+    /// installed.
+    ///
+    /// Read at the module-registration seam (`forget_module_breakpoints`) with
+    /// `Ordering::Relaxed` so a VM that traces nothing pays one more relaxed
+    /// load per module load and nothing else. An on-load pattern installs no
+    /// breakpoint until a module becomes current, so it registers in none of
+    /// the four counters above and needs its own.
+    pub sessions_with_on_load: AtomicU64,
 
     /// The node-global sequential-trace system tracer.
     ///
@@ -865,6 +874,7 @@ impl VmRegistries {
             sessions_with_call_count: AtomicU64::new(0),
             sessions_with_call_time: AtomicU64::new(0),
             sessions_with_call_memory: AtomicU64::new(0),
+            sessions_with_on_load: AtomicU64::new(0),
             system_seq_tracer: RwLock::new(None),
             system_monitor: RwLock::new(None),
             system_monitor_features: AtomicUsize::new(0),

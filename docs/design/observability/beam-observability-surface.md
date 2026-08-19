@@ -226,8 +226,6 @@ backlog](../../process/backlog.md). The limits that affect this design are:
 
 - `trace_file_drv` is absent. File-backed `dbg`, `fprof:apply/3`, and
   `mix profile.fprof` entry points cannot attach yet.
-- `trace_pattern(on_load, ...)` is accepted but returns `0` without applying a
-  deferred pattern to modules loaded later.
 - A `send` or `'receive'` pattern is honored as an on/off switch and read back
   verbatim, but a match-spec list on it does not yet filter the events: every
   message the process flag admits is reported. `trace:send(S, false, [])` and

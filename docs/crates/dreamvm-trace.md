@@ -39,6 +39,15 @@ Three modules, all pure (no per-VM container, no I/O):
     execute meta events or expose meta `trace_info` read-back.
   - `MfaKey`: the `{module, function, arity}` pattern-table key (`arity =
     u32::MAX` is the wildcard).
+  - `OnLoadPattern`: the session's deferred `trace_pattern(on_load, ...)`
+    request. Not keyed by MFA, because the subject names no function: it is
+    the request the BIF surface replays at module scope every time a module's
+    code becomes current, which is the only route by which an installed
+    pattern reaches code loaded later. The fields mirror OTP's
+    `on_load_trace_pattern_is_on`, `on_load_trace_pattern_flags` and the two
+    separate match-spec slots one for one, because successive requests merge
+    into them rather than replacing them and the merge is observable through
+    `trace_info(on_load, Item)`.
   - `EventTracing`: the session's `send` / `'receive'` message-event pattern,
     mirroring OTP's `ErtsTracingEvent`. Not a table: a session holds exactly
     one slot per event class, which is why `trace:send/3` and `trace:recv/3`

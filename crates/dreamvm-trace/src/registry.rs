@@ -223,6 +223,58 @@ pub struct MfaKey {
     pub arity: u32,
 }
 
+/// A session's deferred `trace_pattern(on_load, How, FlagList)` pattern.
+///
+/// `on_load` is not a function: it is the subject that asks for a pattern to be
+/// installed on code that is *not loaded yet*. OTP keeps it on the session
+/// rather than in any breakpoint, and replays it as a module-scope
+/// `{M,'_','_'}` pattern each time a module becomes current
+/// (`beam_bif_load.c::set_on_load_trace_pattern`, reached from
+/// `staging_epilogue` after the staging code index is committed). It is the
+/// only mechanism by which an already-installed pattern reaches later code;
+/// an ordinary pattern is resolved once, against the code loaded when it ran.
+///
+/// `eprof` and `fprof` both install one on every run
+/// (`tools/src/eprof.erl::set_pattern_trace` uses `[call_time]`,
+/// `tools/src/fprof.erl::trace_on` uses `[local]` with a match spec), so a
+/// module loaded during a profiling window is covered on OTP.
+///
+/// The fields mirror `ErtsTraceSession`'s `on_load_trace_pattern_is_on`,
+/// `on_load_trace_pattern_flags`, `on_load_match_spec`,
+/// `on_load_meta_match_spec` and `on_load_meta_tracer` one for one, because
+/// `change_on_load_trace_pattern` (`erl_bif_trace.c`) merges a new request into
+/// them with a four-way state machine rather than replacing them.
+#[derive(Debug, Clone, Default)]
+pub struct OnLoadPattern {
+    /// Whether any on-load pattern is installed. When `false`, every
+    /// `trace_info(on_load, _)` item answers `false`, including `all` and an
+    /// item name that would otherwise be `badarg`.
+    pub is_on: bool,
+    /// At least one breakpoint class is selected (`local`, `meta`, or a
+    /// profile flag). `false` with [`Self::is_on`] means the global
+    /// (exported-entry) scope.
+    pub breakpoint: bool,
+    /// The `local` breakpoint scope.
+    pub local: bool,
+    /// The meta breakpoint class.
+    pub meta: bool,
+    /// The `call_count` profile class.
+    pub call_count: bool,
+    /// The `call_time` profile class.
+    pub call_time: bool,
+    /// The `call_memory` profile class.
+    pub call_memory: bool,
+    /// The compiled match-spec source for the local or global surface, or
+    /// `None` for the unconditional `true` short form. OTP stores a `Binary*`
+    /// that is `NULL` for `true`, `false`, `pause` and `restart` alike.
+    pub match_spec: Option<OffHeapTerm>,
+    /// The meta surface's own match-spec source, kept separately exactly as
+    /// OTP keeps `on_load_meta_match_spec` apart from `on_load_match_spec`.
+    pub meta_match_spec: Option<OffHeapTerm>,
+    /// The tracer meta events would route to.
+    pub meta_tracer: Option<MetaTracer>,
+}
+
 /// The global per-VM trace registry.
 #[derive(Debug, Default)]
 pub struct TraceRegistry {
@@ -425,6 +477,9 @@ pub struct TraceRegistry {
     /// OTP analog: the `ErtsTracerRef` linked-list on `ErtsPTabElementCommon`,
     /// which chains one ref per session for each traced process.
     pub tracees: HashMap<ErlPid, (u32, ErlPid)>,
+    /// The session's deferred `trace_pattern(on_load, ...)` pattern, replayed
+    /// at module scope every time a module's code becomes current.
+    pub on_load: OnLoadPattern,
 }
 
 impl TraceRegistry {

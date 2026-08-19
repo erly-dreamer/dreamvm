@@ -421,8 +421,26 @@ class covering a module whose code has just become current, dropping the
 module's accumulators with them and shadowing any still-installed broader
 wildcard with a module-scope tombstone. Loading a new module and reloading an
 existing one are the same event here, and both leave the module uncovered until
-a NEW pattern operation names it. Covering future loads is a separate subject
-(`trace_pattern(on_load, ...)`), accepted and not yet acted on.
+a NEW pattern operation names it.
+
+Covering future loads is a separate subject, `trace_pattern(on_load, How,
+FlagList)`. It names no function, so it matches none and always answers `0`;
+what it does instead is record the request on the session, and the same
+module-registration seam replays it as a module-scope `{M,'_','_'}` pattern
+after the prune. Prune-then-replay is the order OTP produces from the other
+side: its loader installs on-load breakpoints once the staging code index is
+committed, so the generation that becomes current starts with no breakpoints and
+an on-load pattern is the one thing entitled to arm it again. Successive
+requests MERGE into the stored one rather than replacing it. Adding
+`[call_count]` to a `[local]` pattern keeps the local scope and its match spec,
+`pause` neither arms nor clears a class, and a later global request replaces
+every breakpoint class at once, so `trace_info(on_load, Item)` reads back state
+a single request cannot describe. The subject is not exotic: `eprof` and
+`fprof` each install one beside their `{'_','_','_'}` wildcard, so a module
+loaded inside a profiling window is in the profile because of it. Meta remains
+the standing limitation: the request is stored and read back, and the ordinary
+and meta surfaces share one match-spec value at replay, because meta events are
+retained without being executed.
 
 That prune retracts a pattern, so it must run exactly once per generation that
 becomes current, and never again for the same one. It is reached from the export

@@ -458,7 +458,6 @@ alone.
   - maintain smoke tests for `observer_cli` and `etop`;
   - add the `trace_file_drv` linked-in driver needed by
     `dbg:trace_port(file, ...)`, `fprof:apply/3`, and `mix profile.fprof`;
-  - apply `trace_pattern(on_load, ...)` to modules loaded after registration;
   - implement `trace_pattern` meta breakpoints and validate meta tracer modules
     against the available tracer implementation;
   - implement concrete port trace targets and event behavior for the accepted
