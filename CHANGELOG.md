@@ -46,6 +46,20 @@ holder count that crosses OTP's outstanding-kill bound so the kill phase takes
 more than one batch, are locked by a real-BEAM differential against pinned OTP
 29.0.5.
 
+An installed trace pattern no longer reaches into code that was loaded after it
+ran. OTP resolves a pattern once, against the code that is current when
+`trace_pattern/3` executes, and the breakpoint it installs lives inside each
+matched function, so a module loaded (or reloaded) later carries none of it,
+not even from the `{'_','_','_'}` wildcard that `cprof`, `eprof`, `fprof` and
+`tprof` all install. DREAM stores the pattern and matched it per call, so a
+wildcard silently kept growing: `cprof` reported counts for functions that were
+not loaded when it started, a reloaded module resumed its pre-load total, and
+`dbg:tpl({'_','_','_'}, ...)` delivered `call` events from code the pattern
+never matched. Module registration now prunes every breakpoint class covering
+that module, and drops its accumulators with them. A real-BEAM differential
+locks the late load, the reload, the re-arm that does cover it, and the `call`
+message surface against pinned OTP 29.0.5.
+
 Tracing a recursive binary walker now delivers the same term C BEAM delivers.
 The compiler reuses such a function's binary match context as the callee's
 argument register instead of building a fresh sub-binary, so every call after

@@ -1643,6 +1643,151 @@ fn profile_patterns_have_active(
         .any(|state| matches!(state, ProfilePatternState::Active))
 }
 
+/// The module-scope pattern key `{M,'_','_'}`.
+fn module_scope_key(module: &str) -> MfaKey {
+    MfaKey {
+        module: module.to_string(),
+        function: "$all$".to_string(),
+        arity: u32::MAX,
+    }
+}
+
+/// Forget every breakpoint class covering `module`, because `module`'s current
+/// code was just (re)loaded.
+///
+/// OTP installs breakpoints on the functions that are loaded when
+/// `trace_pattern/3` runs. `erts_set_trace_pattern`
+/// (`erts/emulator/beam/erl_bif_trace.c`) reads `erts_active_code_ix()` and
+/// hands it to `erts_bp_match_functions`, and the resulting breakpoint word
+/// lives in each matched function's `ErtsCodeInfo`. Code loaded afterwards
+/// carries no breakpoint from an already-installed pattern -- not even from the
+/// `{'_','_','_'}` wildcard that `cprof:start/0`, `eprof`, `fprof` and `tprof`
+/// all install. Reloading a module has the same effect from the other
+/// direction: the breakpoints stayed on the code generation that was current at
+/// pattern time, so the new generation starts clean.
+///
+/// Covering future loads is a separate, explicitly requested subject in OTP:
+/// `trace_pattern(on_load, How, Flags)` takes the `MFA == am_on_load` branch,
+/// which stores `on_load_trace_pattern_flags` on the session for the loader to
+/// consult. DREAM accepts that subject and does nothing with it yet, so it is
+/// not a way in either.
+///
+/// DREAM stores the pattern rather than materialising a breakpoint per loaded
+/// function, so without this seam a stored wildcard would keep growing over
+/// every module loaded later. Pruning at the load seam expresses the same fact
+/// from the other side: after this call the module's functions carry no
+/// breakpoint until a NEW pattern operation covers them. A broader wildcard that
+/// is still installed is shadowed by a module-scope tombstone, which is exactly
+/// how an explicit narrow `false` already shadows one.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior holder
+/// of the write lock panicked while holding it.
+pub fn forget_module_breakpoints(module: &str) {
+    let vm = trace_vm();
+    let any_installed = vm.sessions_with_patterns.load(Ordering::Relaxed) != 0
+        || vm.sessions_with_call_count.load(Ordering::Relaxed) != 0
+        || vm.sessions_with_call_time.load(Ordering::Relaxed) != 0
+        || vm.sessions_with_call_memory.load(Ordering::Relaxed) != 0;
+    if !any_installed {
+        return;
+    }
+
+    let mut map = vm.trace.write().unwrap();
+    let mut ordinary_delta = 0i64;
+    let mut count_delta = 0i64;
+    let mut time_delta = 0i64;
+    let mut memory_delta = 0i64;
+    for reg in map.0.values_mut() {
+        let had_ordinary = ordinary_patterns_active(reg);
+        let had_count = profile_patterns_have_active(&reg.call_count_patterns);
+        let had_time = profile_patterns_have_active(&reg.call_time_patterns);
+        let had_memory = profile_patterns_have_active(&reg.call_memory_patterns);
+
+        forget_module_in_ordinary_surface(&mut reg.patterns, module);
+        forget_module_in_ordinary_surface(&mut reg.local_patterns, module);
+        // Meta patterns carry a tracer identity rather than a value with a
+        // "no breakpoint" variant, so a module-scope tombstone cannot be
+        // expressed on this surface. Dropping the module's own keys is the
+        // whole of the pruning it can express; meta-event execution is not
+        // implemented, so nothing observes the residual wildcard coverage.
+        reg.meta_patterns.retain(|key, _| key.module != module);
+        forget_module_in_profile_surface(&mut reg.call_count_patterns, module);
+        forget_module_in_profile_surface(&mut reg.call_time_patterns, module);
+        forget_module_in_profile_surface(&mut reg.call_memory_patterns, module);
+
+        // The accumulators are per-function state behind the breakpoint that
+        // just went away. OTP frees them with the breakpoint
+        // (`beam_bp.c::consolidate_bp_data`), so a re-armed pattern starts from
+        // zero rather than resuming the pre-load total.
+        reg.call_counts.retain(|key, _| key.module != module);
+        reg.call_times.retain(|key, _| key.module != module);
+        reg.call_memories.retain(|key, _| key.module != module);
+
+        ordinary_delta -= i64::from(had_ordinary && !ordinary_patterns_active(reg));
+        count_delta -=
+            i64::from(had_count && !profile_patterns_have_active(&reg.call_count_patterns));
+        time_delta -= i64::from(had_time && !profile_patterns_have_active(&reg.call_time_patterns));
+        memory_delta -=
+            i64::from(had_memory && !profile_patterns_have_active(&reg.call_memory_patterns));
+    }
+    drop(map);
+
+    if ordinary_delta != 0 {
+        session_pattern_count_delta(ordinary_delta);
+    }
+    if count_delta != 0 {
+        call_count_session_delta(count_delta);
+    }
+    if time_delta != 0 {
+        call_time_session_delta(time_delta);
+    }
+    if memory_delta != 0 {
+        call_memory_session_delta(memory_delta);
+    }
+}
+
+/// Whether `reg` still holds an ordinary (global or local) call pattern that
+/// installs a breakpoint. Mirrors the predicate `trace_session_destroy` uses to
+/// retire the `sessions_with_patterns` fast-path counter.
+fn ordinary_patterns_active(reg: &TraceRegistry) -> bool {
+    reg.patterns
+        .values()
+        .chain(reg.local_patterns.values())
+        .any(|value| !matches!(value, MatchSpecValue::Disable))
+}
+
+/// Drop `module`'s keys from one ordinary pattern surface, leaving a
+/// module-scope `Disable` tombstone when a broader installed wildcard would
+/// otherwise still cover it.
+fn forget_module_in_ordinary_surface(
+    patterns: &mut std::collections::HashMap<MfaKey, MatchSpecValue>,
+    module: &str,
+) {
+    let shadowed = patterns
+        .iter()
+        .any(|(key, value)| key.module == "$all$" && !matches!(value, MatchSpecValue::Disable));
+    patterns.retain(|key, _| key.module != module);
+    if shadowed {
+        patterns.insert(module_scope_key(module), MatchSpecValue::Disable);
+    }
+}
+
+/// The call-profile analogue of [`forget_module_in_ordinary_surface`].
+fn forget_module_in_profile_surface(
+    patterns: &mut std::collections::HashMap<MfaKey, ProfilePatternState>,
+    module: &str,
+) {
+    let shadowed = patterns.iter().any(|(key, state)| {
+        key.module == "$all$" && !matches!(state, ProfilePatternState::Disabled)
+    });
+    patterns.retain(|key, _| key.module != module);
+    if shadowed {
+        patterns.insert(module_scope_key(module), ProfilePatternState::Disabled);
+    }
+}
+
 /// Number of wildcard components in a pattern key: 3 for `{'_','_','_'}`, 0
 /// for a concrete `{M,F,A}`. Because pattern keys are strictly prefix-shaped,
 /// a key with more wildcards is never covered by one with fewer.

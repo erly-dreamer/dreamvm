@@ -407,6 +407,17 @@ retires every counter that session contributed while holding the trace-map
 write lock. This keeps short-lived profiler sessions from leaving tracing gates
 enabled and keeps counter updates ordered with session removal.
 
+A stored trace pattern covers the code that was loaded when it ran, and no
+more. OTP resolves a pattern once, against the active code index, and leaves a
+breakpoint word inside each matched function; DREAM stores the pattern and
+matches it per call, so the module-registration seam prunes every breakpoint
+class covering a module whose code has just become current, dropping the
+module's accumulators with them and shadowing any still-installed broader
+wildcard with a module-scope tombstone. Loading a new module and reloading an
+existing one are the same event here, and both leave the module uncovered until
+a NEW pattern operation names it. Covering future loads is a separate subject
+(`trace_pattern(on_load, ...)`), accepted and not yet acted on.
+
 Session-scoped tracing BIFs resolve only live custom sessions. Invalid terms
 and destroyed handles raise `badarg` before they can touch legacy trace state;
 `trace_session_destroy/1` separately recognizes an already-destroyed strong
