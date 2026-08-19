@@ -1052,7 +1052,7 @@ impl Scheduler {
         // owned by a process on a sibling scheduler is on the sibling's wheel and
         // is the sibling's gate's concern).
         if self.kernel.state().has_due_timer()
-            || !!self.kernel.has_pending_wakeups()
+            || self.kernel.has_pending_wakeups()
             || self.kernel.table.has_pending_trap_candidates()
             // A native `Env::trap_signal` subscription needs its OS watcher armed
             // by the next normal slot's signal drain; block fast-resume
@@ -1174,7 +1174,7 @@ impl Scheduler {
                 .record_decline(FastResumeDeclineReason::DueTimer);
             return false;
         }
-        if !!self.kernel.has_pending_wakeups() {
+        if self.kernel.has_pending_wakeups() {
             #[cfg(feature = "test-observability")]
             self.fast_resume_observation
                 .record_decline(FastResumeDeclineReason::StagedWakeup);
@@ -1353,10 +1353,7 @@ impl Scheduler {
         let mut woken_count = 0usize;
         for wake in wakeups.drain(..) {
             if self
-                .kernel
-                .table
-                .get(&wake.pid)
-                .is_some_and(Self::is_pending_spawn_process)
+                .kernel.with_resident(&wake.pid, Self::is_pending_spawn_process).unwrap_or(false)
             {
                 continue;
             }
@@ -1414,10 +1411,7 @@ impl Scheduler {
         let mut signal_woke_any = false;
         for wake_pid in signal_wakeups.drain(..) {
             if self
-                .kernel
-                .table
-                .get(&wake_pid)
-                .is_some_and(Self::is_pending_spawn_process)
+                .kernel.with_resident(&wake_pid, Self::is_pending_spawn_process).unwrap_or(false)
             {
                 continue;
             }
@@ -1425,10 +1419,7 @@ impl Scheduler {
                 continue;
             }
             let (status, wake_eligible) = self
-                .kernel
-                .table
-                .get(&wake_pid)
-                .map(|process| (Some(process.status.clone()), process.wake_eligible()))
+                .kernel.with_resident(&wake_pid, |process| (Some(process.status.clone()), process.wake_eligible()))
                 .unwrap_or((None, false));
             match status {
                 Some(_) if wake_eligible => {
@@ -1443,10 +1434,7 @@ impl Scheduler {
                 }
                 Some(ProcessStatus::TrapWaiting) => {
                     let interrupt = self
-                        .kernel
-                        .table
-                        .get(&wake_pid)
-                        .map(|p| p.has_pending_trap_interrupt_exit())
+                        .kernel.with_resident(&wake_pid, |p| p.has_pending_trap_interrupt_exit())
                         .unwrap_or(false);
                     if interrupt {
                         self.interrupt_trap_with_exit_signal(&wake_pid);
@@ -1998,10 +1986,7 @@ impl Scheduler {
                     // preserve every accepted signal and frame request until
                     // the intent drain seats execution state.
                     if self
-                        .kernel
-                        .table
-                        .get(&candidate)
-                        .is_some_and(Self::is_pending_spawn_process)
+                        .kernel.with_resident(&candidate, Self::is_pending_spawn_process).unwrap_or(false)
                     {
                         continue;
                     }
@@ -2018,7 +2003,7 @@ impl Scheduler {
                     // `ERTS_PSFLG_SUSPENDED`; this is the DREAM analogue at the dequeue
                     // point.
                     if matches!(
-                        self.kernel.table.get(&candidate).map(|p| &p.status),
+                        self.kernel.with_resident(&candidate, |p| p.status.clone()),
                         Some(ProcessStatus::Suspended)
                     ) {
                         continue;
@@ -2772,10 +2757,7 @@ impl Scheduler {
                         self.kernel.table.send(&mon_pid_clone, msg);
                         // Wake the monitor process if it was parked on receive.
                         if self
-                            .kernel
-                            .table
-                            .get(&mon_pid_clone)
-                            .map(|p| p.wake_eligible())
+                            .kernel.with_resident(&mon_pid_clone, |p| p.wake_eligible())
                             .unwrap_or(false)
                         {
                             if let Some(proc) = self.kernel.table.get_mut(&mon_pid_clone) {
@@ -2824,10 +2806,7 @@ impl Scheduler {
                     self.kernel.table.send(&mon_pid_clone, msg);
                     // Wake the monitor process if it was parked on receive.
                     if self
-                        .kernel
-                        .table
-                        .get(&mon_pid_clone)
-                        .map(|p| p.wake_eligible())
+                        .kernel.with_resident(&mon_pid_clone, |p| p.wake_eligible())
                         .unwrap_or(false)
                     {
                         if let Some(proc) = self.kernel.table.get_mut(&mon_pid_clone) {
@@ -2882,10 +2861,7 @@ impl Scheduler {
                         }
                         // Wake the monitor process if it was parked on receive.
                         if self
-                            .kernel
-                            .table
-                            .get(&mon_pid)
-                            .map(|p| p.wake_eligible())
+                            .kernel.with_resident(&mon_pid, |p| p.wake_eligible())
                             .unwrap_or(false)
                         {
                             if let Some(proc) = self.kernel.table.get_mut(&mon_pid) {
@@ -2918,16 +2894,13 @@ impl Scheduler {
                 .map(dreamvm_process::PendingWorkLimit::get)
                 .unwrap_or(0);
             let mailbox_over_cap = cap > 0
-                && self.kernel.table.get(&erl_pid).is_some_and(|proc| {
+                && self.kernel.with_resident(&erl_pid, |proc| {
                     (proc.pending_message_len() as u64) >= cap
                         && !matches!(proc.status, ProcessStatus::Exiting(_))
-                });
+                }).unwrap_or(false);
             if mailbox_over_cap {
                 let mq_len = self
-                    .kernel
-                    .table
-                    .get(&erl_pid)
-                    .map(|p| p.pending_message_len())
+                    .kernel.with_resident(&erl_pid, |p| p.pending_message_len())
                     .unwrap_or(0);
                 tracing::warn!(
                     pid = %erl_pid,
@@ -3236,10 +3209,7 @@ impl Scheduler {
                     .unwrap_or((0, 0));
 
                 let gc_snapshot: RunningGcSnapshot = self
-                    .kernel
-                    .table
-                    .get(&erl_pid)
-                    .map(|p| RunningGcSnapshot {
+                    .kernel.with_resident(&erl_pid, |p| RunningGcSnapshot {
                         heap_before_gc: p.heap.young_len(),
                         young_limit: p.heap.young_limit(),
                         binary_vheap_full: p.heap.binary_vheap_full(),
@@ -3980,10 +3950,7 @@ impl Scheduler {
                         );
                         // Wake the monitor process if it is parked on receive.
                         if self
-                            .kernel
-                            .table
-                            .get(&mon_pid_clone)
-                            .map(|p| p.wake_eligible())
+                            .kernel.with_resident(&mon_pid_clone, |p| p.wake_eligible())
                             .unwrap_or(false)
                         {
                             if let Some(proc) = self.kernel.table.get_mut(&mon_pid_clone) {
@@ -4009,10 +3976,7 @@ impl Scheduler {
                 {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
                     let after = self
-                        .kernel
-                        .table
-                        .get(&erl_pid)
-                        .map(|p| p.gc_info_snapshot())
+                        .kernel.with_resident(&erl_pid, |p| p.gc_info_snapshot())
                         .unwrap_or_default();
                     // OTP's `wordsize` on a `gc_*_end` event is `reclaimed_now`
                     // (`erl_gc.c:810`, `:870`) -- `size_before - size_after`.
@@ -4644,10 +4608,7 @@ impl Scheduler {
                     // inner (closer-to-running) operation and the interpreter's
                     // stack retains the outer higher-order BIF iteration.
                     assert!(
-                        self.kernel
-                            .table
-                            .get(&erl_pid)
-                            .map(|p| p.pending_trap.is_none())
+                        self.kernel.with_resident(&erl_pid, |p| p.pending_trap.is_none())
                             .unwrap_or(true),
                         "ApplyFunRequested with pending_trap already set -- Q5 invariant violated"
                     );
@@ -4944,10 +4905,7 @@ impl Scheduler {
         // signals into the message queue, so "already has something to see" is
         // queued messages OR pending signals.
         let has_work = self
-            .kernel
-            .table
-            .get(erl_pid)
-            .map(|p| !p.inbox.message_is_empty() || p.has_pending_signals())
+            .kernel.with_resident(erl_pid, |p| !p.inbox.message_is_empty() || p.has_pending_signals())
             .unwrap_or(false);
         if has_work {
             if let Some(proc) = self.kernel.table.get_mut(erl_pid) {
@@ -5658,9 +5616,7 @@ mod hibernate_lifecycle_tests {
         task.interp.x_regs[1] = Term::int(41);
         task.interp.x_regs[7] = Term::int(99);
         scheduler
-            .kernel
-            .table
-            .get_mut(&pid)
+            .kernel.table.get_mut(&pid)
             .expect("spawned process remains resident")
             .inbox
             .push_message(Term::int(1), MsgToken::Undefined);
@@ -5696,9 +5652,7 @@ mod hibernate_lifecycle_tests {
 
         let nested = {
             let process = scheduler
-                .kernel
-                .table
-                .get_mut(&pid)
+                .kernel.table.get_mut(&pid)
                 .expect("spawned process remains resident");
             // SAFETY: this test owns the scheduler and its process exclusively;
             // the guard ends before the scheduler performs the collection.
@@ -5845,17 +5799,14 @@ mod same_process_continuation_tests {
         pid.local_parts(sched.kernel.state().identity_domain())
             .expect("test pid belongs to scheduler");
         sched
-            .kernel
-            .table
-            .get(pid)
-            .map(|p| p.reductions)
+            .kernel.with_resident(pid, |p| p.reductions)
             .unwrap_or(0)
     }
 
     fn status_of(sched: &Scheduler, pid: &DreamPid) -> Option<ProcessStatus> {
         pid.local_parts(sched.kernel.state().identity_domain())
             .expect("test pid belongs to scheduler");
-        sched.kernel.table.get(pid).map(|p| p.status.clone())
+        sched.kernel.with_resident(pid, |p| p.status.clone())
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -7213,11 +7164,11 @@ mod suspended_signal_service_tests {
     }
 
     fn status_of(sched: &Scheduler, pid: &DreamPid) -> Option<ProcessStatus> {
-        sched.kernel.table.get(pid).map(|p| p.status.clone())
+        sched.kernel.with_resident(pid, |p| p.status.clone())
     }
 
     fn reductions_of(sched: &Scheduler, pid: &DreamPid) -> u64 {
-        sched.kernel.table.get(pid).map(|p| p.reductions).unwrap_or(0)
+        sched.kernel.with_resident(pid, |p| p.reductions).unwrap_or(0)
     }
 
     fn tuple_tag(term: &Term) -> Option<String> {
@@ -7280,9 +7231,7 @@ mod suspended_signal_service_tests {
             Term::atom(Atom::known("true")),
         ]);
         let replies = sched
-            .kernel
-            .table
-            .get(&requester)
+            .kernel.table.get(&requester)
             .expect("requester is live")
             .inbox
             .peek_all();
@@ -7295,9 +7244,7 @@ mod suspended_signal_service_tests {
         // A second pass over the same resident must find nothing to serve.
         sched.service_suspended_process_signals(&target);
         let replies = sched
-            .kernel
-            .table
-            .get(&requester)
+            .kernel.table.get(&requester)
             .expect("requester is live")
             .inbox
             .peek_all();
@@ -7316,9 +7263,7 @@ mod suspended_signal_service_tests {
         let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
         let from = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 999, 0, 0));
         sched
-            .kernel
-            .table
-            .get_mut(&target)
+            .kernel.table.get_mut(&target)
             .expect("target is live")
             .push_signal(Signal::Exit {
                 from,
@@ -7360,9 +7305,7 @@ mod suspended_signal_service_tests {
             .monitor(&target, &peer, mref.clone())
             .expect("place target's monitor on the peer");
         sched
-            .kernel
-            .table
-            .get_mut(&target)
+            .kernel.table.get_mut(&target)
             .expect("target is live")
             .flags
             .trap_exit = true;
@@ -7397,9 +7340,7 @@ mod suspended_signal_service_tests {
             "converting signals for a held process publishes no wake"
         );
         let mailbox = sched
-            .kernel
-            .table
-            .get(&target)
+            .kernel.table.get(&target)
             .expect("target is live")
             .inbox
             .peek_all();

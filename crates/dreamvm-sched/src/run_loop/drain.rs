@@ -212,10 +212,7 @@ impl Scheduler {
         let fibers: Vec<_> = candidates
             .into_iter()
             .filter(|pid| {
-                self.kernel
-                    .table
-                    .get(pid)
-                    .is_some_and(|process| process.flags.is_fiber)
+                self.kernel.with_resident(pid, |process| process.flags.is_fiber).unwrap_or(false)
             })
             .collect();
         for pid in fibers {
@@ -267,10 +264,7 @@ impl Scheduler {
     /// ordinary process-wakeup path must stop.
     pub(crate) fn route_fiber_trap_wake(&mut self, pid: &DreamPid) -> bool {
         let (fiber_trap, wake_eligible, runnable, observable_exit) = self
-            .kernel
-            .table
-            .get(pid)
-            .map(|process| {
+            .kernel.with_resident(pid, |process| {
                 (
                     process.flags.is_fiber && process.pending_trap.is_some(),
                     process.wake_eligible(),
@@ -302,16 +296,13 @@ impl Scheduler {
                 process.status = ProcessStatus::TrapWaiting;
             }
             if self
-                .kernel
-                .table
-                .get(pid)
-                .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
+                .kernel.with_resident(pid, dreamvm_process::Process::has_deferred_message_builders).unwrap_or(false)
             {
                 // Do not let the fiber inspect messages that arrived after the
                 // placeholder. The wrapper queued the next bounded build turn.
                 return true;
             }
-            if self.kernel.table.get(pid).is_some() {
+            if self.kernel.with_resident(pid, |_| ()).is_some() {
                 self.kernel.table.publish_pending_trap(pid);
             }
         }
@@ -477,10 +468,7 @@ impl Scheduler {
                     // an HTTP callback finish sending its final body chunk
                     // before observing its linked parent's exit.
                     let interrupt = self
-                        .kernel
-                        .table
-                        .get(&pid)
-                        .map(|p| p.has_pending_trap_interrupt_exit())
+                        .kernel.with_resident(&pid, |p| p.has_pending_trap_interrupt_exit())
                         .unwrap_or(false);
                     if interrupt {
                         self.interrupt_trap_with_exit_signal(&pid);
@@ -517,10 +505,7 @@ impl Scheduler {
     /// Erlang code.
     pub(super) fn service_suspended_process_signals(&mut self, pid: &DreamPid) {
         if !self
-            .kernel
-            .table
-            .get(pid)
-            .is_some_and(|process| process.status == ProcessStatus::Suspended)
+            .kernel.with_resident(pid, |process| process.status == ProcessStatus::Suspended).unwrap_or(false)
         {
             return;
         }
@@ -541,10 +526,7 @@ impl Scheduler {
         }
 
         if !self
-            .kernel
-            .table
-            .get(pid)
-            .is_some_and(|process| process.status == ProcessStatus::Suspended)
+            .kernel.with_resident(pid, |process| process.status == ProcessStatus::Suspended).unwrap_or(false)
         {
             return;
         }
@@ -641,10 +623,7 @@ impl Scheduler {
     /// where a guessed live bound would not be.
     fn serve_suspended_system_gc(&mut self, pid: &DreamPid, resident_pid: &DreamPid) {
         let requested = self
-            .kernel
-            .table
-            .get(pid)
-            .is_some_and(|process| process.flags.gc_request.is_some());
+            .kernel.with_resident(pid, |process| process.flags.gc_request.is_some()).unwrap_or(false);
         if !requested {
             return;
         }
@@ -707,9 +686,7 @@ impl Scheduler {
         };
 
         let completed = self
-            .kernel
-            .table
-            .get_mut(pid)
+            .kernel.table.get_mut(pid)
             .map_or_else(Vec::new, dreamvm_process::Process::drain_pending_system_gc);
         self.env.vm_registries.gc_accounting.record(&stats);
         self.charge_parked_system_reductions(pid, gc_reductions);
@@ -779,10 +756,7 @@ impl Scheduler {
     /// Pending signals always require another dispatch.
     pub(super) fn unpark_if_pending_inbox(&mut self, pid: &DreamPid) -> bool {
         let has_work = self
-            .kernel
-            .table
-            .get(pid)
-            .map(|p| p.inbox.has_unscanned_message() || p.has_pending_signals())
+            .kernel.with_resident(pid, |p| p.inbox.has_unscanned_message() || p.has_pending_signals())
             .unwrap_or(false);
         if !has_work {
             return false;
@@ -823,10 +797,7 @@ impl Scheduler {
             .task_pids()
             .filter(|pid| {
                 let is_runnable = self
-                    .kernel
-                    .table
-                    .get(pid)
-                    .map(|p| p.status == ProcessStatus::Runnable)
+                    .kernel.with_resident(pid, |p| p.status == ProcessStatus::Runnable)
                     .unwrap_or(false);
                 is_runnable && !self.pool.is_in_queue(pid)
             })
@@ -848,7 +819,7 @@ impl Scheduler {
             // the Runnable status and call pool.wake atomically.
             self.kernel.queue_wakeup(pid);
         }
-        if !!self.kernel.has_pending_wakeups() {
+        if self.kernel.has_pending_wakeups() {
             // Re-run the drain now so the recovered processes are on the run
             // queue before pool.dequeue() (which runs immediately after this
             // method returns).
@@ -1017,7 +988,7 @@ impl Scheduler {
             self.terminate_process_immediately(pid, ExitReason::Abnormal(reason));
             return;
         }
-        if self.kernel.table.get(pid).is_some() {
+        if self.kernel.with_resident(pid, |_| ()).is_some() {
             self.reap_taskless_introspect(pid);
         }
     }
@@ -1274,7 +1245,7 @@ impl Scheduler {
             // served from saved state; `Waiting` / `Runnable` / `Running` keep
             // the normal target-slot path.
             let off_slot = matches!(
-                self.kernel.table.get(&pid).map(|p| &p.status),
+                self.kernel.with_resident(&pid, |p| p.status.clone()),
                 Some(
                     ProcessStatus::TrapWaiting
                         | ProcessStatus::Hibernated
@@ -2235,10 +2206,7 @@ impl Scheduler {
                     atom(b"badarg")
                 } else if unless_suspending
                     && self
-                        .kernel
-                        .table
-                        .get(&key)
-                        .map(|p| p.is_suspended_by(&requester))
+                        .kernel.with_resident(&key, |p| p.is_suspended_by(&requester))
                         .unwrap_or(false)
                 {
                     atom(b"false")
@@ -2394,10 +2362,7 @@ impl Scheduler {
     fn drain_native_process_signals(&mut self, pid: &DreamPid) {
         self.kernel.drain_native_process_signals(pid);
         if self
-            .kernel
-            .table
-            .get(pid)
-            .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
+            .kernel.with_resident(pid, dreamvm_process::Process::has_deferred_message_builders).unwrap_or(false)
         {
             // One native drain advances one bounded builder slice. Publish a
             // fresh owner-thread turn instead of looping through an unbounded
@@ -3013,10 +2978,7 @@ impl Scheduler {
                     return;
                 };
                 let bytes = self
-                    .kernel
-                    .table
-                    .get(&pid_key)
-                    .map(|process| process.memory_bytes());
+                    .kernel.with_resident(&pid_key, |process| process.memory_bytes());
                 aggregation.contribute(pid, bytes);
             }
         }
@@ -3136,10 +3098,7 @@ impl Scheduler {
                     return;
                 };
                 if !matches!(
-                    self.kernel
-                        .table
-                        .get(&pid_key)
-                        .map(|process| &process.status),
+                    self.kernel.with_resident(&pid_key, |process| process.status.clone()),
                     Some(ProcessStatus::Exiting(_))
                 ) {
                     return;
@@ -4170,9 +4129,7 @@ impl Scheduler {
     ) {
         let crate::io::FiberResolverPayload { fiber, operation } = payload;
         if !matches!(
-            self.kernel
-                .table
-                .get(&fiber)
+            self.kernel.table.get(&fiber)
                 .and_then(|process| process.fiber_park()),
             Some(FiberPark::ResolverPending { .. })
         ) {
@@ -4760,9 +4717,7 @@ impl Scheduler {
             return if self.kernel.table.is_alive_observed(to) {
                 let commit = from != to
                     && self
-                        .kernel
-                        .table
-                        .get(&from_key)
+                        .kernel.table.get(&from_key)
                         .and_then(|process| process.rare_opt())
                         .is_none_or(|rare| !rare.links.contains(to));
                 Ok(ProcessEffectOutcome::LinkPrepared { commit })
@@ -4772,9 +4727,7 @@ impl Scheduler {
         }
         if self.kernel.state().has_distribution_identity() {
             let commit = self
-                .kernel
-                .table
-                .get(&from_key)
+                .kernel.table.get(&from_key)
                 .and_then(|process| process.rare_opt())
                 .is_none_or(|rare| !rare.links.contains(to));
             Ok(ProcessEffectOutcome::LinkPrepared { commit })
@@ -4843,22 +4796,16 @@ impl Scheduler {
             .is_some()
         {
             let linked = self
-                .kernel
-                .table
-                .get(&from_key)
+                .kernel.table.get(&from_key)
                 .and_then(|process| process.rare_opt())
                 .is_some_and(|rare| rare.links.contains(to));
             let unlinking = self
-                .kernel
-                .table
-                .get(&from_key)
+                .kernel.table.get(&from_key)
                 .and_then(|process| process.rare_opt())
                 .is_some_and(|rare| rare.links_unlinking.contains_key(to));
             if linked && !unlinking && !self.kernel.table.home_is_local(to) {
                 let id = self
-                    .kernel
-                    .table
-                    .get(&from_key)
+                    .kernel.table.get(&from_key)
                     .expect("live process has a table entry")
                     .next_unlink_id();
                 if self
@@ -5981,10 +5928,7 @@ impl Scheduler {
                         // Wake the monitor if it was parked on receive (the same
                         // park/unpark contract as the busy_port drain).
                         if self
-                            .kernel
-                            .table
-                            .get(&mon_key)
-                            .map(|p| p.wake_eligible())
+                            .kernel.with_resident(&mon_key, |p| p.wake_eligible())
                             .unwrap_or(false)
                         {
                             if let Some(proc) = self.kernel.table.get_mut(&mon_key) {
@@ -6071,7 +6015,7 @@ impl Scheduler {
         {
             return false;
         }
-        if self.kernel.table.get(target).is_some() {
+        if self.kernel.with_resident(target, |_| ()).is_some() {
             return false;
         }
         let Some(home) = self.kernel.state().inbox_owner(target) else {
@@ -6160,7 +6104,7 @@ impl Scheduler {
             //
             // OTP reference: `inet_drv.c` -- the driver's output callback
             // checks that the port's connected process is alive before sending.
-            if self.kernel.table.get(&owner).is_none() {
+            if self.kernel.with_resident(&owner, |_| ()).is_none() {
                 continue;
             }
 
@@ -6175,10 +6119,7 @@ impl Scheduler {
             } = &delivery.message
             {
                 let (should_wake, off_heap) = self
-                    .kernel
-                    .table
-                    .get(&owner)
-                    .map(|process| {
+                    .kernel.with_resident(&owner, |process| {
                         (
                             process.wake_eligible(),
                             process.deferred_message_stored_off_heap(),
@@ -6249,7 +6190,7 @@ impl Scheduler {
         });
         for completion in completions {
             let owner = completion.to;
-            if self.kernel.table.get(&owner).is_none() {
+            if self.kernel.with_resident(&owner, |_| ()).is_none() {
                 continue; // owner exited before completion; drop silently
             }
             self.deliver_to_mailbox(&owner, completion.msg.into_term());
@@ -6279,7 +6220,7 @@ impl Scheduler {
             let Some(RegName::Pid(owner)) = self.kernel.services.whereis_name(&name) else {
                 continue;
             };
-            if self.kernel.table.get(&owner).is_some() {
+            if self.kernel.with_resident(&owner, |_| ()).is_some() {
                 self.deliver_to_mailbox(&owner, message.msg.into_term());
             }
         }
@@ -6296,7 +6237,7 @@ impl Scheduler {
                 }
                 let owner = owner_pid;
                 // Skip if the owner has already exited.
-                if self.kernel.table.get(&owner).is_none() {
+                if self.kernel.with_resident(&owner, |_| ()).is_none() {
                     // The port may still be lingering after a natural EOF whose
                     // owner has since died; drop its table entry so it does not
                     // leak. (`close_ports_for_owner` already ran on owner exit for
@@ -6539,10 +6480,7 @@ impl Scheduler {
                 // any park condition yet.
                 if self.defer_fiber_polls {
                     if self
-                        .kernel
-                        .table
-                        .get(&pid)
-                        .is_some_and(|p| p.pending_trap.is_some())
+                        .kernel.with_resident(&pid, |p| p.pending_trap.is_some()).unwrap_or(false)
                     {
                         self.kernel.table.publish_pending_trap(&pid);
                     }
@@ -6715,9 +6653,7 @@ impl Scheduler {
         let now = dreamvm_timer::now_ms();
         match park {
             FiberPark::StartupWaiting => {
-                self.kernel
-                    .table
-                    .get_mut(pid)?
+                self.kernel.table.get_mut(pid)?
                     .set_fiber_park(FiberPark::StartupWaiting);
                 None
             }
@@ -6758,9 +6694,7 @@ impl Scheduler {
                             });
                             Some(Resume::TimedOut)
                         } else {
-                            self.kernel
-                                .table
-                                .get_mut(pid)?
+                            self.kernel.table.get_mut(pid)?
                                 .set_fiber_park(FiberPark::RecvAny { deadline_ms });
                             None
                         }
@@ -6856,18 +6790,14 @@ impl Scheduler {
                     }
                     // Still waiting: re-park unchanged.
                     _ => {
-                        self.kernel
-                            .table
-                            .get_mut(pid)?
+                        self.kernel.table.get_mut(pid)?
                             .set_fiber_park(FiberPark::GenCall { reply_ref, server });
                         None
                     }
                 }
             }
             FiberPark::ResolverPending { runner } => {
-                self.kernel
-                    .table
-                    .get_mut(pid)?
+                self.kernel.table.get_mut(pid)?
                     .set_fiber_park(FiberPark::ResolverPending { runner });
                 None
             }
@@ -6888,9 +6818,7 @@ impl Scheduler {
                 runner,
                 deadline_ms,
             } => {
-                self.kernel
-                    .table
-                    .get_mut(pid)?
+                self.kernel.table.get_mut(pid)?
                     .set_fiber_park(FiberPark::EvalPending {
                         runner,
                         deadline_ms,
@@ -7020,9 +6948,7 @@ impl Scheduler {
                     // re-park; the deadline stays the same absolute instant.
                     let refs = pending.iter().map(|(_, r, _)| r.clone()).collect();
                     self.install_fiber_ref_await(pid, refs);
-                    self.kernel
-                        .table
-                        .get_mut(pid)?
+                    self.kernel.table.get_mut(pid)?
                         .set_fiber_park(FiberPark::MultiCall {
                             servers,
                             pending,
@@ -7880,12 +7806,12 @@ impl Scheduler {
         // victim batches. Leave the signal queued and keep polling the purge;
         // the interpreter drains it immediately after the completion barrier,
         // before any post-purge BEAM instruction can run.
-        let hard_purge_in_flight = self.kernel.table.get(pid).is_some_and(|process| {
+        let hard_purge_in_flight = self.kernel.with_resident(pid, |process| {
             process
                 .rare_opt()
                 .and_then(|rare| rare.pending_purge_scan.as_ref())
                 .is_some_and(|scan| scan.is_hard)
-        });
+        }).unwrap_or(false);
         if hard_purge_in_flight {
             self.kernel.table.publish_pending_trap(pid);
             return;
@@ -7908,10 +7834,7 @@ impl Scheduler {
         // Found by the E5 acceptance demo: a `kill` mid-dirty-BIF resumed the
         // victim, which then `send`-ed to a LiveView from beyond the grave.
         if self
-            .kernel
-            .table
-            .get(pid)
-            .is_some_and(|p| p.has_pending_fatal_exit())
+            .kernel.with_resident(pid, |p| p.has_pending_fatal_exit()).unwrap_or(false)
         {
             // Drop the parked op: the process is dying and a result has no one
             // left to receive it. Do not resume it: that would re-enter the
@@ -7966,18 +7889,12 @@ impl Scheduler {
         // resume through the ordinary fiber poller so the per-poll channel is
         // installed and the waiting receive gets the lifecycle delivery.
         if self
-            .kernel
-            .table
-            .get(pid)
-            .is_some_and(|process| process.flags.is_fiber)
+            .kernel.with_resident(pid, |process| process.flags.is_fiber).unwrap_or(false)
         {
             self.drain_native_process_signals(pid);
             if self.defer_fiber_polls {
                 if self
-                    .kernel
-                    .table
-                    .get(pid)
-                    .is_some_and(|process| process.pending_trap.is_some())
+                    .kernel.with_resident(pid, |process| process.pending_trap.is_some()).unwrap_or(false)
                 {
                     self.kernel.table.publish_pending_trap(pid);
                 }
@@ -8162,10 +8079,7 @@ impl Scheduler {
         }
         // Wake a parked owner by making it runnable and re-enqueuing it.
         if self
-            .kernel
-            .table
-            .get(pid)
-            .map(|p| p.wake_eligible())
+            .kernel.with_resident(pid, |p| p.wake_eligible())
             .unwrap_or(false)
         {
             if let Some(proc) = self.kernel.table.get_mut(pid) {
@@ -8278,10 +8192,7 @@ impl Scheduler {
             return;
         }
         let trapping = self
-            .kernel
-            .table
-            .get(owner_pid)
-            .map(|p| p.flags.trap_exit)
+            .kernel.with_resident(owner_pid, |p| p.flags.trap_exit)
             .unwrap_or(false);
 
         if trapping {
@@ -8319,10 +8230,7 @@ impl Scheduler {
             };
             if self.pool.has_task(&pid_identity) {
                 if self
-                    .kernel
-                    .table
-                    .get(&pid)
-                    .is_some_and(|proc| proc.spawn_intent.is_some())
+                    .kernel.with_resident(&pid, |proc| proc.spawn_intent.is_some()).unwrap_or(false)
                 {
                     self.kernel.table.publish_spawn_intent(&pid);
                 }
@@ -8466,9 +8374,7 @@ impl Scheduler {
 
                     // Build the pid term from the process table.
                     let pid_term = self
-                        .kernel
-                        .table
-                        .get(&pid)
+                        .kernel.table.get(&pid)
                         .expect("a consumed spawn intent retains its resident process")
                         .pid
                         .clone();
@@ -8487,10 +8393,7 @@ impl Scheduler {
                     // The process table carries `proc.flags.priority` (set by
                     // `spawn_opt` / `process_flag` before this drain runs).
                     let proc_priority = self
-                        .kernel
-                        .table
-                        .get(&pid)
-                        .map(|p| crate::queue::Priority::from_process_priority(p.flags.priority))
+                        .kernel.with_resident(&pid, |p| crate::queue::Priority::from_process_priority(p.flags.priority))
                         .expect("a consumed spawn intent retains its process priority");
 
                     // Build the Task and enqueue at the process's priority.

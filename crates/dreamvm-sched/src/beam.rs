@@ -2862,10 +2862,7 @@ impl Scheduler {
     /// process slot.
     pub fn has_pending_traps(&self) -> bool {
         self.kernel.table.iter_pids().any(|pid| {
-            self.kernel
-                .table
-                .get(&pid)
-                .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
+            self.kernel.with_resident(&pid, |p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
                 .unwrap_or(false)
         })
     }
@@ -4453,10 +4450,7 @@ impl Scheduler {
     pub(crate) fn resume_after_timeout(&mut self, pid: &DreamPid) {
         if let Some(timeout_ip) = self.kernel.table.take_receive_timeout_resume_ip(pid)
             && let Some(resident_pid) = self
-                .kernel
-                .table
-                .get(pid)
-                .map(|process| process.pid.clone())
+                .kernel.with_resident(pid, |process| process.pid.clone())
             && let Some(task) = self.pool.get_task_mut(&resident_pid)
         {
             task.interp.ip = timeout_ip;
@@ -4464,12 +4458,9 @@ impl Scheduler {
     }
 
     pub(crate) fn sync_task_priority(&mut self, pid: &DreamPid) {
-        let flag_prio = self.kernel.table.get(pid).map(|p| p.flags.priority);
+        let flag_prio = self.kernel.with_resident(pid, |p| p.flags.priority);
         let resident_pid = self
-            .kernel
-            .table
-            .get(pid)
-            .map(|process| process.pid.clone());
+            .kernel.with_resident(pid, |process| process.pid.clone());
         let task = resident_pid
             .as_ref()
             .and_then(|pid| self.pool.get_task_mut(pid));
@@ -4524,10 +4515,7 @@ impl Scheduler {
         };
         let pid_key = pid.clone();
         if self
-            .kernel
-            .table
-            .get(&pid_key)
-            .is_some_and(Self::is_pending_spawn_process)
+            .kernel.with_resident(&pid_key, Self::is_pending_spawn_process).unwrap_or(false)
         {
             return;
         }
@@ -4540,10 +4528,7 @@ impl Scheduler {
             return;
         }
         if self
-            .kernel
-            .table
-            .get(&pid_key)
-            .map(|p| p.wake_eligible())
+            .kernel.with_resident(&pid_key, |p| p.wake_eligible())
             .unwrap_or(false)
         {
             if let Some(proc) = self.kernel.table.get_mut(&pid_key) {
@@ -4557,10 +4542,7 @@ impl Scheduler {
         // fatal exits and direct exit/2 interrupt. A trapped linked exit waits
         // for the I/O result, preserving OTP's signal ordering.
         let interrupt = self
-            .kernel
-            .table
-            .get(&pid_key)
-            .map(|p| {
+            .kernel.with_resident(&pid_key, |p| {
                 matches!(p.status, ProcessStatus::TrapWaiting)
                     && p.has_pending_trap_interrupt_exit()
             })
