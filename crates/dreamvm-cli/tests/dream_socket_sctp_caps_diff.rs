@@ -15,9 +15,14 @@
 //! parity across capability queries, descriptor metadata, the counters, the
 //! errors an unprivileged or nonsensical open produces, and two real
 //! associations -- one-to-one (`stream`) and one-to-many (`seqpacket`). When it
-//! does not, only DREAM's self-consistency is enforced, because a DREAM that
-//! runs SCTP on a kernel whose OTP build omitted it is more capable than the
-//! oracle rather than divergent from it.
+//! does not, only DREAM's self-consistency and the host's protocol table are
+//! enforced, because a DREAM that runs SCTP on a kernel whose OTP build omitted
+//! it is more capable than the oracle rather than divergent from it.
+//!
+//! Those two facts are asked with three queries, and only two of them are the
+//! same question. `supports(sctp)` and `is_supported(sctp)` both read the
+//! build flag. `is_supported(protocols, sctp)` reads the platform's protocol
+//! table, which knows the name whether or not the build could use it.
 //!
 //! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
 //! kernel, so both runtimes see the same host.
@@ -206,19 +211,29 @@ fn line<'a>(lines: &'a [String], tag: &str) -> &'a str {
         .as_str()
 }
 
-/// Whether a runtime's own answers say it supports SCTP. The two public queries
-/// must agree; a runtime that answers them inconsistently is broken regardless
-/// of which one is right.
+/// Whether a runtime's own answers say it supports SCTP.
+///
+/// `supports(sctp)` and `is_supported(sctp)` are ONE question asked twice:
+/// both reach `esock_supports_0`, which sets the `sctp` key from
+/// `#if defined(HAVE_SCTP)` (`erts/emulator/nifs/common/prim_socket_nif.c`,
+/// tag `OTP-29.0.5`), so they must agree and a runtime that answers them
+/// differently is broken regardless of which one is right.
+///
+/// `is_supported(protocols, sctp)` is a DIFFERENT question, and this function
+/// deliberately does not fold it in. It reports the platform's protocol table
+/// rather than the build, so `false` for the build and `true` for the table is
+/// a coherent answer, not an inconsistency. The pinned OTP on a host without
+/// `lksctp-tools` gives exactly that pair, and treating it as a contradiction
+/// is what used to fail this test.
 fn sctp_capability(lines: &[String], who: &str) -> bool {
     let supports = line(lines, "supports_sctp");
     let is_supported = line(lines, "is_supported_sctp");
-    let protocols = line(lines, "protocols_sctp");
-    match (supports, is_supported, protocols) {
-        ("supports_sctp|true", "is_supported_sctp|true", "protocols_sctp|true") => true,
-        ("supports_sctp|false", "is_supported_sctp|false", "protocols_sctp|false") => false,
+    match (supports, is_supported) {
+        ("supports_sctp|true", "is_supported_sctp|true") => true,
+        ("supports_sctp|false", "is_supported_sctp|false") => false,
         _ => panic!(
-            "{who} SCTP capability queries disagree with each other:\n  {supports}\n  \
-             {is_supported}\n  {protocols}"
+            "{who} answers the same build capability two different ways:\n  {supports}\n  \
+             {is_supported}"
         ),
     }
 }
@@ -253,9 +268,24 @@ fn dream_socket_sctp_matches_otp_on_this_host() {
         // The pinned OTP was built without SCTP. Nothing about its answers
         // constrains DREAM's, which follow the kernel; record the situation
         // rather than failing a suite that is still measuring correctly.
+        //
+        // The protocol table is a property of the host rather than of either
+        // build, so it is still compared here. Without it this branch would
+        // assert nothing about the two engines together.
+        assert_eq!(
+            line(&dream, "protocols_sctp"),
+            line(&otp, "protocols_sctp"),
+            "both engines read the same host's protocol table, so they must \
+             name `sctp` the same way even when the pinned build has no SCTP"
+        );
         eprintln!(
-            "NOTE: pinned OTP 29.0.5 was built without SCTP; comparing capability \
-             coherence only (DREAM reports sctp={dream_has_sctp})"
+            "NOTE: the pinned OTP 29.0.5 was built without SCTP, so this run compared \
+             capability coherence and the protocol table only (DREAM reports \
+             sctp={dream_has_sctp}). This is a missing BUILD dependency, not a missing \
+             kernel: `netinet/sctp.h` and `libsctp` are absent, so esock's configure \
+             left `HAVE_SCTP` undefined. Restore the oracle with `pacman -S \
+             lksctp-tools` followed by `mise uninstall erlang@29.0.5 && mise install \
+             erlang@29.0.5`."
         );
         return;
     }

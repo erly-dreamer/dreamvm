@@ -808,6 +808,34 @@ flake means the isolation is incomplete.
   with the duplicate provision, and the scoped override in
   `.config/nextest.toml` should be re-derived rather than kept.
 
+- **The pinned OTP has no classic SCTP on this host, so three differentials
+  skip.** `netinet/sctp.h` and `libsctp` are not installed, so when mise built
+  Erlang 29.0.5 from source the inet driver's configure left SCTP out.
+  `gen_sctp:open()` answers `{error, eprotonosupport}` on the pinned OTP and
+  `{ok, _}` on DREAM, and `socket:supports()` reports `sctp => false` there
+  against `true` on DREAM, because `esock_supports_0` takes that key from
+  `#if defined(HAVE_SCTP)` at configure time
+  (`erts/emulator/nifs/common/prim_socket_nif.c`, tag `OTP-29.0.5`). The kernel
+  is fine: the `sctp` module is loaded, `/proc/net/protocols` lists it, and
+  `socket:open(inet, seqpacket, sctp)` succeeds on BOTH engines, since that path
+  goes straight to `socket(2)` and never needed the header. So DREAM is a strict
+  superset here and there is nothing to fix in DREAM.
+
+  What it costs is coverage. `dream_gen_sctp_diff` now skips entirely,
+  `dream_socket_sctp_caps_diff` compares only capability coherence and the
+  protocol table, and `dream_inet_close_recv_diff` drops its four SCTP shapes
+  and keeps its five UDP ones. All three print a notice naming this entry's
+  cause and remedy, and the `gen_sctp` parity row records that its match was
+  measured on a different host.
+
+  The fix needs root, which no agent in this container has (`sudo` fails on the
+  no-new-privileges flag), so it belongs to whoever administers the host:
+
+      pacman -S lksctp-tools
+      mise uninstall erlang@29.0.5 && mise install erlang@29.0.5
+
+  Until that lands, a `gen_sctp` regression will not be caught by anything.
+
 - **Two `process_kernel` HTTP-builder tests are red, and they are not ours.**
   `on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy` asserts
   512 young-heap words and gets 0;

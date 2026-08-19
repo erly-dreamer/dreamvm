@@ -14,7 +14,14 @@
 //! reduced to `true` / a boolean relation before printing.
 //!
 //! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
-//! kernel, so both runtimes see the same host SCTP stack.
+//! kernel, so both runtimes see the same host SCTP stack -- when that oracle
+//! can speak at all. `gen_sctp` reaches the CLASSIC inet driver, whose SCTP
+//! support is a configure-time decision about whether `netinet/sctp.h` was
+//! present, so a pinned OTP built on a host without `lksctp-tools` answers
+//! `{error, eprotonosupport}` to every open while the kernel underneath still
+//! hosts SCTP and DREAM still uses it. The driver reports that first, and the
+//! test skips with a notice rather than comparing against a runtime that
+//! cannot open the socket.
 
 mod support;
 
@@ -52,16 +59,28 @@ strip({ok, {IP, Port, Anc, Data}}) ->
     {IP, is_integer(Port), [scrub(A) || A <- Anc], scrub(Data)};
 strip(Other) -> Other.
 
+%% Probe the classic stack before anything depends on it. Every function below
+%% opens a socket in its first statement, so a runtime whose inet driver was
+%% built without SCTP crashes in `defaults/0` and prints NOTHING, which reads as
+%% a broken driver rather than an absent capability.
 main(_) ->
-    defaults(),
-    option_roundtrips(),
-    argument_errors(),
-    association(),
-    active_association(),
-    list_mode(),
-    abort_and_peeloff(),
-    unsupported_options(),
-    halt(0).
+    case gen_sctp:open() of
+        {ok, Probe} ->
+            ok = gen_sctp:close(Probe),
+            emit("classic_sctp", true),
+            defaults(),
+            option_roundtrips(),
+            argument_errors(),
+            association(),
+            active_association(),
+            list_mode(),
+            abort_and_peeloff(),
+            unsupported_options(),
+            halt(0);
+        {error, Reason} ->
+            emit("classic_sctp", Reason),
+            halt(0)
+    end.
 
 %% A freshly opened socket's defaults: `seqpacket`, binary, passive, bound on
 %% every address at an ephemeral port, with OTP's default event subscription.
@@ -394,6 +413,32 @@ fn dream_gen_sctp_matches_otp() {
 
     let otp = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     let dream = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+
+    // No oracle, no differential. `gen_sctp` reaches the CLASSIC inet driver,
+    // whose SCTP support is decided at configure time by whether
+    // `netinet/sctp.h` was present, so a pinned OTP built on a host without
+    // `lksctp-tools` answers `{error, eprotonosupport}` to every open no matter
+    // what the running kernel can do. Comparing DREAM against a runtime that
+    // cannot open the socket at all would measure nothing.
+    let oracle_sctp = line(&otp, "classic_sctp");
+    if oracle_sctp != "classic_sctp|true" {
+        eprintln!(
+            "NOTE: the pinned OTP 29.0.5 has no classic SCTP on this host \
+             ({oracle_sctp}), so `gen_sctp` has no oracle and this differential did \
+             not run. This is a missing BUILD dependency, not a missing kernel: \
+             `netinet/sctp.h` and `libsctp` are absent, so the inet driver's \
+             configure left SCTP out. DREAM answered `{}`. Restore the oracle on \
+             the host with `pacman -S lksctp-tools` followed by `mise uninstall \
+             erlang@29.0.5 && mise install erlang@29.0.5`.",
+            line(&dream, "classic_sctp")
+        );
+        return;
+    }
+    assert_eq!(
+        line(&dream, "classic_sctp"),
+        "classic_sctp|true",
+        "the pinned OTP hosts classic SCTP on this host, so DREAM must too"
+    );
 
     // Guard the oracle first: a run where the association never came up would
     // compare equal while proving nothing.
