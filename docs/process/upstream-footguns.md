@@ -69,6 +69,47 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   delegate to `keyfind/3` either, which a probe tracing `keyfind` while calling
   `keysearch` confirms.
 
+## Counting `send` trace events on a port
+
+### The event count is per `do_send` ATTEMPT, and a dead port produces none
+
+- **Audit:** when a trace differential counts `send` events for a port writer,
+  does it assume one event per command, and does it know the port was still
+  alive for all of them?
+- **What bit us:** two independent surprises inside one probe, which together
+  made a flood of 64 commands report 11 events and look like a DREAM defect
+  in both directions at once. First, `do_send`'s whole port branch,
+  `trace_send` included, sits under `if (pt)`, the `erts_port_lookup` result.
+  A send to a port that has already exited takes neither the trace nor the
+  command and still returns normally, so a probe whose port dies part-way
+  through under-counts silently rather than raising. A port opened
+  `{spawn, "cat > /dev/null"}` WITHOUT `out` does exactly that: it also reads
+  the spawned shell's stdout, which reaches EOF part-way through a large
+  flood, and the port exits `normal` mid-probe. Second, the surviving commands
+  can report MORE events than commands, because `ERTS_PORT_OP_BUSY` means
+  "nothing has been sent": `do_send` suspends the sender and returns
+  `SEND_YIELD`, `erl_send` turns that
+  into `ERTS_BIF_PREP_YIELD2(BIF_send_2, p, to, msg)`, and the resumed process
+  re-enters `send_2` at the top, reaching `trace_send` again for the same
+  command. The count is `commands + suspensions`, and the suspension count is
+  load-dependent.
+- **Mitigation:** open the port `out` when the child produces no output, and
+  assert the port is still connected at the end of the flood rather than
+  trusting the command count. Compare the invariant `events == commands +
+  suspensions` (reading suspensions from a `system_monitor` `busy_port`
+  subscription) rather than an absolute event count, and do not build back
+  pressure out of a child that drains from the first byte: with a fast reader
+  the driver queue may never clear its high watermark at all, so the probe
+  measures the non-busy path while appearing to measure the busy one. A child
+  that sleeps before it starts reading suspends the writer deterministically.
+- **Authority:** OTP 29.0.5 `erts/emulator/beam/bif.c`, `do_send`'s
+  `port_common` label (the `if (pt)` guard, the `trace_send(p, portid, msg)`
+  call above `erts_port_command`, and the `ERTS_PORT_OP_BUSY` versus
+  `ERTS_PORT_OP_BUSY_SCHEDULED` arms) and `erl_send`'s `SEND_YIELD` case.
+  `ERTS_PORT_OP_BUSY_SCHEDULED` yields WITHOUT re-running `do_send`
+  (`SEND_YIELD_RETURN` -> `ERTS_BIF_PREP_YIELD_RETURN`), so only the
+  nothing-was-sent answer duplicates the event.
+
 ## Modern socket counters
 
 ### AF_LOCAL descriptors appear under `num_dinet6` in OTP 29.0.1

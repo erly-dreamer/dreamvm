@@ -712,6 +712,57 @@ pub fn has_module_tracers() -> bool {
     MODULE_TRACER_EVER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The number of interpreter INTERCEPT calls on this thread whose `call`
+    /// trace event has been snapshotted but not yet delivered.
+    ///
+    /// OTP's breakpoint sits on the callee's export entry, so an intercepted
+    /// MFA's `call` event precedes everything its body delivers. DREAM's
+    /// ordered intercept chain only knows WHICH arm claimed a call once that
+    /// arm has run, so the closing seam is the default emit point -- correct
+    /// for every arm whose body delivers nothing, and out of order for one that
+    /// does. An arm whose body can deliver commits the event at its claim point
+    /// instead (`Dispatcher::commit_intercept_call_event`).
+    ///
+    /// Which arms those are is a property of ~30 bodies, so it is enforced
+    /// rather than remembered: while this counter is non-zero, a trace delivery
+    /// would land before a `call` event that OTP orders first, and
+    /// [`route_trace_event_with_prepared_nif`] asserts on it. Debug builds
+    /// only; the release path keeps no counter and pays nothing.
+    static UNDELIVERED_INTERCEPT_CALL_EVENTS: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Open an intercept call's ordering window: everything delivered from here to
+/// the matching [`intercept_call_event_delivered`] would precede the intercept's
+/// own `call` event.
+///
+/// Paired by the interpreter's dispatch funnel, which opens the window with the
+/// pre-chain snapshot and closes it at whichever point delivers the event. Both
+/// ends run inside one `dispatch_resolved_mfa` call with no suspension between
+/// them, so the thread-local is the right scope: a process cannot migrate
+/// between the open and the close.
+#[cfg(debug_assertions)]
+pub fn intercept_call_event_pending() {
+    UNDELIVERED_INTERCEPT_CALL_EVENTS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// Close the window opened by [`intercept_call_event_pending`]: the `call` event
+/// is about to be delivered, or the chain declined the call and will deliver
+/// none.
+#[cfg(debug_assertions)]
+pub fn intercept_call_event_delivered() {
+    UNDELIVERED_INTERCEPT_CALL_EVENTS.with(|c| c.set(c.get().saturating_sub(1)));
+}
+
+/// The invariant [`route_trace_event_with_prepared_nif`] asserts: no intercept
+/// `call` event is still owed at a delivery.
+#[cfg(debug_assertions)]
+fn no_intercept_call_event_is_owed() -> bool {
+    UNDELIVERED_INTERCEPT_CALL_EVENTS.with(std::cell::Cell::get) == 0
+}
+
 /// Route a built trace term to its tracer: a port tracer (queued for the
 /// scheduler's post-slot IP-tracer drain) when the tracee has one installed,
 /// otherwise the process tracer's mailbox via routed local-pid delivery.
@@ -732,6 +783,15 @@ fn route_trace_event_with_prepared_nif(
     msg: Term,
     prepared_nif_send: Option<&PreparedNifSend>,
 ) {
+    // The `cfg` is what keeps the counter and its reader out of the release
+    // build entirely; `debug_assert!` alone would still type-check the call.
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        no_intercept_call_event_is_owed(),
+        "a trace event was delivered while an interpreter intercept still owed \
+         its own `call` event; the claiming arm must call \
+         `commit_intercept_call_event` before its body delivers anything"
+    );
     let Some(tracee_identity) = table.resident_pid(tracee) else {
         return;
     };

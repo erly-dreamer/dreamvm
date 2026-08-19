@@ -79,6 +79,13 @@ independent reads separated by real work can disagree. `Port::write` reports
 that read back as `PortWrite::suspended`, which is OTP's `ERTS_PORT_OP_BUSY`
 answer for the command.
 
+A send reaches the port path through one resolver, shared by the `send` opcode
+and the `erlang:send/2,3` intercept, because OTP reaches its `port_common`
+branch from both: directly for a port target, and via `whereis` for an atom
+target that names a port rather than a process. That is also the point the
+sender-side `send` trace event is built from, since OTP reports a process name
+as the atom the caller wrote and a port name as the port.
+
 `Port ! {Owner, {command, Data}}` and `erlang:send/2,3` to a port distinguish
 the two answers the way `do_send` does. A command an idle port accepts returns
 at once and its write completes on its own task, matching OTP's
@@ -87,6 +94,15 @@ until the port drains below its low watermark, so a flooding writer feels the
 back-pressure rather than running ahead of the port. `port_command/2` parks its
 caller on both answers, because its OTP counterpart blocks on both the busy and
 the scheduled result.
+
+The park is on the write DREAM already accepted, which is the shape of OTP's
+other busy answer (`ERTS_PORT_OP_BUSY_SCHEDULED`: the message was sent, the
+sender yields and returns) rather than of `ERTS_PORT_OP_BUSY` (nothing was sent,
+the sender yields and the send re-runs from the top). One observable follows
+from that choice: a `send`-traced writer emits one event per command here and
+one per ATTEMPT on OTP, because OTP's re-run reaches `trace_send` again. The
+difference is registered as a parity gap rather than papered over with a second
+emit, which would report a send that was never re-attempted.
 
 The command path flattens iodata with an explicit heap work stack, so long
 charlists and deeply nested lists do not consume one native stack frame per

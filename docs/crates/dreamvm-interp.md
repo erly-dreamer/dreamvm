@@ -105,9 +105,17 @@ whose seam fires after the body rather than before, because which arm claims an
 MFA is only decidable by running the chain. It still charges every class: a
 cursor opened after the body would misattribute, but a finished call carries both
 ends of its own interval, so the seam charges the interval directly, flushing the
-caller as of the call's start and resuming it at the return. What remains
-ordering-sensitive is the event itself, which reaches the tracer after any event
-the body produced.
+caller as of the call's start and resuming it at the return.
+
+The `call` event itself does not have to wait for that seam. An arm whose body
+delivers something (a `send` event, a message, a port command) would otherwise
+publish it before the `call` event OTP orders first, so such an arm
+delivers the event at its own claim point, where the claim is already decided
+and no claim predicate is duplicated. The division between the arms that must
+and the arms that need not is enforced rather than trusted: a debug build counts
+intercept calls whose `call` event is still owed, and the trace crate's single
+delivery seam asserts that none is, so an arm that delivers without committing
+fails the test suite instead of reordering silently.
 
 A traced call's argument list is normalized once, where it is built, and that
 one list serves both the match-spec run and the delivered trace message. The

@@ -11,6 +11,37 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`RegisteredName ! {Owner, {command, Data}}` now commands the port that name is
+registered to, instead of raising `badarg`. OTP's `do_send` reaches its port
+branch two ways: straight from a port target, and from an atom target once
+`erts_whereis_name_to_id` finds no process and `erts_port_lookup` finds a port.
+DREAM implemented only the first, so registering a port and writing to it by
+name, which is the ordinary reason to name a port at all, failed out of the
+mailbox resolver. `erlang:send(Name, Msg)` already worked; the two entry points
+now share one resolver, as they share one routine on OTP.
+
+`erlang:send(Port, Msg)` and `erlang:send(Port, Msg, Opts)` now emit the
+sender-side `send` trace event that `Port ! Msg` has always emitted. OTP serves
+all these forms from `do_send`'s port branch, which traces the send before the
+command reaches `erts_port_command`, so a `send`-traced process was silently
+invisible whenever it wrote through the function form rather than the operator.
+The event reports the resolved PORT even when the caller addressed a registered
+name, which is what OTP reports and what `Port ! Msg` previously got wrong for
+the name form.
+
+An intercepted MFA's `call` trace event can now be delivered at the point the
+claiming arm commits, rather than after its body. OTP's breakpoint sits on the
+callee's export entry, so a `call` event precedes everything the body does;
+DREAM's ordered intercept chain only learns which arm claimed an MFA by running
+it, so its default emit point is after. That is unobservable for an arm whose
+body delivers nothing and inverted for one that does: `erlang:send(Port, Msg)`
+reported its `send` event before its own `call`, and `erlang:apply/2,3`, which
+re-enters the dispatch funnel for its target, reported the TARGET's `call` event
+before its own. A debug build asserts the division is complete: any trace
+event delivered while an intercept still owes its `call` event fails the
+assertion rather than reaching a tracer out of order, which is how the `apply`
+pair was found.
+
 Sending `{Owner, {command, Data}}` to a BUSY port now suspends the sender until
 the port drains, instead of returning at once. `Port ! Msg` and
 `erlang:send/2,3` share OTP's `do_send`, whose port branch answers

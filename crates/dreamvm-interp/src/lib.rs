@@ -378,6 +378,16 @@ struct InterceptCallEntry {
     /// The process's cumulative allocated-word count at the same instant, the
     /// `call_memory` analogue of `entered_us`.
     entry_words: u64,
+    /// Set once the `call` event has been delivered.
+    ///
+    /// The closing seam is the default emit point, which is where OTP's
+    /// breakpoint would NOT have fired: OTP arms the callee's export entry, so
+    /// the event precedes the body. That only matters for an arm whose body
+    /// delivers something of its own, and such an arm commits the event at its
+    /// claim point (`Dispatcher::commit_intercept_call_event`); this flag is
+    /// how the closing seam knows to charge the profile classes without
+    /// delivering a second event.
+    event_emitted: bool,
 }
 
 /// The running process's own caller-frame context, threaded into
@@ -20967,43 +20977,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         _dest_arity: u32,
         arity: u32,
         is_tail: bool,
+        entry: &mut Option<InterceptCallEntry>,
     ) -> Option<Result<DispatchStep, InterpError>> {
         if module_name != "erlang" || func_name != "send" || !(arity == 2 || arity == 3) {
             return None;
         }
-        // Port routing needs a live port table; without one (schedulers that do
-        // not wire ports) fall through to the generic BIF.
-        let ctx = self.proc_ctx.as_ref()?;
-        ctx.port_table.as_ref()?;
-
-        let to_term = self.process.x_regs[0].clone();
-
-        // Resolve the target to a port id: a literal Port, or a registered atom
-        // name whose `whereis` is a port. Anything else is not ours.
-        let port = match to_term.view() {
-            ReprView::Port(p) => {
-                p.local_parts(
-                    self.proc_ctx
-                        .as_ref()?
-                        .port_table
-                        .as_ref()?
-                        .identity_domain(),
-                )?;
-                p.clone()
-            }
-            ReprView::Atom(name) => {
-                let ctx = self.proc_ctx.as_ref()?;
-                match ctx.services.whereis_name(name) {
-                    Some(dreamvm_process::RegName::Port(port)) => port,
-                    // Registered pid / unregistered name: not a port send.
-                    _ => return None,
-                }
-            }
-            // Pid / Ref / {Name, Node} / improper target: generic BIF path.
-            _ => return None,
-        };
+        // A literal Port, or a registered atom name whose `whereis` is a port.
+        // Everything else -- pids, refs, `{Name, Node}`, an unregistered name,
+        // and every target on a scheduler that wires no port table -- is the
+        // generic BIF's. One resolver, shared with the `send` opcode, because
+        // OTP reaches the same `port_common` branch from both.
+        let port = self.resolve_bang_port_target(&self.process.x_regs[0])?;
 
         let msg_term = self.process.x_regs[1].clone();
+
+        // The claim is decided: a live port target is this arm's, and no other
+        // arm or table will serve the call. Deliver the `call` event here, at
+        // the point OTP's export-entry breakpoint would have fired, rather than
+        // at the chain's closing seam -- the body below delivers a `send` event
+        // of its own, and OTP orders the two the other way round.
+        self.commit_intercept_call_event(entry, module_name, func_name, arity);
 
         // send/3: validate the options list before dispatching, raising badarg
         // on an unknown option exactly as `bif_send_3` does. The parsed
@@ -21030,6 +21023,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             dreamvm_bif_erlang::SEND_COST
         };
+        // OTP's `do_send` port branch traces the send before it hands the
+        // command to `erts_port_command` (`bif.c`), and it traces the resolved
+        // PORT rather than the registered name the caller may have written
+        // (`portid` is assigned from the `whereis` result before the branch
+        // reaches `port_common`). `Port ! Msg` shares that branch, which is why
+        // both entry points reach the same emitter here.
+        self.emit_send_trace_event(&Term::port(port.clone()), &msg_term);
+
         let step = match self.dispatch_port_bang_op(&port, msg_term, &ret_term) {
             Ok(step) => step,
             Err(error) => return Some(Err(error)),
@@ -22109,10 +22110,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         arity: u32,
         is_tail: bool,
+        entry: &mut Option<InterceptCallEntry>,
     ) -> Option<Result<DispatchStep, InterpError>> {
         if module_name != "erlang" || func_name != "apply" || arity != 3 {
             return None;
         }
+        // `apply` claims here, unconditionally, and its body re-enters the
+        // dispatch funnel for the TARGET -- whose own `call` event would
+        // otherwise reach the tracer first. OTP orders them the other way: the
+        // breakpoint on `erlang:apply/3`'s export entry fires, then the
+        // target's. Deliver at the claim point, before the re-dispatch.
+        self.commit_intercept_call_event(entry, module_name, func_name, arity);
         let trace_label = if is_tail {
             "CallExtOnlyApply3"
         } else {
@@ -22342,10 +22350,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         arity: u32,
         is_tail: bool,
+        entry: &mut Option<InterceptCallEntry>,
     ) -> Option<Result<DispatchStep, InterpError>> {
         if module_name != "erlang" || func_name != "apply" || arity != 2 {
             return None;
         }
+        // `apply` claims here, unconditionally, and its body re-enters the
+        // dispatch funnel for the TARGET -- whose own `call` event would
+        // otherwise reach the tracer first. OTP orders them the other way: the
+        // breakpoint on `erlang:apply/2`'s export entry fires, then the
+        // target's. Deliver at the claim point, before the re-dispatch.
+        self.commit_intercept_call_event(entry, module_name, func_name, arity);
         let trace_label = if is_tail { "ApplyFunLast" } else { "ApplyFun" };
         // Runtime-state intercept pre-check: an external fun over erlang /
         // erts_internal whose MFA lives in `dispatch_runtime_bif` --
@@ -24411,6 +24426,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// whole chain for a module no arm can claim -- see
     /// [`Self::module_may_intercept`]. Returns `None` when no arm claimed the
     /// call, in which case the funnel continues to the static BIF table.
+    ///
+    /// `entry` is the caller's pre-chain trace snapshot, threaded in for the
+    /// arms that must deliver their own `call` event before their body delivers
+    /// anything -- see [`Self::commit_intercept_call_event`]. Every other arm
+    /// leaves it alone and the funnel's closing seam emits.
     fn run_intercept_chain(
         &mut self,
         module_name: &str,
@@ -24418,6 +24438,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dest_arity: u32,
         arity: u32,
         is_tail: bool,
+        entry: &mut Option<InterceptCallEntry>,
     ) -> Option<MfaDispatchOutcome> {
         use MfaDispatchOutcome::Handled;
 
@@ -24448,10 +24469,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Some(Handled(res));
         }
-        if let Some(res) = self.try_intercept_apply2(module_name, func_name, arity, is_tail) {
+        if let Some(res) = self.try_intercept_apply2(module_name, func_name, arity, is_tail, entry)
+        {
             return Some(Handled(res));
         }
-        if let Some(res) = self.try_intercept_apply3(module_name, func_name, arity, is_tail) {
+        if let Some(res) = self.try_intercept_apply3(module_name, func_name, arity, is_tail, entry)
+        {
             return Some(Handled(res));
         }
         if let Some(res) =
@@ -24537,7 +24560,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(Handled(res));
         }
         if let Some(res) =
-            self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail)
+            self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail, entry)
         {
             return Some(Handled(res));
         }
@@ -24752,10 +24775,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // advances `ip`. Whether the chain CLAIMS this MFA is only known
             // once it has run, so snapshot first and emit after the claim. The
             // snapshot is taken only while a trace session is live.
-            let entry = self.intercept_entry_snapshot(arg_count, is_tail);
-            if let Some(outcome) =
-                self.run_intercept_chain(module_name, func_name, dest_arity, arity, is_tail)
-            {
+            let mut entry = self.intercept_entry_snapshot(arg_count, is_tail);
+            let outcome = self.run_intercept_chain(
+                module_name,
+                func_name,
+                dest_arity,
+                arity,
+                is_tail,
+                &mut entry,
+            );
+            if let Some(outcome) = outcome {
                 debug_assert!(
                     intercepts_admitted,
                     "intercept chain claimed {module_name}:{func_name}/{arity}, \
@@ -24765,6 +24794,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.intercept_call_entry_trace(module_name, func_name, dest_arity, entry);
                 }
                 return outcome;
+            }
+            // No arm claimed the call, so this MFA gets no intercept `call`
+            // event at all: whichever table serves it downstream runs its own
+            // entry seam. Close the ordering window the snapshot opened.
+            #[cfg(debug_assertions)]
+            if entry.is_some_and(|entry| !entry.event_emitted) {
+                dreamvm_bif_erlang::trace::intercept_call_event_delivered();
             }
         }
 
@@ -25411,6 +25447,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return None;
         }
+        // Opens the ordering window a debug build asserts on: from here until
+        // the event is delivered, anything else reaching a tracer would precede
+        // a `call` event OTP orders first.
+        #[cfg(debug_assertions)]
+        dreamvm_bif_erlang::trace::intercept_call_event_pending();
         Some(InterceptCallEntry {
             args: (0..arg_count)
                 .map(|i| self.process.x_regs[i].clone())
@@ -25420,7 +25461,80 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             tail_call,
             entered_us: dreamvm_bif_erlang::trace::call_time_now_if_active(),
             entry_words: self.process.alloc_words,
+            event_emitted: false,
         })
+    }
+
+    /// Deliver an intercepted MFA's `call` event NOW, from the arm that just
+    /// claimed the call, before its body delivers anything of its own.
+    ///
+    /// OTP's breakpoint sits on the callee's export entry
+    /// (`erts_set_trace_pattern` arms an intercepted MFA like any other), so
+    /// the `call` event precedes the whole body. DREAM cannot fire there for
+    /// the ordered chain, because which arm claims an MFA -- if any -- is only
+    /// decidable by running it, and a claim predicate duplicated from ~30 arms
+    /// is exactly the divided knowledge that produced the gap this closes. So
+    /// the chain keeps one seam, and an arm whose body can deliver moves the
+    /// event forward to its own claim point, where the claim is already
+    /// decided and no predicate is duplicated.
+    ///
+    /// [`Self::intercept_call_entry_trace`] still runs at the closing edge and
+    /// still charges `call_time` / `call_memory` from both ends of the finished
+    /// interval; it just does not deliver the event twice.
+    ///
+    /// A no-op when no trace session was live at the call (`entry` is `None`).
+    fn commit_intercept_call_event(
+        &mut self,
+        entry: &mut Option<InterceptCallEntry>,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+    ) {
+        let Some(entry) = entry.as_mut() else {
+            return;
+        };
+        if entry.event_emitted {
+            return;
+        }
+        entry.event_emitted = true;
+        #[cfg(debug_assertions)]
+        dreamvm_bif_erlang::trace::intercept_call_event_delivered();
+        dreamvm_bif_erlang::trace::maybe_increment_call_count(module_name, func_name, arity);
+        self.deliver_intercept_call_event(module_name, func_name, arity, entry);
+    }
+
+    /// Build and route the `call` event for an intercepted MFA from its entry
+    /// snapshot. One definition, two callers: the claiming arm's early commit
+    /// and the chain's closing seam.
+    fn deliver_intercept_call_event(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        entry: &InterceptCallEntry,
+    ) {
+        if self.process.trace_flags == 0 {
+            return;
+        }
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return;
+        };
+        let cur_pid = self.process.pid.clone();
+        let trace_ctx = TraceCallerContext {
+            cur_module: &entry.caller_module,
+            cur_ip: entry.caller_ip,
+            call_stack: &self.process.call_stack,
+            tail_call: entry.tail_call,
+        };
+        let _ = maybe_emit_call_trace(
+            &mut ctx.resident_ops,
+            &cur_pid,
+            module_name,
+            func_name,
+            arity,
+            &entry.args,
+            trace_ctx,
+        );
     }
 
     /// The call-entry breakpoint seam for an MFA served by an interpreter
@@ -25450,8 +25564,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///   before the chain ran, this is the closing edge, and both ends in hand
     ///   is strictly more than an enter-side cursor knows. See
     ///   [`dreamvm_bif_erlang::trace::call_time_charge_interval`].
-    /// * The event reaches the tracer after any event the body itself produced,
-    ///   where OTP would order it first.
+    ///
+    /// An arm whose body DELIVERS something -- a `send` event, a message, a
+    /// port command -- cannot use the closing seam for the event, because OTP's
+    /// export-entry breakpoint orders the `call` event first. Those arms call
+    /// [`Self::commit_intercept_call_event`] at their claim point instead and
+    /// this seam then only charges the intervals. A debug build asserts the
+    /// division is complete: any trace delivery made while an intercept still
+    /// owes its `call` event trips
+    /// [`dreamvm_bif_erlang::trace::intercept_call_event_pending`]'s guard.
     fn intercept_call_entry_trace(
         &mut self,
         module_name: &str,
@@ -25459,7 +25580,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         entry: InterceptCallEntry,
     ) {
-        dreamvm_bif_erlang::trace::maybe_increment_call_count(module_name, func_name, arity);
+        if !entry.event_emitted {
+            #[cfg(debug_assertions)]
+            dreamvm_bif_erlang::trace::intercept_call_event_delivered();
+            dreamvm_bif_erlang::trace::maybe_increment_call_count(module_name, func_name, arity);
+        }
         // The two per-process cursor classes, charged from both ends of the
         // finished call. The MFA that regains control is the running position
         // the snapshot recorded, which is what the `call_memory` return seam
@@ -25493,25 +25618,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 caller,
             );
         }
-        if self.process.trace_flags != 0
-            && let Some(ctx) = self.proc_ctx.as_deref_mut()
-        {
-            let cur_pid = self.process.pid.clone();
-            let trace_ctx = TraceCallerContext {
-                cur_module: &entry.caller_module,
-                cur_ip: entry.caller_ip,
-                call_stack: &self.process.call_stack,
-                tail_call: entry.tail_call,
-            };
-            let _ = maybe_emit_call_trace(
-                &mut ctx.resident_ops,
-                &cur_pid,
-                module_name,
-                func_name,
-                arity,
-                &entry.args,
-                trace_ctx,
-            );
+        if !entry.event_emitted {
+            self.deliver_intercept_call_event(module_name, func_name, arity, &entry);
         }
     }
 
@@ -28628,6 +28736,71 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }))
     }
 
+    /// The live local PORT a `!` / `erlang:send/2,3` target names, or `None`
+    /// for every target the process-mailbox path owns.
+    ///
+    /// OTP's `do_send` reaches its `port_common` branch two ways: directly from
+    /// `is_internal_port(to)`, and from `is_atom(to)` after
+    /// `erts_whereis_name_to_id` fails to find a process and
+    /// `erts_port_lookup` finds a port (`bif.c`). Both then command the port.
+    /// DREAM resolved only the first, so `RegisteredName ! {Owner, {command,
+    /// Data}}` -- the ordinary way to write to a port you have named -- raised
+    /// `badarg` out of the mailbox resolver instead of reaching the port.
+    ///
+    /// The registry read costs one lookup and happens only for an atom target,
+    /// which has no fast path here in any case. It has to precede the send
+    /// trace event rather than follow the delivery attempt, because the two
+    /// answers are traced differently: a process name is reported as the atom,
+    /// a port name as the port.
+    fn resolve_bang_port_target(&self, to_term: &Term) -> Option<dreamvm_term::Port> {
+        let ctx = self.proc_ctx.as_ref()?;
+        let table = ctx.port_table.as_ref()?;
+        match to_term.view() {
+            ReprView::Port(port) => {
+                port.local_parts(table.identity_domain())?;
+                Some(port.clone())
+            }
+            ReprView::Atom(name) => match ctx.services.whereis_name(name) {
+                Some(dreamvm_process::RegName::Port(port)) => Some(port),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Deliver the sender-side `send` trace event for one message, at OTP's
+    /// pre-delivery point.
+    ///
+    /// OTP's `do_send` calls `trace_send(p, to, msg)` before the message
+    /// reaches the receiver's mailbox or `erts_port_command` (`bif.c`), so a
+    /// tracer parked in `receive` sees the event before the payload. Both DREAM
+    /// entry points that share `do_send` reach it through here: the `send`
+    /// opcode and the `erlang:send/2,3` port intercept.
+    fn emit_send_trace_event(&mut self, to_term: &Term, msg_term: &Term) {
+        use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
+        use dreamvm_trace::flags::TRACE_SEND;
+
+        if self.process.trace_flags == 0 {
+            return;
+        }
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return;
+        };
+        let cur_pid = self.process.pid.clone();
+        let (flags, tracer) = process_trace_pair(&ctx.resident_ops, &cur_pid);
+        if flags & TRACE_SEND != 0
+            && let Some(tracer_pid) = tracer
+        {
+            emit_send_event(
+                &mut ctx.resident_ops,
+                &cur_pid,
+                &tracer_pid,
+                msg_term.clone(),
+                to_term.clone(),
+            );
+        }
+    }
+
     /// send -- send X[1] to X[0]; requires ProcessBifCtx.
     ///
     /// X[0] = target Pid, X[1] = message.
@@ -28655,28 +28828,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &msg_term,
         );
 
-        // Chain B: emit send trace event BEFORE delivery per OTP semantics.
-        // OTP: `trace_send` fires before `ERL_MESSAGE_SEND` in `do_send`
-        // (bif.c). The trace event arrives in the tracer's mailbox BEFORE
-        // the payload so a tracer parked in receive sees the trace first.
-        if self.process.trace_flags != 0
-            && let Some(ctx) = self.proc_ctx.as_deref_mut()
-        {
-            use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
-            use dreamvm_trace::flags::TRACE_SEND;
+        // Resolve a port target BEFORE the trace emit, because the two answers
+        // are traced differently. OTP's `do_send` reports a registered PROCESS
+        // name as the atom the caller wrote, in its `is_atom(to)` branch; a
+        // name that resolves to a PORT falls through to `port_common`, which
+        // traces `portid` (`bif.c`). Anything but a live local port leaves this
+        // `None` and the ordinary mailbox path below is untouched.
+        let port_target = self.resolve_bang_port_target(&to_term);
 
-            let cur_pid = self.process.pid.clone();
-            let (tf, tracer) = process_trace_pair(&ctx.resident_ops, &cur_pid);
-            if tf & TRACE_SEND != 0
-                && let Some(tracer_pid) = tracer
-            {
-                emit_send_event(
-                    &mut ctx.resident_ops,
-                    &cur_pid,
-                    &tracer_pid,
-                    msg_term.clone(),
-                    to_term.clone(),
-                );
+        // Chain B: emit send trace event BEFORE delivery per OTP semantics.
+        // Gated on the flag word here as well as inside the emitter, so an
+        // untraced send never builds the port term the event would report.
+        if self.process.trace_flags != 0 {
+            match &port_target {
+                Some(port) => self.emit_send_trace_event(&Term::port(port.clone()), &msg_term),
+                None => self.emit_send_trace_event(&to_term, &msg_term),
             }
         }
 
@@ -28688,13 +28854,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // OTP's `do_send` -- so the BIF path (`try_intercept_send`) reuses
             // `dispatch_port_bang_op` too.
             let _ = ctx;
-            if let ReprView::Port(p) = to_term.view()
-                && ctx
-                    .port_table
-                    .as_ref()
-                    .is_some_and(|table| p.local_parts(table.identity_domain()).is_some())
-            {
-                match self.dispatch_port_bang_op(p, msg_term.clone(), &msg_term)? {
+            if let Some(port) = &port_target {
+                match self.dispatch_port_bang_op(port, msg_term.clone(), &msg_term)? {
                     PortBangStep::Done(port_cost) => {
                         self.process.charge_raw_reductions(
                             dreamvm_bif_erlang::SEND_COST.saturating_add(port_cost),

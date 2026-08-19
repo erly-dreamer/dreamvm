@@ -221,6 +221,12 @@ OTP's file layout exactly:
   `erlang:trace/3` count, but events whose tracer and tracee are that same exact
   process are discarded. Custom module and port tracers retain their own
   callback and routing semantics.
+  Every event class routes through one delivery seam, which is where the
+  module-tracer queue, the port-tracer queue, and the process mailbox fork. That
+  single seam is also where a debug build asserts the interpreter's intercept
+  ordering: an intercepted MFA whose `call` event is still owed must not have
+  anything else reach a tracer first, because OTP's export-entry breakpoint
+  fires before the body.
   `erlang:system_monitor/1,2` and `erts_internal:system_monitor/3` share one
   body, because in OTP the first two funnel through the third. Its two clearing
   paths are easy to miss: `undefined` is a legal *receiver*, and so is an empty
