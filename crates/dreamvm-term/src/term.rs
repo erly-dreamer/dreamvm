@@ -2662,6 +2662,72 @@ impl Term {
     }
 }
 
+/// A HAMT's associations in ascending key term order, the order BEAM both
+/// compares and hashes two maps in.
+///
+/// A HAMT has no ordered traversal of its own, so an ordered walk needs a key
+/// schedule. A lifecycle-stable map reuses the sorted schedule cached on its
+/// storage and reads each pair back by key, which costs nothing after the
+/// first walk. A map holding a VM-local identity key gets no cache -- an
+/// internal pid, port, or ref changes its visible node when distribution
+/// activates, so a cached order could go stale -- and sorts borrowed pairs
+/// once per walk instead. That is one buffer per walked map and `O(n log n)`
+/// key comparisons, against the `O(n^2)` a per-step rescan of the trie costs.
+enum HamtOrderedPairs<'a> {
+    Cached {
+        map: &'a HamtStore,
+        order: Arc<HamtCanonicalOrder>,
+    },
+    Sorted(Box<[(&'a Term, &'a Term)]>),
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Key comparisons spent deriving an uncached ascending-key schedule.
+    ///
+    /// A map holding a VM-local identity key cannot cache its schedule, so
+    /// every ordered walk of it derives one afresh. This counter is the
+    /// ratchet that keeps the derivation `O(n log n)`; the rescanning cursor
+    /// it replaced spent `O(n)` comparisons on every single step.
+    static HAMT_ORDERED_WALK_KEY_COMPARISONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+impl<'a> HamtOrderedPairs<'a> {
+    fn new(term: &'a Term, map: &'a HamtStore) -> Self {
+        let storage = tagged::hamt_storage(term).expect("HAMT view has HAMT storage");
+        match storage.canonical_order() {
+            Some(order) => Self::Cached { map, order },
+            None => {
+                let mut pairs: Vec<(&'a Term, &'a Term)> = map.iter().collect();
+                pairs.sort_unstable_by(|(left, _), (right, _)| {
+                    #[cfg(test)]
+                    HAMT_ORDERED_WALK_KEY_COMPARISONS
+                        .with(|comparisons| comparisons.set(comparisons.get() + 1));
+                    left.cmp(right)
+                });
+                Self::Sorted(pairs.into_boxed_slice())
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Cached { map, .. } => map.len(),
+            Self::Sorted(pairs) => pairs.len(),
+        }
+    }
+
+    fn pair(&self, index: usize) -> (&'a Term, &'a Term) {
+        match self {
+            Self::Cached { map, order } => map
+                .get_key_value(&order.keys[index])
+                .expect("cached HAMT key belongs to its source map"),
+            Self::Sorted(pairs) => pairs[index],
+        }
+    }
+}
+
 /// Borrowed map pairs in ascending key term order, the order BEAM compares
 /// two maps in.
 ///
@@ -2669,17 +2735,11 @@ impl Term {
 /// physical slots. It keeps streaming them even when an identity lifecycle
 /// change has made that stored order stale: OTP preserves a retained flat
 /// map's physical slots rather than repairing them, and DREAM does the same.
-/// HAMTs have no ordered traversal of their own, so they reuse the map's
-/// cached ascending key schedule when its key order is lifecycle-stable. A
-/// HAMT holding a VM-local identity key gets no schedule and instead scans for
-/// each next key in the currently visible order.
+/// A HAMT walks its [`HamtOrderedPairs`] schedule, which both comparison
+/// phases -- keys then values -- address by index and therefore share.
 enum ComparisonMapPairs<'a> {
     Flat(&'a [(Term, Term)]),
-    Hamt {
-        map: &'a HamtStore,
-        order: Option<Arc<HamtCanonicalOrder>>,
-        previous: Option<&'a Term>,
-    },
+    Hamt(HamtOrderedPairs<'a>),
 }
 
 impl<'a> ComparisonMapPairs<'a> {
@@ -2689,49 +2749,23 @@ impl<'a> ComparisonMapPairs<'a> {
     }
 
     fn hamt(term: &'a Term, map: &'a HamtStore) -> Self {
-        let storage = tagged::hamt_storage(term).expect("HAMT view has HAMT storage");
-        Self::Hamt {
-            map,
-            order: storage.canonical_order(),
-            previous: None,
-        }
+        Self::Hamt(HamtOrderedPairs::new(term, map))
     }
 
     fn len(&self) -> usize {
         match self {
             Self::Flat(pairs) => pairs.len(),
-            Self::Hamt { map, .. } => map.len(),
+            Self::Hamt(pairs) => pairs.len(),
         }
     }
 
-    fn next_pair(&mut self, index: usize) -> (&'a Term, &'a Term) {
+    fn pair(&self, index: usize) -> (&'a Term, &'a Term) {
         match self {
             Self::Flat(pairs) => {
                 let (key, value) = &pairs[index];
                 (key, value)
             }
-            Self::Hamt {
-                map,
-                order: Some(order),
-                ..
-            } => map
-                .get_key_value(&order.keys[index])
-                .expect("cached HAMT key belongs to its source map"),
-            Self::Hamt {
-                map,
-                order: None,
-                previous,
-            } => {
-                let pair = next_hamt_pair(map, *previous);
-                *previous = Some(pair.0);
-                pair
-            }
-        }
-    }
-
-    fn reset(&mut self) {
-        if let Self::Hamt { previous, .. } = self {
-            *previous = None;
+            Self::Hamt(pairs) => pairs.pair(index),
         }
     }
 }
@@ -3073,16 +3107,14 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                 Ordering::Equal
             }
             CompareTask::MapPairs {
-                mut left,
-                mut right,
+                left,
+                right,
                 index,
                 values,
                 exact,
             } => {
                 if index == left.len() {
                     if !values {
-                        left.reset();
-                        right.reset();
                         pending.push(CompareTask::MapPairs {
                             left,
                             right,
@@ -3093,8 +3125,8 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                     }
                     Ordering::Equal
                 } else {
-                    let (a_key, a_value) = left.next_pair(index);
-                    let (b_key, b_value) = right.next_pair(index);
+                    let (a_key, a_value) = left.pair(index);
+                    let (b_key, b_value) = right.pair(index);
                     // Keys are always compared in the exact order: OTP forces
                     // `exact = 1` for the key phase and restores the ambient
                     // flag through `SWITCH_EXACT_OFF_OP` before the values, so
@@ -5803,9 +5835,9 @@ impl Hash for Term {
                 // after shrinking below the flat-map limit and compare equal
                 // to a freshly built SortedMap.
                 hamt.len().hash(state);
-                let mut pairs = HamtHashPairs::new(self, hamt);
+                let pairs = HamtOrderedPairs::new(self, hamt);
                 for index in 0..pairs.len() {
-                    let (key, value) = pairs.next_pair(index);
+                    let (key, value) = pairs.pair(index);
                     hash_term_iterative(key, state);
                     hash_term_iterative(value, state);
                 }
@@ -5890,54 +5922,11 @@ impl Hash for Term {
     }
 }
 
-enum HamtHashPairs<'a> {
-    Cached {
-        map: &'a HamtStore,
-        order: Arc<HamtCanonicalOrder>,
-    },
-    Scanning {
-        map: &'a HamtStore,
-        previous: Option<&'a Term>,
-    },
-}
-
-impl<'a> HamtHashPairs<'a> {
-    fn new(term: &'a Term, map: &'a HamtStore) -> Self {
-        let storage = tagged::hamt_storage(term).expect("HAMT view has HAMT storage");
-        match storage.canonical_order() {
-            Some(order) => Self::Cached { map, order },
-            None => Self::Scanning {
-                map,
-                previous: None,
-            },
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Cached { map, .. } | Self::Scanning { map, .. } => map.len(),
-        }
-    }
-
-    fn next_pair(&mut self, index: usize) -> (&'a Term, &'a Term) {
-        match self {
-            Self::Cached { map, order } => map
-                .get_key_value(&order.keys[index])
-                .expect("cached HAMT key belongs to its source map"),
-            Self::Scanning { map, previous } => {
-                let pair = next_hamt_pair(map, *previous);
-                *previous = Some(pair.0);
-                pair
-            }
-        }
-    }
-}
-
 enum HashTask<'a> {
     Term(&'a Term),
     Elements(&'a [Term], usize),
     FlatMapPairs(&'a [(Term, Term)], usize),
-    HamtPairs(HamtHashPairs<'a>, usize),
+    HamtPairs(HamtOrderedPairs<'a>, usize),
     RecordFields(&'a [(AtomIndex, Term)], usize),
 }
 
@@ -6013,7 +6002,7 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                 ReprView::HamtMap(map) => {
                     7u8.hash(state);
                     map.len().hash(state);
-                    pending.push(HashTask::HamtPairs(HamtHashPairs::new(term, map), 0));
+                    pending.push(HashTask::HamtPairs(HamtOrderedPairs::new(term, map), 0));
                 }
                 ReprView::Nil => 8u8.hash(state),
                 ReprView::Cons(head, tail) => {
@@ -6053,9 +6042,9 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                     pending.push(HashTask::Term(key));
                 }
             }
-            HashTask::HamtPairs(mut pairs, index) => {
+            HashTask::HamtPairs(pairs, index) => {
                 if index < pairs.len() {
-                    let (key, value) = pairs.next_pair(index);
+                    let (key, value) = pairs.pair(index);
                     pending.push(HashTask::HamtPairs(pairs, index + 1));
                     pending.push(HashTask::Term(value));
                     pending.push(HashTask::Term(key));
@@ -6069,6 +6058,98 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hamt_ordered_walk_tests {
+    use super::*;
+    use crate::{VmIdentityDomain, VmIdentityRuntimeOwner};
+    use std::collections::hash_map::DefaultHasher;
+
+    const ENTRIES: i64 = 4096;
+
+    /// Build a map of `ENTRIES` integer keys plus one VM-local pid key, whose
+    /// values differ only at the extreme ends of ascending key term order.
+    ///
+    /// Every integer sorts before every pid, so `Term::int(0)` is the first
+    /// key an ascending walk reaches and the pid is the last.
+    fn identity_keyed_map(pid: &Term, first_value: i64, last_value: i64) -> Term {
+        let mut pairs: Vec<_> = (0..ENTRIES)
+            .map(|key| (Term::int(key), Term::int(0)))
+            .collect();
+        pairs[0].1 = Term::int(first_value);
+        pairs.push((pid.clone(), Term::int(last_value)));
+        Term::map_from_pairs(pairs)
+    }
+
+    fn hash_of(term: &Term) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        term.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn key_comparisons(walk: impl FnOnce()) -> usize {
+        HAMT_ORDERED_WALK_KEY_COMPARISONS.with(|comparisons| comparisons.set(0));
+        walk();
+        HAMT_ORDERED_WALK_KEY_COMPARISONS.with(std::cell::Cell::get)
+    }
+
+    /// A map holding a VM-local identity key gets no cached key schedule --
+    /// distribution activation can change what that identity compares as -- so
+    /// every ordered walk of it derives one afresh. Deriving it must stay
+    /// `O(n log n)`: this bound is the ratchet against a rescanning cursor,
+    /// which spends `O(n)` comparisons on every step and made one comparison
+    /// of a million-entry map effectively non-terminating.
+    #[test]
+    fn an_identity_keyed_hamt_walks_in_ascending_key_order_for_n_log_n_comparisons() {
+        let domain = VmIdentityDomain::new();
+        let _owner = VmIdentityRuntimeOwner::new(domain.clone());
+        let pid = Term::pid(domain.mint_pid(7, 0).expect("mint a VM-local pid"));
+
+        let entries = ENTRIES as usize + 1;
+        // Two sides per comparison, and pdqsort's worst case is a constant
+        // multiple of `n log n`. Anything with a per-step rescan lands above
+        // `n^2 / 2` -- a factor of ~170 higher at this size -- so the budget
+        // separates the two shapes by two orders of magnitude either way.
+        let budget = 8 * entries * entries.ilog2() as usize;
+        assert!(
+            budget * 8 < entries * entries / 2,
+            "budget stays sub-quadratic"
+        );
+
+        let left = identity_keyed_map(&pid, 1, 0);
+        let right = identity_keyed_map(&pid, 0, 1);
+        let same = identity_keyed_map(&pid, 1, 0);
+
+        // Ascending key order decides at `Term::int(0)`, the smallest key,
+        // rather than at the pid, the largest. A walk in any other order
+        // reaches a differing value in the wrong place.
+        let mut ordering = Ordering::Equal;
+        let comparisons = key_comparisons(|| ordering = left.cmp(&right));
+        assert_eq!(ordering, Ordering::Greater);
+        assert!(
+            comparisons <= budget,
+            "comparing two identity-keyed maps spent {comparisons} key comparisons, over {budget}"
+        );
+
+        // The whole schedule is walked when nothing separates the two maps.
+        let comparisons = key_comparisons(|| ordering = left.cmp(&same));
+        assert_eq!(ordering, Ordering::Equal);
+        assert!(
+            comparisons <= budget,
+            "walking two equal identity-keyed maps spent {comparisons} key comparisons, over {budget}"
+        );
+
+        // Hashing takes the same ordered walk, over one map rather than two.
+        let mut hashed = 0;
+        let comparisons = key_comparisons(|| hashed = hash_of(&left));
+        assert_eq!(hashed, hash_of(&same));
+        assert!(
+            comparisons <= budget / 2,
+            "hashing one identity-keyed map spent {comparisons} key comparisons, over {}",
+            budget / 2
+        );
     }
 }
 
@@ -6817,20 +6898,6 @@ fn compare_ports(a: &Port, b: &Port) -> Ordering {
 /// comparison without needing OTP's internal/external representation split.
 fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
     a.cmp(b)
-}
-
-/// Advance one step through a HAMT in ascending key term order.
-///
-/// Used only for a map whose key order is not lifecycle-stable, so no sorted
-/// key schedule can be cached for it (see [`HamtCanonicalOrder`]). Each step
-/// re-scans the map for the smallest key above the cursor, which costs O(n) per
-/// step; such maps are rare (they hold an internal pid, port, or ref as a key)
-/// and are bounded by the map's own size.
-fn next_hamt_pair<'a>(map: &'a HamtStore, previous: Option<&Term>) -> (&'a Term, &'a Term) {
-    map.iter()
-        .filter(|(key, _)| previous.is_none_or(|previous| *key > previous))
-        .min_by(|(left, _), (right, _)| left.cmp(right))
-        .expect("HAMT pair cursor stays within the map length")
 }
 
 fn term_order_is_stable(root: &Term) -> bool {

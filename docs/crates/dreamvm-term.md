@@ -210,8 +210,11 @@ the order map comparison needs. Maps above the 32-entry flat-map limit use the
 HAMT representation. HAMTs with lifecycle-stable keys lazily retain one
 ascending key schedule shared by unchanged clones, avoiding temporary sorting on
 repeated comparison and hashing. A HAMT key containing a VM-local pid, port, or
-reference instead uses an allocation-free current-order scan, because
-distribution activation can change that identity's visible node.
+reference retains no schedule, because distribution activation can change that
+identity's visible node; each walk of such a map sorts one borrowed pair vector
+in the currently visible order instead. Both comparison phases and hashing
+address that vector by index, so an ordered walk costs one buffer per walked map
+and `O(n log n)` key comparisons regardless of key shape.
 
 The private tagged kernel is the crate's canonical representation. Its pointer
 tagging, provenance recovery, allocation, cloning, and destruction operations

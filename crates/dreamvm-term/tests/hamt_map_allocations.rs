@@ -1,4 +1,13 @@
-//! Allocation regressions for HAMT comparison and hashing.
+//! Allocation budgets for HAMT comparison and hashing.
+//!
+//! Both operations walk a large map in ascending key term order, which a HAMT
+//! does not traverse natively. The budget is what deriving that schedule is
+//! allowed to cost: nothing at all once a map has cached one, and a single
+//! buffer per walked map when its keys make caching unsound.
+//!
+//! One test owns this binary. `stats_alloc` instruments the process-global
+//! allocator, so a second measuring test running beside this one would charge
+//! its allocations here.
 
 use std::alloc::System;
 use std::cmp::Ordering;
@@ -14,11 +23,17 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
-fn large_map(extra_key: Term) -> Term {
-    let mut pairs: Vec<_> = (0..32)
+/// Two map sizes an order of magnitude apart. A schedule costing one buffer
+/// per walked map reports the same counts for both; one costing anything per
+/// entry does not.
+const SMALL: i64 = 32;
+const LARGE: i64 = 1024;
+
+fn large_map(entries: i64, extra_key: Term) -> Term {
+    let mut pairs: Vec<_> = (0..entries)
         .map(|key| (Term::int(key), Term::int(key * 10)))
         .collect();
-    pairs.push((extra_key, Term::int(320)));
+    pairs.push((extra_key, Term::int(entries * 10)));
     Term::map_from_pairs(pairs)
 }
 
@@ -28,52 +43,71 @@ fn hash(term: &Term) -> u64 {
     hasher.finish()
 }
 
-fn assert_no_allocations(stats: stats_alloc::Stats, operation: &str) {
-    assert_eq!(
-        stats.allocations, 0,
-        "{operation} must not allocate for a warmed HAMT"
-    );
-    assert_eq!(
-        stats.reallocations, 0,
-        "{operation} must not reallocate for a warmed HAMT"
-    );
-}
-
-fn assert_value_operations_do_not_allocate(left: &Term, equal: &Term, path: &str) {
+/// Allocations charged to one comparison of two equal maps, then to one hash
+/// of a single map. Both are compared and hashed once beforehand so the
+/// measurement sees a warmed schedule rather than its construction.
+fn walk_allocations(left: &Term, equal: &Term) -> (usize, usize) {
     assert_eq!(left.cmp(equal), Ordering::Equal);
     assert_eq!(hash(left), hash(equal));
 
     let region = Region::new(GLOBAL);
     let ordering = black_box(left).cmp(black_box(equal));
-    let stats = region.change();
+    let comparison = region.change();
     assert_eq!(ordering, Ordering::Equal);
-    assert_no_allocations(stats, &format!("{path} comparison"));
+    assert_eq!(
+        comparison.reallocations, 0,
+        "comparison must not reallocate"
+    );
 
     let mut hasher = DefaultHasher::new();
     let region = Region::new(GLOBAL);
     black_box(left).hash(&mut hasher);
-    let hash = hasher.finish();
-    let stats = region.change();
-    black_box(hash);
-    assert_no_allocations(stats, &format!("{path} hashing"));
+    let digest = hasher.finish();
+    let hashing = region.change();
+    black_box(digest);
+    assert_eq!(hashing.reallocations, 0, "hashing must not reallocate");
+
+    (comparison.allocations, hashing.allocations)
 }
 
 #[test]
-fn repeated_hamt_value_operations_reuse_or_avoid_order_storage() {
-    let cached_left = large_map(Term::int(32));
-    let cached_equal = large_map(Term::int(32));
-    assert_value_operations_do_not_allocate(&cached_left, &cached_equal, "cached");
+fn hamt_value_operations_pay_at_most_one_buffer_per_walked_map() {
+    // A map whose keys are all lifecycle-stable caches its sorted key schedule
+    // on its own storage, so every walk after the first is free.
+    for entries in [SMALL, LARGE] {
+        let left = large_map(entries, Term::int(entries));
+        let equal = large_map(entries, Term::int(entries));
+        assert_eq!(
+            walk_allocations(&left, &equal),
+            (0, 0),
+            "a warmed {entries}-entry stable HAMT must walk without allocating"
+        );
+    }
 
+    // A map holding a VM-local identity key gets no cached schedule -- an
+    // internal pid, port, or ref changes what it compares as when distribution
+    // activates, so a cached order could go stale. Each walk therefore sorts
+    // borrowed pairs afresh: one buffer for the map it walks, none per entry.
     let domain = VmIdentityDomain::new();
     let _owner = VmIdentityRuntimeOwner::new(domain.clone());
     let local_pid = Term::pid(domain.mint_pid(7, 0).expect("mint local pid"));
-    let scanned_left = large_map(local_pid.clone());
-    let scanned_equal = large_map(local_pid);
-    assert_value_operations_do_not_allocate(&scanned_left, &scanned_equal, "scanned");
+
+    for entries in [SMALL, LARGE] {
+        let left = large_map(entries, local_pid.clone());
+        let equal = large_map(entries, local_pid.clone());
+        assert_eq!(
+            walk_allocations(&left, &equal),
+            (2, 1),
+            "a {entries}-entry identity-keyed HAMT must sort one buffer per walked map"
+        );
+    }
 
     assert_identity_sensitive_order_tracks_activation();
 }
 
+/// The reason that schedule is not cached, stated as behaviour: activating
+/// distribution renames the local node, which moves the VM-local pid across
+/// the external pid it shares the map with, and the two maps swap order.
 fn assert_identity_sensitive_order_tracks_activation() {
     let domain = VmIdentityDomain::new();
     let _owner = VmIdentityRuntimeOwner::new(domain.clone());

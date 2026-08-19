@@ -51,6 +51,17 @@ descriptor adopted from a file descriptor was indistinguishable from one the
 runtime created. It is `{fromfd, FD}` when the adoption duplicated the caller's
 descriptor and a bare `fromfd` when it did not, and closing does not erase it.
 
+Comparing or hashing a large map keyed by a pid, port, or reference is no
+longer quadratic. Both operations walk a map in ascending key order, and a map
+holding such a key cannot cache that order, because activating distribution
+changes what a VM-local identity compares as. The uncached walk used to rescan
+the whole map for its next key at every step: one walk of a 4 097-entry map
+spent 25 million key comparisons where sorting the keys once spends 51
+thousand, and the cost grows with the square of the map. A `#{Pid => State}`
+registry of any size was enough to reach it: comparing two of them, sorting a
+list of them, or using one as an ETS `ordered_set` key would stall a scheduler
+for minutes. Values, ordering, and iteration order are unchanged.
+
 The modern socket's `otp` option level is hosted. These options never reach
 `setsockopt(2)`: OTP keeps them on the esock descriptor and answers from there.
 DREAM had three of the eleven, so `socket:setopt(S, {otp, rcvbuf},
