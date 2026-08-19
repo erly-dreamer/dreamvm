@@ -229,6 +229,25 @@ these observables match C BEAM; the divergence is registered in
 `docs/reference/otp-parity-gaps.md` and pinned by per-configuration
 expectations in the scheduler's kernel tests.
 
+Word denomination has been implemented and measured, and it does not land in
+this crate alone. A word ledger per generation, maintained where the
+generations are mutated and fed by the `heap_word_size` both collectors already
+compute per survivor, is enough to make the observables word-shaped, and it
+makes the snapshot collector substantially faster because its trigger stops
+comparing a value count against a word limit. It also changes the input to two
+calibrations that live elsewhere: the scheduler's `max_heap_size` kill path
+adds a structural inbox walk as its surrogate for OTP's prospective heap block,
+which double-charges the mailbox once heap words include messages, and the
+pinned OTP alloc-pressure cadence differential shifts by one minor collection.
+Closing the register row is a coordinated change across this crate, that kill
+path and cadence calibration, and the `dreamvm-process` residency marker.
+
+Separately, and not fixable by any accounting change here: a clone on this arm
+materialises an independent copy rather than sharing, so the heap genuinely
+holds one copy per reference where the arena and C BEAM hold one. This crate
+cannot observe the difference, because term identity is private to
+`dreamvm-term`.
+
 The temporary `term-heap-kernel-migration` feature uses this safe backend and
 adds one private, zero-sized heap-authority witness to `ProcessHeap`. It adds no
 attachment table or eager per-process allocation. It is a composition proof,
