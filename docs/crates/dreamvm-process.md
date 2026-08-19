@@ -58,6 +58,12 @@ monitor DOWN-tag map, and the three one-shot self-service flags. It holds one
 `ProcessState` and `Deref`s to it, so every existing state-only call site keeps
 working unchanged.
 
+Where a method reads only state fields, it is declared on `ProcessState`, not
+on `ProcessTable` with a `DerefMut` hop into the same fields. The distinction
+is invisible to callers today and load-bearing at the storage cut: a body
+declared on the state half needs no store-backed re-implementation, while one
+declared on `ProcessTable` does.
+
 The split is structural only. `ProcessTable` remains the production owner and
 the semantic backend behind `ResidentOps`; nothing chooses between two
 authorities, and no behavior depends on which half a field now lives in.

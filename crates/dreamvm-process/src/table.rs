@@ -2533,7 +2533,7 @@ pub struct ProcessState {
     /// Pending outbound `DOP_LINK` requests accumulated by `erlang:link/1,2`
     /// when the target pid lives on a remote node. The BIF has already added
     /// the local link half (`caller.links`); the daemon drains this via
-    /// [`ProcessTable::take_pending_dist_links`] and routes each via
+    /// [`ProcessState::take_pending_dist_links`] and routes each via
     /// `DreamNode::send_link` (wire frame + connection `dist_links` insert).
     pub pending_dist_links: Vec<PendingDistLink>,
 
@@ -2547,7 +2547,7 @@ pub struct ProcessState {
     /// [`ProcessTable::exit_process`] when a dying process has at least one
     /// remote link. Routed by the daemon through
     /// `DreamNode::flush_local_link_exit`; drained via
-    /// [`ProcessTable::take_pending_dist_link_exits`].
+    /// [`ProcessState::take_pending_dist_link_exits`].
     pub pending_dist_link_exits: Vec<PendingDistLinkExit>,
 
     /// Exact queued remote link/monitor operations that must receive `noproc`
@@ -2558,7 +2558,7 @@ pub struct ProcessState {
     /// Pending outbound `DOP_UNLINK_ID` requests accumulated by
     /// `erlang:unlink/1` when the target pid lives on a remote node. The link
     /// stays in the caller's `links` set until the inbound `UNLINK_ID_ACK`
-    /// arrives. Drained via [`ProcessTable::take_pending_dist_unlinks`].
+    /// arrives. Drained via [`ProcessState::take_pending_dist_unlinks`].
     pub pending_dist_unlinks: Vec<PendingDistUnlink>,
 
     /// Pending outbound `DOP_SPAWN_REQUEST` requests accumulated by
@@ -3534,6 +3534,185 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn take_pending_dist_exits(&mut self) -> Vec<PendingDistExit> {
         std::mem::take(&mut self.pending_dist_exits)
+    }
+
+    /// Drain off-VM channel monitors awaiting distribution establishment.
+    pub fn take_pending_off_vm_remote_channel_monitors(
+        &mut self,
+    ) -> Vec<PendingOffVmRemoteChannelMonitor> {
+        std::mem::take(&mut self.pending_off_vm_remote_channel_monitors)
+    }
+
+    /// Drain established channel monitors whose alias was consumed locally.
+    pub fn take_pending_off_vm_remote_channel_demonitors(
+        &mut self,
+    ) -> Vec<PendingOffVmRemoteChannelDemonitor> {
+        std::mem::take(&mut self.pending_off_vm_remote_channel_demonitors)
+    }
+
+    /// Whether the exact VM-local channel alias is still live.
+    ///
+    /// Visible reference fields are not authority. A reference from another VM
+    /// identity domain, including an [`DreamRef::external`] value with identical
+    /// fields, cannot address this VM's channel registry.
+    pub fn has_channel_alias(&self, alias: &DreamRef) -> bool {
+        if alias.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        self.alias_table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_channel(alias)
+    }
+
+    /// Mark a remote channel monitor established on its connection.
+    pub fn establish_off_vm_remote_channel_monitor(
+        &mut self,
+        monitor: &PendingOffVmRemoteChannelMonitor,
+    ) -> bool {
+        if monitor.ref_.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        let Some(key) = monitor.ref_.exact_local_identity_key() else {
+            return false;
+        };
+        self.established_off_vm_remote_channel_monitors.insert(
+            key,
+            EstablishedOffVmRemoteChannelMonitor {
+                ref_: monitor.ref_.clone(),
+                target: monitor.target.clone(),
+            },
+        );
+        true
+    }
+
+    /// Forget established state after a failed request send.
+    pub fn forget_established_off_vm_remote_channel_monitor(&mut self, ref_: &DreamRef) {
+        if ref_.local_parts(&self.identity_domain).is_none() {
+            return;
+        }
+        if let Some(key) = ref_.exact_local_identity_key() {
+            self.established_off_vm_remote_channel_monitors.remove(&key);
+        }
+    }
+
+    /// Drain resolved inbound registered-name monitor bindings for the daemon.
+    pub fn take_pending_dist_name_monitor_binds(&mut self) -> Vec<PendingDistNameMonitorBind> {
+        let pending = std::mem::take(&mut self.pending_dist_name_monitor_binds);
+        let monitors = self
+            .inbound_dist_name_monitors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending
+            .into_iter()
+            .filter(|entry| {
+                monitors
+                    .get(&(entry.peer_node.clone(), entry.ref_.clone()))
+                    .is_some_and(|target| target == &entry.target)
+            })
+            .collect()
+    }
+
+    /// Drain accumulated `PendingDistLink` entries. Daemon-side counterpart to
+    /// `take_pending_dist_monitors`: each entry is routed through
+    /// `DreamNode::send_link` to emit `DOP_LINK` on the wire and record the
+    /// `(local, remote)` pair in the connection's `dist_links` table (driving
+    /// the reverse `DOP_EXIT` on local exit / `noconnection` on nodedown).
+    pub fn take_pending_dist_links(&mut self) -> Vec<PendingDistLink> {
+        std::mem::take(&mut self.pending_dist_links)
+    }
+
+    /// Drain accumulated `PendingDistUnlink` entries. Daemon-side counterpart:
+    /// each entry is routed through `DreamNode::send_unlink` to emit
+    /// `DOP_UNLINK_ID` on the wire and remove the `(local, remote)` pair from
+    /// the connection's `dist_links` table.
+    pub fn take_pending_dist_unlinks(&mut self) -> Vec<PendingDistUnlink> {
+        std::mem::take(&mut self.pending_dist_unlinks)
+    }
+
+    /// Drain accumulated `PendingDistLinkExit` entries. Daemon-side counterpart:
+    /// each entry is routed through `DreamNode::flush_local_link_exit`, which
+    /// walks every peer's `dist_links` for the dead pid and emits the reverse
+    /// `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (link-death op), then drops
+    /// the entries. The local link half was already torn down by
+    /// [`ProcessTable::exit_process`].
+    pub fn take_pending_dist_link_exits(&mut self) -> Vec<PendingDistLinkExit> {
+        std::mem::take(&mut self.pending_dist_link_exits)
+    }
+
+    /// Drain queued inbound distribution relationships that must receive an
+    /// exact `noproc` response before the ordinary local-exit fanout.
+    pub fn take_pending_dist_relationship_noprocs(&mut self) -> Vec<PendingDistRelationshipNoproc> {
+        std::mem::take(&mut self.pending_dist_relationship_noprocs)
+    }
+
+    /// Drain accumulated `PendingDistSpawnRequest` entries. Daemon-side
+    /// counterpart: each entry is routed through
+    /// `DreamNode::send_spawn_request` to emit `DOP_SPAWN_REQUEST` on
+    /// the wire. The calling process blocks on `receive` awaiting the
+    /// `{spawn_reply, Ref, ok, Pid}` / `{spawn_reply, Ref, error, Reason}`
+    /// reply delivered by the incoming `DOP_SPAWN_REPLY` handler.
+    pub fn take_pending_dist_spawn_requests(&mut self) -> Vec<PendingDistSpawnRequest> {
+        std::mem::take(&mut self.pending_dist_spawn_requests)
+    }
+
+    /// Drain successful distributed-spawn link outcomes awaiting daemon-side
+    /// connection bookkeeping or abandoned-link cleanup.
+    pub fn take_pending_dist_spawn_links(&mut self) -> Vec<PendingDistSpawnLink> {
+        std::mem::take(&mut self.pending_dist_spawn_links)
+    }
+
+    /// Drain successful distributed-spawn monitors awaiting the daemon-side
+    /// connection record the node-down fan-out reads.
+    pub fn take_pending_dist_spawn_monitors(&mut self) -> Vec<PendingDistSpawnMonitor> {
+        std::mem::take(&mut self.pending_dist_spawn_monitors)
+    }
+
+    /// Drain accumulated `PendingDistSpawnReply` entries produced by the
+    /// scheduler when it handles incoming `DistEvent::SpawnRequest` events.
+    /// The daemon flushes these as `DOP_SPAWN_REPLY` frames to the appropriate
+    /// peer connection.
+    pub fn take_pending_dist_spawn_req_replies(&mut self) -> Vec<PendingDistSpawnReply> {
+        std::mem::take(&mut self.pending_dist_spawn_req_replies)
+    }
+
+    /// Drain peers whose next unretained cleanup requires connection teardown.
+    ///
+    /// The quarantine itself remains armed until node-down cleanup calls
+    /// [`Self::drop_dist_spawn_cleanup_for_node`]. This prevents work produced
+    /// before the disconnect event is applied from reopening the leak window.
+    pub fn take_dist_spawn_cleanup_quarantines(&self) -> Vec<NodeName> {
+        let mut registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.pending_quarantines.drain().collect()
+    }
+
+    /// Whether `node` must remain disconnected until node-down cleanup lands.
+    #[must_use]
+    pub fn dist_spawn_cleanup_peer_quarantined(&self, node: &NodeName) -> bool {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .quarantined_peers
+            .contains_key(node)
+    }
+
+    /// Snapshot peers held disconnected until every scheduler applies node-down.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dist_spawn_cleanup_quarantined_peers(&self) -> Vec<NodeName> {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .quarantined_peers
+            .keys()
+            .cloned()
+            .collect()
     }
 
     #[doc(hidden)]
@@ -6987,66 +7166,6 @@ impl ProcessTable {
         self.pending_off_vm_remote_channel_monitors.push(monitor);
     }
 
-    /// Drain off-VM channel monitors awaiting distribution establishment.
-    pub fn take_pending_off_vm_remote_channel_monitors(
-        &mut self,
-    ) -> Vec<PendingOffVmRemoteChannelMonitor> {
-        std::mem::take(&mut self.pending_off_vm_remote_channel_monitors)
-    }
-
-    /// Drain established channel monitors whose alias was consumed locally.
-    pub fn take_pending_off_vm_remote_channel_demonitors(
-        &mut self,
-    ) -> Vec<PendingOffVmRemoteChannelDemonitor> {
-        std::mem::take(&mut self.pending_off_vm_remote_channel_demonitors)
-    }
-
-    /// Whether the exact VM-local channel alias is still live.
-    ///
-    /// Visible reference fields are not authority. A reference from another VM
-    /// identity domain, including an [`DreamRef::external`] value with identical
-    /// fields, cannot address this VM's channel registry.
-    pub fn has_channel_alias(&self, alias: &DreamRef) -> bool {
-        if alias.local_parts(&self.identity_domain).is_none() {
-            return false;
-        }
-        self.alias_table
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_channel(alias)
-    }
-
-    /// Mark a remote channel monitor established on its connection.
-    pub fn establish_off_vm_remote_channel_monitor(
-        &mut self,
-        monitor: &PendingOffVmRemoteChannelMonitor,
-    ) -> bool {
-        if monitor.ref_.local_parts(&self.identity_domain).is_none() {
-            return false;
-        }
-        let Some(key) = monitor.ref_.exact_local_identity_key() else {
-            return false;
-        };
-        self.established_off_vm_remote_channel_monitors.insert(
-            key,
-            EstablishedOffVmRemoteChannelMonitor {
-                ref_: monitor.ref_.clone(),
-                target: monitor.target.clone(),
-            },
-        );
-        true
-    }
-
-    /// Forget established state after a failed request send.
-    pub fn forget_established_off_vm_remote_channel_monitor(&mut self, ref_: &DreamRef) {
-        if ref_.local_parts(&self.identity_domain).is_none() {
-            return;
-        }
-        if let Some(key) = ref_.exact_local_identity_key() {
-            self.established_off_vm_remote_channel_monitors.remove(&key);
-        }
-    }
-
     fn cancel_pending_off_vm_remote_channel_monitor(&mut self, ref_: &DreamRef) -> bool {
         let before = self.pending_off_vm_remote_channel_monitors.len();
         self.pending_off_vm_remote_channel_monitors
@@ -7092,78 +7211,6 @@ impl ProcessTable {
             .insert((peer_node, ref_), target);
     }
 
-    /// Drain resolved inbound registered-name monitor bindings for the daemon.
-    pub fn take_pending_dist_name_monitor_binds(&mut self) -> Vec<PendingDistNameMonitorBind> {
-        let pending = std::mem::take(&mut self.pending_dist_name_monitor_binds);
-        let monitors = self
-            .inbound_dist_name_monitors
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending
-            .into_iter()
-            .filter(|entry| {
-                monitors
-                    .get(&(entry.peer_node.clone(), entry.ref_.clone()))
-                    .is_some_and(|target| target == &entry.target)
-            })
-            .collect()
-    }
-
-    /// Drain accumulated `PendingDistLink` entries. Daemon-side counterpart to
-    /// `take_pending_dist_monitors`: each entry is routed through
-    /// `DreamNode::send_link` to emit `DOP_LINK` on the wire and record the
-    /// `(local, remote)` pair in the connection's `dist_links` table (driving
-    /// the reverse `DOP_EXIT` on local exit / `noconnection` on nodedown).
-    pub fn take_pending_dist_links(&mut self) -> Vec<PendingDistLink> {
-        std::mem::take(&mut self.pending_dist_links)
-    }
-
-    /// Drain accumulated `PendingDistUnlink` entries. Daemon-side counterpart:
-    /// each entry is routed through `DreamNode::send_unlink` to emit
-    /// `DOP_UNLINK_ID` on the wire and remove the `(local, remote)` pair from
-    /// the connection's `dist_links` table.
-    pub fn take_pending_dist_unlinks(&mut self) -> Vec<PendingDistUnlink> {
-        std::mem::take(&mut self.pending_dist_unlinks)
-    }
-
-    /// Drain accumulated `PendingDistLinkExit` entries. Daemon-side counterpart:
-    /// each entry is routed through `DreamNode::flush_local_link_exit`, which
-    /// walks every peer's `dist_links` for the dead pid and emits the reverse
-    /// `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (link-death op), then drops
-    /// the entries. The local link half was already torn down by
-    /// [`ProcessTable::exit_process`].
-    pub fn take_pending_dist_link_exits(&mut self) -> Vec<PendingDistLinkExit> {
-        std::mem::take(&mut self.pending_dist_link_exits)
-    }
-
-    /// Drain queued inbound distribution relationships that must receive an
-    /// exact `noproc` response before the ordinary local-exit fanout.
-    pub fn take_pending_dist_relationship_noprocs(&mut self) -> Vec<PendingDistRelationshipNoproc> {
-        std::mem::take(&mut self.pending_dist_relationship_noprocs)
-    }
-
-    /// Drain accumulated `PendingDistSpawnRequest` entries. Daemon-side
-    /// counterpart: each entry is routed through
-    /// `DreamNode::send_spawn_request` to emit `DOP_SPAWN_REQUEST` on
-    /// the wire. The calling process blocks on `receive` awaiting the
-    /// `{spawn_reply, Ref, ok, Pid}` / `{spawn_reply, Ref, error, Reason}`
-    /// reply delivered by the incoming `DOP_SPAWN_REPLY` handler.
-    pub fn take_pending_dist_spawn_requests(&mut self) -> Vec<PendingDistSpawnRequest> {
-        std::mem::take(&mut self.pending_dist_spawn_requests)
-    }
-
-    /// Drain successful distributed-spawn link outcomes awaiting daemon-side
-    /// connection bookkeeping or abandoned-link cleanup.
-    pub fn take_pending_dist_spawn_links(&mut self) -> Vec<PendingDistSpawnLink> {
-        std::mem::take(&mut self.pending_dist_spawn_links)
-    }
-
-    /// Drain successful distributed-spawn monitors awaiting the daemon-side
-    /// connection record the node-down fan-out reads.
-    pub fn take_pending_dist_spawn_monitors(&mut self) -> Vec<PendingDistSpawnMonitor> {
-        std::mem::take(&mut self.pending_dist_spawn_monitors)
-    }
-
     /// Snapshot resident process links whose remote half belongs to `node`.
     ///
     /// A distributed-spawn reply installs its process-owned link before the
@@ -7183,14 +7230,6 @@ impl ProcessTable {
             }
         }
         pairs
-    }
-
-    /// Drain accumulated `PendingDistSpawnReply` entries produced by the
-    /// scheduler when it handles incoming `DistEvent::SpawnRequest` events.
-    /// The daemon flushes these as `DOP_SPAWN_REPLY` frames to the appropriate
-    /// peer connection.
-    pub fn take_pending_dist_spawn_req_replies(&mut self) -> Vec<PendingDistSpawnReply> {
-        std::mem::take(&mut self.pending_dist_spawn_req_replies)
     }
 
     /// Record one pending distributed-spawn reply on its requesting process.
@@ -7320,20 +7359,6 @@ impl ProcessTable {
         release_completed_dist_spawn_quarantines(&mut registry);
     }
 
-    /// Drain peers whose next unretained cleanup requires connection teardown.
-    ///
-    /// The quarantine itself remains armed until node-down cleanup calls
-    /// [`Self::drop_dist_spawn_cleanup_for_node`]. This prevents work produced
-    /// before the disconnect event is applied from reopening the leak window.
-    pub fn take_dist_spawn_cleanup_quarantines(&self) -> Vec<NodeName> {
-        let mut registry = self
-            .dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.pending_quarantines.drain().collect()
-    }
-
     /// Claim a pending quarantine for one direct connection driver.
     #[must_use]
     pub fn take_dist_spawn_cleanup_quarantine(&self, node: &NodeName) -> bool {
@@ -7343,31 +7368,6 @@ impl ProcessTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending_quarantines
             .remove(node)
-    }
-
-    /// Whether `node` must remain disconnected until node-down cleanup lands.
-    #[must_use]
-    pub fn dist_spawn_cleanup_peer_quarantined(&self, node: &NodeName) -> bool {
-        self.dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .quarantined_peers
-            .contains_key(node)
-    }
-
-    /// Snapshot peers held disconnected until every scheduler applies node-down.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn dist_spawn_cleanup_quarantined_peers(&self) -> Vec<NodeName> {
-        self.dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .quarantined_peers
-            .keys()
-            .cloned()
-            .collect()
     }
 
     /// Number of retained cleanup records (tests and diagnostics).

@@ -3224,7 +3224,8 @@ impl DistClient {
     /// (`DOP_EXIT_TT` / `DOP_PAYLOAD_EXIT_TT`); monitor death is tokenless in
     /// OTP and stays tokenless here.
     /// A standalone caller that also drives a [`ProcessTable`] must first drain
-    /// [`ProcessTable::take_pending_dist_relationship_noprocs`] through
+    /// [`dreamvm_process::ProcessState::take_pending_dist_relationship_noprocs`]
+    /// through
     /// [`PeerConnection::send_queued_link_noproc`] and
     /// [`PeerConnection::send_queued_monitor_noproc`]. `DreamNode` performs
     /// that ordering automatically.
