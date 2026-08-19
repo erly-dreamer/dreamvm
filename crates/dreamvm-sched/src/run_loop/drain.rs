@@ -1688,7 +1688,7 @@ impl Scheduler {
                 // per-scheduler-inbox arm is the no-directory fallback; the
                 // production N>1 Send rides the decoupled producer path in
                 // `try_route_cross_sched`. At N=1 this arm is never taken.
-                if self.kernel.table.send_msg_token_prio(
+                if self.kernel.send_msg_token_prio(
                     &key,
                     &msg,
                     MsgToken::from_staged(token),
@@ -3611,7 +3611,6 @@ impl Scheduler {
             Ok(()) => {
                 let _ = from;
                 self.kernel
-                    .table
                     .deliver_off_vm_send(&target, envelope.as_term());
             }
             Err(sender) => {
@@ -4452,7 +4451,6 @@ impl Scheduler {
         match dest {
             SendDest::LocalPid(target) => {
                 self.kernel
-                    .table
                     .deliver_off_vm_send(&target, msg.as_term());
             }
             SendDest::LocalName(name) => {
@@ -4466,7 +4464,6 @@ impl Scheduler {
                     });
                 if let Some(target) = target {
                     self.kernel
-                        .table
                         .deliver_off_vm_send(&target, msg.as_term());
                 }
             }
@@ -4513,7 +4510,6 @@ impl Scheduler {
             }
             SendDest::LocalAliasRef { alias_ref } => {
                 self.kernel
-                    .table
                     .deliver_external_alias(&alias_ref, msg.into_term(), None, false);
             }
         }
@@ -4556,7 +4552,6 @@ impl Scheduler {
                 .is_none()
             {
                 self.kernel
-                    .table
                     .deliver_immediate_pid_down(&watcher_key, &ref_, target);
             }
             return Ok(ProcessEffectOutcome::Done);
@@ -5035,7 +5030,7 @@ impl Scheduler {
                         // has no acknowledgement channel on which to surface
                         // this scheduler-side refusal. Match monitor/2 by
                         // resolving that reference with an immediate DOWN.
-                        self.kernel.table.deliver_immediate_pid_down_reason(
+                        self.kernel.deliver_immediate_pid_down_reason(
                             &from_key,
                             &ref_,
                             &target_pid,
@@ -5057,7 +5052,6 @@ impl Scheduler {
                 let name_idx = AtomIndex::pack(name, 0, 0);
                 if !self
                     .kernel
-                    .table
                     .monitor_by_name(&from, &name_idx, ref_.clone())
                 {
                     // Unregistered (or raced-to-exit) name: deliver the
@@ -5156,7 +5150,7 @@ impl Scheduler {
                     // (`None` -> RESET, `Some` -> INSTALL) -- never PRESERVE (the
                     // #96a inbound-dist reset residual).
                     if self.local_pid_key(&to).is_some() {
-                        self.kernel.table.deliver_external_user(
+                        self.kernel.deliver_external_user(
                             &to,
                             msg.into_term(),
                             trace_token.map(dreamvm_term::OffHeapTerm::into_term),
@@ -5183,7 +5177,7 @@ impl Scheduler {
                     // is a USER message: `deliver_external_user` INSTALLS the carried
                     // `_TT` token and RESETS on the tokenless (`NIL`) plain send --
                     // the receiver never PRESERVES for a user message (#96a).
-                    self.kernel.table.deliver_external_user(
+                    self.kernel.deliver_external_user(
                         &target,
                         msg.into_term(),
                         trace_token.map(dreamvm_term::OffHeapTerm::into_term),
@@ -5664,7 +5658,7 @@ impl Scheduler {
                     priority,
                     trace_token,
                 } => {
-                    self.kernel.table.deliver_external_alias(
+                    self.kernel.deliver_external_alias(
                         &alias,
                         msg.into_term(),
                         trace_token.map(OffHeapTerm::into_term),
@@ -5896,7 +5890,7 @@ impl Scheduler {
                     };
 
                     let spawn_args = collect_list_terms(&args);
-                    let outcome = self.kernel.table.apply_dist_spawn_request(
+                    let outcome = self.kernel.apply_dist_spawn_request(
                         &from_inner,
                         &request_ref,
                         group_leader,
@@ -5969,7 +5963,6 @@ impl Scheduler {
                 } => {
                     let reply = self
                         .kernel
-                        .table
                         .apply_dist_spawn_reply(DistSpawnReplyInput {
                             requester: to,
                             request_ref: request_id,
@@ -6092,7 +6085,7 @@ impl Scheduler {
                     if !self.is_local_port(&dist_port) {
                         continue;
                     }
-                    self.kernel.table.suspend_on_dist_port(&sus_pid, &dist_port);
+                    self.kernel.suspend_on_dist_port(&sus_pid, &dist_port);
                 }
 
                 DistEvent::ResumeDistSenders { dist_port } => {
@@ -6109,7 +6102,7 @@ impl Scheduler {
                     // OTP: `dist.c:4720`
                     // `erts_resume_processes(get_suspended_on_de(dep))`.
                     if self.is_local_port(&dist_port) {
-                        self.kernel.table.resume_dist_port(&dist_port);
+                        self.kernel.resume_dist_port(&dist_port);
                     }
                 }
             }
@@ -7610,7 +7603,6 @@ impl Scheduler {
                 .resident_pid(caller)
                 .is_some_and(|caller| {
                     self.kernel
-                        .table
                         .cancel_pending_dist_gen_call(&caller, server, &mref)
                 });
         if notify_remote

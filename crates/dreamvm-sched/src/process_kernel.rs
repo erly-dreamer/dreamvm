@@ -6885,6 +6885,152 @@ impl ProcessKernel {
     }
 
     // -----------------------------------------------------------------------
+    // Delivery and distribution boundaries
+    //
+    // Each of these needs BOTH halves at once -- the state half's directory,
+    // routing, alias and name registries plus the target resident's mailbox --
+    // so none of them splits. A store-backed owner keeps the same body and
+    // reaches its residents through a visit instead of the local pid map.
+    // -----------------------------------------------------------------------
+
+    /// Deliver one runtime-originated message to an exact local resident.
+    ///
+    /// Treated as an ordinary tokenless user send: no executing BEAM process
+    /// owns the sender's seq-trace state, so the delivery resets the
+    /// receiver's token, routes across owner boundaries, and wakes the target.
+    pub(crate) fn deliver_off_vm_send(&mut self, target: &DreamPid, message: &Term) -> bool {
+        self.table.deliver_off_vm_send(target, message)
+    }
+
+    /// Deliver one already-staged message with an explicit token and priority.
+    pub(crate) fn send_msg_token_prio(
+        &mut self,
+        target: &DreamPid,
+        msg: &Term,
+        token: MsgToken,
+        priority: bool,
+    ) -> bool {
+        self.table.send_msg_token_prio(target, msg, token, priority)
+    }
+
+    /// Deliver one inbound distribution message to a local alias.
+    pub(crate) fn deliver_external_alias(
+        &mut self,
+        alias: &DreamRef,
+        msg: Term,
+        wire_token: Option<Term>,
+        priority: bool,
+    ) -> bool {
+        self.table
+            .deliver_external_alias(alias, msg, wire_token, priority)
+    }
+
+    /// Deliver one inbound distribution user message to a local resident.
+    pub(crate) fn deliver_external_user(
+        &mut self,
+        target: &DreamPid,
+        msg: Term,
+        wire_token: Option<Term>,
+    ) -> bool {
+        self.table.deliver_external_user(target, msg, wire_token)
+    }
+
+    /// Deliver `{'DOWN', Ref, process, Pid, noproc}` for a monitor whose local
+    /// target was already gone when it was established.
+    pub(crate) fn deliver_immediate_pid_down(
+        &mut self,
+        observer: &DreamPid,
+        monitor_ref: &DreamRef,
+        target: &DreamPid,
+    ) {
+        self.table
+            .deliver_immediate_pid_down(observer, monitor_ref, target);
+    }
+
+    /// Deliver an immediate `{'DOWN', Ref, process, Pid, Reason}` for a pid
+    /// monitor that resolves while it is being established.
+    pub(crate) fn deliver_immediate_pid_down_reason(
+        &mut self,
+        observer: &DreamPid,
+        monitor_ref: &DreamRef,
+        target: &DreamPid,
+        reason: &str,
+    ) {
+        self.table
+            .deliver_immediate_pid_down_reason(observer, monitor_ref, target, reason);
+    }
+
+    /// Establish a monitor on a registered name, answering whether the name
+    /// resolved to a live target.
+    pub(crate) fn monitor_by_name(
+        &mut self,
+        observer: &DreamPid,
+        name: &AtomIndex,
+        monitor_ref: DreamRef,
+    ) -> bool {
+        self.table.monitor_by_name(observer, name, monitor_ref)
+    }
+
+    /// Apply one inbound `SPAWN_REQUEST` from a peer node.
+    ///
+    /// The arity mirrors the wire request's own fields; grouping them into a
+    /// struct here would only rename the same seven values on the way through.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_dist_spawn_request(
+        &mut self,
+        remote_parent: &DreamPid,
+        request_ref: &DreamRef,
+        group_leader: DreamPid,
+        module: AtomIndex,
+        function: AtomIndex,
+        args: Vec<Term>,
+        options: &Term,
+    ) -> dreamvm_process::DistSpawnOutcome {
+        self.table.apply_dist_spawn_request(
+            remote_parent,
+            request_ref,
+            group_leader,
+            module,
+            function,
+            args,
+            options,
+        )
+    }
+
+    /// Apply one inbound `SPAWN_REPLY` to its local requester.
+    pub(crate) fn apply_dist_spawn_reply(
+        &mut self,
+        reply: dreamvm_process::DistSpawnReplyInput,
+    ) -> dreamvm_process::DistSpawnReplyOutcome {
+        self.table.apply_dist_spawn_reply(reply)
+    }
+
+    /// Suspend one sender on a busy distribution port.
+    pub(crate) fn suspend_on_dist_port(
+        &mut self,
+        sender: &DreamPid,
+        dist_port: &dreamvm_term::Port,
+    ) {
+        self.table.suspend_on_dist_port(sender, dist_port);
+    }
+
+    /// Resume every sender parked on one distribution port.
+    pub(crate) fn resume_dist_port(&mut self, dist_port: &dreamvm_term::Port) {
+        self.table.resume_dist_port(dist_port);
+    }
+
+    /// Cancel one caller's in-flight fiber `gen` call before its reply lands.
+    pub(crate) fn cancel_pending_dist_gen_call(
+        &mut self,
+        caller: &DreamPid,
+        server: &dreamvm_process::FiberCallTarget,
+        reply_ref: &DreamRef,
+    ) -> bool {
+        self.table
+            .cancel_pending_dist_gen_call(caller, server, reply_ref)
+    }
+
+    // -----------------------------------------------------------------------
     // Scheduler-owned pending-work publication
     //
     // The store already carries this as `PendingResidentKind`, but its
