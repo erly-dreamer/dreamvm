@@ -44,6 +44,19 @@ socket drained, which for a peer that never reads is never. All of them now use
 the accumulating producer, control signals parking no sender because they have
 none to park, which is what OTP does with them.
 
+A peer node started with `peer:start/1` is now a DREAM emulator. OTP re-execs
+the emulator by resolving `progname` on `PATH`, and DREAM reported a name that
+was faithful but unresolvable: the binary is normally run by absolute path out
+of a build or release directory, where OTP's own `erl` script is on `PATH` by
+construction. `peer:exec/1` therefore fell back to `default_erts()` and derived
+the child from `code:root_dir()`, which under the embedded OTP has no tree on
+disk, so starting a `standard_io` peer raised `badarg`. Where a real OTP
+installation happened to be reachable the fallback succeeded silently and
+started that instead, so peer children were not DREAM at all. The launcher's own
+name now joins the compat basenames DREAM already publishes on the VM `PATH` for
+`erl`, `mix`, and the rest; `progname` itself is unchanged, since OTP's is
+always a bare name too.
+
 `net_kernel:longnames/0` no longer contradicts the node name in use. A node
 named in `dream.toml` or `DREAM_NODE` resolved to short names whatever its
 host part looked like, so a node running `n@127.0.0.1` reported short names for

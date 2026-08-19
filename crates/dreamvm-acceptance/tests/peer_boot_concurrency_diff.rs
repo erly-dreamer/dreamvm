@@ -65,18 +65,43 @@ fn driver_source() -> String {
 -export([run/0]).
 
 run() ->
+    %% The mechanism `peer` re-execs through, checked on the ORIGIN before any
+    %% child exists. `peer:exec/1` calls `os:find_executable(progname)` and
+    %% falls back to `default_erts()` on `false`; that fallback is what starts
+    %% the wrong emulator. Reported separately so a regression here names its
+    %% own cause instead of surfacing as a generic child-boot timeout.
+    ExecResolves = case init:get_argument(progname) of
+                       {{ok, [[EP]]}} -> os:find_executable(EP) =/= false;
+                       _ -> false
+                   end,
     Parent = self(),
     _Holder = spawn(fun() -> hold(Parent) end),
     receive
         {{peer_started, Node}} ->
             Connected = lists:member(Node, nodes()),
+            %% Which EMULATOR is the child? `peer` re-execs whatever
+            %% `os:find_executable(progname)` resolves to, so this is the
+            %% observable that says whether the child is DREAM or OTP.
+            ChildProg = case rpc:call(Node, init, get_argument, [progname]) of
+                            {{ok, [[CP]]}} -> CP;
+                            Other -> lists:flatten(io_lib:format("~0p", [Other]))
+                        end,
+            SelfProg = case init:get_argument(progname) of
+                           {{ok, [[SP]]}} -> SP;
+                           _ -> "unknown"
+                       end,
             "started=" ++ atom_to_list(Node) ++
-                "|connected=" ++ atom_to_list(Connected);
+                "|connected=" ++ atom_to_list(Connected) ++
+                "|childprog=" ++ ChildProg ++
+                "|selfprog=" ++ SelfProg ++
+                "|execresolves=" ++ atom_to_list(ExecResolves);
         {{peer_failed, Reason}} ->
-            "started=none|connected=false|reason=" ++
+            "started=none|connected=false|execresolves=" ++
+                atom_to_list(ExecResolves) ++ "|reason=" ++
                 lists:flatten(io_lib:format("~0p", [Reason]))
     after 25000 ->
-        "started=none|connected=false|reason=no_reply"
+        "started=none|connected=false|execresolves=" ++
+            atom_to_list(ExecResolves) ++ "|reason=no_reply"
     end.
 
 hold(Parent) ->
@@ -180,6 +205,19 @@ fn default_dist_peer_start_link_child_connects_back() {
 
     println!("peer_boot_concurrency_diff: origin reported {outcome:?}");
 
+    // Checked BEFORE the start assertion, because it is the upstream cause: if
+    // `os:find_executable(progname)` fails on the origin, `peer:exec/1` falls
+    // back to `default_erts()` and re-execs some other emulator (or none at
+    // all). Asserting it here makes that regression name itself instead of
+    // arriving as an opaque child-boot timeout.
+    assert_eq!(
+        field(&outcome, "execresolves"),
+        "true",
+        "`os:find_executable(init:get_argument(progname))` must resolve on the \
+         origin, or `peer` re-execs the wrong emulator; origin reported \
+         {outcome:?}"
+    );
+
     assert!(
         outcome.contains("started=peerchild@127.0.0.1"),
         "default-dist peer:start_link/1 must return {{ok, Pid, Node}} with the \
@@ -191,4 +229,34 @@ fn default_dist_peer_start_link_child_connects_back() {
         "after peer:start_link/1, the origin's erlang:nodes() must list the peer \
          child (it connected back over dist); origin reported {outcome:?}"
     );
+
+    // The child must be a DREAM emulator, not OTP's.
+    //
+    // This assertion exists because the test spent a long time proving the
+    // wrong thing. `peer` re-execs whatever `os:find_executable(progname)`
+    // resolves to; DREAM reported a progname that did not resolve, so
+    // `peer:exec/1` fell through to `default_erts()` and started OTP's own
+    // `beam.smp`. The suite was green-by-construction on the parts that did
+    // pass, because a test written to prove DREAM's peer support was proving
+    // OTP's. Comparing the child's progname to the ORIGIN's is the direct
+    // observable and survives renaming the binary, where hardcoding "dreamvm"
+    // would not.
+    let child_prog = field(&outcome, "childprog");
+    let self_prog = field(&outcome, "selfprog");
+    assert_eq!(
+        child_prog, self_prog,
+        "the peer child must re-exec the SAME emulator as its origin; origin \
+         reported {outcome:?}. A child progname of \"erl\" means \
+         `os:find_executable(progname)` failed on the origin and `peer:exec/1` \
+         fell back to `default_erts()`, so this test is exercising OTP's peer \
+         support rather than DREAM's."
+    );
+}
+
+/// Pull one `key=value` field out of the driver's flat `|`-separated report.
+fn field<'a>(outcome: &'a str, key: &str) -> &'a str {
+    outcome
+        .split('|')
+        .find_map(|part| part.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("driver report {outcome:?} has no {key}= field"))
 }
