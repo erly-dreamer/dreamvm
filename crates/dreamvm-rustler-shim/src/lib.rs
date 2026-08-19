@@ -2310,8 +2310,8 @@ pub mod __private {
     pub mod error {
         pub use dreamvm_error::{
             BifCostMetadata, BifCostModel, BifDeclaration, BifRegistration, BifSchedule,
-            DeclaredBifCostKind, DeclaredBifCostProvenance, Exception, NativeAuthoringSurface,
-            NativeOutcome, OffHeapException, ReductionChargeOwner,
+            BifVisibility, DeclaredBifCostKind, DeclaredBifCostProvenance, Exception,
+            NativeAuthoringSurface, NativeOutcome, OffHeapException, ReductionChargeOwner,
         };
     }
 
