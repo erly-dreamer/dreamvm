@@ -1102,8 +1102,7 @@ mod tests {
     fn caller(scheduler: &Scheduler, id: u32) -> DreamPid {
         scheduler
             .kernel
-            .table
-            .identity_domain()
+            .state().identity_domain()
             .mint_pid(id, 0)
             .expect("test pid belongs to scheduler VM")
     }

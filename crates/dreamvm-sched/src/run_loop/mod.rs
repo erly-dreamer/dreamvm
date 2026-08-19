@@ -7229,7 +7229,7 @@ mod suspended_signal_service_tests {
             "a served system task must not publish the suspended task"
         );
         assert!(
-            !sched.kernel.table.pending_self_system_task,
+            !sched.kernel.has_pending_self_system_task(),
             "the parked serve must consume the system-task one-shot it armed"
         );
         let target_proc = sched.kernel.table.get(&target).expect("target is live");
@@ -7289,7 +7289,7 @@ mod suspended_signal_service_tests {
         sched.drain_table_signal_wakeups();
 
         assert!(
-            !sched.kernel.table.contains(&target),
+            !sched.kernel.contains_resident(&target),
             "a killed suspended process leaves the table without resuming"
         );
         assert!(sched.pool.get_task(&target).is_none());
@@ -7347,7 +7347,7 @@ mod suspended_signal_service_tests {
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
         assert!(!sched.pool.is_in_queue(&target));
         assert!(
-            sched.kernel.table.take_pending_wakeups().is_empty(),
+            sched.kernel.take_pending_wakeups().is_empty(),
             "converting signals for a held process publishes no wake"
         );
         let mailbox = sched
@@ -7383,15 +7383,15 @@ mod suspended_signal_service_tests {
             Some(0)
         );
         assert_eq!(
-            sched.kernel.table.pending_wakeups,
-            vec![target.clone()],
+            sched.kernel.pending_wakeup_nominations(),
+            std::slice::from_ref(&target),
             "the last resume queues exactly one wake"
         );
 
         sched.drain_table_signal_wakeups();
         assert!(sched.pool.is_in_queue(&target));
         assert_eq!(sched.pool.runnable_count(), 1);
-        assert!(sched.kernel.table.take_pending_wakeups().is_empty());
+        assert!(sched.kernel.take_pending_wakeups().is_empty());
 
         let slot = sched.run_one();
         assert!(

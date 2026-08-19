@@ -332,6 +332,19 @@ lookup: its body is withdrawn from the arena for the duration of the slice, so
 a keyed store visit would not find it. It converts with the run-slice lease,
 not with a mechanical pass.
 
+The composition tests name the owner too, for the same reason and with more
+consequence than it first appears. A test that reaches storage directly is
+pinned to the storage, so it neither follows the owner when the backend changes
+nor proves anything about the owner the production path uses. Reading and
+writing residents through the same entries production uses makes the test tier
+carry over with the owner instead of being rewritten beside it. Three entries
+exist only for that tier -- bare resident admission with and without the `+P`
+limit, and the resident count -- because production admission always reserves,
+places and seats in one transaction and has no use for a resident on its own.
+Two more observe what the scheduler's own readers consume: a wake nomination
+and the self-directed system-task one-shot both have to be readable without
+being taken, or the assertion changes what the drain under test then sees.
+
 A pending-spawn seat's publication does change once the run lanes are the
 membership: today it enqueues through the pool, and under the store the lane
 insert is the visit's disposition instead, named once rather than performed

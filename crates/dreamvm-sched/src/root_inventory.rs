@@ -2088,9 +2088,8 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let mut kernel = ProcessKernel::new();
-            let pid = kernel.table.spawn(SpawnOpts::default());
+            let pid = kernel.spawn_resident(SpawnOpts::default());
             let module_name = kernel
-                .table
                 .atom_table()
                 .intern("root_inventory_test")
                 .expect("test atom");
@@ -2930,7 +2929,6 @@ mod tests {
         let mut harness = Harness::new();
         let io_key = harness
             .kernel
-            .table
             .atom_table()
             .intern("root_inventory_io")
             .expect("test atom");
@@ -3458,7 +3456,6 @@ mod tests {
             .map(|index| {
                 harness
                     .kernel
-                    .table
                     .atom_table()
                     .intern(&format!("root_dense_io_{index}"))
                     .expect("test atom")

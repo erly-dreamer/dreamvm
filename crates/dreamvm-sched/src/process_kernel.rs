@@ -7516,6 +7516,55 @@ impl ProcessKernel {
         self.table.is_alive_observed(pid)
     }
 
+    /// Admit one bare resident under this owner, panicking at the `+P` limit.
+    ///
+    /// This is the low-level admission a composition test uses when it wants a
+    /// resident and nothing else: no task, no execution payload, no host, no
+    /// placement. Production admission reserves and publishes instead, because
+    /// it must seat execution and publish the directory cell in the same
+    /// transaction that takes `+P`.
+    #[cfg(test)]
+    pub(crate) fn spawn_resident(&mut self, opts: SpawnOpts) -> DreamPid {
+        self.table.spawn(opts)
+    }
+
+    /// Admit one bare resident under this owner, enforcing the `+P` limit.
+    ///
+    /// The fallible counterpart of [`Self::spawn_resident`], for a test that
+    /// drives the limit itself.
+    #[cfg(test)]
+    pub(crate) fn try_spawn_resident(
+        &mut self,
+        opts: SpawnOpts,
+    ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
+        self.table.try_spawn(opts)
+    }
+
+    /// How many residents this owner currently holds.
+    #[cfg(test)]
+    pub(crate) fn resident_count(&self) -> usize {
+        self.table.len()
+    }
+
+    /// The wake nominations staged but not yet drained.
+    ///
+    /// [`Self::take_pending_wakeups`] consumes them, which a test asserting on
+    /// the nomination a call just made cannot do without also changing what
+    /// the drain under test then sees.
+    #[cfg(test)]
+    pub(crate) fn pending_wakeup_nominations(&self) -> &[DreamPid] {
+        &self.table.pending_wakeups
+    }
+
+    /// Whether the one-shot arming a self-directed system task is still held.
+    ///
+    /// The scheduler's own reader takes the one-shot; this observes it without
+    /// consuming it.
+    #[cfg(test)]
+    pub(crate) fn has_pending_self_system_task(&self) -> bool {
+        self.table.pending_self_system_task
+    }
+
     /// Read one resident held by this owner.
     pub(crate) fn with_resident<R>(
         &self,
@@ -10464,14 +10513,13 @@ mod tests {
             pending_limits,
         );
 
-        assert!(kernel.table.is_empty());
-        assert_eq!(kernel.table.max_processes(), 1);
+        assert!(kernel.has_no_residents());
+        assert_eq!(kernel.state().max_processes(), 1);
         assert_eq!(kernel.state().pending_work_defaults().get(), pending_limits);
         kernel
-            .table
-            .try_spawn(SpawnOpts::default())
+            .try_spawn_resident(SpawnOpts::default())
             .expect("the configured first slot is available");
-        assert!(kernel.table.try_spawn(SpawnOpts::default()).is_err());
+        assert!(kernel.try_spawn_resident(SpawnOpts::default()).is_err());
     }
 
     #[test]
@@ -10500,9 +10548,9 @@ mod tests {
             ),
             Err(RootRustHostAdmissionError::AttachmentCapacity)
         );
-        assert!(kernel.table.is_empty());
+        assert!(kernel.has_no_residents());
         assert!(kernel.host_attachments.is_empty());
-        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert!(!kernel.has_pending_work_limited_residents());
         assert!(tracker.is_empty());
         assert_eq!(exits.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -10517,7 +10565,7 @@ mod tests {
                 .is_ok(),
             "the failed attachment preflight returns the sole +P slot"
         );
-        assert!(kernel.table.try_spawn(SpawnOpts::default()).is_err());
+        assert!(kernel.try_spawn_resident(SpawnOpts::default()).is_err());
     }
 
     #[test]
@@ -10548,9 +10596,9 @@ mod tests {
         }));
 
         assert!(result.is_err());
-        assert!(kernel.table.is_empty());
+        assert!(kernel.has_no_residents());
         assert!(kernel.host_attachments.is_empty());
-        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert!(!kernel.has_pending_work_limited_residents());
         assert_eq!(kernel.state().whereis_name(&name), None);
         assert!(tracker.is_empty());
         assert_eq!(exits.load(Ordering::SeqCst), 0);
@@ -10578,7 +10626,7 @@ mod tests {
             ProcessLimit::new(2).unwrap(),
             PendingWorkLimits::new(),
         );
-        let holder = kernel.table.spawn(SpawnOpts::default());
+        let holder = kernel.spawn_resident(SpawnOpts::default());
         let name = kernel
             .atom_table
             .intern("occupied_root")
@@ -10616,13 +10664,13 @@ mod tests {
                 existing: Some(RegName::Pid(holder.clone())),
             })
         );
-        assert_eq!(kernel.table.len(), 1);
+        assert_eq!(kernel.resident_count(), 1);
         assert_eq!(
             kernel.state().whereis_name(&name),
             Some(RegName::Pid(holder))
         );
         assert!(kernel.host_attachments.is_empty());
-        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert!(!kernel.has_pending_work_limited_residents());
         assert!(tracker.is_empty());
         assert_eq!(exits.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -10646,7 +10694,7 @@ mod tests {
                 .is_ok(),
             "collision rollback returns the candidate's +P slot"
         );
-        assert!(kernel.table.try_spawn(SpawnOpts::default()).is_err());
+        assert!(kernel.try_spawn_resident(SpawnOpts::default()).is_err());
     }
 
     #[test]
@@ -10656,7 +10704,7 @@ mod tests {
             ProcessLimit::new(2).unwrap(),
             PendingWorkLimits::new(),
         );
-        let holder = kernel.table.spawn(SpawnOpts::default());
+        let holder = kernel.spawn_resident(SpawnOpts::default());
         let name = kernel
             .atom_table
             .intern("occupied_drop_root")
@@ -10685,13 +10733,13 @@ mod tests {
             ),
             "the resource boundary contains the user destructor panic"
         );
-        assert_eq!(kernel.table.len(), 1);
+        assert_eq!(kernel.resident_count(), 1);
         assert_eq!(
             kernel.state().whereis_name(&name),
             Some(RegName::Pid(holder))
         );
         assert!(kernel.host_attachments.is_empty());
-        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert!(!kernel.has_pending_work_limited_residents());
         assert!(tracker.is_empty());
         assert_eq!(exits.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -10834,7 +10882,7 @@ mod tests {
     #[test]
     fn taskless_scope_requires_and_reports_absent_native_owners() {
         let mut kernel = ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let root_plan =
             RootCountPlan::taskless(kernel.table.get(&pid).expect("resident taskless process"));
         let TasklessGcOwnerParts {
@@ -11098,8 +11146,8 @@ mod tests {
     #[test]
     fn taskless_drain_delivers_priority_exit_and_down_to_the_prefix() {
         let mut kernel = ProcessKernel::new();
-        let host = kernel.table.spawn(SpawnOpts::default());
-        let peer = kernel.table.spawn(SpawnOpts::default());
+        let host = kernel.spawn_resident(SpawnOpts::default());
+        let peer = kernel.spawn_resident(SpawnOpts::default());
         kernel.table.get_mut(&host).expect("host").flags.trap_exit = true;
 
         // An ordinary message is already queued, so a tail enqueue is visibly
@@ -11188,8 +11236,8 @@ mod tests {
     #[test]
     fn taskless_drain_ignores_a_link_exit_from_a_peer_being_unlinked() {
         let mut kernel = ProcessKernel::new();
-        let host = kernel.table.spawn(SpawnOpts::default());
-        let peer = kernel.table.spawn(SpawnOpts::default());
+        let host = kernel.spawn_resident(SpawnOpts::default());
+        let peer = kernel.spawn_resident(SpawnOpts::default());
         assert!(kernel.table.link(&host, &peer));
 
         let peer_snapshot = kernel.table.get(&peer).expect("peer").pid.clone();
@@ -11224,7 +11272,7 @@ mod tests {
     #[test]
     fn taskless_signal_drain_builds_deferred_message_in_bounded_turns() {
         let mut kernel = ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let process = kernel.table.get_mut(&pid).expect("spawned process");
         process.push_with_nil_token(Term::int(1));
         process.push_deferred_message_builder(Box::new(TwoSliceDeferredBuilder(false)));
@@ -11261,7 +11309,7 @@ mod tests {
     #[test]
     fn off_heap_taskless_http_builder_never_enters_process_heap_or_roots() {
         let mut kernel = ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts {
+        let pid = kernel.spawn_resident(SpawnOpts {
             message_queue_data_off_heap: Some(true),
             ..SpawnOpts::default()
         });
@@ -11323,7 +11371,7 @@ mod tests {
     #[test]
     fn on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy() {
         let mut kernel = ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let process = kernel.table.get_mut(&pid).expect("spawned process");
         let young_before = process.heap.young_len();
         process.push_deferred_message_builder(Box::new(
@@ -11395,7 +11443,7 @@ mod tests {
 
         for _ in 0..100 {
             let _ = kernel.run_one();
-            if !kernel.table.is_alive(&pid) {
+            if !kernel.resident_is_alive(&pid) {
                 assert!(
                     completed.load(Ordering::SeqCst),
                     "the fiber exited before its outcome assertions completed"
@@ -11482,7 +11530,7 @@ mod tests {
 
         for _ in 0..100 {
             let _ = kernel.run_one();
-            if !kernel.table.is_alive(&pid) {
+            if !kernel.resident_is_alive(&pid) {
                 assert!(completed.load(Ordering::SeqCst));
                 return;
             }
@@ -11493,7 +11541,7 @@ mod tests {
     #[test]
     fn ownership_graph_survives_exclusive_thread_move() {
         let mut kernel = ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         assert!(kernel.table.send(
             &pid,
             Term::tuple2(
@@ -11523,8 +11571,8 @@ mod tests {
     #[test]
     fn demonitor_discards_a_down_signal_already_waiting_to_be_folded() {
         let mut kernel = ProcessKernel::new();
-        let observer = kernel.table.spawn(SpawnOpts::default());
-        let target = kernel.table.spawn(SpawnOpts::default());
+        let observer = kernel.spawn_resident(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
         let monitor_ref = kernel
             .state()
             .identity_domain()
@@ -11535,7 +11583,6 @@ mod tests {
             .monitor(&observer, &target, monitor_ref.clone())
             .expect("both processes are alive");
         let target_pid = kernel
-            .table
             .resident_pid(&target)
             .expect("target remains resident");
 
@@ -11566,8 +11613,8 @@ mod tests {
     #[test]
     fn deferred_dead_monitor_has_no_down_until_commit() {
         let mut kernel = ProcessKernel::new();
-        let observer = kernel.table.spawn(SpawnOpts::default());
-        let observer_pid = kernel.table.resident_pid(&observer).expect("live observer");
+        let observer = kernel.spawn_resident(SpawnOpts::default());
+        let observer_pid = kernel.resident_pid(&observer).expect("live observer");
         let dead_target = kernel
             .state()
             .identity_domain()
@@ -11620,7 +11667,7 @@ mod tests {
     #[test]
     fn stale_resident_effects_are_inert_and_complete_owned_terminals() {
         let mut kernel = ProcessKernel::new();
-        let retired = kernel.table.spawn(SpawnOpts::default());
+        let retired = kernel.spawn_resident(SpawnOpts::default());
         let retired_generation = kernel
             .state()
             .pid_directory_handle()
@@ -11628,14 +11675,14 @@ mod tests {
             .expect("the retired process has one directory generation");
         kernel.terminate_process(&retired, ExitReason::Kill);
 
-        let replacement = kernel.table.spawn(SpawnOpts::default());
+        let replacement = kernel.spawn_resident(SpawnOpts::default());
         let replacement_generation = kernel
             .state()
             .pid_directory_handle()
             .directory_generation(&replacement)
             .expect("the replacement has one directory generation");
         assert_ne!(retired_generation, replacement_generation);
-        let peer = kernel.table.spawn(SpawnOpts::default());
+        let peer = kernel.spawn_resident(SpawnOpts::default());
         let monitor_ref = kernel
             .state()
             .identity_domain()
@@ -11692,7 +11739,7 @@ mod tests {
             Err(ProcessEffectError::ProcessGone)
         );
         assert!(
-            kernel.table.is_alive(&replacement),
+            kernel.resident_is_alive(&replacement),
             "a stale lifecycle effect cannot terminate the current resident"
         );
         let replacement_process = kernel
@@ -11719,10 +11766,10 @@ mod tests {
     #[test]
     fn deferred_link_validates_without_publishing_and_commits_target_loss_as_noproc() {
         let mut kernel = ProcessKernel::new();
-        let source = kernel.table.spawn(SpawnOpts::default());
-        let target = kernel.table.spawn(SpawnOpts::default());
-        let source_pid = kernel.table.resident_pid(&source).expect("live source");
-        let target_pid = kernel.table.resident_pid(&target).expect("live target");
+        let source = kernel.spawn_resident(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let source_pid = kernel.resident_pid(&source).expect("live source");
+        let target_pid = kernel.resident_pid(&target).expect("live target");
         let (ack, rx) = ProcessEffectAck::channel();
 
         kernel.apply_host_op(HostOp::Link {
@@ -11744,10 +11791,13 @@ mod tests {
             "prepare must not publish the source half"
         );
 
-        kernel.table.exit_process(
-            &target,
-            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
-        );
+        kernel.with_resident_owner(|owner| {
+            dreamvm_process::exit_process(
+                owner,
+                &target,
+                ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+            )
+        });
         kernel.apply_host_op(HostOp::CommitLink {
             from: source_pid,
             to: target_pid,
@@ -11773,10 +11823,10 @@ mod tests {
     #[test]
     fn deferred_link_commit_does_not_overtake_an_older_fatal_exit() {
         let mut kernel = ProcessKernel::new();
-        let source = kernel.table.spawn(SpawnOpts::default());
-        let target = kernel.table.spawn(SpawnOpts::default());
-        let source_pid = kernel.table.resident_pid(&source).expect("live source");
-        let target_pid = kernel.table.resident_pid(&target).expect("live target");
+        let source = kernel.spawn_resident(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let source_pid = kernel.resident_pid(&source).expect("live source");
+        let target_pid = kernel.resident_pid(&target).expect("live target");
         let (ack, rx) = ProcessEffectAck::channel();
 
         kernel.apply_host_op(HostOp::Link {
@@ -11799,7 +11849,7 @@ mod tests {
             kernel.table.get(&target).is_some(),
             "target record is still resident"
         );
-        assert!(!kernel.table.is_alive_observed(&target));
+        assert!(!kernel.resident_is_alive_observed(&target));
 
         kernel.apply_host_op(HostOp::CommitLink {
             from: source_pid,
@@ -11829,8 +11879,8 @@ mod tests {
     #[test]
     fn deferred_link_rejects_a_target_dead_at_prepare() {
         let mut kernel = ProcessKernel::new();
-        let source = kernel.table.spawn(SpawnOpts::default());
-        let source_pid = kernel.table.resident_pid(&source).expect("live source");
+        let source = kernel.spawn_resident(SpawnOpts::default());
+        let source_pid = kernel.resident_pid(&source).expect("live source");
         let target = kernel
             .state()
             .identity_domain()
@@ -11853,10 +11903,10 @@ mod tests {
     #[test]
     fn deferred_link_rejects_a_pending_fatal_exit_at_prepare() {
         let mut kernel = ProcessKernel::new();
-        let source = kernel.table.spawn(SpawnOpts::default());
-        let target = kernel.table.spawn(SpawnOpts::default());
-        let source_pid = kernel.table.resident_pid(&source).expect("live source");
-        let target_pid = kernel.table.resident_pid(&target).expect("live target");
+        let source = kernel.spawn_resident(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let source_pid = kernel.resident_pid(&source).expect("live source");
+        let target_pid = kernel.resident_pid(&target).expect("live target");
 
         kernel.apply_host_op(HostOp::Exit {
             from: source_pid.clone(),
@@ -11868,7 +11918,7 @@ mod tests {
             kernel.table.get(&target).is_some(),
             "target record is still resident"
         );
-        assert!(!kernel.table.is_alive_observed(&target));
+        assert!(!kernel.resident_is_alive_observed(&target));
 
         let (ack, rx) = ProcessEffectAck::channel();
         kernel.apply_host_op(HostOp::Link {
@@ -11886,15 +11936,18 @@ mod tests {
     #[test]
     fn fire_and_forget_exit_remains_available_during_source_termination() {
         let mut kernel = ProcessKernel::new();
-        let source = kernel.table.spawn(SpawnOpts::default());
-        let target = kernel.table.spawn(SpawnOpts::default());
-        let source_pid = kernel.table.resident_pid(&source).expect("live source");
-        let target_pid = kernel.table.resident_pid(&target).expect("live target");
-        kernel.table.exit_process(
-            &source,
-            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("shutdown"))),
-        );
-        assert!(!kernel.table.is_alive(&source));
+        let source = kernel.spawn_resident(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let source_pid = kernel.resident_pid(&source).expect("live source");
+        let target_pid = kernel.resident_pid(&target).expect("live target");
+        kernel.with_resident_owner(|owner| {
+            dreamvm_process::exit_process(
+                owner,
+                &source,
+                ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("shutdown"))),
+            )
+        });
+        assert!(!kernel.resident_is_alive(&source));
 
         kernel.apply_host_op(HostOp::Exit {
             from: source_pid,
@@ -11904,7 +11957,7 @@ mod tests {
         });
 
         assert!(
-            !kernel.table.is_alive_observed(&target),
+            !kernel.resident_is_alive_observed(&target),
             "terminate callbacks retain their existing fire-and-forget exit capability"
         );
     }
@@ -11913,9 +11966,9 @@ mod tests {
     fn native_signal_limit_uses_typed_overflow_reason() {
         let mut kernel = ProcessKernel::new();
         kernel.set_max_signal_queue_len(1).unwrap();
-        let observer = kernel.table.spawn(SpawnOpts::default());
-        let target = kernel.table.spawn(SpawnOpts::default());
-        let queued_link_source = kernel.table.spawn(SpawnOpts::default());
+        let observer = kernel.spawn_resident(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let queued_link_source = kernel.spawn_resident(SpawnOpts::default());
         let monitor_ref = kernel
             .state()
             .identity_domain()
@@ -11926,7 +11979,6 @@ mod tests {
             .monitor(&observer, &target, monitor_ref)
             .expect("both processes are alive");
         let queued_link_source_pid = kernel
-            .table
             .resident_pid(&queued_link_source)
             .expect("queued link source remains resident");
         kernel
@@ -11942,7 +11994,7 @@ mod tests {
             });
 
         assert!(kernel.enforce_pending_limits());
-        assert!(!kernel.table.is_alive(&target));
+        assert!(!kernel.resident_is_alive(&target));
         let (_, signal) = kernel
             .table
             .get_mut(&observer)
@@ -11968,7 +12020,7 @@ mod tests {
     fn unbounded_queue_policy_keeps_native_scan_fast_path_disarmed() {
         let mut kernel = ProcessKernel::new();
         assert!(kernel.state().pending_work_defaults().get().is_empty());
-        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert!(!kernel.has_pending_work_limited_residents());
         assert!(!kernel.enforce_pending_limits());
     }
 
@@ -11986,31 +12038,30 @@ mod tests {
     fn per_process_limit_is_enforced_under_unbounded_vm_default() {
         let mut kernel = ProcessKernel::new();
         for _ in 0..100 {
-            kernel.table.spawn(SpawnOpts::default());
+            kernel.spawn_resident(SpawnOpts::default());
         }
         let pid = kernel
-            .table
-            .try_spawn(SpawnOpts {
+            .try_spawn_resident(SpawnOpts {
                 pending_work_limits: dreamvm_process::PendingWorkLimits::new()
                     .with_pending_messages(dreamvm_process::PendingWorkLimit::new(1).unwrap()),
                 ..SpawnOpts::default()
             })
             .unwrap();
         assert_eq!(
-            kernel.table.pending_work_limited_pids().collect::<Vec<_>>(),
+            kernel.pending_work_limited_pids(),
             vec![pid.clone()],
             "unbounded VM defaults inspect only the explicitly limited process"
         );
         assert!(kernel.table.send(&pid, Term::from(1i64)));
         assert!(kernel.enforce_pending_limits());
-        assert!(!kernel.table.is_alive(&pid));
+        assert!(!kernel.resident_is_alive(&pid));
     }
 
     #[test]
     fn native_signal_drain_completes_the_unlink_id_handshake() {
         let mut kernel = ProcessKernel::new();
-        let observer = kernel.table.spawn(SpawnOpts::default());
-        let target = kernel.table.spawn(SpawnOpts::default());
+        let observer = kernel.spawn_resident(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
         assert!(kernel.table.link(&observer, &target));
         let unlink_id = kernel
             .table
@@ -12025,7 +12076,6 @@ mod tests {
             .links_unlinking
             .insert(target.clone(), unlink_id);
         let observer_pid = kernel
-            .table
             .resident_pid(&observer)
             .expect("observer remains resident");
         kernel
@@ -12064,7 +12114,7 @@ mod tests {
     #[test]
     fn native_signal_drain_retains_and_removes_external_monitor_authority_in_order() {
         let mut kernel = ProcessKernel::new();
-        let target = kernel.table.spawn(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
         let remote_node = erly_symbols::Atom::known("peer@host");
         let watcher = DreamPid::external(ErlPid::new(remote_node.clone(), 42, 0, 7));
         let monitor_ref = DreamRef::external(
@@ -12123,7 +12173,7 @@ mod tests {
     #[test]
     fn native_signal_drain_applies_external_link_unlink_and_ack_in_order() {
         let mut kernel = ProcessKernel::new();
-        let target = kernel.table.spawn(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
         let remote = DreamPid::external(ErlPid::new(
             erly_symbols::Atom::known("peer@host"),
             43,
@@ -12195,7 +12245,7 @@ mod tests {
     #[test]
     fn local_name_on_node_call_resolves_in_the_native_process_kernel() {
         let mut kernel = ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let resident = kernel
             .table
             .get(&pid)
@@ -12207,10 +12257,7 @@ mod tests {
             .table
             .register_name(AtomIndex::pack(name.clone(), 17, 0), resident.clone())
             .expect("register worker");
-        let destination = Term::tuple2(
-            Term::atom(name),
-            Term::atom(kernel.table.local_node().clone()),
-        );
+        let destination = Term::tuple2(Term::atom(name), Term::atom(kernel.local_node()));
 
         assert_eq!(kernel.resolve_fiber_dest(&destination), Some(resident));
     }
@@ -12230,7 +12277,7 @@ mod tests {
     #[test]
     fn native_process_kernel_rejects_remote_lifecycle_effects() {
         let mut kernel = ProcessKernel::new();
-        let from = kernel.table.spawn(SpawnOpts::default());
+        let from = kernel.spawn_resident(SpawnOpts::default());
         let from_pid = kernel.table.get(&from).expect("live source").pid.clone();
         let remote = DreamPid::external(ErlPid::new(
             erly_symbols::Atom::known("peer@host"),
@@ -12273,7 +12320,7 @@ mod tests {
     #[test]
     fn ackless_remote_monitor_without_distribution_delivers_noconnection_down() {
         let mut kernel = ProcessKernel::new();
-        let from = kernel.table.spawn(SpawnOpts::default());
+        let from = kernel.spawn_resident(SpawnOpts::default());
         let from_pid = kernel.table.get(&from).expect("live source").pid.clone();
         let remote = DreamPid::external(ErlPid::new(
             erly_symbols::Atom::known("peer@host"),
@@ -12317,7 +12364,7 @@ mod tests {
     #[test]
     fn native_liveness_query_preserves_local_and_nonlocal_terminals() {
         let mut kernel = ProcessKernel::new();
-        let live = kernel.table.spawn(SpawnOpts::default());
+        let live = kernel.spawn_resident(SpawnOpts::default());
         let stale = kernel
             .state()
             .identity_domain()
@@ -12384,7 +12431,7 @@ mod tests {
     #[test]
     fn query_authority_rejects_foreign_domain_pid_with_matching_wire_fields() {
         let mut kernel = ProcessKernel::new();
-        let local_key = kernel.table.spawn(SpawnOpts::default());
+        let local_key = kernel.spawn_resident(SpawnOpts::default());
         let local_pid = kernel
             .table
             .get(&local_key)
@@ -12440,7 +12487,7 @@ mod tests {
             "a foreign-domain wrapper cannot kill the matching local process"
         );
         assert!(
-            kernel.table.is_alive(&local_key),
+            kernel.resident_is_alive(&local_key),
             "the local process survives the rejected foreign-domain query"
         );
     }
@@ -12448,7 +12495,7 @@ mod tests {
     #[test]
     fn native_process_summary_query_preserves_owned_fields_and_terminal_none() {
         let mut kernel = ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let name = kernel.atom_table.intern("native_summary").unwrap();
         let module = kernel.atom_table.intern("summary_module").unwrap();
         let function = kernel.atom_table.intern("summary_function").unwrap();

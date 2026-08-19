@@ -911,7 +911,7 @@ mod tests {
 
     fn generation(kernel: &crate::ProcessKernel, pid: &Pid) -> DirectoryGeneration {
         kernel
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(pid)
             .expect("a resident PID has one directory generation")
@@ -931,11 +931,11 @@ mod tests {
     #[test]
     fn key_rejects_foreign_pid_and_stale_directory_generation() {
         let mut kernel = crate::ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let directory = generation(&kernel, &pid);
-        let other_pid = kernel.table.spawn(SpawnOpts::default());
+        let other_pid = kernel.spawn_resident(SpawnOpts::default());
         let other_directory = generation(&kernel, &other_pid);
-        let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
+        let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
         let key = HostAttachmentKey::validated(store.identity_domain(), &pid, directory)
             .expect("local PID validates");
         let order = Arc::new(Mutex::new(Vec::new()));
@@ -952,7 +952,7 @@ mod tests {
         assert!(!store.exact_key_matches(&pid, other_directory, key));
 
         let mut foreign = crate::ProcessKernel::new();
-        let foreign_pid = foreign.table.spawn(SpawnOpts::default());
+        let foreign_pid = foreign.spawn_resident(SpawnOpts::default());
         assert!(
             HostAttachmentKey::validated(store.identity_domain(), &foreign_pid, directory)
                 .is_none()
@@ -962,9 +962,9 @@ mod tests {
     #[test]
     fn pending_gate_selects_one_active_terminal_before_drive() {
         let mut kernel = crate::ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let directory = generation(&kernel, &pid);
-        let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
+        let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -1003,11 +1003,11 @@ mod tests {
     #[test]
     fn active_hosts_drive_in_insertion_order() {
         let mut kernel = crate::ProcessKernel::new();
-        let first = kernel.table.spawn(SpawnOpts::default());
-        let second = kernel.table.spawn(SpawnOpts::default());
+        let first = kernel.spawn_resident(SpawnOpts::default());
+        let second = kernel.spawn_resident(SpawnOpts::default());
         let first_generation = generation(&kernel, &first);
         let second_generation = generation(&kernel, &second);
-        let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
+        let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -1034,9 +1034,9 @@ mod tests {
     #[test]
     fn duplicate_attachment_is_rejected_without_replacing_the_owner() {
         let mut kernel = crate::ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let directory = generation(&kernel, &pid);
-        let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
+        let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -1061,11 +1061,11 @@ mod tests {
     #[test]
     fn a_terminal_take_detaches_a_live_host_and_a_deferred_tombstone_exactly_once() {
         let mut kernel = crate::ProcessKernel::new();
-        let live_pid = kernel.table.spawn(SpawnOpts::default());
-        let deferred_pid = kernel.table.spawn(SpawnOpts::default());
+        let live_pid = kernel.spawn_resident(SpawnOpts::default());
+        let deferred_pid = kernel.spawn_resident(SpawnOpts::default());
         let live_generation = generation(&kernel, &live_pid);
         let deferred_generation = generation(&kernel, &deferred_pid);
-        let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
+        let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -1135,12 +1135,12 @@ mod tests {
     #[test]
     fn a_terminal_take_rejects_a_stale_directory_generation() {
         let mut kernel = crate::ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let directory = generation(&kernel, &pid);
-        let other = kernel.table.spawn(SpawnOpts::default());
+        let other = kernel.spawn_resident(SpawnOpts::default());
         let stale = generation(&kernel, &other);
         assert_ne!(directory, stale);
-        let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
+        let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -1159,9 +1159,9 @@ mod tests {
     #[test]
     fn deferred_exit_drops_once_and_completion_consumes_only_the_tombstone() {
         let mut kernel = crate::ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let directory = generation(&kernel, &pid);
-        let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
+        let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
         let order = Arc::new(Mutex::new(Vec::new()));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -1188,9 +1188,9 @@ mod tests {
     #[test]
     fn immediate_exit_consumes_host_and_key_once() {
         let mut kernel = crate::ProcessKernel::new();
-        let pid = kernel.table.spawn(SpawnOpts::default());
+        let pid = kernel.spawn_resident(SpawnOpts::default());
         let directory = generation(&kernel, &pid);
-        let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
+        let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
         let key = install_active(
@@ -1223,9 +1223,9 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         {
             let mut kernel = crate::ProcessKernel::new();
-            let pid = kernel.table.spawn(SpawnOpts::default());
+            let pid = kernel.spawn_resident(SpawnOpts::default());
             let directory = generation(&kernel, &pid);
-            let mut store = HostAttachmentStore::new(kernel.table.identity_domain().clone());
+            let mut store = HostAttachmentStore::new(kernel.state().identity_domain().clone());
             install_active(
                 &mut store,
                 host(
