@@ -165,6 +165,40 @@ impl Default for BusyLimits {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PortWrite -- a command's outcome plus OTP's busy-port distinction
+// ---------------------------------------------------------------------------
+
+/// What one port command produced, together with OTP's `ERTS_PORT_OP_BUSY`
+/// answer for it.
+///
+/// OTP's `erts_port_output` has two answers for an accepted command, and the
+/// caller does different things with them (`bif.c:2566-2578`):
+///
+/// - `ERTS_PORT_OP_DONE` / `ERTS_PORT_OP_SCHEDULED` -- the port was not busy,
+///   the driver took the command, and `Port ! Msg` returns immediately.
+/// - `ERTS_PORT_OP_BUSY` -- the port was already busy, so the sender is
+///   suspended on the port (`erts_suspend(p, ERTS_PROC_LOCK_MAIN, pt)`) and the
+///   send yields.
+///
+/// DREAM cannot read that distinction back out of a [`NativeOutcome`], because
+/// every write on a scheduler slot returns `NativeOutcome::Trap` whether or not
+/// the port was busy: the trap is the *write*, not the *suspend*. Carrying the
+/// answer explicitly is what lets `Port ! {Owner, {command, Data}}` discard the
+/// trap for an accepted command and park the sender on a busy one.
+pub struct PortWrite {
+    /// The write outcome. `NativeOutcome::Trap` on a scheduler slot (the write
+    /// runs on its own spawned task, so dropping the trap does not cancel it),
+    /// `NativeOutcome::Return` off-slot.
+    pub outcome: NativeOutcome,
+    /// OTP's `ERTS_PORT_OP_BUSY`: the port was already busy at the single
+    /// busy-flag read that governs this command, so its sender must suspend on
+    /// the port. That read is taken once, before the command's iodata is
+    /// framed, and every consumer of the answer takes it from here rather than
+    /// reading the flag again.
+    pub suspended: bool,
+}
+
 /// Descriptors used to communicate with a spawned port program.
 ///
 /// OTP uses standard input and output by default. The `nouse_stdio` option
@@ -1296,28 +1330,50 @@ impl Port {
     ///
     /// Returns `Exception::badarg` if the payload is too large for the packet
     /// header width.
-    pub fn write(&mut self, data: &[u8]) -> Result<NativeOutcome, Exception> {
+    pub fn write(&mut self, data: &[u8]) -> Result<PortWrite, Exception> {
+        let already_busy = self.read_busy_flag();
         self.io_accounting.record_output(data.len());
         let payload_len = data.len();
         let framed = frame_packet_output(self.packet, data)?;
-        self.write_framed(framed, payload_len)
+        self.write_framed(framed, payload_len, already_busy)
     }
 
     /// Write an owned payload without copying it on the port-command hot path.
-    pub(crate) fn write_owned(&mut self, data: Vec<u8>) -> Result<NativeOutcome, Exception> {
+    pub(crate) fn write_owned(&mut self, data: Vec<u8>) -> Result<PortWrite, Exception> {
+        let already_busy = self.read_busy_flag();
         // OTP attributes the command payload when it enters the port command
         // path, before the possibly-off-thread OS write completes.
         self.io_accounting.record_output(data.len());
         let payload_len = data.len();
         let framed = frame_packet_output_owned(self.packet, data)?;
-        self.write_framed(framed, payload_len)
+        self.write_framed(framed, payload_len, already_busy)
+    }
+
+    /// The ONE busy-flag read that governs a single command.
+    ///
+    /// OTP's `erts_port_output` reads `prt->sched.flags` exactly once
+    /// (`io.c:1753`) and answers `ERTS_PORT_OP_BUSY` from that one read
+    /// (`io.c:1755-1758`) BEFORE `erts_ioq_iodata_vec_len` touches the command's
+    /// iodata. Everything downstream -- the sender's suspend decision, the
+    /// `system_monitor` `busy_port` record, and the enqueue -- must agree with
+    /// that single value, so it is taken here, ahead of packet framing, and
+    /// carried through rather than re-read.
+    ///
+    /// The flag is CLEARED from the write futures on the Tokio reactor, so two
+    /// reads separated by real work can genuinely disagree; DREAM used to take
+    /// one in `PortTable::write_data` for the monitor record and another in
+    /// `Self::write_framed` for the park decision, with packet framing between
+    /// them.
+    fn read_busy_flag(&self) -> bool {
+        !self.busy_limits.is_disabled() && self.busy.load(Ordering::Acquire)
     }
 
     fn write_framed(
         &mut self,
         framed: Vec<u8>,
         payload_len: usize,
-    ) -> Result<NativeOutcome, Exception> {
+        already_busy: bool,
+    ) -> Result<PortWrite, Exception> {
         let queued_len = framed.len() as u64;
 
         let limits = self.busy_limits;
@@ -1337,7 +1393,9 @@ impl Port {
         // accepted command immediately and the busy edge is set before the next
         // caller runs. Case (b) defers the enqueue into the future, which parks
         // on `busy_notify` until the queue drains below the low watermark.
-        let already_busy = !limits.is_disabled() && self.busy.load(Ordering::Acquire);
+        //
+        // `already_busy` is the single `Self::read_busy_flag` value taken before
+        // this command's iodata was framed; it is NOT re-read here.
         if !already_busy {
             let q_after = self.out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
             // Crossing the high watermark marks the port busy (`set_busy_port(1)`,
@@ -1437,7 +1495,10 @@ impl Port {
             }
             result
         };
-        dreamvm_bif_inet::trap_io(fut)
+        Ok(PortWrite {
+            outcome: dreamvm_bif_inet::trap_io(fut)?,
+            suspended: already_busy,
+        })
     }
 
     /// The port's live output-queue size in bytes (`port_info(P, queue_size)`).
@@ -3086,8 +3147,15 @@ mod tests {
         dreamvm_resources::async_bif::clear_current_pid();
 
         assert!(
-            matches!(out, Ok(NativeOutcome::Trap(_))),
-            "on-slot write must return a Trap future"
+            matches!(
+                out,
+                Ok(PortWrite {
+                    outcome: NativeOutcome::Trap(_),
+                    suspended: false
+                })
+            ),
+            "an on-slot write to a NON-busy port must trap for the write itself \
+             and report OTP's ERTS_PORT_OP_DONE, not a suspend"
         );
         assert_eq!(
             port.queue_size(),
@@ -3181,7 +3249,12 @@ mod tests {
             port.write(b"hi")
         };
         dreamvm_resources::async_bif::clear_current_pid();
-        let NativeOutcome::Trap(fut) = trap.expect("on-slot write must trap") else {
+        let write = trap.expect("on-slot write must trap");
+        assert!(
+            write.suspended,
+            "a write that finds the port busy must report OTP's ERTS_PORT_OP_BUSY"
+        );
+        let NativeOutcome::Trap(fut) = write.outcome else {
             panic!("expected a Trap future for the suspended sender");
         };
 
@@ -3211,7 +3284,7 @@ mod tests {
             port.write(b"hi")
         };
         dreamvm_resources::async_bif::clear_current_pid();
-        let NativeOutcome::Trap(fut) = trap.expect("on-slot write must trap") else {
+        let NativeOutcome::Trap(fut) = trap.expect("on-slot write must trap").outcome else {
             panic!("expected a Trap future for the suspended sender");
         };
 

@@ -951,7 +951,12 @@ pub fn port_command(
     // write completes. Off-slot (tests) it falls back to `block_on` and
     // returns `NativeOutcome::Return(result)`. The inner term is the `true` atom on
     // success, or `error` atom on write failure.
-    let bif_return = table.write_owned(&port, bytes)?;
+    // `port_command/2` parks its caller until the write resolves whether or not
+    // the port was busy, so the busy answer is not consulted here: OTP's
+    // `erts_internal:port_command/3` without `nosuspend` blocks on both
+    // `ERTS_PORT_OP_BUSY` (suspend) and `ERTS_PORT_OP_SCHEDULED` (await the
+    // result), and DREAM's single parking trap covers both.
+    let bif_return = table.write_owned(&port, bytes)?.outcome;
     // For the off-slot (NativeOutcome::Return) path: map `error` atom to badarg.
     // For the on-slot (NativeOutcome::Trap) path: the future resolves to the `true`
     // atom directly; the scheduler writes it into X[0] on resume.
@@ -1481,8 +1486,22 @@ pub enum BangOpResult {
         old_owner: DreamPid,
     },
 
-    /// `{Pid, {command, Data}}`: data written to port stdin.
-    CommandWritten,
+    /// `{Pid, {command, Data}}`: the command was accepted by the port.
+    ///
+    /// `suspend` carries OTP's `ERTS_PORT_OP_BUSY` answer for this command
+    /// (`bif.c:2566-2570`):
+    ///
+    /// - `None` -- the port was not busy. OTP's driver took the command and
+    ///   `do_send` returns 0, so `Port ! Msg` completes immediately. DREAM's
+    ///   write runs on its own spawned Tokio task, so the caller does not wait
+    ///   for it either.
+    /// - `Some(outcome)` -- the port was already busy, so OTP suspends the
+    ///   sender on the port and yields the send. `outcome` is the write's
+    ///   parking trap; the caller must park the BEAM process on it.
+    CommandWritten {
+        /// The parking trap to suspend the sender on, when the port was busy.
+        suspend: Option<NativeOutcome>,
+    },
 
     /// `{Pid, close}`: port close initiated.
     ///
@@ -1711,7 +1730,9 @@ fn dispatch_bang_op_validated(
                     }
                     match flatten_iodata(payload_term) {
                         Ok(bytes) => match table.write(port, &bytes) {
-                            Ok(_) => BangOpResult::CommandWritten,
+                            Ok(write) => BangOpResult::CommandWritten {
+                                suspend: write.suspended.then_some(write.outcome),
+                            },
                             Err(_) => badsig(),
                         },
                         Err(_) => badsig(),

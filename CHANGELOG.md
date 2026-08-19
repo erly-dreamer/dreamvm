@@ -11,6 +11,26 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+Sending `{Owner, {command, Data}}` to a BUSY port now suspends the sender until
+the port drains, instead of returning at once. `Port ! Msg` and
+`erlang:send/2,3` share OTP's `do_send`, whose port branch answers
+`ERTS_PORT_OP_BUSY` by suspending the sender on the port and yielding with
+nothing sent, so a writer flooding a port whose reader has stalled feels the
+back-pressure the watermarks exist to apply. DREAM was discarding the write's
+parking trap on that path, so a flooding writer ran ahead at memory speed and
+the port's busy state was invisible from BEAM: a process writing 64 blocks to a
+port whose child never reads finished all of them and exited, where OTP's writer
+is still suspended on the first busy edge. `port_command/2` was already parking
+and is unchanged. A command an idle port accepts still returns immediately, as
+it does on OTP.
+
+A busy-port command now also takes exactly ONE read of the port's busy flag,
+before its iodata is framed, and every consumer of that decision agrees. The
+sender's suspend, the `system_monitor` `busy_port` event, and the enqueue used
+to be driven by two independent reads with packet framing between them, and the
+flag is cleared from write futures on the reactor, so a `busy_port` event could
+name a process that did not suspend.
+
 `peer:start/1` and `slave:start/1,2,3` now boot a child whose first argument is
 an emulator `+` flag. OTP recognises two flag sigils, not one: `-` introduces
 the init and user flags, `+` introduces the emulator's own (`+S`, `+P`, `+K`).

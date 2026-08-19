@@ -535,6 +535,117 @@ fn exit_status_precedes_bounded_trailing_line_units() {
     );
 }
 
+/// `Port ! {Owner, {command, Data}}` on a BUSY port must suspend its sender.
+///
+/// OTP's `do_send` port branch answers `ERTS_PORT_OP_BUSY` by suspending the
+/// sender on the port and yielding the send, with nothing written
+/// (`erts/emulator/beam/bif.c:2566-2570`):
+///
+/// ```text
+/// case ERTS_PORT_OP_BUSY:
+///     /* Nothing has been sent */
+///     if (suspend)
+///         erts_suspend(p, ERTS_PROC_LOCK_MAIN, pt);
+///     return SEND_YIELD;
+/// ```
+///
+/// `Port ! Msg` and `erlang:send/2,3` share `do_send`, so both are covered.
+///
+/// The probe floods a port whose child never reads (`/bin/sleep`), so the
+/// child's stdin pipe fills, the port's output queue stays over its high
+/// watermark, and the port stays busy. A writer that honours back-pressure
+/// cannot finish; one that does not, finishes at memory speed. Asserting on the
+/// writer's COMPLETION rather than on a sampled `process_info(W, status)` keeps
+/// this deterministic -- and the status atom itself is a separate, still-open
+/// divergence (DREAM reports `waiting` where OTP reports `suspended`).
+///
+/// DREAM used to throw the write's parking trap away in the bang-op arm
+/// (`BangOpResult::CommandWritten`), so a flooding writer ran at full speed and
+/// the port's busy state was invisible from BEAM: `flood=finished`,
+/// `alive=false` against OTP's `flood=still_writing`, `alive=true`.
+#[test]
+fn busy_port_suspends_a_bang_op_sender_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: busy_port_suspends_a_bang_op_sender_like_otp requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "busy-port-suspend",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20Parent = self(),\n\
+         \x20\x20\x20\x20W = spawn(fun() -> writer(Parent) end),\n\
+         \x20\x20\x20\x20R = receive done -> finished after 1000 -> still_writing end,\n\
+         \x20\x20\x20\x20io:format(\"flood=~p~n\", [R]),\n\
+         \x20\x20\x20\x20io:format(\"alive=~p~n\", [is_process_alive(W)]),\n\
+         \x20\x20\x20\x20halt(0).\n\
+         writer(Parent) ->\n\
+         \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/sleep\"},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[{args, [\"3\"]}, use_stdio, binary,\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20{busy_limits_port, {1024, 4096}}]),\n\
+         \x20\x20\x20\x20flood(P, 64),\n\
+         \x20\x20\x20\x20Parent ! done.\n\
+         flood(_, 0) -> ok;\n\
+         flood(P, N) ->\n\
+         \x20\x20\x20\x20P ! {self(), {command, <<0:65536>>}},\n\
+         \x20\x20\x20\x20flood(P, N - 1).\n",
+    );
+}
+
+/// A sender resumed from a busy-port suspend must still complete its command
+/// and still evaluate to what OTP says a port send evaluates to.
+///
+/// The companion to `busy_port_suspends_a_bang_op_sender_like_otp`: that one
+/// proves the writer stops, this one proves it starts again and loses nothing.
+/// The port's child DOES read (`cat > /dev/null`) and the high watermark is two
+/// bytes, so nearly every command in the flood suspends its sender and is then
+/// resumed by the drain. The flood must finish, and every send must yield the
+/// message for `Port ! Msg` and `erlang:send/2` and `ok` for `erlang:send/3` --
+/// the value has to survive a park that resolves off the scheduler thread.
+///
+/// This is a ratchet rather than a discriminator: it passed before the suspend
+/// existed, because a sender that never parks trivially keeps its value. It is
+/// here so a later rewrite of the park cannot silently drop the command, wedge
+/// the writer, or hand back the trap's own `true` in place of the send's value.
+#[test]
+fn a_resumed_busy_port_sender_keeps_its_value_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: a_resumed_busy_port_sender_keeps_its_value_like_otp requires mise OTP 29.0.5"
+        );
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "busy-port-resume",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20io:format(\"bang=~p~n\", [probe(fun(P, M) -> P ! M end)]),\n\
+         \x20\x20\x20\x20io:format(\"send2=~p~n\", [probe(fun(P, M) -> erlang:send(P, M) end)]),\n\
+         \x20\x20\x20\x20io:format(\"send3=~p~n\", [probe(fun(P, M) -> tail3(P, M) end)]),\n\
+         \x20\x20\x20\x20halt(0).\n\
+         tail3(P, M) -> erlang:send(P, M, []).\n\
+         probe(Send) ->\n\
+         \x20\x20\x20\x20Parent = self(),\n\
+         \x20\x20\x20\x20spawn(fun() ->\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20P = open_port({spawn, \"cat > /dev/null\"},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[use_stdio, binary, {busy_limits_port, {1, 2}}]),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Parent ! {done, flood(P, Send, 24, [])}\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20end),\n\
+         \x20\x20\x20\x20receive {done, Vals} -> Vals after 15000 -> timeout end.\n\
+         flood(_, _, 0, Acc) -> lists:usort(Acc);\n\
+         flood(P, Send, N, Acc) ->\n\
+         \x20\x20\x20\x20M = {self(), {command, <<\"payload\">>}},\n\
+         \x20\x20\x20\x20flood(P, Send, N - 1, [classify(Send(P, M), M) | Acc]).\n\
+         classify(V, M) when V =:= M -> msg;\n\
+         classify(ok, _) -> ok;\n\
+         classify(V, _) -> {unexpected, V}.\n",
+    );
+}
+
 /// The `busy_limits_port` / `busy_limits_msgq` watermark band spans a whole
 /// machine word, so most legal values are bignums rather than small integers.
 ///

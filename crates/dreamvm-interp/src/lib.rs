@@ -2601,6 +2601,30 @@ pub enum InterpError {
 }
 
 // ---------------------------------------------------------------------------
+// PortBangStep -- outcome of a port-directed send
+// ---------------------------------------------------------------------------
+
+/// What a port-directed send (`Port ! Msg`, `erlang:send(Port, Msg)`) did.
+///
+/// OTP's `do_send` has two shapes for a port target, and only one of them
+/// returns to the caller (`bif.c:2566-2578`). An accepted command returns 0 and
+/// the send completes; a command that finds the port busy returns `SEND_YIELD`
+/// after `erts_suspend(p, ERTS_PROC_LOCK_MAIN, pt)`, which `erl_send` turns
+/// into a yield that re-runs the send when the port resumes the process.
+enum PortBangStep {
+    /// The port operation completed. Carries the additional raw reductions it
+    /// charged, on top of the caller's ordinary send charge.
+    Done(u32),
+    /// The port was busy, so the sender suspends on it. The caller parks the
+    /// process on `trap`, which resolves to the send's value once the port has
+    /// drained.
+    Suspend {
+        /// The parking trap, already mapped to the send's return value.
+        trap: dreamvm_process::TrapFuture,
+    },
+}
+
+// ---------------------------------------------------------------------------
 // DispatchStep -- outcome of a single dispatch_instr call
 // ---------------------------------------------------------------------------
 
@@ -21006,13 +21030,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             dreamvm_bif_erlang::SEND_COST
         };
-        let port_cost = match self.dispatch_port_bang_op(&port, msg_term) {
-            Ok(cost) => cost,
+        let step = match self.dispatch_port_bang_op(&port, msg_term, &ret_term) {
+            Ok(step) => step,
             Err(error) => return Some(Err(error)),
         };
-        self.process
-            .charge_raw_reductions(send_cost.saturating_add(port_cost));
-        Some(self.finish_intercept_value(ret_term, is_tail))
+        match step {
+            PortBangStep::Done(port_cost) => {
+                self.process
+                    .charge_raw_reductions(send_cost.saturating_add(port_cost));
+                Some(self.finish_intercept_value(ret_term, is_tail))
+            }
+            // A busy port suspends the sender; the send's value arrives in X[0]
+            // when the trap resolves.
+            PortBangStep::Suspend { trap } => {
+                self.process.charge_raw_reductions(send_cost);
+                Some(self.bif_trap_step(trap, is_tail))
+            }
+        }
     }
 
     /// Intercept `erlang:monitor(port, PortOrName)`.
@@ -28482,30 +28516,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// are identical. A no-op when `port_table` is absent (the table is wired
     /// only when the scheduler runs ports).
     ///
-    /// Returns the additional raw reductions charged by the port operation:
-    /// 40 for command/close, 20 for connect/`badsig`, and zero when the target
-    /// disappeared before any port work ran. The caller adds the ordinary send
-    /// charge separately.
+    /// Returns a [`PortBangStep`]: either the additional raw reductions charged
+    /// by the port operation (40 for command/close, 20 for connect/`badsig`,
+    /// zero when the target disappeared before any port work ran), or the
+    /// suspend a busy port demands. The caller adds the ordinary send charge
+    /// separately.
+    ///
+    /// `ret_term` is what the send evaluates to (the message for `!` and
+    /// `erlang:send/2`, `ok` for `erlang:send/3`). It is only consulted on the
+    /// busy-port suspend path, which has to carry the value across a park.
     ///
     /// OTP: `bif.c:2541-2593` (`do_send` port branch) + `io.c::erts_port_command`.
     fn dispatch_port_bang_op(
         &mut self,
         port: &dreamvm_term::Port,
         msg_term: Term,
-    ) -> Result<u32, InterpError> {
+        ret_term: &Term,
+    ) -> Result<PortBangStep, InterpError> {
         let caller_pid = self.process.pid.clone();
         let Some(ctx) = self.proc_ctx.as_mut() else {
-            return Ok(0);
+            return Ok(PortBangStep::Done(0));
         };
         let Some(port_table) = ctx.port_table.as_mut() else {
-            return Ok(0);
+            return Ok(PortBangStep::Done(0));
         };
         let handle = tokio::runtime::Handle::current();
         let result =
             dreamvm_port::dispatch_bang_op(port, &caller_pid, msg_term, port_table, &handle)
                 .map_err(|_| InterpError::Exception(Exception::badarg_no_interner()))?;
         use dreamvm_port::BangOpResult;
-        Ok(match result {
+        Ok(PortBangStep::Done(match result {
             BangOpResult::Connected { port, old_owner } => {
                 // OTP: `set_port_connected` bang-op path, io.c line 2349:
                 // `deliver_result(prt, prt->common.id, from, am_connected)`
@@ -28542,11 +28582,50 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .deliver_port_badsig(&port, &owner, &caller_pid);
                 Self::PORT_CONNECT_REDUCTIONS
             }
-            // CommandWritten: port stdin write succeeded; no message to deliver.
-            // Dropped: dead port, silent per OTP.
-            BangOpResult::CommandWritten => Self::PORT_OPERATION_REDUCTIONS,
+            // CommandWritten: the port accepted the command; no message to
+            // deliver. A busy port instead suspends the sender.
+            //
+            // OTP `do_send` (`bif.c:2566-2570`):
+            //
+            //     case ERTS_PORT_OP_BUSY:
+            //         /* Nothing has been sent */
+            //         if (suspend)
+            //             erts_suspend(p, ERTS_PROC_LOCK_MAIN, pt);
+            //         return SEND_YIELD;
+            //
+            // and `erl_send` turns `SEND_YIELD` into
+            // `ERTS_BIF_PREP_YIELD2(BIF_send_2, p, to, msg)` (`bif.c:2863`):
+            // the sender leaves the scheduler and the send is re-run when the
+            // port resumes it. DREAM parks the sender on the write's own trap,
+            // which resolves once the port has drained below its low watermark
+            // and this command has been enqueued and flushed.
+            //
+            // The send's value has to survive the park, and the trap resolves
+            // off the scheduler thread, so it is detached from the sender's
+            // heap first: an `OffHeapTerm` is heap-independent, where a bare
+            // `Term` clone would point into a region the collector may move or
+            // free while its owner is parked.
+            //
+            // No port reductions are charged: OTP's
+            // `BUMP_REDS(c_p, ERTS_PORT_REDS_CMD_OUTPUTV)` sits on the
+            // `ERTS_PORT_OP_DONE` return (`io.c:1907`), past the busy
+            // early-return at `io.c:1755-1758`.
+            BangOpResult::CommandWritten {
+                suspend: Some(dreamvm_error::NativeOutcome::Trap(write)),
+            } => {
+                let detached = OffHeapTerm::detach(ret_term);
+                return Ok(PortBangStep::Suspend {
+                    trap: Box::pin(async move {
+                        let _ = write.await;
+                        Ok(detached.into_term())
+                    }),
+                });
+            }
+            // Off a scheduler slot the write resolved synchronously, so there
+            // is nothing to park on even when the port reported busy.
+            BangOpResult::CommandWritten { .. } => Self::PORT_OPERATION_REDUCTIONS,
             BangOpResult::Dropped => 0,
-        })
+        }))
     }
 
     /// send -- send X[1] to X[0]; requires ProcessBifCtx.
@@ -28615,13 +28694,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .as_ref()
                     .is_some_and(|table| p.local_parts(table.identity_domain()).is_some())
             {
-                let port_cost = self.dispatch_port_bang_op(p, msg_term.clone())?;
-                self.process
-                    .charge_raw_reductions(dreamvm_bif_erlang::SEND_COST.saturating_add(port_cost));
-                // Return msg per BEAM `!` semantics.
-                self.process.x_regs[0] = msg_term;
-                self.process.ip += 1;
-                return Ok(DispatchStep::Continue);
+                match self.dispatch_port_bang_op(p, msg_term.clone(), &msg_term)? {
+                    PortBangStep::Done(port_cost) => {
+                        self.process.charge_raw_reductions(
+                            dreamvm_bif_erlang::SEND_COST.saturating_add(port_cost),
+                        );
+                        // Return msg per BEAM `!` semantics.
+                        self.process.x_regs[0] = msg_term;
+                        self.process.ip += 1;
+                        return Ok(DispatchStep::Continue);
+                    }
+                    // A busy port suspends the sender. `send` is an
+                    // instruction, never a tail call, so the park resumes at
+                    // the next instruction with the message in X[0].
+                    PortBangStep::Suspend { trap } => {
+                        self.process
+                            .charge_raw_reductions(dreamvm_bif_erlang::SEND_COST);
+                        return Err(InterpError::Trapped {
+                            resume_ip: self.process.ip + 1,
+                            future: DebugFuture(trap),
+                        });
+                    }
+                }
             }
 
             // OTP's `Dest ! Msg` and `erlang:send/2` share `do_send`

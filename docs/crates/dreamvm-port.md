@@ -71,6 +71,23 @@ watermarks implement OTP-style busy-port backpressure; `nosuspend` reports
 `notsup` because DREAM's current drivers do not advertise the corresponding
 OTP capability.
 
+A command's busy state is decided by exactly ONE read of the port's busy flag,
+taken before the command's iodata is framed and carried to every consumer: the
+sender's suspend decision, the `system_monitor` `busy_port` record, and the
+enqueue. The flag is cleared from write futures on the Tokio reactor, so
+independent reads separated by real work can disagree. `Port::write` reports
+that read back as `PortWrite::suspended`, which is OTP's `ERTS_PORT_OP_BUSY`
+answer for the command.
+
+`Port ! {Owner, {command, Data}}` and `erlang:send/2,3` to a port distinguish
+the two answers the way `do_send` does. A command an idle port accepts returns
+at once and its write completes on its own task, matching OTP's
+`ERTS_PORT_OP_DONE`. A command that finds the port busy suspends its sender
+until the port drains below its low watermark, so a flooding writer feels the
+back-pressure rather than running ahead of the port. `port_command/2` parks its
+caller on both answers, because its OTP counterpart blocks on both the busy and
+the scheduled result.
+
 The command path flattens iodata with an explicit heap work stack, so long
 charlists and deeply nested lists do not consume one native stack frame per
 cons cell. It accepts binaries as roots, list elements, or improper tails and

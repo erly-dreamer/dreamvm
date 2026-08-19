@@ -40,7 +40,7 @@ use dreamvm_term::{
 };
 
 use crate::ip_tracer::IpTracerPort;
-use crate::port::{Port, PortConfig, PortDeliverySignals, PortMessage};
+use crate::port::{Port, PortConfig, PortDeliverySignals, PortMessage, PortWrite};
 use crate::port_id::PortIdGenerator;
 use crate::ram_file::RamFilePort;
 
@@ -950,7 +950,7 @@ impl PortTable {
     /// identity domain, names no open port, or is a ram-file/spawn port whose
     /// underlying write rejects the payload (e.g. the child's stdin pipe is
     /// closed).
-    pub fn write(&mut self, port: &DreamPort, data: &[u8]) -> Result<NativeOutcome, Exception> {
+    pub fn write(&mut self, port: &DreamPort, data: &[u8]) -> Result<PortWrite, Exception> {
         self.write_data(port, PortWriteData::Borrowed(data))
     }
 
@@ -964,7 +964,7 @@ impl PortTable {
         &mut self,
         port: &DreamPort,
         data: Vec<u8>,
-    ) -> Result<NativeOutcome, Exception> {
+    ) -> Result<PortWrite, Exception> {
         self.write_data(port, PortWriteData::Owned(data))
     }
 
@@ -972,7 +972,7 @@ impl PortTable {
         &mut self,
         port: &DreamPort,
         data: PortWriteData<'_>,
-    ) -> Result<NativeOutcome, Exception> {
+    ) -> Result<PortWrite, Exception> {
         let port_id = self
             .require_local_port(port)
             .map_err(|_| Exception::badarg_no_interner())?;
@@ -987,7 +987,12 @@ impl PortTable {
             }
             let true_atom =
                 Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"));
-            return Ok(NativeOutcome::Return(true_atom));
+            // A ram_file command runs synchronously against the in-memory
+            // buffer: there is no output queue and so never a busy port.
+            return Ok(PortWrite {
+                outcome: NativeOutcome::Return(true_atom),
+                suspended: false,
+            });
         }
         let port = self
             .ports
@@ -998,24 +1003,32 @@ impl PortTable {
         // the sync/trap path `Port::write` takes, before the (possibly broken)
         // pipe write resolves -- OTP counts the command bytes when accepted by
         // the port command queue, not on the OS write completion.
-        // Chunk 3 -- record a busy-port suspend event. A `port_command/2` sender
-        // that finds the port already busy will suspend (chunk 2); capture the
-        // running pid here (valid on the scheduler thread) so the scheduler can
-        // emit `{monitor, SusPid, busy_port, Port}` to `system_monitor`. The
-        // event is recorded before `Port::write` returns its (parking) trap.
+        // Chunk 3 -- record a busy-port suspend event. A sender that finds the
+        // port already busy suspends on it (chunk 2); capture the running pid
+        // here (valid on the scheduler thread) so the scheduler can emit
+        // `{monitor, SusPid, busy_port, Port}` to `system_monitor`.
+        //
+        // The suspend answer comes from the write itself
+        // ([`PortWrite::suspended`]) rather than from a second `port.is_busy()`
+        // read taken here. OTP reads the port's scheduler flags exactly once per
+        // command (`io.c:1753`); DREAM used to read the flag here AND again
+        // inside `Port::write_framed`, with packet framing between the two, and
+        // the flag is cleared from the write futures on the Tokio reactor, so
+        // the monitor event and the actual park could disagree.
         //
         // OTP: `erts_suspend` -> `monitor_busy_port(c_p, prt->common.id)`
         // (`erl_process.c:9396`).
-        let suspending = port.is_busy();
         let port_ident = port.id.clone();
-        let outcome = match data {
+        let write = match data {
             PortWriteData::Borrowed(data) => port.write(data),
             PortWriteData::Owned(data) => port.write_owned(data),
-        };
-        if suspending && let Some(pid) = dreamvm_resources::async_bif::current_pid() {
+        }?;
+        if write.suspended
+            && let Some(pid) = dreamvm_resources::async_bif::current_pid()
+        {
             self.busy_suspends.push((pid, port_ident));
         }
-        outcome
+        Ok(write)
     }
 
     /// Close a specific port by ID.
@@ -2120,12 +2133,19 @@ mod tests {
         // scheduler can emit `{monitor, SusPid, busy_port, Port}`.
         let sender = make_pid(&table, 8);
         dreamvm_resources::async_bif::set_current_pid(sender.clone());
-        let _ = {
+        let write = {
             let _g = handle.enter();
             table.write(&port_id, b"x")
         };
         dreamvm_resources::async_bif::clear_current_pid();
 
+        // The monitor record and the sender's suspend answer come from the SAME
+        // busy read: the write reports it, and the table records from that
+        // report rather than from a second `port.is_busy()` of its own.
+        assert!(
+            write.expect("busy write must not fail").suspended,
+            "a write to a busy port must report OTP's ERTS_PORT_OP_BUSY"
+        );
         assert_eq!(
             table.take_busy_suspends(),
             vec![(sender, port_id)],
@@ -2149,12 +2169,16 @@ mod tests {
 
         let sender = make_pid(&table, 10);
         dreamvm_resources::async_bif::set_current_pid(sender);
-        let _ = {
+        let write = {
             let _g = handle.enter();
             table.write(&port_id, b"x")
         };
         dreamvm_resources::async_bif::clear_current_pid();
 
+        assert!(
+            !write.expect("write must not fail").suspended,
+            "a write to a non-busy port must report OTP's ERTS_PORT_OP_DONE"
+        );
         assert!(
             table.take_busy_suspends().is_empty(),
             "a non-busy port_command must not record a suspend event"
