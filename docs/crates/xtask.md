@@ -306,8 +306,10 @@ unmodified, on both engines, and compare them per case:
   `otp-matrix.toml`, so a toolchain bump is one edit and a stale corpus tag is
   a check failure rather than a silent mismatch.
 - `corpus <run|regen> SUITE`: run one upstream suite under both engines and
-  compare per-case verdicts against its committed baseline, or re-record that
-  baseline. `run` refuses to compare against a partial record.
+  compare it against its committed baseline, or re-record that baseline. `run`
+  re-runs DREAM alone and compares per-case verdicts and, for the cases that
+  did not pass, the recorded reason. It refuses to compare against a partial
+  record.
 - `corpus-run-all` / `corpus-regen-all`: the same, across the whole corpus,
   `--jobs` at a time. `corpus-regen-all --rerecord` re-records suites that
   already have a baseline, which is what a toolchain bump needs.
@@ -358,6 +360,28 @@ line carries no machine-readable reason, so the Elixir and Phoenix corpora
 record verdicts alone. An absent reason is never a difference; treating it as
 one would file every Elixir symmetric failure as divergent on the strength of a
 harness limitation.
+
+`corpus run` compares reasons too, and needs its own recorded copy to do it. It
+re-runs DREAM alone, and the divergence rows exist only where the two engines
+differ, so those rows cannot tell it whether an unchanged verdict still has an
+unchanged reason behind it. `[suite.dream_reason]` carries one normalised
+reason per case DREAM did not pass, and a re-run that reaches the same verdict
+by a different route is reported under `same verdict, different reason` rather
+than as a match. Cases that passed are not recorded: `ok` is the whole answer,
+and four fifths of the corpus passes.
+
+That table is recorded WHOLE where a divergence row's excerpt is bounded,
+because the two are read by different readers. An excerpt is for a person
+classifying a row, and 400 characters is where the error term and the raising
+frame end; this text is a comparison key, so a cut would silently decide the
+comparison. Over the corpus as recorded, most excerpts already run past that
+cut, so a truncated key would be blind on the majority of exactly the rows it
+exists to watch.
+
+A baseline that records no reason for a case is not compared on one. That is
+what keeps every ExUnit and package baseline verifiable, and it is also the
+migration path: a baseline recorded before this table existed keeps verifying
+on verdicts alone until it is re-recorded.
 
 A case name is not unique within a Common Test suite. A group is expanded
 wherever `all/0` names it, so a case listed in two groups runs twice, and a
@@ -420,29 +444,16 @@ baseline without measuring anything more.
 
 ### Deferred (with engineering reason)
 
-- **Per-case reasons in `corpus run`.** Reasons decide agreement when a
-  baseline is RECORDED, and a baseline keeps the two engines' words on its
-  divergence rows. `corpus run` still compares DREAM's observed verdicts
-  against the recorded ones alone, so a case that keeps failing but starts
-  failing for a different reason is not a `run` failure.
-
-  The blind spot is narrower than "every case". Across the 521 baselines'
-  16,554 cases: 13,287 (80.3%) are `ok` on both engines and have no reason to
-  record; 2,327 (14.1%) diverge and already carry a hand-written
-  `classification` plus `note`; the gap is the 940 (5.7%) where both engines
-  agree on a non-`ok` verdict, so `run` sees agreement while the underlying
-  reason is free to change. Scoping the recording to those 940 (rows that are
-  already failing or skipped, not all 16,554) is roughly a seventeenth of the
-  cost the "reason for every case" framing implies, and it churns no row that
-  carries a judgement today.
-
-  What still needs deciding is the reason's shape, and that is the real
-  engineering cost. A raw failure message carries pids, refs, temp paths, and
-  line numbers, so recording it verbatim would churn every re-record for no
-  signal; the entry needs a normalized key with those masked, in the same
-  spirit as the differential probes' canonicalization. It should land with that
-  normalizer designed, since re-recording all 521 suites against the pinned OTP
-  is the expensive half and is worth paying once.
+- **Reason recording for the ExUnit and package corpora.** `corpus run`
+  compares recorded reasons for the Common Test corpus. The Elixir and Phoenix
+  corpora cannot join it: ExUnit's trace line reports a verdict and no
+  machine-readable reason, so those baselines record verdicts alone and their
+  symmetric failures stay outside both the divergence comparison and `run`'s
+  reason comparison. Closing it needs a reason out of ExUnit itself (a
+  formatter that emits one per case) rather than anything this crate can parse
+  out of the existing output. The affected population is small and
+  measured: on the corpus as recorded it is roughly a hundred cases across
+  twelve files, against the Common Test corpus's two thousand-odd.
 
 - **`.gleam` / `.ex` fixture compilation.** The `gen-fixtures` switch has
   reserved arms for both. Current language coverage builds complete Mix and
@@ -472,7 +483,12 @@ baseline without measuring anything more.
   the stronger check.
 - A corpus baseline never counts a symmetric failure as agreement. Two engines
   that reached the same not-`ok` verdict are compared on their reasons too, and
-  the divergence row records both. Focused unit tests over real captured
+  the divergence row records both. `corpus run` compares reasons as well as
+  verdicts, against a `[suite.dream_reason]` table holding one whole normalised
+  reason per case DREAM did not pass, so a case that keeps failing for a new
+  reason fails the run instead of reading as a match. A case with no recorded
+  reason is compared on its verdict alone, which is what keeps the reasonless
+  corpora and the not-yet-re-recorded baselines verifiable. Focused unit tests over real captured
   `=result` text pin the multi-line read, the failure reason that says `skip`,
   the symmetric failure for two different reasons, the same failure under two
   runs the harness varied, the runner that reports no reason at all, and what

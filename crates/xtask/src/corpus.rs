@@ -389,7 +389,7 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
                     abort.detail
                 ));
             }
-            compare_to_baseline(&root, &suite, &observed.log.verdicts)
+            compare_to_baseline(&root, &suite, &observed.log)
         }
         Some("regen") => {
             let suite = suite.ok_or("usage: cargo xtask corpus regen <suite>")?;
@@ -1194,6 +1194,28 @@ impl SuiteLog {
     }
 }
 
+/// The cases whose reason a baseline records, and `corpus run` compares.
+///
+/// Every case this engine did not pass, and no others. A passing case has no
+/// reason worth keeping -- `ok` is the whole answer -- and recording one per
+/// passing case would add four fifths of the corpus in text nothing reads.
+/// What is left is exactly the population a verdict-only comparison could not
+/// see into: the failures and the skips, which is where DREAM's remaining gaps
+/// live and where a changed reason under an unchanged verdict is a real
+/// regression that used to pass `run` silently.
+///
+/// A case with a verdict but no reason is omitted rather than recorded empty,
+/// because the ExUnit and package runners report no reason for ANY case: an
+/// empty entry would be indistinguishable from "this engine said nothing", and
+/// the comparison treats those two very differently.
+fn comparable_reasons(log: &SuiteLog) -> BTreeMap<&String, &String> {
+    log.verdicts
+        .iter()
+        .filter(|(_, verdict)| **verdict != Verdict::Ok)
+        .filter_map(|(case, _)| log.reasons.get(case).map(|reason| (case, reason)))
+        .collect()
+}
+
 /// The key one `=result` line is recorded under, given what the run has
 /// already recorded.
 ///
@@ -1480,7 +1502,7 @@ fn find_suite_log(dir: &Path) -> Option<PathBuf> {
 pub(crate) fn compare_to_baseline(
     root: &Path,
     suite: &SuiteId,
-    observed: &BTreeMap<String, Verdict>,
+    observed: &SuiteLog,
 ) -> Result<(), String> {
     let path = suite.baseline_path(root);
     let text = std::fs::read_to_string(&path).map_err(|_| {
@@ -1490,62 +1512,142 @@ pub(crate) fn compare_to_baseline(
         )
     })?;
     let recorded = parse_baseline(&text, suite.name())?;
+    let diff = diff_against_baseline(&recorded, observed);
 
-    let mut regressed = Vec::new();
-    let mut improved = Vec::new();
-    let mut appeared = Vec::new();
-    for (case, verdict) in observed {
-        match recorded.get(case) {
-            Some(expected) if expected.as_str() == verdict.as_str() => {}
+    if diff.is_empty() {
+        eprintln!(
+            "corpus: {suite} matches the baseline ({} cases, {} of them compared on their reason \
+             too)",
+            observed.verdicts.len(),
+            recorded.reasons.len(),
+        );
+        return Ok(());
+    }
+    Err(diff.report(suite))
+}
+
+/// Every way a re-run can differ from what a baseline recorded.
+///
+/// Pure, and separated from the file reading above for the same reason
+/// [`render_baseline`] is: this is the judgement `corpus run` exists to make,
+/// and it has to be testable without a workspace, a corpus checkout or a
+/// toolchain.
+#[derive(Default)]
+struct BaselineDiff {
+    regressed: Vec<String>,
+    improved: Vec<String>,
+    appeared: Vec<String>,
+    vanished: Vec<String>,
+    /// Same verdict, new words. The category a verdict-only comparison could
+    /// not express, and the one that covers every case both engines fail.
+    reworded: Vec<String>,
+}
+
+impl BaselineDiff {
+    fn is_empty(&self) -> bool {
+        self.regressed.is_empty()
+            && self.improved.is_empty()
+            && self.appeared.is_empty()
+            && self.vanished.is_empty()
+            && self.reworded.is_empty()
+    }
+
+    fn report(&self, suite: &SuiteId) -> String {
+        let mut report = format!("corpus: {suite} diverges from its recorded baseline\n");
+        for (label, rows) in [
+            ("regressed", &self.regressed),
+            (
+                "newly passing (update the baseline and close the register row)",
+                &self.improved,
+            ),
+            ("not in baseline", &self.appeared),
+            ("missing from this run", &self.vanished),
+            ("same verdict, different reason", &self.reworded),
+        ] {
+            if !rows.is_empty() {
+                report.push_str(&format!("{label}:\n{}\n", rows.join("\n")));
+            }
+        }
+        report.push_str(
+            "re-record with `cargo xtask corpus regen <suite>` once the change is intended.",
+        );
+        report
+    }
+}
+
+fn diff_against_baseline(recorded: &RecordedDream, observed: &SuiteLog) -> BaselineDiff {
+    let mut diff = BaselineDiff::default();
+    for (case, verdict) in &observed.verdicts {
+        match recorded.verdicts.get(case) {
+            Some(expected) if expected.as_str() == verdict.as_str() => {
+                // Same verdict. For a case that did not pass, that is only half
+                // the answer: `failed` for a brand new reason is a behaviour
+                // change, and comparing verdicts alone reported it as a match.
+                if let Some(line) = reason_change(recorded, observed, case) {
+                    diff.reworded.push(line);
+                }
+            }
             Some(expected) => {
                 let line = format!(
                     "  {case}: recorded {expected}, observed {}",
                     verdict.as_str()
                 );
                 if *verdict == Verdict::Ok {
-                    improved.push(line);
+                    diff.improved.push(line);
                 } else {
-                    regressed.push(line);
+                    diff.regressed.push(line);
                 }
             }
-            None => appeared.push(format!("  {case}: {} (not in baseline)", verdict.as_str())),
+            None => diff
+                .appeared
+                .push(format!("  {case}: {} (not in baseline)", verdict.as_str())),
         }
     }
-    let vanished: Vec<String> = recorded
+    diff.vanished = recorded
+        .verdicts
         .keys()
-        .filter(|case| !observed.contains_key(*case))
+        .filter(|case| !observed.verdicts.contains_key(*case))
         .map(|case| format!("  {case}: recorded but did not run"))
         .collect();
-
-    if regressed.is_empty() && improved.is_empty() && appeared.is_empty() && vanished.is_empty() {
-        eprintln!(
-            "corpus: {suite} matches the baseline ({} cases)",
-            observed.len()
-        );
-        return Ok(());
-    }
-
-    let mut report = format!("corpus: {suite} diverges from its recorded baseline\n");
-    for (label, rows) in [
-        ("regressed", &regressed),
-        (
-            "newly passing (update the baseline and close the register row)",
-            &improved,
-        ),
-        ("not in baseline", &appeared),
-        ("missing from this run", &vanished),
-    ] {
-        if !rows.is_empty() {
-            report.push_str(&format!("{label}:\n{}\n", rows.join("\n")));
-        }
-    }
-    report
-        .push_str("re-record with `cargo xtask corpus regen <suite>` once the change is intended.");
-    Err(report)
+    diff
 }
 
-/// Recorded DREAM verdicts for one suite.
-fn parse_baseline(text: &str, suite: &str) -> Result<BTreeMap<String, String>, String> {
+/// How one case's reason moved since it was recorded, when it moved at all.
+///
+/// `None` unless BOTH sides have something to say. A baseline recorded before
+/// reasons were kept has none, and the ExUnit and package runners produce none
+/// for any case, so treating absence as a difference would fail every such
+/// suite on the strength of a harness limitation rather than a behaviour
+/// change. This is the same rule [`SuiteLog::agrees_with`] applies when the two
+/// engines are compared against each other.
+///
+/// Both texts are already normalised, so what is left of a difference is the
+/// engine speaking: the harness's pids, refs, ports, funs, paths and node names
+/// were replaced by their class before either was recorded or observed.
+fn reason_change(recorded: &RecordedDream, observed: &SuiteLog, case: &str) -> Option<String> {
+    let (was, now) = (recorded.reasons.get(case)?, observed.reasons.get(case)?);
+    if was == now {
+        return None;
+    }
+    Some(format!(
+        "  {case}:\n    recorded: {}\n    observed: {}",
+        reason_excerpt(was),
+        reason_excerpt(now)
+    ))
+}
+
+/// What a committed baseline recorded about DREAM's side of one suite.
+struct RecordedDream {
+    /// One verdict per case, which is what a re-run is checked against first.
+    verdicts: BTreeMap<String, String>,
+    /// The normalised reason for the cases that did not pass, where the runner
+    /// could say. Empty for a baseline recorded before reasons were kept, and
+    /// for every ExUnit and package baseline.
+    reasons: BTreeMap<String, String>,
+}
+
+/// Recorded DREAM verdicts and reasons for one suite.
+fn parse_baseline(text: &str, suite: &str) -> Result<RecordedDream, String> {
     let value: toml::Value = toml::from_str(text).map_err(|e| format!("parsing baseline: {e}"))?;
     let suites = value
         .get("suite")
@@ -1559,10 +1661,42 @@ fn parse_baseline(text: &str, suite: &str) -> Result<BTreeMap<String, String>, S
         .get("dream")
         .and_then(toml::Value::as_table)
         .ok_or_else(|| format!("baseline entry for {suite} has no [suite.dream] table"))?;
-    Ok(cases
-        .iter()
-        .filter_map(|(case, verdict)| verdict.as_str().map(|text| (case.clone(), text.to_owned())))
-        .collect())
+    let strings = |table: &toml::map::Map<String, toml::Value>| -> BTreeMap<String, String> {
+        table
+            .iter()
+            .filter_map(|(case, value)| value.as_str().map(|text| (case.clone(), text.to_owned())))
+            .collect()
+    };
+    // Absent on every baseline recorded before reasons were kept, and on every
+    // baseline whose runner cannot report one. Absent is not empty: the
+    // comparison below skips a case it has no recorded reason for rather than
+    // calling the observed one a change.
+    //
+    // Trimmed because the writer pads: a reason is written as a multi-line
+    // basic string opening on its own line, and TOML eats the newline after the
+    // opening delimiter but keeps the one before the closing delimiter. That
+    // asymmetry is worth a line of code and a paragraph, because it does not
+    // fail loudly -- the value merely comes back one newline longer than it
+    // went in, so EVERY recorded case would report a changed reason on the
+    // first `run` after a re-record, and the gate this table exists to be
+    // would be pure noise from the day it landed. A normalised reason has no
+    // leading or trailing whitespace of its own (`normalise_reason` trims, and
+    // collapses every interior run to one space), so trimming here is exactly
+    // the inverse of the padding and cannot erase content.
+    let reasons = entry
+        .get("dream_reason")
+        .and_then(toml::Value::as_table)
+        .map(|table| {
+            strings(table)
+                .into_iter()
+                .map(|(case, reason)| (case, reason.trim().to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(RecordedDream {
+        verdicts: strings(cases),
+        reasons,
+    })
 }
 
 /// Where a corpus came from: `(repo, tag, commit)`.
@@ -1838,6 +1972,42 @@ fn render_baseline(
     body.push_str("\n[suite.dream]\n");
     for (case, verdict) in &dream.verdicts {
         body.push_str(&format!("{} = \"{}\"\n", toml_key(case), verdict.as_str()));
+    }
+
+    // What DREAM said about every case it did not pass -- the comparison key
+    // `corpus run` needs, and the one thing a verdict column cannot carry.
+    let recorded_reasons = comparable_reasons(dream);
+    if !recorded_reasons.is_empty() {
+        body.push_str(
+            "\n# What DREAM SAID about each case it did not pass, normalised.\n\
+             #\n\
+             # `corpus run` re-runs DREAM alone and compares this table as well as the\n\
+             # verdicts above, because a case that keeps failing for a NEW reason is a\n\
+             # behaviour change wearing an unchanged verdict. Without this the whole\n\
+             # symmetric-failure population -- every case both engines fail, which is\n\
+             # where DREAM's remaining gaps live -- was outside `run`'s reach.\n\
+             #\n\
+             # Only cases whose verdict is not `ok`: `ok` is the whole answer, and\n\
+             # recording it for a passing case would be noise per passing case.\n\
+             #\n\
+             # Normalised exactly as the divergence reasons below are, so the key is\n\
+             # stable across re-records: pids, refs, ports, funs, paths and node names\n\
+             # are their class, everything else is the engine speaking. Recorded WHOLE\n\
+             # rather than excerpted, unlike the divergence rows: this text is compared\n\
+             # rather than read, so a cut would decide the comparison, and a Common\n\
+             # Test reason routinely runs past any excerpt worth reading.\n\
+             #\n\
+             # Absent for the ExUnit and package runners, which report no machine-\n\
+             # readable reason at all. An absent reason is never a difference.\n",
+        );
+        body.push_str("\n[suite.dream_reason]\n");
+        for (case, reason) in recorded_reasons {
+            body.push_str(&format!(
+                "{} = \"\"\"\n{}\n\"\"\"\n",
+                toml_key(case),
+                toml_multiline(reason)
+            ));
+        }
     }
 
     let divergent = divergent_cases(otp, dream);
@@ -3986,11 +4156,14 @@ fn default_jobs() -> usize {
 mod tests {
     use std::time::Duration;
 
+    use std::collections::BTreeMap;
+
     use super::{
-        Abort, AbortReason, BaselineProvenance, DRIVER, Engine, SuiteId, SuiteLog, SuiteStatus,
-        Verdict, divergent_cases, driver_verdict, engine_case_asymmetry, included_headers,
-        incomplete_record, normalise_reason, parse_suite_log_text, qualified_modules,
-        render_baseline, render_status, suite_status, toml_multiline, unfinished_tail,
+        Abort, AbortReason, BaselineProvenance, DRIVER, Engine, RecordedDream, SuiteId, SuiteLog,
+        SuiteStatus, Verdict, comparable_reasons, diff_against_baseline, divergent_cases,
+        driver_verdict, engine_case_asymmetry, included_headers, incomplete_record,
+        normalise_reason, parse_baseline, parse_suite_log_text, qualified_modules, render_baseline,
+        render_status, suite_status, toml_multiline, unfinished_tail,
     };
 
     fn provenance() -> BaselineProvenance {
@@ -4009,6 +4182,26 @@ mod tests {
                 .map(|(case, verdict)| ((*case).to_owned(), *verdict))
                 .collect(),
         )
+    }
+
+    /// What a baseline would hold about a run, without the trip through TOML.
+    ///
+    /// Scoped by [`comparable_reasons`], the same way the renderer scopes it,
+    /// so a test of the comparison is not quietly testing a different table
+    /// from the one that gets written. That the trip through TOML preserves it
+    /// is a separate test, because it is a separate risk.
+    fn recorded_dream(log: &SuiteLog) -> RecordedDream {
+        RecordedDream {
+            verdicts: log
+                .verdicts
+                .iter()
+                .map(|(case, verdict)| (case.clone(), verdict.as_str().to_owned()))
+                .collect(),
+            reasons: comparable_reasons(log)
+                .into_iter()
+                .map(|(case, reason)| (case.clone(), reason.clone()))
+                .collect(),
+        }
     }
 
     /// A suite killed part way through is the case the whole partial-record
@@ -4542,6 +4735,164 @@ mod tests {
         assert!(
             log.reasons.get("a").is_some_and(|r| r.contains("skip_all")),
             "the reason keeps the word the verdict must ignore"
+        );
+    }
+
+    /// The blind spot `corpus run` had for as long as it compared verdicts
+    /// alone, and the reason this table is recorded at all.
+    ///
+    /// `logger_filters` was failing when the baseline was written and is
+    /// failing still, so its verdict has not moved and never will while the gap
+    /// is open. What HAS moved is why: the recorded run could not match on
+    /// `{badrpc,nodedown}` and this one cannot match on `error`. That is DREAM
+    /// behaving differently, and a verdict column has no way to say so -- the
+    /// re-run was reported as matching the baseline.
+    ///
+    /// Both texts are real, from the two `suite.log` files one `corpus regen`
+    /// produced, which is also what makes this the honest test: the difference
+    /// survives normalisation because it is the engine speaking, where the
+    /// pids, the node name and the wrap around it do not.
+    #[test]
+    fn a_case_that_starts_failing_for_a_new_reason_is_a_run_failure() {
+        let recorded = recorded_dream(&parse_suite_log_text(OTP_LOGGER_FILTERS).log);
+        let observed = parse_suite_log_text(DREAM_LOGGER_FILTERS).log;
+
+        // The verdict has not moved, so nothing above the reason comparison has
+        // anything to report.
+        assert_eq!(
+            recorded.verdicts.get("logger_filters").map(String::as_str),
+            Some("failed"),
+        );
+        assert_eq!(
+            observed.verdicts.get("logger_filters"),
+            Some(&Verdict::Failed),
+        );
+
+        let diff = diff_against_baseline(&recorded, &observed);
+        assert!(diff.regressed.is_empty(), "the verdict did not move");
+        assert_eq!(diff.reworded.len(), 1, "{:?}", diff.reworded);
+        let report = diff.report(&SuiteId::new("otp", "lib/kernel/test/x_SUITE.erl"));
+        assert!(
+            report.contains("same verdict, different reason"),
+            "{report}"
+        );
+        // Both answers, so the reader does not have to go and find the run.
+        assert!(report.contains("badrpc,nodedown"), "{report}");
+        assert!(report.contains("{badmatch,error}"), "{report}");
+    }
+
+    /// The same case, failing the same way, under a re-run the harness gave
+    /// different identities. Nothing here is DREAM changing, and reporting it
+    /// as a regression would make `corpus run` cry wolf on every symmetric
+    /// failure in the corpus -- which is most of what the reason table records.
+    #[test]
+    fn the_same_failure_re_run_still_matches_its_baseline() {
+        let recorded = recorded_dream(&parse_suite_log_text(DREAM_LOGGER_FILTERS).log);
+        // A second run of the identical failure, wrapped differently and
+        // carrying a different pid, because that is what a second run looks
+        // like.
+        let rerun = parse_suite_log_text(
+            "\
+=case          logger_env_var_SUITE:logger_filters
+=result        failed: {{badmatch,error},[{logger_env_var_SUITE,logger_filters,1,
+                             [{file,\"logger_env_var_SUITE.erl\"},{line,343}]},
+                         {test_server,ts_tc,3,[{file,\"test_server.erl\"},{line,1799}]}]},
+                        [{logger_env_var_SUITE,logger_filters,343},{test_server,ts_tc,1799}]
+=elapsed_time  216980
+",
+        )
+        .log;
+        assert!(
+            diff_against_baseline(&recorded, &rerun).is_empty(),
+            "a re-wrapped identical failure is not a change",
+        );
+    }
+
+    /// Five hundred baselines were recorded before any reason was kept, and the
+    /// ExUnit and package runners will never report one. `run` has to keep
+    /// verifying all of them: an absent recorded reason means "nobody wrote one
+    /// down", never "the reason was empty", and failing on it would take the
+    /// whole Elixir and Phoenix corpus red on the strength of a harness
+    /// limitation rather than a behaviour change.
+    #[test]
+    fn a_baseline_that_recorded_no_reason_still_verifies() {
+        let observed = parse_suite_log_text(DREAM_LOGGER_FILTERS).log;
+        let recorded = RecordedDream {
+            verdicts: [("logger_filters".to_owned(), "failed".to_owned())]
+                .into_iter()
+                .collect(),
+            reasons: BTreeMap::new(),
+        };
+        assert!(diff_against_baseline(&recorded, &observed).is_empty());
+
+        // And the mirror: a recorded reason against a runner that reports none.
+        let recorded = recorded_dream(&observed);
+        let silent = verdicts(&[("logger_filters", Verdict::Failed)]);
+        assert!(diff_against_baseline(&recorded, &silent).is_empty());
+    }
+
+    /// What the table holds, and what it deliberately does not. Four fifths of
+    /// the corpus passes on both engines, and `ok` is the whole answer for
+    /// every one of those cases -- recording a reason per passing case would
+    /// grow the corpus several times over in text that decides nothing.
+    #[test]
+    fn only_a_case_that_did_not_pass_records_a_reason() {
+        let log = parse_suite_log_text(
+            "\
+=case          m_SUITE:passes
+=result        ok
+=case          m_SUITE:fails
+=result        failed: {{badmatch,{error,enoent}},[{m_SUITE,fails,1,[{file,\"m_SUITE.erl\"},{line,7}]}]}
+=case          m_SUITE:skips
+=result        {skipped,\"no crypto\"}
+=elapsed_time  1
+",
+        )
+        .log;
+        let recorded: Vec<&str> = comparable_reasons(&log)
+            .keys()
+            .map(|case| case.as_str())
+            .collect();
+        // The skip too: a case skipped for a NEW reason is the same blind spot
+        // as a case failed for one.
+        assert_eq!(recorded, vec!["fails", "skips"]);
+    }
+
+    /// The table is written and read by the same module, so what it records has
+    /// to survive the trip. A Common Test reason is a printed term, and printed
+    /// terms carry quotes and backslashes -- an escape the writer gets wrong
+    /// breaks the NEXT re-record rather than the one that wrote it, which is
+    /// what makes it expensive.
+    #[test]
+    fn a_recorded_reason_survives_the_round_trip() {
+        let log = parse_suite_log_text(
+            "\
+=case          m_SUITE:a
+=result        failed: {{badmatch,{error,\"a \\\\ backslash and a \\\"quote\\\"\"}},
+                        [{m_SUITE,a,1,[{file,\"m_SUITE.erl\"},{line,7}]}]}
+=elapsed_time  1
+",
+        )
+        .log;
+        let suite = SuiteId::new("otp", "lib/stdlib/test/m_SUITE.erl");
+        let rendered = render_baseline(
+            &suite,
+            &provenance(),
+            &verdicts(&[("a", Verdict::Failed)]),
+            &log,
+            Duration::from_secs(1),
+            &[],
+            None,
+        );
+        let parsed = parse_baseline(&rendered, suite.name()).expect("the file it just wrote");
+        assert_eq!(parsed.reasons.get("a"), log.reasons.get("a"));
+        // WHOLE, not excerpted. This text is compared rather than read, so a
+        // cut would quietly decide the comparison: measured over the committed
+        // corpus, 107 of 145 divergence excerpts already run past the cut.
+        assert!(
+            !parsed.reasons["a"].ends_with(" ..."),
+            "{}",
+            parsed.reasons["a"]
         );
     }
 
