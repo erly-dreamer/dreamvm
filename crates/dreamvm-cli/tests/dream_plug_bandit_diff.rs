@@ -171,22 +171,47 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     // the cap SIGKILLs and prints "test timed out", where these panic with the
     // child's stdout and stderr. Six legs run sequentially -- `provision` is two
     // `mix` calls and it runs for both the oracle tree and the DREAM tree -- so
-    // what has to fit under the 180s cap is their SUM.
+    // what has to fit under the cap is their SUM. The cap is the scoped one in
+    // `.config/nextest.toml`, not the 180s default, for the reason below.
     //
-    // Measured in a debug build -- the profile every ordinary sweep runs -- on a
-    // host under parallel load: the four provision legs 0.70s, 4.9s, 0.70s and
-    // 5.3s, the oracle run 0.90s, the DREAM run 30.4s, 44.5s for the whole test.
-    // The previous budgets were 120s per provision leg, 60s for the oracle and
-    // 120s for DREAM: 660s against a 180s cap, so no leg's diagnostic could fire.
+    // These budgets are sized from a SATURATED host, because that is the one
+    // the test runs on and the difference is not a margin, it is an order of
+    // magnitude. Debug build, arena collector with the JIT on
+    // (`dreamvm-cli` defaults to `unsafe-arena` + `unsafe-jit`), per leg:
     //
-    // Provisioning and the oracle run both shell out to the pinned Elixir, which
-    // DREAM's build profile does not touch, so flat constants are the honest
-    // description. Only the DREAM run executes on DREAM's interpreter and pays
-    // the debug penalty, so only it takes `scaled`, sized from the debug
-    // measurement rather than from a release one. That lands at 155s in a debug
-    // build and 83s in a release one, leaving the cap a real bound.
-    let toolchain_timeout = Duration::from_secs(15);
-    let dream_timeout = support::scaled(Duration::from_secs(8));
+    //                    isolated   saturated
+    //   mix deps.get       0.5-1.1s     29.6s
+    //   mix compile        3.0-3.6s    150.1s
+    //   oracle mix run       0.5s        19.8s
+    //   DREAM run           22.0s       113.9s
+    //   whole test          30.9s    254.5s / 409.5s
+    //
+    // Saturated means 48 spinning processes plus a sibling lane's `rustc` on 32
+    // cores, load average 37-62; two runs, the worse of each pair above. That is
+    // this pool's normal condition, and it is where the previous 15s toolchain
+    // constant failed: `mix compile` beat it by 10x. The isolated column is what
+    // the earlier 660s -> 155s resize was sized against -- its recorded numbers
+    // (0.70s, 4.9s, 0.70s, 5.3s, 0.90s, 30.4s; 44.5s total) match the isolated
+    // column, not either saturated one.
+    //
+    // Each budget below is about 1.5x its saturated worst case. A `mix` leg that
+    // is mostly Elixir and BEAM startup is what contention hurts most, which is
+    // why the cheapest leg in isolation moves the furthest under load.
+    //
+    // Verified at these budgets on a harsher host still -- load average peaking
+    // at 125 on 32 cores -- where the whole test took 497.6s and no leg's
+    // deadline fired.
+    //
+    // Only the DREAM run executes on DREAM's interpreter, so only it takes
+    // `scaled`, which carries the debug-vs-release build factor.
+    // `timeout_scale` deliberately does NOT cover host load -- that is
+    // `DREAM_TEST_TIMEOUT_SCALE`'s job -- and nothing in this workspace's sweeps
+    // sets it, so the load factor has to live in the constants for the flat legs
+    // regardless.
+    const DEPS_GET_TIMEOUT: Duration = Duration::from_secs(45);
+    const COMPILE_TIMEOUT: Duration = Duration::from_secs(225);
+    const ORACLE_RUN_TIMEOUT: Duration = Duration::from_secs(30);
+    let dream_timeout = support::scaled(Duration::from_secs(17));
 
     let scratch = support::tempdir("plug-bandit");
 
@@ -213,8 +238,11 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         run_bounded(cmd, wall)
     };
     let provision = |dir: &Path| {
-        for args in [["deps.get"].as_slice(), ["compile"].as_slice()] {
-            let run = mix(dir, args, toolchain_timeout);
+        for (args, wall) in [
+            (["deps.get"].as_slice(), DEPS_GET_TIMEOUT),
+            (["compile"].as_slice(), COMPILE_TIMEOUT),
+        ] {
+            let run = mix(dir, args, wall);
             assert!(
                 !run.timed_out && run.code == 0,
                 "offline `mix {}` failed (code {}, timed_out {}):\nstdout:\n{}\nstderr:\n{}\n\
@@ -247,7 +275,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "dev");
-    let oracle = run_bounded(oracle_cmd, toolchain_timeout);
+    let oracle = run_bounded(oracle_cmd, ORACLE_RUN_TIMEOUT);
     assert!(
         !oracle.timed_out,
         "oracle mix run timed out after {:?}; stderr:\n{}",

@@ -779,6 +779,19 @@ flake means the isolation is incomplete.
   with a scoped `.config/nextest.toml` override only where measurement says the
   work needs it.
 
+- **`dream_plug_bandit_http_cycle_matches_oracle` builds the same `.beam` set
+  twice.** It provisions and compiles the Plug/Bandit fixture with the pinned
+  Elixir once for the oracle tree and again for the DREAM tree, and the test's
+  own comment says why that is unnecessary: the compiled `.beam` set is
+  VM-agnostic, which is the whole premise of running it on both engines. The two
+  `mix compile` legs are the test's worst by a wide margin under contention --
+  3.6s isolated, 150.1s on a saturated host -- so provisioning once and copying
+  `_build` and `deps` into the second tree removes the two most expensive legs
+  and most of the reason this test needs a 780s scoped cap at all. The cap and
+  the per-leg budgets are sized for the shape it has now; both should shrink
+  with the duplicate provision, and the scoped override in
+  `.config/nextest.toml` should be re-derived rather than kept.
+
 - **Two `process_kernel` HTTP-builder tests are red, and they are not ours.**
   `on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy` asserts
   512 young-heap words and gets 0;

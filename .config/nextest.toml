@@ -215,6 +215,31 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 filter = 'test(closing_a_tls_socket_ends_its_receives_like_otp)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
+# dream_plug_bandit_http_cycle_matches_oracle provisions and compiles the
+# Plug/Bandit fixture with the pinned Elixir TWICE -- once per tree -- then runs
+# the HTTP cycle on each engine. Six sequential legs, four of them `mix`.
+#
+# Those `mix` legs are cheap in isolation and brutal under contention, because
+# they are mostly Elixir and BEAM startup, which is what a saturated host hurts
+# most. Measured in a debug build on 32 cores, isolated against 48 spinners plus
+# a sibling lane's `rustc` (load average 37-62): `mix deps.get` 0.5s -> 29.6s,
+# `mix compile` 3.6s -> 150.1s, the oracle `mix run` 0.5s -> 19.8s, the DREAM run
+# 22.0s -> 113.9s, and the whole test 30.9s -> 254.5s and 409.5s across two runs.
+#
+# A 15s toolchain constant sized against the isolated column is what put this
+# test's sum at 155s under the 180s default, and it failed in a full workspace
+# nextest when `mix compile` beat it by 10x. Sized against the saturated column
+# at ~1.5x, the six legs sum to 740s, so the default cap cannot bound them and
+# still let a leg's own diagnostic fire. 60s x 13 clears that sum.
+#
+# The real reduction available here is not a smaller budget: the fixture's
+# compiled `.beam` set is VM-agnostic and is built twice for no reason. Provision
+# once and copy `_build` and the test loses its two worst legs. That is recorded
+# in docs/process/backlog.md.
+[[profile.default.overrides]]
+filter = 'test(dream_plug_bandit_http_cycle_matches_oracle)'
+slow-timeout = { period = "60s", terminate-after = 13 }
+
 # r6_distributed_app_failover_and_takeover_matching_c_beam drives two live
 # `dreamvm daemon` processes through kill/restart and waits on five distributed
 # app-placement transitions, each with its own 60s window. Those windows are
