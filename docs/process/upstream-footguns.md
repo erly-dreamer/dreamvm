@@ -36,6 +36,39 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   body atom to `'$0'`. The large-HAMT observation is mechanism evidence, not a
   precise result contract or a DREAM target.
 
+## Tracing a function that OTP's own trace plumbing calls
+
+### `lists:keyfind/3` reports calls nobody in the traced program made
+
+- **Audit:** when a trace differential counts events for a `lists` function,
+  is every counted call one the measured program actually made?
+- **What bit us:** `lists:keyfind(1, 1, [{1,a}])` under a `{lists,keyfind,3}`
+  pattern delivers TWO `call` events on OTP 29.0.5 and one on DREAM, and that
+  was filed as a DREAM gap on the theory that OTP re-dispatches the BIF through
+  a second entry. It does not. `erlang:trace/3` and `erlang:trace_pattern/3`
+  are Erlang functions in `erts/preloaded/src/erlang.erl`, and both begin by
+  calling `ensure_tracer_module_loaded/2` (lines 6680 and 10341), whose body is
+  `lists:keyfind(Flag, 1, FlagList)` (line 13470). Arming or disarming tracing
+  therefore CALLS the function being traced. The decisive probe arms the
+  pattern, enables and disables the process flag, and calls `keyfind` zero
+  times: OTP still reports one event, whose `{caller}` is
+  `{erlang, ensure_tracer_module_loaded, 2}`, and `call_count` answers 2, one
+  for each `erlang:trace/3`. DREAM reports zero, because its `erlang:trace/3`
+  and `erlang:trace_pattern/3` are native and call nothing.
+- **Mitigation:** do not treat the surplus as a DREAM defect and do not
+  reproduce it; matching it would mean making DREAM's native trace-enable path
+  call `lists:keyfind/3` for no reason other than to trip a breakpoint. When
+  measuring any `lists` function against OTP, discriminate the events with a
+  `{message, {caller}}` match spec before counting them, and remember that the
+  surplus scales with how many `erlang:trace*` calls fall inside the
+  measurement window rather than with the workload.
+- **Authority:** OTP 29.0.5 `erts/preloaded/src/erlang.erl`,
+  `ensure_tracer_module_loaded/2` and its two call sites. `keysearch/3`,
+  `keymember/3`, `member/2` and `reverse/2` each report one event on both
+  engines because that helper uses none of them; `keysearch/3` does not
+  delegate to `keyfind/3` either, which a probe tracing `keyfind` while calling
+  `keysearch` confirms.
+
 ## Modern socket counters
 
 ### AF_LOCAL descriptors appear under `num_dinet6` in OTP 29.0.1
