@@ -209,10 +209,10 @@ pub struct DistOutQueue {
     /// [`crate::PeerConnection::take_busy_dist_parks`].
     ///
     /// Distinct from [`Self::suspends`] (monitor-only) because a real park is
-    /// only safe when the queue STAYS busy across sends: the accumulating
-    /// producer records these; the synchronous-flush path
-    /// ([`Self::note_send`]) never does, since it drains the frame within the
-    /// same send and no down-crossing would ever arrive to resume the sender.
+    /// only safe when the queue STAYS busy across sends. The synchronous-flush
+    /// producer that once fed `suspends` alone could never record a park: it
+    /// drained each frame within the same send, so no down-crossing would ever
+    /// arrive to resume the sender.
     parks: Vec<(DreamPid, DreamPort)>,
     /// `DistPort`s recorded on each busy DOWN-crossing (queue drained below
     /// `+zdbbl / 2`) under the accumulating producer model
@@ -260,24 +260,6 @@ impl DistOutQueue {
         self.shared.set_limit(limit);
     }
 
-    /// Attribute a busy crossing observed across a send to the sending process.
-    ///
-    /// `edges_before` is [`Self::busy_edges`] captured *before* the frame went
-    /// out. If the generation advanced, the frame crossed `+zdbbl`: record
-    /// `(from, DistPort)` so the scheduler fires the `busy_dist_port` monitor
-    /// and (once the process-suspend seam lands) suspends `from`. A crossing
-    /// with no `from` pid (system-originated send) or no registered dist port is
-    /// dropped: OTP only suspends/monitors a real caller process.
-    pub fn note_send(&mut self, from: Option<&DreamPid>, edges_before: u64) {
-        if self.shared.busy_edges() <= edges_before {
-            return;
-        }
-        let (Some(from), Some(dist_port)) = (from, self.dist_port.as_ref()) else {
-            return;
-        };
-        self.suspends.push((from.clone(), dist_port.clone()));
-    }
-
     /// Drain the recorded `(SusPid, DistPort)` busy crossings, clearing the log.
     ///
     /// Mirrors `dreamvm_port::PortTable::take_busy_suspends`: the scheduler
@@ -293,9 +275,9 @@ impl DistOutQueue {
     /// up-crossing to `from`.
     ///
     /// The accumulating counterpart of the synchronous-flush
-    /// [`DistOutQueueShared::observe_outbound`] + [`Self::note_send`] pair: where
-    /// the sync path enqueues and immediately drains each frame (so the busy edge
-    /// opens and closes within one send), this ONLY enqueues: the bytes linger
+    /// [`DistOutQueueShared::observe_outbound`] path: where that path enqueues
+    /// and immediately drains each frame (so the busy edge opens and closes
+    /// within one send), this ONLY enqueues: the bytes linger
     /// in the peer's write buffer until a later [`Self::note_frame_flushed`]
     /// drains what the (possibly slow) socket accepted. Because the queue can now
     /// STAY busy across many sends, a busy up-crossing here records BOTH:
@@ -452,43 +434,6 @@ mod tests {
             "synchronous flush leaves the queue empty"
         );
         assert!(!q.is_busy(), "the busy edge closes within the same send");
-    }
-
-    /// `note_send` records a `(SusPid, DistPort)` suspend iff the busy
-    /// generation advanced and a sender pid is present.
-    #[test]
-    fn note_send_records_suspend_on_edge() {
-        let mut q = DistOutQueue::new(1000, Some(dist_port()));
-        let before = q.busy_edges();
-        q.shared().observe_outbound(1500); // crosses the limit
-        let sender = pid(7);
-        q.note_send(Some(&sender), before);
-        let drained = q.take_suspends();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].0, sender);
-        // One-shot drain.
-        assert!(q.take_suspends().is_empty());
-    }
-
-    /// No busy crossing -> no suspend recorded.
-    #[test]
-    fn note_send_no_edge_records_nothing() {
-        let mut q = DistOutQueue::new(1000, Some(dist_port()));
-        let before = q.busy_edges();
-        q.shared().observe_outbound(100); // under the limit
-        q.note_send(Some(&pid(1)), before);
-        assert!(q.take_suspends().is_empty());
-    }
-
-    /// A busy crossing with no sender pid (system send) records nothing --
-    /// OTP suspends/monitors only a real caller process.
-    #[test]
-    fn note_send_without_sender_records_nothing() {
-        let mut q = DistOutQueue::new(1000, Some(dist_port()));
-        let before = q.busy_edges();
-        q.shared().observe_outbound(1500);
-        q.note_send(None, before);
-        assert!(q.take_suspends().is_empty());
     }
 
     // -----------------------------------------------------------------------
