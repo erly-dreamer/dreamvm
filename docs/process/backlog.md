@@ -451,11 +451,21 @@ first, and then rebuild DREAM against the result.
   common shapes agree and the divergence needs two differently-built equal maps
   to observe; the register carries it as DEFERRED.
 
+  It does not threaten run-to-run determinism, and that distinction is what
+  makes deferring it safe. The store's `BuildHasher` is fixed and `Term` hashes
+  an atom by name rather than by table index, so one construction path always
+  yields one order: a given program enumerates identically on every run and
+  recorded baselines stay stable. Only two differently-built equal maps can
+  disagree.
+
   The two available fixes are sorting enumeration by routing hash, which
   restores the per-call `O(n log n)` the trie-order change deleted, and a
-  canonical trie, which the in-tree `otp_hamt` kernel already is. Both are
-  decisions for the C1 HAMT train rather than a separate fix, and the second
-  one arrives with the train's own order flip.
+  canonical trie. The in-tree `otp_hamt` kernel is already canonical, so the C1
+  HAMT train closes this for free if it adopts that kernel. Whoever takes that
+  decision needs both halves in front of them: the same kernel measured 3x to
+  7x more `instructions:u` than `imbl` on every large-map mutation and on
+  iteration, which is why production storage did not move onto it here. See
+  [`docs/perf/experiments/large-map-storage-kernel.md`](../perf/experiments/large-map-storage-kernel.md).
 - **Audit the other slot drains for the trap-poll ordering defect, which a
   poke audit cannot see.** A scheduler slot polls trap completions
   (`resume_completed_traps`) and only then runs its inbound drains. Any drain

@@ -20,9 +20,9 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6186 cases. **5434 actually compared**, of which 4059 agree with C BEAM. 77 suites are fully compared and fully agreeing.
+268 suites, 6220 cases. **5434 actually compared**, of which 4059 agree with C BEAM. 77 suites are fully compared and fully agreeing.
 
-**752 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**786 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
 **30 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
@@ -233,7 +233,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `erl_scan_SUITE.erl` | `lib/stdlib/test/erl_scan_SUITE.erl` | 16 | 16 | 15 | 1 | 0 |
 | `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 6 | 3 | 3 | 0 |
 | `escript_SUITE.erl` | `lib/stdlib/test/escript_SUITE.erl` | 19 | 19 | 12 | 7 | 0 |
-| `ets_SUITE.erl` (did not finish) | `lib/stdlib/test/ets_SUITE.erl` | 102 | 0 | 0 | 0 | 102 |
+| `ets_SUITE.erl` (did not finish) | `lib/stdlib/test/ets_SUITE.erl` | 136 | 0 | 0 | 0 | 136 |
 | `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `ets_tough_SUITE.erl` | `lib/stdlib/test/ets_tough_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `file_sorter_SUITE.erl` | `lib/stdlib/test/file_sorter_SUITE.erl` | 22 | 22 | 22 | 0 | 0 |
@@ -639,9 +639,31 @@ than a reading of this record.
 
 `lib/stdlib/test/ets_SUITE.erl`
 
-- `dream` stopped: **out-of-memory**, after 102 case(s).
+- `dream` stopped: **timeout**, after 136 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** The abort that truncated the previous record is FIXED, and this record is the
+measurement of that. DREAM used to exhaust memory in
+`ets_SUITE:make_lm_with_dollar/3`, whose doubling loop cannot terminate under
+an enumeration order that places an atom key after every integer key at every
+size. Large-map enumeration now follows the trie's hash-distributed order, so
+the helper terminates and `t_select_hashmap_term_copy_bug` agrees with OTP.
+
+    reason           out-of-memory -> timeout
+    DREAM cases      102 -> 136 of 162
+    DREAM `ok`       47 -> 62
+    last case run    93 -> 132
+    divergence rows  119 -> 104 (15 retired because the case now agrees)
+
+No case that already had a verdict changed one; the record grew by 34 rows.
+
+What remains is a DIFFERENT blocker and it is why this is still a partial: the
+DREAM engine reaches the harness's 45-minute unbudgeted ceiling around case 132
+rather than finishing. Two runs of the same build reproduced 136 cases exactly,
+so the boundary is stable rather than flaky, but both ran on a host carrying
+three other build lanes, so this does not establish how much of the 45 minutes
+is DREAM's own cost. ADDRESS: re-measure on an idle host before drawing a
+conclusion, and classify the ceiling separately from the enumeration defect it
+replaced.
 ### `proc_lib_SUITE.erl`
 
 `lib/stdlib/test/proc_lib_SUITE.erl`
