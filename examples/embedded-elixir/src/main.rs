@@ -18,8 +18,42 @@ use dreamvm_native::prelude::*;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// How long to wait for one `GenServer.call/2` round trip through Elixir into
+/// the Rust service. Milliseconds of real work; the rest is headroom.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for `Code.compile_string/1`. This one runs the Elixir
+/// compiler inside the VM, so it is seconds of real work rather than
+/// milliseconds, and it is the deadline worth thinking about.
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Multiply both deadlines by [`timeout_scale`].
+fn scaled(base: Duration) -> Duration {
+    base.mul_f64(timeout_scale())
+}
+
+/// How much slower this build and this machine are than the release build on an
+/// idle host that the deadlines above are written for.
+///
+/// Every operation the example times runs BEAM code inside the embedded VM, so
+/// an unoptimized build pays for an unoptimized interpreter on all of it. The
+/// gap is not subtle: `Code.compile_string/1` costs milliseconds-to-a-second in
+/// a release build and 6.7-8.1s in a debug build on a busy machine, against a
+/// 10s base. Sharing a machine with other jobs stretches it further, and the
+/// two effects multiply.
+///
+/// So the default scale tracks the build, which is knowable here, and
+/// `DREAM_EXAMPLE_TIMEOUT_SCALE` (a positive multiplier) covers the load, which
+/// is not. Raise it on a loaded CI host or a slow machine rather than editing
+/// the constants, so the numbers above keep describing the work instead of the
+/// worst environment anyone has run this in.
+fn timeout_scale() -> f64 {
+    std::env::var("DREAM_EXAMPLE_TIMEOUT_SCALE")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(if cfg!(debug_assertions) { 6.0 } else { 1.0 })
+}
 
 const FIRST_PRICING_MODULE: &str = r#"
 defmodule EmbeddedElixir.Pricing do
@@ -132,7 +166,7 @@ fn compile_elixir_blocking(node: &Node, source: &str) -> Result<(), Error> {
         "Elixir.Code",
         "compile_string",
         &[source],
-        COMPILE_TIMEOUT,
+        scaled(COMPILE_TIMEOUT),
     )?;
     Ok(())
 }
@@ -143,7 +177,7 @@ async fn compile_elixir(node: &Node, source: &str) -> Result<(), Error> {
             "Elixir.Code",
             "compile_string",
             &[source],
-            COMPILE_TIMEOUT,
+            scaled(COMPILE_TIMEOUT),
         )
         .await?;
     Ok(())
@@ -154,7 +188,7 @@ fn quote_blocking(node: &Node) -> Result<i64, Error> {
         "Elixir.EmbeddedElixir.Pricing",
         "quote",
         &[21_i64],
-        CALL_TIMEOUT,
+        scaled(CALL_TIMEOUT),
     )?)
 }
 
@@ -164,7 +198,7 @@ async fn quote(node: &Node) -> Result<i64, Error> {
             "Elixir.EmbeddedElixir.Pricing",
             "quote",
             &[21_i64],
-            CALL_TIMEOUT,
+            scaled(CALL_TIMEOUT),
         )
         .await?)
 }

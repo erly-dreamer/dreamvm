@@ -48,6 +48,19 @@ mise exec -- cargo test --frozen \
   --manifest-path examples/embedded-elixir/Cargo.toml
 ```
 
+Both calls into the VM take a deadline, sized for a release build on an idle
+machine. `Code.compile_string/1` runs the Elixir compiler inside the VM, so an
+unoptimized build makes it seconds of work rather than milliseconds; the example
+already scales its deadlines for a debug build. If you are sharing a machine
+with other heavy jobs, buy more headroom without editing anything:
+
+```console
+DREAM_EXAMPLE_TIMEOUT_SCALE=10 \
+DREAM_OTP_ROOT="$(mise where erlang)" \
+DREAM_ELIXIR_ROOT="$(mise where elixir)" \
+cargo run --manifest-path examples/embedded-elixir/Cargo.toml -- owned
+```
+
 The package has one DREAM dependency: `dreamvm-native`. Tokio is present
 because the lent mode creates the host runtime. For a distributable binary,
 replace the filesystem library directories with `RuntimeBundle::elixir`, or
