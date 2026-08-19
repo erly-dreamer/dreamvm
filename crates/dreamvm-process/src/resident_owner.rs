@@ -23,10 +23,10 @@
 //! never absorbed into the resident surface.
 
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_term::{OffHeapTerm, Pid, Ref as DreamRef, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Port as DreamPort, Ref as DreamRef, Term};
 
 use crate::pid_directory::ResidentCloseClaim;
-use crate::{Process, ProcessState, SendError, TrapFuture};
+use crate::{MsgToken, Process, ProcessState, ProcessStatus, SendError, TrapFuture};
 
 /// The owner of one scheduler's [`ProcessState`] and its resident processes.
 ///
@@ -169,4 +169,175 @@ pub trait ResidentOwner {
 
     /// Drain every published spawn-intent candidate.
     fn pids_with_spawn_intents(&mut self) -> Vec<Pid>;
+
+    /// Deliver one runtime-originated message to an exact local resident.
+    ///
+    /// An off-VM operation has no executing BEAM process whose seq-trace state
+    /// could be read, so this is an ordinary tokenless user send: it resets the
+    /// receiver's token, routes across owner boundaries, and wakes the target
+    /// without pretending the synthetic wire pid is resident.
+    fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool;
+
+    /// Deliver one already-staged message with an explicit token and priority.
+    ///
+    /// The token is the full tri-state: `Undefined` preserves the receiver's
+    /// active token (a system delivery), `Nil` resets it (a tokenless user
+    /// send), `Token` installs the carried one. `priority` inserts ahead of
+    /// ordinary mailbox traffic (EEP-76). No wake: the caller owns that.
+    fn send_msg_token_prio(
+        &mut self,
+        target: &Pid,
+        msg: &Term,
+        token: MsgToken,
+        priority: bool,
+    ) -> bool;
+
+    /// Deliver one inbound-distribution USER message to a local resident.
+    ///
+    /// A user message never PRESERVES: a decodable wire token is installed and
+    /// anything else resets. The delivery comes from outside any slice, so it
+    /// wakes a parked receiver rather than leaving the message to rot.
+    fn deliver_external_user(&mut self, target: &Pid, msg: Term, wire_token: Option<Term>) -> bool;
+
+    /// Deliver one inbound-distribution message to a local alias.
+    ///
+    /// A process alias reaches its owner's signal queue; a channel alias
+    /// completes one-shot. An unresolvable alias is a silent drop.
+    fn deliver_external_alias(
+        &mut self,
+        alias: &DreamRef,
+        msg: Term,
+        wire_token: Option<Term>,
+        priority: bool,
+    ) -> bool;
+
+    /// Deliver `{'DOWN', Ref, process, Pid, Reason}` for a pid monitor that
+    /// resolved while it was still being established.
+    ///
+    /// Deliberately NOT the semantic surface's
+    /// `ResidentOps::deliver_immediate_process_down`, which consumes the
+    /// observer's custom `{tag, T}` and nominates nothing. That is correct for
+    /// its own caller, where the observer IS the resident running the monitor
+    /// BIF. This one is reached from a drain, where the observer may be parked,
+    /// so it nominates the wake and traces the enqueue. Folding the two would
+    /// change both compared backends identically and lose the wake silently.
+    /// Written once for both owners, because every piece it needs is already
+    /// on this seam: the atom table from the state half, the observer through
+    /// a visit, the nomination, and the trace hook.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reason` is not a valid atom, or if building the DOWN needs
+    /// to intern a protocol atom after the VM's atom table reached capacity.
+    fn deliver_immediate_pid_down_reason(
+        &mut self,
+        observer: &Pid,
+        monitor_ref: &DreamRef,
+        target: &Pid,
+        reason: &str,
+    ) {
+        let reason = erly_symbols::Atom::from_utf8(reason.as_bytes())
+            .expect("an immediate DOWN reason must be a valid atom");
+        let reason = Term::atom_indexed(dreamvm_term::AtomIndex::pack(reason, 0, 0));
+        let down = crate::signal_queue::down_message_with_object(
+            monitor_ref,
+            Term::pid(target.clone()),
+            reason,
+            self.state().atom_table(),
+        );
+        let Some((trace_receive, wake)) = self.with_resident_mut(observer, |observer| {
+            let trace = observer.flags.trace_flags != 0;
+            observer.push_with_token(down.clone(), None);
+            let woke = observer.wake_eligible();
+            if woke {
+                observer.status = ProcessStatus::Runnable;
+            }
+            (trace, woke.then(|| observer.pid.clone()))
+        }) else {
+            return;
+        };
+        // The flip and the nomination are deliberately both here. A store owner
+        // derives queued membership from the flip, so the nomination is an
+        // already-honoured request rather than a second schedule; a table owner
+        // has no membership and the nomination is the whole answer.
+        if let Some(wake) = wake {
+            self.queue_wakeup(wake);
+        }
+        if trace_receive {
+            self.trace_message_enqueued(observer, &down);
+        }
+    }
+
+    /// Deliver `{'DOWN', Ref, process, Pid, noproc}` for a monitor whose local
+    /// pid target was already gone when the monitor was established.
+    fn deliver_immediate_pid_down(&mut self, observer: &Pid, monitor_ref: &DreamRef, target: &Pid) {
+        self.deliver_immediate_pid_down_reason(observer, monitor_ref, target, "noproc");
+    }
+
+    /// Park one sender on a busy distribution port (`busy_dist_port`).
+    ///
+    /// Written once for both owners. Idempotent per `(port, sender)`: a sender
+    /// already parked on this port adds no second hold, and one already
+    /// suspended for another reason stays suspended with an extra hold. An
+    /// `async_dist` sender is never parked at all, matching OTP's
+    /// `ignore_busy`.
+    ///
+    /// OTP: `erts_suspend` on the busy up-crossing, which adds the sender to
+    /// the distribution entry's suspended set.
+    fn suspend_on_dist_port(&mut self, sender: &Pid, dist_port: &DreamPort) {
+        let newly = self
+            .with_resident_mut(sender, |sender| {
+                if sender.flags.async_dist {
+                    return false;
+                }
+                let inserted = sender.rare_mut().dist_busy_ports.insert(dist_port.clone());
+                if inserted
+                    && matches!(
+                        sender.status,
+                        ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Running
+                    )
+                {
+                    sender.status = ProcessStatus::Suspended;
+                }
+                inserted
+            })
+            .unwrap_or(false);
+        if newly {
+            self.state_mut().park_sender_on_dist_port(sender, dist_port);
+        }
+    }
+
+    /// Resume every sender parked on one distribution port.
+    ///
+    /// Written once for both owners. A sender that still holds another suspend
+    /// (an explicit `suspend_process`, or a park on a port that is still busy)
+    /// stays suspended; only one whose last hold this releases returns to
+    /// `Runnable` and is nominated.
+    ///
+    /// OTP: the outbound queue draining below `erts_dist_buf_busy_limit / 2`
+    /// resumes the whole suspended set in one shot.
+    fn resume_dist_port(&mut self, dist_port: &DreamPort) {
+        for sender in self.state_mut().take_dist_port_parked(dist_port) {
+            let resumed = self.with_resident_mut(&sender, |process| {
+                if let Some(rare) = process.rare_opt_mut() {
+                    rare.dist_busy_ports.remove(dist_port);
+                }
+                if process.has_suspend_hold() || process.status != ProcessStatus::Suspended {
+                    return false;
+                }
+                process.status = ProcessStatus::Runnable;
+                true
+            });
+            if resumed == Some(true) {
+                self.queue_wakeup(sender);
+            }
+        }
+    }
+
+    /// Establish a monitor on a registered name.
+    ///
+    /// Answers whether the name resolved to a live local target. A `false`
+    /// answer leaves no state behind and obliges the caller to fire the
+    /// immediate `noproc` DOWN.
+    fn monitor_by_name(&mut self, observer: &Pid, name: &AtomIndex, monitor_ref: DreamRef) -> bool;
 }

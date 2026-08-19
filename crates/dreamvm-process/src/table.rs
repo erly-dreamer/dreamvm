@@ -4642,6 +4642,33 @@ impl ProcessState {
         #[cfg(feature = "test-observability")]
         self.message_observation.record_receive_timer_cancellation();
     }
+
+    /// Record that `sender` is parked on the busy distribution port.
+    ///
+    /// The reverse index only. The sender's own forward set and its suspended
+    /// status are resident state, so the owner writes those through a visit.
+    #[doc(hidden)]
+    pub fn park_sender_on_dist_port(&mut self, sender: &Pid, dist_port: &DreamPort) {
+        if let Some(parked) = self.dist_port_suspends.get_mut(dist_port) {
+            parked.insert(sender.clone());
+            return;
+        }
+        let mut parked = PidRegistrySet::new(self.identity_domain.clone());
+        parked.insert(sender.clone());
+        self.dist_port_suspends.insert(dist_port.clone(), parked);
+    }
+
+    /// Consume every sender parked on one distribution port.
+    ///
+    /// The whole set at once, because a down-crossing resumes all of them and
+    /// leaves the port with no parked senders at all.
+    #[doc(hidden)]
+    pub fn take_dist_port_parked(&mut self, dist_port: &DreamPort) -> Vec<Pid> {
+        self.dist_port_suspends
+            .remove(dist_port)
+            .map(|mut parked| parked.drain().collect())
+            .unwrap_or_default()
+    }
 }
 
 /// The process registry and lifecycle coordinator for one scheduler.
@@ -4899,6 +4926,38 @@ impl crate::ResidentOwner for ProcessTable {
 
     fn pids_with_spawn_intents(&mut self) -> Vec<Pid> {
         Self::pids_with_spawn_intents(self)
+    }
+
+    fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool {
+        Self::deliver_off_vm_send(self, target, message)
+    }
+
+    fn send_msg_token_prio(
+        &mut self,
+        target: &Pid,
+        msg: &Term,
+        token: MsgToken,
+        priority: bool,
+    ) -> bool {
+        Self::send_msg_token_prio(self, target, msg, token, priority)
+    }
+
+    fn deliver_external_user(&mut self, target: &Pid, msg: Term, wire_token: Option<Term>) -> bool {
+        Self::deliver_external_user(self, target, msg, wire_token)
+    }
+
+    fn deliver_external_alias(
+        &mut self,
+        alias: &DreamRef,
+        msg: Term,
+        wire_token: Option<Term>,
+        priority: bool,
+    ) -> bool {
+        Self::deliver_external_alias(self, alias, msg, wire_token, priority)
+    }
+
+    fn monitor_by_name(&mut self, observer: &Pid, name: &AtomIndex, monitor_ref: DreamRef) -> bool {
+        Self::monitor_by_name(self, observer, name, monitor_ref)
     }
 }
 
@@ -10231,41 +10290,8 @@ impl ProcessTable {
     /// the busy up-crossing and adds it to the distribution entry's suspended
     /// set.
     pub fn suspend_on_dist_port(&mut self, sender: &Pid, dist_port: &DreamPort) {
-        let newly = {
-            let Some(proc) = self.get_mut(sender) else {
-                return;
-            };
-            // `async_dist`: the sender opted out of busy-dist-port back-pressure.
-            // OTP sets `ctx->ignore_busy` for a process with `F_ASYNC_DIST`
-            // (`dist.c:3273`), so the `!ctx->ignore_busy` guard at the suspend
-            // site (`dist.c:3685`) is skipped -- the busy up-crossing buffers the
-            // frame without ever suspending the caller. Mirror that: never park an
-            // `async_dist` sender on the busy port. Since it is never added to the
-            // port's suspend set, the later `ResumeDistSenders` is a no-op for it,
-            // matching OTP never adding it to `dep->suspended`.
-            if proc.flags.async_dist {
-                return;
-            }
-            let inserted = proc.rare_mut().dist_busy_ports.insert(dist_port.clone());
-            if inserted
-                && matches!(
-                    proc.status,
-                    ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Running
-                )
-            {
-                proc.status = ProcessStatus::Suspended;
-            }
-            inserted
-        };
-        if newly {
-            if let Some(parked) = self.dist_port_suspends.get_mut(dist_port) {
-                parked.insert(sender.clone());
-            } else {
-                let mut parked = PidRegistrySet::new(self.identity_domain.clone());
-                parked.insert(sender.clone());
-                self.dist_port_suspends.insert(dist_port.clone(), parked);
-            }
-        }
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::suspend_on_dist_port(self, sender, dist_port);
     }
 
     /// Resume EVERY sender parked on `dist_port` because its outbound queue
@@ -10284,20 +10310,8 @@ impl ProcessTable {
     /// `erts_resume_processes(get_suspended_on_de(dep))`, resuming all senders
     /// suspended on the distribution entry in one shot.
     pub fn resume_dist_port(&mut self, dist_port: &DreamPort) {
-        let Some(mut parked) = self.dist_port_suspends.remove(dist_port) else {
-            return;
-        };
-        for sender in parked.drain() {
-            if let Some(proc) = self.get_mut(&sender) {
-                if let Some(r) = proc.rare_opt_mut() {
-                    r.dist_busy_ports.remove(dist_port);
-                }
-                if !proc.has_suspend_hold() && proc.status == ProcessStatus::Suspended {
-                    proc.status = ProcessStatus::Runnable;
-                    self.pending_wakeups.push(sender);
-                }
-            }
-        }
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::resume_dist_port(self, dist_port);
     }
 
     /// Whether `pid` refers to a process that is observably alive.
@@ -11526,7 +11540,13 @@ impl ProcessTable {
         monitor_ref: &DreamRef,
         target_pid: &Pid,
     ) {
-        self.deliver_immediate_pid_down_reason(observer_pid, monitor_ref, target_pid, "noproc");
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::deliver_immediate_pid_down(
+            self,
+            observer_pid,
+            monitor_ref,
+            target_pid,
+        );
     }
 
     /// Deliver an immediate `{'DOWN', Ref, process, Pid, Reason}` for a pid
@@ -11549,33 +11569,14 @@ impl ProcessTable {
         target_pid: &Pid,
         reason: &str,
     ) {
-        let reason = erly_symbols::Atom::from_utf8(reason.as_bytes())
-            .expect("immediate DOWN reason atom must parse");
-        let reason = Term::atom_indexed(AtomIndex::pack(reason, 0, 0));
-        let object = Term::pid(target_pid.clone());
-        let down = crate::signal_queue::down_message_with_object(
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::deliver_immediate_pid_down_reason(
+            self,
+            observer_pid,
             monitor_ref,
-            object,
+            target_pid,
             reason,
-            &self.atom_table,
         );
-        let (trace_receive, wake) = if let Some(observer) = self.get_mut(observer_pid) {
-            let trace = observer.flags.trace_flags != 0;
-            observer.push_with_token(down.clone(), None);
-            let wake = if observer.wake_eligible() {
-                observer.status = ProcessStatus::Runnable;
-                Some(observer.pid.clone())
-            } else {
-                None
-            };
-            (trace, wake)
-        } else {
-            (false, None)
-        };
-        self.pending_wakeups.extend(wake);
-        if trace_receive {
-            self.trace_message_enqueued(observer_pid, &down);
-        }
     }
 
     /// Deliver a `badsig` exit signal from a port to its connected (owner)

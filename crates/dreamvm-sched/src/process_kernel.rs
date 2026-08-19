@@ -1609,6 +1609,24 @@ impl ResidentCallbackContext<'_, '_> {
         outcome.target
     }
 
+    /// Wake one resident after a delivery that came from outside every slice.
+    ///
+    /// Only a genuinely parked receiver is woken: a resident already runnable
+    /// picks the message up at its next signal drain, and nominating it would
+    /// hand the scheduler an entry whose wake is a no-op.
+    fn wake_external_delivery(&mut self, target: &DreamPid) {
+        let woken = self.write_process_by_status(target, |process| {
+            if !process.wake_eligible() {
+                return None;
+            }
+            process.status = ProcessStatus::Runnable;
+            Some(process.pid.clone())
+        });
+        if let Some(Some(woken)) = woken {
+            self.residents.queue_wakeup(woken);
+        }
+    }
+
     fn deliver_local_pid_routed(
         &mut self,
         target: DreamPid,
@@ -3005,6 +3023,102 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
     fn pids_with_spawn_intents(&mut self) -> Vec<DreamPid> {
         self.residents
             .pending_pids(crate::resident_store::PendingResidentKind::Spawn)
+    }
+
+    fn deliver_off_vm_send(&mut self, target: &DreamPid, message: &Term) -> bool {
+        self.deliver_local_pid_routed(
+            target.clone(),
+            message,
+            MsgToken::from_user_send(None),
+            true,
+            false,
+        )
+        .is_some()
+    }
+
+    fn send_msg_token_prio(
+        &mut self,
+        target: &DreamPid,
+        msg: &Term,
+        token: MsgToken,
+        priority: bool,
+    ) -> bool {
+        let Some(outcome) = self.admit_resident_message(target, msg, token, priority, false) else {
+            return false;
+        };
+        self.finish_resident_delivery(outcome, msg);
+        true
+    }
+
+    fn deliver_external_user(
+        &mut self,
+        target: &DreamPid,
+        msg: Term,
+        wire_token: Option<Term>,
+    ) -> bool {
+        let decoded = wire_token
+            .as_ref()
+            .and_then(dreamvm_process::SeqTraceToken::try_from_dist_term);
+        if !Self::send_msg_token_prio(self, target, &msg, MsgToken::from_user_send(decoded), false)
+        {
+            return false;
+        }
+        self.wake_external_delivery(target);
+        true
+    }
+
+    fn deliver_external_alias(
+        &mut self,
+        alias: &DreamRef,
+        msg: Term,
+        wire_token: Option<Term>,
+        priority: bool,
+    ) -> bool {
+        if alias.local_parts(self.state.identity_domain()).is_none() {
+            return false;
+        }
+        if let Some(owner) = self.state.resolve_alias(alias) {
+            let is_prio = priority && self.state.is_priority_alias(alias);
+            let decoded = wire_token
+                .as_ref()
+                .and_then(dreamvm_process::SeqTraceToken::try_from_dist_term);
+            return self
+                .deliver_alias_routed(
+                    owner,
+                    alias.clone(),
+                    msg,
+                    MsgToken::from_user_send(decoded),
+                    true,
+                    is_prio,
+                )
+                .is_some();
+        }
+        if let Some(sender) = self.state.take_channel_alias(alias) {
+            sender.send(msg);
+            return true;
+        }
+        false
+    }
+
+    fn monitor_by_name(
+        &mut self,
+        observer: &DreamPid,
+        name: &AtomIndex,
+        monitor_ref: DreamRef,
+    ) -> bool {
+        let Some(RegName::Pid(target)) = self.state.whereis_name(name) else {
+            return false;
+        };
+        if Self::monitor(self, observer, &target, monitor_ref.clone()).is_none() {
+            return false;
+        }
+        self.write_process_by_status(&target, |process| {
+            process
+                .rare_mut()
+                .name_monitors_in
+                .insert(monitor_ref, name.clone());
+        });
+        true
     }
 }
 
@@ -6957,7 +7071,7 @@ impl ProcessKernel {
     /// owns the sender's seq-trace state, so the delivery resets the
     /// receiver's token, routes across owner boundaries, and wakes the target.
     pub(crate) fn deliver_off_vm_send(&mut self, target: &DreamPid, message: &Term) -> bool {
-        self.table.deliver_off_vm_send(target, message)
+        self.with_resident_owner(|owner| owner.deliver_off_vm_send(target, message))
     }
 
     /// Deliver one already-staged message with an explicit token and priority.
@@ -6968,7 +7082,7 @@ impl ProcessKernel {
         token: MsgToken,
         priority: bool,
     ) -> bool {
-        self.table.send_msg_token_prio(target, msg, token, priority)
+        self.with_resident_owner(|owner| owner.send_msg_token_prio(target, msg, token, priority))
     }
 
     /// Deliver one inbound distribution message to a local alias.
@@ -6979,8 +7093,9 @@ impl ProcessKernel {
         wire_token: Option<Term>,
         priority: bool,
     ) -> bool {
-        self.table
-            .deliver_external_alias(alias, msg, wire_token, priority)
+        self.with_resident_owner(|owner| {
+            owner.deliver_external_alias(alias, msg, wire_token, priority)
+        })
     }
 
     /// Deliver one inbound distribution user message to a local resident.
@@ -6990,7 +7105,7 @@ impl ProcessKernel {
         msg: Term,
         wire_token: Option<Term>,
     ) -> bool {
-        self.table.deliver_external_user(target, msg, wire_token)
+        self.with_resident_owner(|owner| owner.deliver_external_user(target, msg, wire_token))
     }
 
     /// Deliver `{'DOWN', Ref, process, Pid, noproc}` for a monitor whose local
@@ -7001,8 +7116,7 @@ impl ProcessKernel {
         monitor_ref: &DreamRef,
         target: &DreamPid,
     ) {
-        self.table
-            .deliver_immediate_pid_down(observer, monitor_ref, target);
+        self.deliver_immediate_pid_down_reason(observer, monitor_ref, target, "noproc");
     }
 
     /// Deliver an immediate `{'DOWN', Ref, process, Pid, Reason}` for a pid
@@ -7014,8 +7128,9 @@ impl ProcessKernel {
         target: &DreamPid,
         reason: &str,
     ) {
-        self.table
-            .deliver_immediate_pid_down_reason(observer, monitor_ref, target, reason);
+        self.with_resident_owner(|owner| {
+            owner.deliver_immediate_pid_down_reason(observer, monitor_ref, target, reason);
+        });
     }
 
     /// Establish a monitor on a registered name, answering whether the name
@@ -7026,7 +7141,7 @@ impl ProcessKernel {
         name: &AtomIndex,
         monitor_ref: DreamRef,
     ) -> bool {
-        self.table.monitor_by_name(observer, name, monitor_ref)
+        self.with_resident_owner(|owner| owner.monitor_by_name(observer, name, monitor_ref))
     }
 
     /// Apply one inbound `SPAWN_REQUEST` from a peer node.
@@ -7069,12 +7184,12 @@ impl ProcessKernel {
         sender: &DreamPid,
         dist_port: &dreamvm_term::Port,
     ) {
-        self.table.suspend_on_dist_port(sender, dist_port);
+        self.with_resident_owner(|owner| owner.suspend_on_dist_port(sender, dist_port));
     }
 
     /// Resume every sender parked on one distribution port.
     pub(crate) fn resume_dist_port(&mut self, dist_port: &dreamvm_term::Port) {
-        self.table.resume_dist_port(dist_port);
+        self.with_resident_owner(|owner| owner.resume_dist_port(dist_port));
     }
 
     /// Cancel one caller's in-flight fiber `gen` call before its reply lands.
@@ -9011,6 +9126,185 @@ mod tests {
                 )]
             },
             &ParkOnTrapsAndIntents,
+        );
+    }
+
+    /// The scheduler's own delivery and distribution variants.
+    ///
+    /// None of these is what a BIF sees, so a semantic script cannot name one
+    /// and every one of them was invisible to this region until the owner
+    /// probe existed. Each needs the state half's directory, alias table or
+    /// name registry AND the target resident's mailbox in one operation, which
+    /// is why they are owner methods rather than a state call plus a visit.
+    ///
+    /// The wake behaviour is the part worth comparing: an off-VM send and an
+    /// inbound-distribution user message wake a parked receiver, a staged
+    /// token send deliberately does not, and the immediate DOWN nominates the
+    /// wake its semantic namesake correctly omits.
+    #[test]
+    fn backends_agree_on_the_owner_delivery_and_distribution_variants() {
+        struct DeliveryVariants;
+
+        impl OwnerProbe for DeliveryVariants {
+            fn probe<O: ResidentOwner>(
+                &self,
+                owner: &mut O,
+                pids: &[DreamPid],
+                refs: &[DreamRef],
+            ) -> Vec<String> {
+                let named =
+                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("named_server"), 0, 0);
+                let absent =
+                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("nobody"), 0, 0);
+                let mut out = Vec::new();
+                out.push(format!(
+                    "offvm={}",
+                    owner.deliver_off_vm_send(&pids[1], &Term::from(11_i64))
+                ));
+                out.push(format!(
+                    "offvm_gone={}",
+                    owner.deliver_off_vm_send(&pids[0], &Term::from(12_i64))
+                ));
+                out.push(format!(
+                    "staged={}",
+                    owner.send_msg_token_prio(
+                        &pids[2],
+                        &Term::from(13_i64),
+                        MsgToken::Undefined,
+                        false,
+                    )
+                ));
+                out.push(format!(
+                    "staged_prio={}",
+                    owner.send_msg_token_prio(&pids[2], &Term::from(14_i64), MsgToken::Nil, true,)
+                ));
+                out.push(format!(
+                    "extuser={}",
+                    owner.deliver_external_user(&pids[1], Term::from(15_i64), None)
+                ));
+                out.push(format!(
+                    "extalias={}",
+                    owner.deliver_external_alias(&refs[0], Term::from(16_i64), None, false)
+                ));
+                out.push(format!(
+                    "extalias_absent={}",
+                    owner.deliver_external_alias(&refs[1], Term::from(17_i64), None, false)
+                ));
+                // Resident 3 is untouched by everything above, so it is
+                // still parked when its DOWN arrives. That matters: every
+                // other peer here has already been woken by one of the
+                // deliveries, and a wake arm cannot be compared on a resident
+                // that is already runnable.
+                owner.deliver_immediate_pid_down_reason(&pids[3], &refs[1], &pids[1], "noproc");
+                out.push(format!(
+                    "byname={}",
+                    owner.monitor_by_name(&pids[2], &named, refs[2].clone())
+                ));
+                out.push(format!(
+                    "byname_absent={}",
+                    owner.monitor_by_name(&pids[2], &absent, refs[3].clone())
+                ));
+                out
+            }
+        }
+
+        assert_backends_agree_probed(
+            4,
+            4,
+            |at, process| {
+                // Both peers are parked at a receive, so every wake decision
+                // the probe makes is observable: the ones that wake flip the
+                // status, the staged send must leave it alone.
+                if at > 0 {
+                    process.status = ProcessStatus::Waiting;
+                }
+            },
+            |ops, pids, refs| {
+                let named =
+                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("named_server"), 0, 0);
+                vec![
+                    format!("reg={:?}", ops.register_name(named, pids[1].clone())),
+                    format!(
+                        "alias={}",
+                        ops.insert_alias(refs[0].clone(), pids[2].clone())
+                    ),
+                ]
+            },
+            &DeliveryVariants,
+        );
+    }
+
+    /// Distribution back-pressure parks and resumes senders by PORT.
+    ///
+    /// The wake law here is the sharp one: a sender that still holds another
+    /// suspend must NOT be resumed, and one whose last hold this releases must
+    /// be. Under the store both directions are run-lane membership, so a wrong
+    /// answer either strands a sender off every lane or schedules one BEAM
+    /// says is suspended.
+    #[test]
+    fn backends_agree_on_busy_dist_port_parks_and_resumes() {
+        struct BusyPortCycle;
+
+        impl OwnerProbe for BusyPortCycle {
+            fn probe<O: ResidentOwner>(
+                &self,
+                owner: &mut O,
+                pids: &[DreamPid],
+                _refs: &[DreamRef],
+            ) -> Vec<String> {
+                let first = owner
+                    .state()
+                    .identity_domain()
+                    .mint_port(101)
+                    .expect("the fixture port is local");
+                let second = owner
+                    .state()
+                    .identity_domain()
+                    .mint_port(102)
+                    .expect("the fixture port is local");
+                let status = |owner: &O, at: usize| {
+                    owner
+                        .with_resident(&pids[at], |process| format!("{:?}", process.status))
+                        .unwrap_or_else(|| "gone".to_owned())
+                };
+                let mut out = Vec::new();
+                // 1 parks on one port, 2 parks on both, 3 opted out of
+                // back-pressure entirely.
+                owner.suspend_on_dist_port(&pids[1], &first);
+                owner.suspend_on_dist_port(&pids[2], &first);
+                owner.suspend_on_dist_port(&pids[2], &second);
+                // Re-parking the same pair adds no second hold.
+                owner.suspend_on_dist_port(&pids[1], &first);
+                owner.suspend_on_dist_port(&pids[3], &first);
+                for at in 1..4 {
+                    out.push(format!("parked{at}={}", status(owner, at)));
+                }
+                owner.resume_dist_port(&first);
+                for at in 1..4 {
+                    out.push(format!("resumed{at}={}", status(owner, at)));
+                }
+                // The second port still holds 2, and draining it releases the
+                // last hold.
+                owner.resume_dist_port(&second);
+                out.push(format!("drained2={}", status(owner, 2)));
+                // An already-drained port is a no-op.
+                owner.resume_dist_port(&second);
+                out
+            }
+        }
+
+        assert_backends_agree_probed(
+            4,
+            0,
+            |at, process| {
+                // 3 carries `async_dist`, which OTP never suspends on a busy
+                // port because it never adds one to the suspended set.
+                if at == 3 {
+                    process.flags.async_dist = true;
+                }
+            },
+            |_ops, _pids, _refs| Vec::new(),
+            &BusyPortCycle,
         );
     }
 

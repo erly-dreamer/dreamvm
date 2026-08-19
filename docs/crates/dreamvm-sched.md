@@ -280,6 +280,20 @@ surface's similarly named operation: a protocol DOWN for a monitor that
 resolved while it was being established nominates a wake and consumes no custom
 tag, where `ResidentOps::deliver_immediate_process_down` does the opposite.
 
+Within that group three shapes are distinguished, and the distinction is what
+bounds how much can go wrong. An operation whose whole body is expressible on
+the seam is written ONCE and both owners run it, so they cannot answer
+differently: the immediate protocol DOWN and both halves of the busy
+distribution port back-pressure are in that class, and the standalone table's
+inherent methods now forward to the shared body rather than keeping a copy.
+The port back-pressure needed only a narrow addition to the state half, the
+reverse park index, because the sender's own hold set and its suspended status
+are resident state that the owner writes through a visit. An operation that
+bottoms out in each owner's own delivery machinery keeps two implementations
+compared by the backend differential: the off-VM send, the staged token send,
+and both inbound-distribution deliveries. The two inbound spawn appliers keep
+two implementations for a different reason, recorded with them.
+
 What still names the storage outside the kernel is the run slice's own current
 resident, plus the two task seats that hold a resident borrow for as long as the
 seated task lives. Under the store the current resident is the LEASE rather than
