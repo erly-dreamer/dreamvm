@@ -250,11 +250,29 @@ population path and every production bind to it are deleted in the same direct
 cut.
 
 That context exists. Every semantic callback is derived against a
-`&mut ProcessState` beside an owned `RunLease`, which are disjoint fields, so
-shared callbacks reach the lease's read surface through `&Self` and mutating
-ones reach its withdrawal surface through `&mut Self`. There is no interior
-mutability and so no dynamic-borrow failure mode. Nothing in production
-constructs it yet; the switch does.
+`&mut ProcessState` beside the resident half, which are disjoint fields, so
+shared callbacks reach the read surface through `&Self` and mutating ones reach
+the withdrawal surface through `&mut Self`. There is no interior mutability and
+so no dynamic-borrow failure mode. Nothing in production constructs it yet; the
+switch does.
+
+The resident half is an enum, because a scheduler reaches its residents in two
+structurally different situations and both have to answer the same callbacks.
+Inside a run slice one resident is leased out of the arena, so it is reached
+through the lease and every other resident by withdrawal beneath it. At a slot
+boundary (drain, routing, introspection, shutdown) no resident is leased,
+so each is reached directly through the store; that is the shape roughly forty
+production bind sites need, and it is why one enum is preferable to deriving
+the callbacks a second time. Peer visitors therefore hand the current resident
+to their closure as an `Option`, and a branch that reads it is one the caller
+already established is current. Self-directed state (custom monitor tags and
+the three one-shot self requests) lives in the current resident's body and is
+produced only by a BIF running in that resident, so an unleased context
+reaching one panics rather than inventing an owner.
+
+`assert_backends_agree` runs every script through both bindings against the
+same table reference, which is what makes the boundary path as covered as the
+run-slice path.
 
 The scheduler-facing `DriveRustProcess::drive` signature receives concrete
 `&mut ResidentOps`. Resident authority for a host drive belongs to the kernel:

@@ -47,7 +47,10 @@ use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
 use crate::host_attachment::{HostAttachmentKey, HostAttachmentStore, PreparedHostAttachment};
-use crate::resident_store::{FiberAttachmentGeneration, FiberAttachmentKey, RunLease};
+use crate::resident_store::{
+    FiberAttachmentGeneration, FiberAttachmentKey, PeerDisposition, PreparedPendingResident,
+    ResidentBody, ResidentSeatError, ResidentStore, RunLease,
+};
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 
@@ -72,10 +75,316 @@ pub(crate) const EXTERNAL_INGRESS_BOUND: usize = 1024;
 /// receive `&mut Self` and reach its withdrawal surface. There is no interior
 /// mutability and therefore no dynamic-borrow failure mode. Higher-ranked
 /// visitors keep every resident reference inside its call.
+/// The resident half of one callback context.
+///
+/// A scheduler reaches its residents in exactly two situations, and the
+/// difference is structural rather than incidental. Inside a run slice one
+/// resident is leased out of the arena, so it is reached through the lease and
+/// every other resident by withdrawal beneath it. At a slot boundary -- drain,
+/// routing, introspection, shutdown -- no resident is leased at all, so every
+/// resident is reached directly through the store.
+///
+/// Both situations have to answer the same 99 semantic callbacks: the
+/// production scheduler binds `ResidentOps` with a current resident once per
+/// slot and without one at roughly forty boundary sites. Keeping one enum
+/// rather than two contexts is what stops those callbacks from being derived
+/// twice, which is the failure the backend differential exists to catch.
+///
+/// Self-directed state -- the custom monitor tags and the three one-shot self
+/// requests -- lives in the current resident's body and is therefore reachable
+/// only from the leased arm. Those operations originate in a BIF body, so an
+/// unleased context reaching one is a scheduler bug, not a runtime condition.
+#[allow(dead_code)]
+enum ResidentAccess<'store> {
+    /// One resident is leased for its run slice.
+    Current(RunLease<'store>),
+    /// No resident is leased; the store is reached directly.
+    Unleased(&'store mut ResidentStore),
+}
+
+impl ResidentAccess<'_> {
+    /// The exact current resident, when one is leased.
+    fn current_process(&self) -> Option<&dreamvm_process::Process> {
+        match self {
+            Self::Current(lease) => Some(lease.process()),
+            Self::Unleased(_) => None,
+        }
+    }
+
+    fn is_current_pid(&self, pid: &DreamPid) -> bool {
+        match self {
+            Self::Current(lease) => lease.is_current_pid(pid),
+            Self::Unleased(_) => false,
+        }
+    }
+
+    fn visit_any_process(
+        &self,
+        pid: &DreamPid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_any_process(pid, visit),
+            Self::Unleased(store) => store.visit_any_process(pid, visit),
+        }
+    }
+
+    fn visit_any_process_mut(
+        &mut self,
+        pid: &DreamPid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_any_process_mut(pid, visit),
+            Self::Unleased(store) => store.visit_any_process_mut(pid, visit),
+        }
+    }
+
+    fn visit_any_process_by_key(
+        &self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_any_process_by_key(key, visit),
+            Self::Unleased(store) => store.visit_any_process_by_key(key, visit),
+        }
+    }
+
+    fn visit_any_process_by_key_mut(
+        &mut self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_any_process_by_key_mut(key, visit),
+            Self::Unleased(store) => store.visit_any_process_by_key_mut(key, visit),
+        }
+    }
+
+    /// Mutate one noncurrent resident and name its exact membership.
+    ///
+    /// `current` is the leased resident's own process when one is leased. A
+    /// caller only reads it on a branch it already established is current, so
+    /// the unleased arm passing `None` cannot silently change an answer.
+    fn with_noncurrent_process_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        visit: impl FnOnce(
+            Option<&mut dreamvm_process::Process>,
+            &mut dreamvm_process::Process,
+        ) -> (R, PeerDisposition),
+    ) -> Result<Option<R>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => {
+                lease.with_peer_process_mut(pid, |current, peer| visit(Some(current), peer))
+            }
+            Self::Unleased(store) => store
+                .with_resident_body_disposed(pid, |resident| visit(None, &mut resident.process)),
+        }
+    }
+
+    /// Mutate one noncurrent resident body and name its exact membership.
+    fn with_noncurrent_body_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        visit: impl FnOnce(Option<&mut ResidentBody>, &mut ResidentBody) -> (R, PeerDisposition),
+    ) -> Result<Option<R>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => {
+                lease.with_peer_body_mut(pid, |current, peer| visit(Some(current), peer))
+            }
+            Self::Unleased(store) => {
+                store.with_resident_body_disposed(pid, |resident| visit(None, resident))
+            }
+        }
+    }
+
+    /// Mutate two noncurrent resident bodies as one unwind-safe operation.
+    fn with_two_noncurrent_bodies_mut<R>(
+        &mut self,
+        first: &DreamPid,
+        second: &DreamPid,
+        visit: impl FnOnce(Option<&mut ResidentBody>, &mut ResidentBody, &mut ResidentBody) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => {
+                lease.with_two_peer_bodies_mut(first, second, |c, a, b| visit(Some(c), a, b))
+            }
+            Self::Unleased(store) => {
+                store.with_two_resident_bodies_mut(first, second, |a, b| visit(None, a, b))
+            }
+        }
+    }
+
+    fn has_pending(&self, kind: crate::resident_store::PendingResidentKind) -> bool {
+        match self {
+            Self::Current(lease) => lease.has_pending(kind),
+            Self::Unleased(store) => store.has_pending(kind),
+        }
+    }
+
+    /// Admit one BEAM child of `parent` into this owner.
+    ///
+    /// A BEAM spawn always runs in the parent's own slice, so the child is
+    /// seated beneath a live parent lease. An unleased boundary context has no
+    /// parent to seat it under.
+    #[cfg(feature = "beam")]
+    fn admit_beam_child(
+        &mut self,
+        state: &mut ProcessState,
+        parent: &DreamPid,
+        opts: dreamvm_process::SpawnOpts,
+        intent: dreamvm_process::SpawnIntent,
+        linked: bool,
+    ) -> Result<Option<DreamPid>, dreamvm_process::SpawnLimitError> {
+        match self {
+            Self::Current(lease) => lease.admit_beam_child(state, parent, opts, intent, linked),
+            Self::Unleased(_) => Self::no_leased_owner("admitting a BEAM child"),
+        }
+    }
+
+    fn resident_pids(&self) -> Vec<DreamPid> {
+        match self {
+            Self::Current(lease) => lease.resident_pids(),
+            Self::Unleased(store) => store.resident_pid_list(),
+        }
+    }
+
+    fn resident_count(&self) -> usize {
+        match self {
+            Self::Current(lease) => lease.resident_count(),
+            Self::Unleased(store) => store.resident_count(),
+        }
+    }
+
+    fn visit_residents(
+        &self,
+        visit: impl for<'resident> FnMut(&'resident dreamvm_process::Process),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_residents(visit),
+            Self::Unleased(store) => store.visit_residents(visit),
+        }
+    }
+
+    fn queue_wakeup(&mut self, pid: DreamPid) {
+        match self {
+            Self::Current(lease) => lease.queue_wakeup(pid),
+            Self::Unleased(store) => store.queue_wakeup(pid),
+        }
+    }
+
+    fn has_pending_wakeups(&self) -> bool {
+        match self {
+            Self::Current(lease) => lease.has_pending_wakeups(),
+            Self::Unleased(store) => store.has_pending_wakeups(),
+        }
+    }
+
+    fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
+        match self {
+            Self::Current(lease) => lease.take_pending_wakeups(),
+            Self::Unleased(store) => store.take_pending_wakeups(),
+        }
+    }
+
+    fn prepare_pending_pid(
+        &mut self,
+        pid: &DreamPid,
+        kind: crate::resident_store::PendingResidentKind,
+    ) -> Result<PreparedPendingResident, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => lease.prepare_pending_pid(pid, kind),
+            Self::Unleased(store) => store.prepare_pending_pid(pid, kind),
+        }
+    }
+
+    fn commit_pending(&mut self, prepared: PreparedPendingResident) {
+        match self {
+            Self::Current(lease) => lease.commit_pending(prepared),
+            Self::Unleased(store) => store.commit_prepared_pending(prepared),
+        }
+    }
+
+    /// Self-directed state lives in the current resident's body.
+    ///
+    /// Custom monitor tags and the three one-shot self requests are produced
+    /// by a BIF running in the resident that owns them, so an unleased
+    /// boundary context reaching one means the operation lost its owner on the
+    /// way in. That is a scheduler bug, not a runtime condition.
+    fn no_leased_owner(operation: &'static str) -> ! {
+        panic!("{operation} is self-directed and needs the leased resident that owns it")
+    }
+
+    fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
+        match self {
+            Self::Current(lease) => lease.insert_monitor_tag(monitor_ref, tag),
+            Self::Unleased(_) => Self::no_leased_owner("a custom monitor tag"),
+        }
+    }
+
+    fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
+        match self {
+            Self::Current(lease) => lease.take_monitor_tag(monitor_ref),
+            Self::Unleased(_) => Self::no_leased_owner("taking a custom monitor tag"),
+        }
+    }
+
+    fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
+        match self {
+            Self::Current(lease) => lease.remove_monitor_tag(monitor_ref),
+            Self::Unleased(_) => Self::no_leased_owner("dropping a custom monitor tag"),
+        }
+    }
+
+    fn request_self_gc(&mut self) {
+        match self {
+            Self::Current(lease) => lease.request_self_gc(),
+            Self::Unleased(_) => Self::no_leased_owner("a self garbage-collection request"),
+        }
+    }
+
+    fn take_self_gc(&mut self) -> bool {
+        match self {
+            Self::Current(lease) => lease.take_self_gc(),
+            Self::Unleased(_) => Self::no_leased_owner("a self garbage-collection request"),
+        }
+    }
+
+    fn request_self_system_task(&mut self) {
+        match self {
+            Self::Current(lease) => lease.request_self_system_task(),
+            Self::Unleased(_) => Self::no_leased_owner("a self system-task yield"),
+        }
+    }
+
+    fn take_self_system_task(&mut self) -> bool {
+        match self {
+            Self::Current(lease) => lease.take_self_system_task(),
+            Self::Unleased(_) => Self::no_leased_owner("a self system-task yield"),
+        }
+    }
+
+    fn request_self_signal_drain(&mut self) {
+        match self {
+            Self::Current(lease) => lease.request_self_signal_drain(),
+            Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
+        }
+    }
+
+    fn take_self_signal_drain(&mut self) -> bool {
+        match self {
+            Self::Current(lease) => lease.take_self_signal_drain(),
+            Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
+        }
+    }
+}
+
 #[allow(dead_code)]
 struct ResidentCallbackContext<'context, 'store> {
     state: &'context mut ProcessState,
-    lease: RunLease<'store>,
+    residents: ResidentAccess<'store>,
     current_disposition: Cell<CurrentLeaseDisposition>,
 }
 
@@ -238,7 +547,7 @@ impl ResidentCallbackContext<'_, '_> {
         pid: &DreamPid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
     ) {
-        self.lease.visit_any_process(pid, visit);
+        self.residents.visit_any_process(pid, visit);
     }
 
     fn visit_process_mut(
@@ -246,7 +555,7 @@ impl ResidentCallbackContext<'_, '_> {
         pid: &DreamPid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
     ) {
-        self.lease.visit_any_process_mut(pid, visit);
+        self.residents.visit_any_process_mut(pid, visit);
     }
 
     fn visit_process_by_key(
@@ -254,7 +563,7 @@ impl ResidentCallbackContext<'_, '_> {
         key: &LocalPidKey,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
     ) {
-        self.lease.visit_any_process_by_key(key, visit);
+        self.residents.visit_any_process_by_key(key, visit);
     }
 
     fn visit_process_by_key_mut(
@@ -262,7 +571,7 @@ impl ResidentCallbackContext<'_, '_> {
         key: &LocalPidKey,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
     ) {
-        self.lease.visit_any_process_by_key_mut(key, visit);
+        self.residents.visit_any_process_by_key_mut(key, visit);
     }
 
     /// Feature-gated observability recorders.
@@ -351,11 +660,11 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     fn resident_pids(&self) -> Vec<DreamPid> {
-        self.lease.resident_pids()
+        self.residents.resident_pids()
     }
 
     fn resident_count(&self) -> usize {
-        self.lease.resident_count()
+        self.residents.resident_count()
     }
 
     fn target_is_home_local(&self, target: &DreamPid) -> bool {
@@ -421,7 +730,7 @@ impl ResidentCallbackContext<'_, '_> {
             total_heap_words: 0,
             total_message_queue_len: 0,
         };
-        self.lease.visit_residents(|process| {
+        self.residents.visit_residents(|process| {
             stats.process_count += 1;
             stats.total_heap_words += process.heap.young_len() + process.heap.old_len();
             stats.total_message_queue_len += process.inbox.message_len();
@@ -623,7 +932,7 @@ impl ResidentCallbackContext<'_, '_> {
             return false;
         }
         let prepared = self
-            .lease
+            .residents
             .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Introspect)
             .expect("introspection publication capacity is preflighted before mutation");
         let accepted = self.write_process(pid, |process| {
@@ -637,36 +946,36 @@ impl ResidentCallbackContext<'_, '_> {
             process.pending_introspect_mut().push(request);
             true
         });
-        self.lease.commit_pending(prepared);
+        self.residents.commit_pending(prepared);
         accepted
     }
 
     fn publish_pending_trap(&mut self, pid: &DreamPid) -> bool {
         let prepared = match self
-            .lease
+            .residents
             .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Trap)
         {
             Ok(prepared) => prepared,
             Err(_) => return false,
         };
-        self.lease.commit_pending(prepared);
+        self.residents.commit_pending(prepared);
         true
     }
 
     fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
-        self.lease.insert_monitor_tag(monitor_ref, tag);
+        self.residents.insert_monitor_tag(monitor_ref, tag);
     }
 
     fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
-        self.lease.take_monitor_tag(monitor_ref)
+        self.residents.take_monitor_tag(monitor_ref)
     }
 
     fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
-        self.lease.remove_monitor_tag(monitor_ref);
+        self.residents.remove_monitor_tag(monitor_ref);
     }
 
     fn clear_slot_entry_one_shots(&mut self) {
-        let lease = &mut self.lease;
+        let lease = &mut self.residents;
         let _ = lease.take_self_gc();
         let _ = lease.take_self_system_task();
         let _ = lease.take_self_signal_drain();
@@ -701,7 +1010,7 @@ impl ResidentCallbackContext<'_, '_> {
             .filter_map(|(pid, name)| Some((pid.local_parts(domain)?, name)))
             .collect();
         let mut snapshots = Vec::new();
-        self.lease.visit_residents(|process| {
+        self.residents.visit_residents(|process| {
             let status = match process.status {
                 ProcessStatus::Created => "Created",
                 ProcessStatus::Runnable => "Runnable",
@@ -811,12 +1120,12 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     fn has_pending_trap_candidates(&self) -> bool {
-        self.lease
+        self.residents
             .has_pending(crate::resident_store::PendingResidentKind::Trap)
     }
 
     fn has_pending_wakeups(&self) -> bool {
-        self.lease.has_pending_wakeups()
+        self.residents.has_pending_wakeups()
     }
 
     fn route_or_deliver_introspect_reply(
@@ -885,7 +1194,7 @@ impl ResidentCallbackContext<'_, '_> {
     ) -> Option<ResidentDeliveryOutcome> {
         #[cfg(feature = "test-observability")]
         let copied_token_label = matches!(&token, MsgToken::Token(_));
-        if self.lease.is_current_pid(target) {
+        if self.residents.is_current_pid(target) {
             let outcome = self.write_process(target, |process| {
                 let process = process?;
                 #[cfg(feature = "test-observability")]
@@ -918,8 +1227,8 @@ impl ResidentCallbackContext<'_, '_> {
             });
         }
 
-        self.lease
-            .with_peer_process_mut(target, |_, target| {
+        self.residents
+            .with_noncurrent_process_mut(target, |_, target| {
                 #[cfg(feature = "test-observability")]
                 let mailbox_state =
                     dreamvm_process::message_observation::MailboxTargetState::from_process(target);
@@ -983,8 +1292,8 @@ impl ResidentCallbackContext<'_, '_> {
                                 },
                             );
                         }
-                        if self.lease.is_current_pid(&observer)
-                            || self.lease.is_current_pid(&target)
+                        if self.residents.is_current_pid(&observer)
+                            || self.residents.is_current_pid(&target)
                         {
                             let _ = self.demonitor(&observer, &target, &monitor_ref, true);
                         } else if observer == target {
@@ -993,8 +1302,8 @@ impl ResidentCallbackContext<'_, '_> {
                                 allow(unused_variables)
                             )]
                             let accepted = self
-                                .lease
-                                .with_peer_body_mut(&observer, |_, observer| {
+                                .residents
+                                .with_noncurrent_body_mut(&observer, |_, observer| {
                                     let removed = observer.process.rare_opt().is_some_and(|rare| {
                                         rare.monitors_out.contains_key(&monitor_ref.0)
                                     });
@@ -1025,8 +1334,8 @@ impl ResidentCallbackContext<'_, '_> {
                                 allow(unused_variables)
                             )]
                             let accepted = self
-                                .lease
-                                .with_two_peer_bodies_mut(
+                                .residents
+                                .with_two_noncurrent_bodies_mut(
                                     &observer,
                                     &target,
                                     |_current, observer, target| {
@@ -1042,8 +1351,8 @@ impl ResidentCallbackContext<'_, '_> {
                                 )
                                 .expect("I/O-reply monitor endpoints retain coherent addresses")
                                 .unwrap_or_else(|| {
-                                    self.lease
-                                        .with_peer_body_mut(&observer, |_, observer| {
+                                    self.residents
+                                        .with_noncurrent_body_mut(&observer, |_, observer| {
                                             SignalDispatch::demonitor_observer(
                                                 &mut observer.process,
                                                 &monitor_ref,
@@ -1143,7 +1452,7 @@ impl ResidentCallbackContext<'_, '_> {
             if self.state.inbox_directory_installed() {
                 self.ingest(&owner);
             }
-            let admitted = if self.lease.is_current_pid(&owner) {
+            let admitted = if self.residents.is_current_pid(&owner) {
                 let admitted = self.write_process(&owner, |process| {
                     let process = process?;
                     let owner = process.pid.clone();
@@ -1167,8 +1476,8 @@ impl ResidentCallbackContext<'_, '_> {
                     owner
                 })
             } else {
-                self.lease
-                    .with_peer_process_mut(&owner, |_, process| {
+                self.residents
+                    .with_noncurrent_process_mut(&owner, |_, process| {
                         let owner = process.pid.clone();
                         process.push_signal(Signal::AliasMsg {
                             alias,
@@ -1356,14 +1665,19 @@ impl ResidentCallbackContext<'_, '_> {
         target: &DreamPid,
         message: &Term,
     ) -> dreamvm_process::FastSend {
+        // The fast lane is gated on the CALLER BEING RESIDENT, not on it being
+        // the current resident. `ProcessTable::try_deliver_local_pid_user_fast`
+        // asks only `get(caller).is_none()`, so requiring the lease's own pid
+        // here would fall back on every send this owner makes on behalf of a
+        // resident it is not currently running - which is every send made at a
+        // slot boundary, where no resident is leased at all.
+        let caller_blocks_fast_send = self.read_process(caller, |process| match process {
+            None => true,
+            Some(process) => process.flags.seq_trace_token.is_some(),
+        });
         if self.state.inbox_directory_installed()
             || self.state.has_cross_sched_outbox()
-            || !self.lease.is_current_pid(caller)
-            || self.read_process(caller, |process| {
-                process
-                    .and_then(|process| process.flags.seq_trace_token.as_ref())
-                    .is_some()
-            })
+            || caller_blocks_fast_send
         {
             return dreamvm_process::FastSend::Fallback;
         }
@@ -1380,7 +1694,7 @@ impl ResidentCallbackContext<'_, '_> {
         if needs_fallback {
             return dreamvm_process::FastSend::Fallback;
         }
-        if self.lease.is_current_pid(target) {
+        if self.residents.is_current_pid(target) {
             #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
             let Some((target, trace_receive, preflipped, priority, mailbox_state)) = self
                 .write_process(target, |process| {
@@ -1427,8 +1741,8 @@ impl ResidentCallbackContext<'_, '_> {
             };
         }
         let outcome = self
-            .lease
-            .with_peer_process_mut(target, |_, target| {
+            .residents
+            .with_noncurrent_process_mut(target, |_, target| {
                 #[cfg(feature = "test-observability")]
                 let mailbox_state =
                     dreamvm_process::message_observation::MailboxTargetState::from_process(target);
@@ -1526,7 +1840,7 @@ impl ResidentCallbackContext<'_, '_> {
     ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
         #[cfg(feature = "beam")]
         {
-            self.lease
+            self.residents
                 .admit_beam_child(self.state, parent, opts, intent, false)?
                 .ok_or(dreamvm_process::SpawnLimitError)
         }
@@ -1545,7 +1859,7 @@ impl ResidentCallbackContext<'_, '_> {
     ) -> Result<Option<DreamPid>, dreamvm_process::SpawnLimitError> {
         #[cfg(feature = "beam")]
         {
-            self.lease
+            self.residents
                 .admit_beam_child(self.state, parent, opts, intent, true)
         }
         #[cfg(not(feature = "beam"))]
@@ -1564,15 +1878,15 @@ impl ResidentCallbackContext<'_, '_> {
         if left == right {
             return self.read_process(left, |process| process.is_some());
         }
-        let current_is_left = self.lease.is_current_pid(left);
-        let current_is_right = self.lease.is_current_pid(right);
+        let current_is_left = self.residents.is_current_pid(left);
+        let current_is_right = self.residents.is_current_pid(right);
         if !current_is_left && !current_is_right {
             // Neither endpoint is the leased resident. Both peers are withdrawn
             // as one unwind-safe operation, so the pair is linked exactly as the
             // table backend links two disjoint residents.
             return self
-                .lease
-                .with_two_peer_bodies_mut(left, right, |_current, left, right| {
+                .residents
+                .with_two_noncurrent_bodies_mut(left, right, |_current, left, right| {
                     SignalDispatch::link(&mut left.process, &mut right.process);
                     true
                 })
@@ -1580,8 +1894,10 @@ impl ResidentCallbackContext<'_, '_> {
                 .unwrap_or(false);
         }
         let peer = if current_is_left { right } else { left };
-        self.lease
-            .with_peer_process_mut(peer, |current, peer| {
+        self.residents
+            .with_noncurrent_process_mut(peer, |current, peer| {
+                let current = current
+                    .expect("a branch selected by the current resident runs only under its lease");
                 if current_is_left {
                     SignalDispatch::link(current, peer);
                 } else {
@@ -1602,12 +1918,15 @@ impl ResidentCallbackContext<'_, '_> {
         if left == right {
             return self.read_process(left, |process| process.is_some());
         }
-        let current_is_left = self.lease.is_current_pid(left);
-        let current_is_right = self.lease.is_current_pid(right);
+        let current_is_left = self.residents.is_current_pid(left);
+        let current_is_right = self.residents.is_current_pid(right);
         if current_is_left {
             let result = self
-                .lease
-                .with_peer_process_mut(right, |current, peer| {
+                .residents
+                .with_noncurrent_process_mut(right, |current, peer| {
+                    let current = current.expect(
+                        "a branch selected by the current resident runs only under its lease",
+                    );
                     SignalDispatch::unlink(current, peer);
                     current.rare_mut().links_unlinking.remove(&peer.pid);
                     peer.rare_mut().links_unlinking.remove(&current.pid);
@@ -1631,8 +1950,11 @@ impl ResidentCallbackContext<'_, '_> {
         }
         if current_is_right {
             return self
-                .lease
-                .with_peer_process_mut(left, |current, peer| {
+                .residents
+                .with_noncurrent_process_mut(left, |current, peer| {
+                    let current = current.expect(
+                        "a branch selected by the current resident runs only under its lease",
+                    );
                     SignalDispatch::unlink(peer, current);
                     peer.rare_mut().links_unlinking.remove(&current.pid);
                     current.rare_mut().links_unlinking.remove(&peer.pid);
@@ -1643,8 +1965,8 @@ impl ResidentCallbackContext<'_, '_> {
         }
         // Neither endpoint is the leased resident.
         let paired = self
-            .lease
-            .with_two_peer_bodies_mut(left, right, |_current, left, right| {
+            .residents
+            .with_two_noncurrent_bodies_mut(left, right, |_current, left, right| {
                 let left_pid = left.process.pid.clone();
                 let right_pid = right.process.pid.clone();
                 SignalDispatch::unlink(&mut left.process, &mut right.process);
@@ -1659,8 +1981,8 @@ impl ResidentCallbackContext<'_, '_> {
         // One endpoint is gone. The table backend clears the surviving left
         // half and answers true; an absent left answers false.
         let peer = right.clone();
-        self.lease
-            .with_peer_body_mut(left, |_current, left| {
+        self.residents
+            .with_noncurrent_body_mut(left, |_current, left| {
                 let rare = left.process.rare_mut();
                 rare.links.remove(&peer);
                 rare.priority_links.remove(&peer);
@@ -1707,14 +2029,14 @@ impl ResidentCallbackContext<'_, '_> {
             self.state.record_monitor_setup();
             return established;
         }
-        let current_is_observer = self.lease.is_current_pid(observer);
-        let current_is_target = self.lease.is_current_pid(target);
+        let current_is_observer = self.residents.is_current_pid(observer);
+        let current_is_target = self.residents.is_current_pid(target);
         if !current_is_observer && !current_is_target {
             // Neither endpoint is the leased resident: withdraw both at once,
             // exactly as the table backend takes two disjoint records.
             let established = self
-                .lease
-                .with_two_peer_bodies_mut(observer, target, |_current, observer, target| {
+                .residents
+                .with_two_noncurrent_bodies_mut(observer, target, |_current, observer, target| {
                     SignalDispatch::monitor(&mut observer.process, &mut target.process, monitor_ref)
                 })
                 .expect("monitor endpoints retain coherent resident addresses");
@@ -1728,8 +2050,10 @@ impl ResidentCallbackContext<'_, '_> {
             observer
         };
         let established = self
-            .lease
-            .with_peer_process_mut(peer, |current, peer| {
+            .residents
+            .with_noncurrent_process_mut(peer, |current, peer| {
+                let current = current
+                    .expect("a branch selected by the current resident runs only under its lease");
                 let monitor = if current_is_observer {
                     SignalDispatch::monitor(current, peer, monitor_ref)
                 } else {
@@ -1777,8 +2101,8 @@ impl ResidentCallbackContext<'_, '_> {
         {
             return false;
         }
-        let current_is_observer = self.lease.is_current_pid(observer);
-        let current_is_target = self.lease.is_current_pid(target);
+        let current_is_observer = self.residents.is_current_pid(observer);
+        let current_is_target = self.residents.is_current_pid(target);
         if flush {
             self.ingest(observer);
         }
@@ -1787,8 +2111,8 @@ impl ResidentCallbackContext<'_, '_> {
             // once, and fall back to the observer half alone when the target
             // has already gone - the same two answers the table backend gives.
             let paired = self
-                .lease
-                .with_two_peer_bodies_mut(observer, target, |_current, observer, target| {
+                .residents
+                .with_two_noncurrent_bodies_mut(observer, target, |_current, observer, target| {
                     SignalDispatch::demonitor(
                         &mut observer.process,
                         &mut target.process,
@@ -1802,8 +2126,8 @@ impl ResidentCallbackContext<'_, '_> {
             let accepted = match paired {
                 Some(accepted) => accepted,
                 None => self
-                    .lease
-                    .with_peer_body_mut(observer, |_current, observer| {
+                    .residents
+                    .with_noncurrent_body_mut(observer, |_current, observer| {
                         SignalDispatch::demonitor_observer(
                             &mut observer.process,
                             monitor_ref,
@@ -1841,8 +2165,11 @@ impl ResidentCallbackContext<'_, '_> {
             )
         } else if current_is_observer {
             let peer = self
-                .lease
-                .with_peer_process_mut(target, |observer, target| {
+                .residents
+                .with_noncurrent_process_mut(target, |observer, target| {
+                    let observer = observer.expect(
+                        "a branch selected by the current resident runs only under its lease",
+                    );
                     SignalDispatch::demonitor(observer, target, monitor_ref, flush);
                     (true, crate::resident_store::PeerDisposition::Restore)
                 })
@@ -1861,8 +2188,11 @@ impl ResidentCallbackContext<'_, '_> {
             )
         } else {
             let accepted = self
-                .lease
-                .with_peer_body_mut(observer, |target, observer| {
+                .residents
+                .with_noncurrent_body_mut(observer, |target, observer| {
+                    let target = target.expect(
+                        "a branch selected by the current resident runs only under its lease",
+                    );
                     SignalDispatch::demonitor(
                         &mut observer.process,
                         &mut target.process,
@@ -1878,7 +2208,7 @@ impl ResidentCallbackContext<'_, '_> {
         };
         if accepted {
             if tag_on_current {
-                self.lease.remove_monitor_tag(&monitor_ref.0);
+                self.residents.remove_monitor_tag(&monitor_ref.0);
             }
             self.record_demonitor();
         }
@@ -1901,7 +2231,7 @@ impl ResidentCallbackContext<'_, '_> {
         if flush {
             self.ingest(observer);
         }
-        let (accepted, tag_on_current) = if self.lease.is_current_pid(observer) {
+        let (accepted, tag_on_current) = if self.residents.is_current_pid(observer) {
             (
                 self.write_process(observer, |process| {
                     let Some(process) = process else {
@@ -1914,8 +2244,8 @@ impl ResidentCallbackContext<'_, '_> {
             )
         } else {
             let accepted = self
-                .lease
-                .with_peer_body_mut(observer, |_, observer| {
+                .residents
+                .with_noncurrent_body_mut(observer, |_, observer| {
                     SignalDispatch::demonitor_observer(&mut observer.process, monitor_ref, flush);
                     observer.monitor_tags.remove(&monitor_ref.0);
                     (true, crate::resident_store::PeerDisposition::Restore)
@@ -1926,7 +2256,7 @@ impl ResidentCallbackContext<'_, '_> {
         };
         if accepted {
             if tag_on_current {
-                self.lease.remove_monitor_tag(&monitor_ref.0);
+                self.residents.remove_monitor_tag(&monitor_ref.0);
             }
             self.record_demonitor();
         }
@@ -1960,7 +2290,7 @@ impl ResidentCallbackContext<'_, '_> {
         let reason = Term::atom_indexed(AtomIndex::pack(reason, 0, 0));
         let object =
             dreamvm_process::signal_queue::name_node_object(name, &self.state.local_node());
-        let down = match self.lease.take_monitor_tag(monitor_ref) {
+        let down = match self.residents.take_monitor_tag(monitor_ref) {
             Some(tag) => dreamvm_process::signal_queue::down_message_with_object_tagged(
                 monitor_ref,
                 tag.into_term(),
@@ -1984,14 +2314,14 @@ impl ResidentCallbackContext<'_, '_> {
         if suspender == target {
             return 0;
         }
-        if !self.lease.is_current_pid(suspender) {
+        if !self.residents.is_current_pid(suspender) {
             // Neither endpoint is the leased resident. The target's park and
             // the origin's bookkeeping are two separate withdrawals, because
             // only the target changes membership - the same non-atomic order
             // the table backend applies.
             let total = self
-                .lease
-                .with_peer_process_mut(target, |_current, target| {
+                .residents
+                .with_noncurrent_process_mut(target, |_current, target| {
                     let total = target.add_suspender(suspender.clone());
                     let mut disposition = crate::resident_store::PeerDisposition::Restore;
                     if total == 1
@@ -2014,16 +2344,18 @@ impl ResidentCallbackContext<'_, '_> {
             };
             let suspended = target.clone();
             let _ = self
-                .lease
-                .with_peer_process_mut(suspender, |_current, origin| {
+                .residents
+                .with_noncurrent_process_mut(suspender, |_current, origin| {
                     origin.rare_mut().suspending.insert(suspended.clone());
                     ((), crate::resident_store::PeerDisposition::Restore)
                 })
                 .expect("suspend endpoints retain coherent resident addresses");
             return total;
         }
-        self.lease
-            .with_peer_process_mut(target, |origin, target| {
+        self.residents
+            .with_noncurrent_process_mut(target, |origin, target| {
+                let origin = origin
+                    .expect("a branch selected by the current resident runs only under its lease");
                 let total = target.add_suspender(origin.pid.clone());
                 let mut disposition = crate::resident_store::PeerDisposition::Restore;
                 if total == 1
@@ -2049,11 +2381,11 @@ impl ResidentCallbackContext<'_, '_> {
         if suspender == target {
             return None;
         }
-        if !self.lease.is_current_pid(suspender) {
+        if !self.residents.is_current_pid(suspender) {
             let suspender = suspender.clone();
             let outcome = self
-                .lease
-                .with_peer_process_mut(target, |_current, target| {
+                .residents
+                .with_noncurrent_process_mut(target, |_current, target| {
                     let Some(total) = target.remove_suspender(&suspender) else {
                         return (None, crate::resident_store::PeerDisposition::Restore);
                     };
@@ -2077,8 +2409,8 @@ impl ResidentCallbackContext<'_, '_> {
             if !still_suspending {
                 let target = target.clone();
                 let _ = self
-                    .lease
-                    .with_peer_process_mut(&suspender, |_current, origin| {
+                    .residents
+                    .with_noncurrent_process_mut(&suspender, |_current, origin| {
                         if let Some(rare) = origin.rare_opt_mut() {
                             rare.suspending.remove(&target);
                         }
@@ -2087,13 +2419,15 @@ impl ResidentCallbackContext<'_, '_> {
                     .expect("resume endpoints retain coherent resident addresses");
             }
             if fully_clear {
-                self.lease.queue_wakeup(target);
+                self.residents.queue_wakeup(target);
             }
             return Some(total);
         }
         let outcome = self
-            .lease
-            .with_peer_process_mut(target, |origin, target| {
+            .residents
+            .with_noncurrent_process_mut(target, |origin, target| {
+                let origin = origin
+                    .expect("a branch selected by the current resident runs only under its lease");
                 let Some(total) = target.remove_suspender(&origin.pid) else {
                     return (None, crate::resident_store::PeerDisposition::Restore);
                 };
@@ -2115,7 +2449,7 @@ impl ResidentCallbackContext<'_, '_> {
             .flatten();
         let (total, fully_clear, target) = outcome?;
         if fully_clear {
-            self.lease.queue_wakeup(target);
+            self.residents.queue_wakeup(target);
         }
         Some(total)
     }
@@ -2156,9 +2490,9 @@ impl ResidentCallbackContext<'_, '_> {
             Some(process.pid.clone())
         });
         if let Some(wake) = wake {
-            self.lease.queue_wakeup(wake);
+            self.residents.queue_wakeup(wake);
             if owner == sender {
-                self.lease.request_self_signal_drain();
+                self.residents.request_self_signal_drain();
             }
         }
     }
@@ -2171,15 +2505,24 @@ impl ResidentCallbackContext<'_, '_> {
         else {
             return;
         };
-        let current = self.lease.process().pid.clone();
-        let key = LocalPidKey::validated(self.state.identity_domain(), &current)
-            .expect("a leased resident has local VM provenance");
-        ResidentOps::with_callbacks(
-            self,
-            &Self::CALLBACKS,
-            Some(CurrentResident::new(&current, &key)),
-            |residents| hook(residents, &target, message),
-        );
+        // The re-entered hook keeps whatever current resident this context
+        // has. A boundary context has none, which is the same current the
+        // table backend passes its own trace hook.
+        let current = self
+            .residents
+            .current_process()
+            .map(|process| process.pid.clone());
+        let key = current.as_ref().map(|current| {
+            LocalPidKey::validated(self.state.identity_domain(), current)
+                .expect("a leased resident has local VM provenance")
+        });
+        let current = current
+            .as_ref()
+            .zip(key.as_ref())
+            .map(|(pid, key)| CurrentResident::new(pid, key));
+        ResidentOps::with_callbacks(self, &Self::CALLBACKS, current, |residents| {
+            hook(residents, &target, message)
+        });
     }
 
     fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
@@ -2187,36 +2530,36 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     fn take_pending_self_gc(&mut self) -> bool {
-        self.lease.take_self_gc()
+        self.residents.take_self_gc()
     }
 
     fn take_pending_self_system_task(&mut self) -> bool {
-        self.lease.take_self_system_task()
+        self.residents.take_self_system_task()
     }
 
     fn take_pending_self_signal_drain(&mut self) -> bool {
-        self.lease.take_self_signal_drain()
+        self.residents.take_self_signal_drain()
     }
 
     fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
-        self.lease.take_pending_wakeups()
+        self.residents.take_pending_wakeups()
     }
 
     fn arm_pending_self_gc(&mut self) {
-        self.lease.request_self_gc();
+        self.residents.request_self_gc();
     }
 
     fn arm_pending_self_system_task(&mut self) {
-        self.lease.request_self_system_task();
+        self.residents.request_self_system_task();
     }
 
     fn arm_pending_self_signal_drain(&mut self) {
-        self.lease.request_self_signal_drain();
+        self.residents.request_self_signal_drain();
     }
 
     fn queue_wakeups(&mut self, wakeups: &mut dyn Iterator<Item = DreamPid>) {
         for pid in wakeups {
-            self.lease.queue_wakeup(pid);
+            self.residents.queue_wakeup(pid);
         }
     }
 
@@ -6985,11 +7328,46 @@ mod tests {
     /// was re-derived by hand against a different storage shape; this is what
     /// proves the derivation, and it is the only place a divergence in it can
     /// surface before the switch makes it BEAM-visible.
+    /// Which of the two production bindings a comparison exercises.
+    ///
+    /// The scheduler binds `ResidentOps` with a current resident once per run
+    /// slice and without one at every slot-boundary site - drain, routing,
+    /// introspection, shutdown. Those are different code paths on both sides
+    /// of the comparison, so every script runs through both.
+    #[derive(Clone, Copy, Debug)]
+    enum ResidentBinding {
+        Current,
+        Unleased,
+    }
+
     fn assert_backends_agree(
         residents: usize,
         monitor_refs: usize,
         prepare: impl Fn(usize, &mut dreamvm_process::Process),
         script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
+    ) {
+        assert_binding_backends_agree(
+            ResidentBinding::Current,
+            residents,
+            monitor_refs,
+            &prepare,
+            &script,
+        );
+        assert_binding_backends_agree(
+            ResidentBinding::Unleased,
+            residents,
+            monitor_refs,
+            &prepare,
+            &script,
+        );
+    }
+
+    fn assert_binding_backends_agree(
+        binding: ResidentBinding,
+        residents: usize,
+        monitor_refs: usize,
+        prepare: &impl Fn(usize, &mut dreamvm_process::Process),
+        script: &impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
     ) {
         // Reference: the production table backend.
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
@@ -7006,13 +7384,14 @@ mod tests {
         let current_key = table
             .local_pid_key(&table_pids[0])
             .expect("the fixture pid is local");
-        let mut residents_ops = ResidentOps::bind(
-            &mut table,
-            Some(dreamvm_process::CurrentResident::new(
+        let table_current = match binding {
+            ResidentBinding::Current => Some(dreamvm_process::CurrentResident::new(
                 &table_pids[0],
                 &current_key,
             )),
-        );
+            ResidentBinding::Unleased => None,
+        };
+        let mut residents_ops = ResidentOps::bind(&mut table, table_current);
         let table_returns = script(&mut residents_ops, &table_pids, &table_refs);
         let mut table_wakes: Vec<String> = table
             .take_pending_wakeups()
@@ -7068,33 +7447,54 @@ mod tests {
         let current_key =
             dreamvm_process::LocalPidKey::validated(state.identity_domain(), &store_pids[0])
                 .expect("the fixture pid is local");
-        let lease = store
-            .lease_pid(&store_pids[0])
-            .expect("the store observes its own resident")
-            .expect("the current resident is seated");
-        let (lease, disposition, store_returns) = {
-            let mut context = ResidentCallbackContext {
-                state: &mut state,
-                lease,
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-            };
-            let returns = ResidentOps::with_callbacks(
-                &mut context,
-                &ResidentCallbackContext::CALLBACKS,
-                Some(dreamvm_process::CurrentResident::new(
-                    &store_pids[0],
-                    &current_key,
-                )),
-                |ops| script(ops, &store_pids, &store_refs),
-            );
-            (context.lease, context.current_disposition.get(), returns)
+        let store_returns = match binding {
+            ResidentBinding::Current => {
+                let lease = store
+                    .lease_pid(&store_pids[0])
+                    .expect("the store observes its own resident")
+                    .expect("the current resident is seated");
+                let mut context = ResidentCallbackContext {
+                    state: &mut state,
+                    residents: ResidentAccess::Current(lease),
+                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                };
+                let returns = ResidentOps::with_callbacks(
+                    &mut context,
+                    &ResidentCallbackContext::CALLBACKS,
+                    Some(dreamvm_process::CurrentResident::new(
+                        &store_pids[0],
+                        &current_key,
+                    )),
+                    |ops| script(ops, &store_pids, &store_refs),
+                );
+                let disposition = context.current_disposition.get();
+                let ResidentAccess::Current(lease) = context.residents else {
+                    unreachable!("a current binding keeps its lease for the whole call")
+                };
+                // The store expresses a wake as queue membership, not as a
+                // pending list, so the lease's own disposition is part of the
+                // answer.
+                match disposition {
+                    CurrentLeaseDisposition::Restore => lease.finish_parked(),
+                    CurrentLeaseDisposition::Queued => lease.finish_queued(false),
+                }
+                returns
+            }
+            ResidentBinding::Unleased => {
+                let mut context = ResidentCallbackContext {
+                    state: &mut state,
+                    residents: ResidentAccess::Unleased(&mut store),
+                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                };
+                ResidentOps::with_callbacks(
+                    &mut context,
+                    &ResidentCallbackContext::CALLBACKS,
+                    None,
+                    |ops| script(ops, &store_pids, &store_refs),
+                )
+            }
         };
-        // The store expresses a wake as queue membership, not as a pending list,
-        // so the lease's own disposition is part of the answer.
-        match disposition {
-            CurrentLeaseDisposition::Restore => lease.finish_parked(),
-            CurrentLeaseDisposition::Queued => lease.finish_queued(false),
-        }
+        let _ = &current_key;
         store
             .drain_pending_wakeups()
             .expect("the fixture store drains its own wakeups");
@@ -7125,7 +7525,7 @@ mod tests {
 
         assert_eq!(
             store_returns, table_returns,
-            "the lease backend answered differently from the table backend"
+            "the store backend answered differently from the table backend under {binding:?}"
         );
         // The two owners express a wake differently, and only one direction of
         // that is an invariant. `ProcessTable` records a wake CANDIDATE and lets
@@ -7139,14 +7539,15 @@ mod tests {
         for scheduled in &store_wakes {
             assert!(
                 table_wakes.contains(scheduled),
-                "the lease backend scheduled resident {scheduled}, which the table \
-                 backend never nominated (store={store_wakes:?} table={table_wakes:?})"
+                "the store backend scheduled resident {scheduled} under {binding:?}, which \
+                 the table backend never nominated (store={store_wakes:?} \
+                 table={table_wakes:?})"
             );
         }
         for (at, (table_row, store_row)) in table_state.iter().zip(&store_state).enumerate() {
             assert_eq!(
                 store_row, table_row,
-                "resident {at} differs after the same operation sequence"
+                "resident {at} differs after the same operation sequence under {binding:?}"
             );
         }
     }
@@ -7492,7 +7893,7 @@ mod tests {
         let lease = {
             let mut context = ResidentCallbackContext {
                 state: &mut state,
-                lease,
+                residents: ResidentAccess::Current(lease),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
 
@@ -7526,7 +7927,10 @@ mod tests {
                 },
             );
 
-            context.lease
+            let ResidentAccess::Current(lease) = context.residents else {
+                unreachable!("a current binding keeps its lease for the whole call")
+            };
+            lease
         };
         assert_eq!(lease.process().pid, current);
         lease.finish_parked();

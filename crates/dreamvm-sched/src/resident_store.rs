@@ -1605,6 +1605,236 @@ impl ResidentStore {
         lease.restore_origin()?;
         Ok(Some(value))
     }
+    /// Resolve one exact resident address from a packed local key.
+    fn observe_key(
+        &self,
+        key: &dreamvm_process::LocalPidKey,
+    ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
+        let Some(key) = ResidentKey::from_local_key(&self.identity_domain, key) else {
+            return Err(ResidentSeatError::ForeignPid);
+        };
+        let Some(slot) = self.index.get(&key).copied() else {
+            return Ok(None);
+        };
+        self.current_address(slot).map(Some)
+    }
+
+    /// Borrow one validated resident body for the duration of a shared read.
+    fn resident_body(&self, address: ResidentAddress) -> &ResidentBody {
+        self.arena[address.slot.index()]
+            .body
+            .as_deref()
+            .expect("an observed resident slot retains its body")
+    }
+
+    /// Read any resident while no resident is leased.
+    ///
+    /// This is the lease-less counterpart to [`RunLease::visit_any_process`].
+    /// With no body held out of the arena there is no current resident to
+    /// special-case and no withdrawal ledger to consult, so the shared store
+    /// borrow reaches every slot directly.
+    pub(crate) fn visit_any_process(
+        &self,
+        pid: &Pid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
+    ) {
+        let Some(address) = self
+            .observe(pid)
+            .expect("an idle resident callback observes a coherent store")
+        else {
+            visit(None);
+            return;
+        };
+        visit(Some(&self.resident_body(address).process));
+    }
+
+    /// Read any resident by packed local key while no resident is leased.
+    pub(crate) fn visit_any_process_by_key(
+        &self,
+        key: &dreamvm_process::LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
+    ) {
+        let Some(address) = self
+            .observe_key(key)
+            .expect("an idle resident callback observes a coherent store")
+        else {
+            visit(None);
+            return;
+        };
+        visit(Some(&self.resident_body(address).process));
+    }
+
+    /// Mutate any resident while no resident is leased, preserving membership.
+    ///
+    /// The lease arm of this operation restores the peer's exact adjacency
+    /// ([`PeerDisposition::Restore`]); this arm restores the resident's exact
+    /// origin, which is the same promise from the other side of the lease.
+    pub(crate) fn visit_any_process_mut(
+        &mut self,
+        pid: &Pid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
+    ) {
+        let Some(mut lease) = self
+            .lease_pid(pid)
+            .expect("an idle resident callback observes a coherent store")
+        else {
+            visit(None);
+            return;
+        };
+        visit(Some(lease.process_mut()));
+        lease
+            .restore_origin()
+            .expect("an idle resident callback restores its exact resident");
+    }
+
+    /// Mutate any resident by packed local key while no resident is leased.
+    pub(crate) fn visit_any_process_by_key_mut(
+        &mut self,
+        key: &dreamvm_process::LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
+    ) {
+        let Some(address) = self
+            .observe_key(key)
+            .expect("an idle resident callback observes a coherent store")
+        else {
+            visit(None);
+            return;
+        };
+        let mut lease = self
+            .lease(address)
+            .expect("an idle resident callback leases its observed resident");
+        visit(Some(lease.process_mut()));
+        lease
+            .restore_origin()
+            .expect("an idle resident callback restores its exact resident");
+    }
+
+    /// Mutate one resident and name its exact membership, with no lease held.
+    ///
+    /// This is the lease-less counterpart to [`RunLease::with_peer_body_mut`].
+    /// A caller which changes runnable, parked, or terminal state must use
+    /// this surface rather than [`Self::with_resident_mut`], because under the
+    /// store the run lanes *are* the membership.
+    pub(crate) fn with_resident_body_disposed<R>(
+        &mut self,
+        pid: &Pid,
+        visit: impl FnOnce(&mut ResidentBody) -> (R, PeerDisposition),
+    ) -> Result<Option<R>, ResidentSeatError> {
+        let Some(mut lease) = self.lease_pid(pid)? else {
+            return Ok(None);
+        };
+        let (value, disposition) = visit(lease.body_mut());
+        match disposition {
+            PeerDisposition::Restore => lease.restore_origin()?,
+            PeerDisposition::Parked => lease.finish_parked(),
+            PeerDisposition::Queued { front } => lease.finish_queued(front),
+            #[cfg(test)]
+            PeerDisposition::Close => {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+        }
+        Ok(Some(value))
+    }
+
+    /// Mutate two residents as one operation, with no lease held.
+    ///
+    /// The first resident is leased and the second withdrawn beneath it, so
+    /// the unwind ordering matches [`RunLease::with_two_peer_bodies_mut`]
+    /// exactly one resident higher up.
+    pub(crate) fn with_two_resident_bodies_mut<R>(
+        &mut self,
+        first: &Pid,
+        second: &Pid,
+        visit: impl FnOnce(&mut ResidentBody, &mut ResidentBody) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        if first == second {
+            return Err(ResidentSeatError::Duplicate);
+        }
+        let Some(mut lease) = self.lease_pid(first)? else {
+            return Ok(None);
+        };
+        let visited = lease.with_peer_body_mut(second, |first, second| {
+            (visit(first, second), PeerDisposition::Restore)
+        });
+        let visited = match visited {
+            Ok(visited) => visited,
+            Err(error) => {
+                lease.restore_origin()?;
+                return Err(error);
+            }
+        };
+        lease.restore_origin()?;
+        Ok(visited)
+    }
+
+    /// Snapshot every resident PID while no resident is leased.
+    pub(crate) fn resident_pid_list(&self) -> Vec<Pid> {
+        self.resident_pids()
+            .expect("an idle resident callback observes a coherent store")
+    }
+
+    /// The number of residents this owner holds.
+    pub(crate) fn resident_count(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Visit every resident without allocating a PID staging vector.
+    pub(crate) fn visit_residents(&self, mut visit: impl for<'resident> FnMut(&'resident Process)) {
+        for slot in &self.arena {
+            if let Some(body) = slot.body.as_deref() {
+                visit(&body.process);
+            }
+        }
+    }
+
+    /// Whether any resident is indexed under `kind`.
+    pub(crate) fn has_pending(&self, kind: PendingResidentKind) -> bool {
+        match kind {
+            PendingResidentKind::Spawn => !self.pending_spawn.order.is_empty(),
+            PendingResidentKind::Introspect => !self.pending_introspect.order.is_empty(),
+            PendingResidentKind::Trap => !self.pending_trap.order.is_empty(),
+        }
+    }
+
+    /// Reserve a pending-index insertion for one resident, with no lease held.
+    pub(crate) fn prepare_pending_pid(
+        &mut self,
+        pid: &Pid,
+        kind: PendingResidentKind,
+    ) -> Result<PreparedPendingResident, ResidentSeatError> {
+        let address = self
+            .observe(pid)?
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let insert = self.pending_index_mut(kind).prepare_insert(address.slot)?;
+        Ok(PreparedPendingResident {
+            address,
+            kind,
+            insert,
+        })
+    }
+
+    /// Apply a reserved pending-index insertion.
+    pub(crate) fn commit_prepared_pending(&mut self, prepared: PreparedPendingResident) {
+        if prepared.insert {
+            self.pending_index_mut(prepared.kind)
+                .insert_prepared(prepared.address);
+        }
+    }
+
+    /// Nominate a resident for a slot-boundary wake.
+    pub(crate) fn queue_wakeup(&mut self, pid: Pid) {
+        self.pending_wakeups.push(pid);
+    }
+
+    /// Whether any resident has been nominated for a wake.
+    pub(crate) fn has_pending_wakeups(&self) -> bool {
+        !self.pending_wakeups.is_empty()
+    }
+
+    /// Take every nomination staged since the last drain.
+    pub(crate) fn take_pending_wakeups(&mut self) -> Vec<Pid> {
+        std::mem::take(&mut self.pending_wakeups)
+    }
 
     /// Select the largest local resident using the legacy deterministic tie.
     pub(crate) fn largest_process_memory(&self) -> Result<Option<(Pid, usize)>, ResidentSeatError> {
@@ -3253,11 +3483,7 @@ impl<'store> RunLease<'store> {
     }
 
     pub(crate) fn has_pending(&self, kind: PendingResidentKind) -> bool {
-        match kind {
-            PendingResidentKind::Spawn => !self.store().pending_spawn.order.is_empty(),
-            PendingResidentKind::Introspect => !self.store().pending_introspect.order.is_empty(),
-            PendingResidentKind::Trap => !self.store().pending_trap.order.is_empty(),
-        }
+        self.store().has_pending(kind)
     }
 
     pub(crate) fn prepare_pending_pid(
@@ -3284,23 +3510,19 @@ impl<'store> RunLease<'store> {
     }
 
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
-        if prepared.insert {
-            self.store_mut()
-                .pending_index_mut(prepared.kind)
-                .insert_prepared(prepared.address);
-        }
+        self.store_mut().commit_prepared_pending(prepared);
     }
 
     pub(crate) fn take_pending_wakeups(&mut self) -> Vec<Pid> {
-        std::mem::take(&mut self.store_mut().pending_wakeups)
+        self.store_mut().take_pending_wakeups()
     }
 
     pub(crate) fn has_pending_wakeups(&self) -> bool {
-        !self.store().pending_wakeups.is_empty()
+        self.store().has_pending_wakeups()
     }
 
     pub(crate) fn queue_wakeup(&mut self, pid: Pid) {
-        self.store_mut().pending_wakeups.push(pid);
+        self.store_mut().queue_wakeup(pid);
     }
 
     pub(crate) fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
