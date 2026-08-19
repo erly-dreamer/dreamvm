@@ -245,6 +245,10 @@ declare_resident_semantic_callbacks! {
         fn publish_pending_trap(pid: &Pid) -> bool;
         fn insert_monitor_tag(monitor_ref: DreamRef, tag: OffHeapTerm) -> ();
         fn take_monitor_tag(monitor_ref: &DreamRef) -> Option<OffHeapTerm>;
+        fn take_monitor_tag_of(
+            observer: &Pid,
+            monitor_ref: &DreamRef
+        ) -> Option<OffHeapTerm>;
         fn remove_monitor_tag(monitor_ref: &DreamRef) -> ();
         fn subscribe_signal(pid: Pid, signal: &str) -> ();
         fn arm_native_timer(
@@ -1050,6 +1054,16 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
+        self.monitor_tags.remove(monitor_ref)
+    }
+
+    fn take_monitor_tag_of(
+        &mut self,
+        observer: &Pid,
+        monitor_ref: &DreamRef,
+    ) -> Option<OffHeapTerm> {
+        // One scheduler-global map: the ref alone identifies the tag.
+        let _ = observer;
         self.monitor_tags.remove(monitor_ref)
     }
 
@@ -1927,7 +1941,7 @@ impl<'a> ResidentOps<'a> {
     ) {
         let tag = self
             .backend
-            .take_monitor_tag(monitor_ref)
+            .take_monitor_tag_of(observer, monitor_ref)
             .map(OffHeapTerm::into_term)
             .unwrap_or(default_tag);
         self.write_process(observer, |process| {

@@ -4721,7 +4721,10 @@ impl crate::ResidentOwner for ProcessTable {
         self.pending_fiber_apply_cancels.push(runner);
     }
 
-    fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
+    fn take_monitor_tag(&mut self, observer: &Pid, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
+        // One scheduler-global map: the ref alone identifies the tag, so the
+        // observer is only the owner a resident-store owner needs.
+        let _ = observer;
         self.monitor_tags.remove(monitor_ref)
     }
 
@@ -13155,10 +13158,14 @@ pub(crate) fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             });
-        // Collect monitors_in keys (we will NOT push DOWN signals).
-        let monitors_in: Vec<DreamRef> = proc
-            .rare_opt()
-            .map_or(Vec::new(), |r| r.monitors_in.keys().cloned().collect());
+        // Collect monitors_in with their observers (we will NOT push DOWN
+        // signals). The observer owns the ref's custom DOWN tag.
+        let monitors_in: Vec<(DreamRef, Pid)> = proc.rare_opt().map_or(Vec::new(), |r| {
+            r.monitors_in
+                .iter()
+                .map(|(monitor_ref, observer)| (monitor_ref.clone(), observer.clone()))
+                .collect()
+        });
         let suspended_by: Vec<Pid> = proc
             .rare_opt()
             .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
@@ -13178,7 +13185,8 @@ pub(crate) fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
                     .map(|r| r.monitors_in.remove(ref_id));
             });
         }
-        owner.take_monitor_tag(ref_id);
+        // The halting process was the observer, so it owns this tag.
+        owner.take_monitor_tag(&exact_pid, ref_id);
     }
 
     // Symmetric cleanup of suspend monitors (target half only, same as
@@ -13203,8 +13211,8 @@ pub(crate) fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
     // custom-tag registry (same as exit_process does for monitors_out).
     // The monitors_in refs are now dead (no DOWN will fire); drop any
     // custom tags associated with them too.
-    for ref_id in &monitors_in {
-        owner.take_monitor_tag(ref_id);
+    for (ref_id, observer_pid) in &monitors_in {
+        owner.take_monitor_tag(observer_pid, ref_id);
     }
 
     // Drain alias_table entries owned by the halting process (same reason
@@ -13640,7 +13648,7 @@ pub(crate) fn exit_process(owner: &mut impl ResidentOwner, pid: &Pid, reason: Ex
         }
         // Drop any custom DOWN tag for a monitor the exiting observer held
         // (it can never fire now -- the observer is gone).
-        owner.take_monitor_tag(ref_id);
+        owner.take_monitor_tag(&exact_pid, ref_id);
     }
 
     // Symmetric cleanup of suspend monitors (erlang:suspend_process/1,2):
@@ -14008,7 +14016,7 @@ pub(crate) fn exit_process(owner: &mut impl ResidentOwner, pid: &Pid, reason: Ex
             let object = crate::signal_queue::name_node_object(name_idx, &local_node);
             // OTP 24+ `{tag, T}`: take the custom DOWN tag (one-shot) for this
             // ref; absent -> default `'DOWN'`.
-            let down = match owner.take_monitor_tag(monitor_ref) {
+            let down = match owner.take_monitor_tag(observer_pid, monitor_ref) {
                 Some(tag) => crate::signal_queue::down_message_with_object_tagged(
                     monitor_ref,
                     tag.into_term(),

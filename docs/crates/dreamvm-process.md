@@ -85,6 +85,14 @@ without delivering anything. Both are free functions over
 each, so existing callers are untouched. Where both owners run the same body,
 they cannot answer differently.
 
+One seam operation carries an owner the reference implementation does not
+need. A custom monitor DOWN tag belongs to the resident that established the
+monitor. The standalone table keeps one scheduler-global map and finds a tag
+from its ref alone; a store-backed owner keeps tags in the observing
+resident's own body, and half of the removal walks' tag lookups are for an
+observer that is not the process being removed. `take_monitor_tag` therefore
+names the observer, and the table ignores it.
+
 ### Move-only tokens for the resident boundary
 
 The types that carry a process across the process/scheduler layer boundary are

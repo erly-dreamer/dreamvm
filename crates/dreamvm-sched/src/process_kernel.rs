@@ -331,6 +331,31 @@ impl ResidentAccess<'_> {
         }
     }
 
+    /// Take the custom DOWN tag one exact observer retained for a monitor.
+    ///
+    /// Tags live in the observing resident's own body, so a lookup that only
+    /// consults the leased resident finds nothing whenever the observer is a
+    /// peer. `ProcessTable` keeps one scheduler-global map and cannot notice
+    /// the difference; the store can, and this is the surface that keeps the
+    /// two answering the same thing.
+    fn take_monitor_tag_of(
+        &mut self,
+        observer: &DreamPid,
+        monitor_ref: &DreamRef,
+    ) -> Option<OffHeapTerm> {
+        if self.is_current_pid(observer) {
+            return self.take_monitor_tag(monitor_ref);
+        }
+        self.with_noncurrent_body_mut(observer, |_, observer| {
+            (
+                observer.monitor_tags.remove(monitor_ref),
+                PeerDisposition::Restore,
+            )
+        })
+        .expect("a monitor tag lookup observes a coherent resident address")
+        .flatten()
+    }
+
     fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
         match self {
             Self::Current(lease) => lease.remove_monitor_tag(monitor_ref),
@@ -505,6 +530,7 @@ impl ResidentCallbackContext<'_, '_> {
                 publish_pending_trap: Self::publish_pending_trap,
                 insert_monitor_tag: Self::insert_monitor_tag,
                 take_monitor_tag: Self::take_monitor_tag,
+                take_monitor_tag_of: Self::take_monitor_tag_of,
                 remove_monitor_tag: Self::remove_monitor_tag,
                 subscribe_signal: Self::subscribe_signal,
                 arm_native_timer: Self::arm_native_timer,
@@ -968,6 +994,14 @@ impl ResidentCallbackContext<'_, '_> {
 
     fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
         self.residents.take_monitor_tag(monitor_ref)
+    }
+
+    fn take_monitor_tag_of(
+        &mut self,
+        observer: &DreamPid,
+        monitor_ref: &DreamRef,
+    ) -> Option<OffHeapTerm> {
+        self.residents.take_monitor_tag_of(observer, monitor_ref)
     }
 
     fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
@@ -2290,7 +2324,7 @@ impl ResidentCallbackContext<'_, '_> {
         let reason = Term::atom_indexed(AtomIndex::pack(reason, 0, 0));
         let object =
             dreamvm_process::signal_queue::name_node_object(name, &self.state.local_node());
-        let down = match self.residents.take_monitor_tag(monitor_ref) {
+        let down = match self.take_monitor_tag_of(observer, monitor_ref) {
             Some(tag) => dreamvm_process::signal_queue::down_message_with_object_tagged(
                 monitor_ref,
                 tag.into_term(),
@@ -7308,7 +7342,21 @@ mod tests {
                 .inbox
                 .peek_all()
                 .iter()
-                .map(|term| format!("{term:?}"))
+                .map(|term| {
+                    // Mailbox terms carry raw pids and refs, and the two VM
+                    // domains mint different ones for the same fixture slot.
+                    // Normalise both to their fixture index, exactly as the
+                    // relationship sets above already do.
+                    let mut rendered = format!("{term:?}");
+                    for (at, pid) in pids.iter().enumerate() {
+                        rendered = rendered.replace(&format!("{pid:?}"), &format!("pid{at}"));
+                    }
+                    for (at, monitor_ref) in refs.iter().enumerate() {
+                        rendered =
+                            rendered.replace(&format!("{monitor_ref:?}"), &format!("ref{at}"));
+                    }
+                    rendered
+                })
                 .collect::<Vec<_>>(),
             links.join(","),
             monitors_out.join(","),
@@ -7346,11 +7394,36 @@ mod tests {
         prepare: impl Fn(usize, &mut dreamvm_process::Process),
         script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
     ) {
+        assert_backends_agree_with_tags(
+            residents,
+            monitor_refs,
+            prepare,
+            |_, _| Vec::new(),
+            script,
+        );
+    }
+
+    /// As [`assert_backends_agree`], with a custom DOWN tag retained by an
+    /// exact resident before the script runs.
+    ///
+    /// The two owners store tags in different places: `ProcessTable` keeps one
+    /// scheduler-global map keyed by ref, while a resident store keeps them in
+    /// the observing resident's own body. Seeding therefore has to name the
+    /// owner even though the reference implementation ignores it, which is the
+    /// whole reason the tag lookups carry one.
+    fn assert_backends_agree_with_tags(
+        residents: usize,
+        monitor_refs: usize,
+        prepare: impl Fn(usize, &mut dreamvm_process::Process),
+        tags: impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
+        script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
+    ) {
         assert_binding_backends_agree(
             ResidentBinding::Current,
             residents,
             monitor_refs,
             &prepare,
+            &tags,
             &script,
         );
         assert_binding_backends_agree(
@@ -7358,6 +7431,7 @@ mod tests {
             residents,
             monitor_refs,
             &prepare,
+            &tags,
             &script,
         );
     }
@@ -7367,6 +7441,7 @@ mod tests {
         residents: usize,
         monitor_refs: usize,
         prepare: &impl Fn(usize, &mut dreamvm_process::Process),
+        tags: &impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
         script: &impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
     ) {
         // Reference: the production table backend.
@@ -7381,6 +7456,13 @@ mod tests {
             );
         }
         let table_refs: Vec<DreamRef> = (0..monitor_refs).map(|_| table.mint_ref()).collect();
+        for at in 0..table_pids.len() {
+            for (monitor_ref, tag) in tags(at, &table_refs) {
+                table
+                    .monitor_tags
+                    .insert(monitor_ref, dreamvm_term::OffHeapTerm::detach(&tag));
+            }
+        }
         let current_key = table
             .local_pid_key(&table_pids[0])
             .expect("the fixture pid is local");
@@ -7444,6 +7526,20 @@ mod tests {
             lease.finish_parked();
         }
         let store_refs: Vec<DreamRef> = (0..monitor_refs).map(|_| state.mint_ref()).collect();
+        for (at, pid) in store_pids.iter().enumerate() {
+            let seeded = tags(at, &store_refs);
+            if seeded.is_empty() {
+                continue;
+            }
+            let mut lease = store
+                .lease_pid(pid)
+                .expect("the store observes its own resident")
+                .expect("the fixture resident is seated");
+            for (monitor_ref, tag) in seeded {
+                lease.insert_monitor_tag(monitor_ref, dreamvm_term::OffHeapTerm::detach(&tag));
+            }
+            lease.finish_parked();
+        }
         let current_key =
             dreamvm_process::LocalPidKey::validated(state.identity_domain(), &store_pids[0])
                 .expect("the fixture pid is local");
@@ -7691,6 +7787,51 @@ mod tests {
                         .is_some()
                 ));
                 out
+            },
+        );
+    }
+
+    #[test]
+    fn backends_agree_on_a_custom_down_tag_retained_by_a_peer_observer() {
+        // `ProcessTable` keeps one scheduler-global tag map, so a lookup by
+        // ref alone always finds the tag no matter which resident established
+        // it. The store keeps tags in the observing resident's body, so an
+        // immediate DOWN for an observer that is not the leased resident has
+        // to reach that observer's own map. Resident 1 is never current under
+        // either binding, which is what makes this the peer arm.
+        assert_backends_agree_with_tags(
+            2,
+            1,
+            |_, _| {},
+            |at, refs| {
+                if at == 1 {
+                    vec![(
+                        refs[0].clone(),
+                        Term::atom(erly_symbols::Atom::known("mine")),
+                    )]
+                } else {
+                    Vec::new()
+                }
+            },
+            |ops, pids, refs| {
+                let noproc = AtomIndex::pack(erly_symbols::Atom::known("noproc"), 0, 0);
+                ops.deliver_immediate_process_down(
+                    &pids[1],
+                    &refs[0],
+                    Term::pid(pids[0].clone()),
+                    noproc.clone(),
+                    Term::atom(erly_symbols::Atom::known("DOWN")),
+                );
+                // A one-shot tag: the second DOWN for the same ref must fall
+                // back to the default under both owners.
+                ops.deliver_immediate_process_down(
+                    &pids[1],
+                    &refs[0],
+                    Term::pid(pids[0].clone()),
+                    noproc,
+                    Term::atom(erly_symbols::Atom::known("DOWN")),
+                );
+                Vec::new()
             },
         );
     }

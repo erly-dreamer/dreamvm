@@ -272,7 +272,11 @@ reaching one panics rather than inventing an owner.
 
 `assert_backends_agree` runs every script through both bindings against the
 same table reference, which is what makes the boundary path as covered as the
-run-slice path.
+run-slice path. It also seeds a custom monitor DOWN tag on a named resident,
+because the two owners store tags in different places: the table keeps one
+global map keyed by ref, while the store keeps them in the observing
+resident's body. An immediate DOWN for a peer observer is the case that
+separates them.
 
 The scheduler-facing `DriveRustProcess::drive` signature receives concrete
 `&mut ResidentOps`. Resident authority for a host drive belongs to the kernel:

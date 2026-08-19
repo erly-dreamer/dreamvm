@@ -80,7 +80,14 @@ pub trait ResidentOwner {
     fn queue_fiber_apply_cancel(&mut self, runner: Pid);
 
     /// Take the custom DOWN tag retained for one monitor ref.
-    fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm>;
+    ///
+    /// `observer` is the resident that established the monitor and therefore
+    /// owns the tag. The standalone table keeps one scheduler-global map and
+    /// ignores it; a store owner keeps tags in the observing resident's own
+    /// body, so without the owner it could only ever find a tag belonging to
+    /// the resident it happens to have leased. Half the exit walk's tag
+    /// lookups are for an observer that is not the exiting process.
+    fn take_monitor_tag(&mut self, observer: &Pid, monitor_ref: &DreamRef) -> Option<OffHeapTerm>;
 
     /// Whether `target`'s current home is this owner.
     fn home_is_local(&self, target: &Pid) -> bool;
