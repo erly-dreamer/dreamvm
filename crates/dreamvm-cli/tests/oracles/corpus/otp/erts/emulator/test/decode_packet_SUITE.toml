@@ -62,13 +62,71 @@ name = "decode_packet_SUITE.erl"
 "packet_size" = "failed"
 "ssl" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"basic" = """
+failed:{badarg,[{erlang,decode_packet,[ssl_tls,<<82,31,124,0,5,101,22,203,54,175,123,34,0,250>>,[]],[{error_info,#{module => erl_erts_errors}}]},{decode_packet_SUITE,decode_pkt,3,[{file,"decode_packet_SUITE.erl"},{line,592}]},{decode_packet_SUITE,basic_pack,4,[{file,"decode_packet_SUITE.erl"},{line,78}]},{decode_packet_SUITE,'-basic/1-fun-2-',1,[{file,"decode_packet_SUITE.erl"},{line,71}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{decode_packet_SUITE,basic,1,[{file,"decode_packet_SUITE.erl"},{line,71}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,decode_packet},{decode_packet_SUITE,decode_pkt,592},{decode_packet_SUITE,basic_pack,78},{decode_packet_SUITE,'-basic/1-fun-2-',71},{lists,foreach_1,2641},{decode_packet_SUITE,basic,71},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"http" = """
+failed:{{badmatch,{ok,{http_header,0,"Content--Type","Content--Type","text/xml; charset=utf-8"},<<"Content---Type: text/xml; charset=utf-8\\r\\nCONTENT-type: text/xml; charset=utf-8\\r\\nOTHER-field: with some text\\r\\nMake-sure-a-LONG-HEaDer-fIeLd-is-fORMATTED-NicelY: with some text\\r\\nMulti-Line: Once upon a time in a land far far away,\\r\\n there lived a princess imprisoned in the highest tower\\r\\n of the most haunted castle.\\r\\n\\r\\nfoo">>}},[{decode_packet_SUITE,http_do,2,[{file,"decode_packet_SUITE.erl"},{line,371}]},{decode_packet_SUITE,http,1,[{file,"decode_packet_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{decode_packet_SUITE,http_do,371},{decode_packet_SUITE,http,309},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ipv6" = """
+failed:{{badmatch,{ok,{http_request,'GET',{absoluteURI,http,<<"[FEDC">>,undefined,<<"/echo_components">>},{1,1}},<<"host: orange\\r\\n\\r\\n">>}},[{decode_packet_SUITE,ipv6,1,[{file,"decode_packet_SUITE.erl"},{line,216}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{decode_packet_SUITE,ipv6,216},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"packet_size" = """
+failed:{badarg,[{erlang,decode_packet,[ssl_tls,<<128,8,1,46,224,101,22,203,54,175,123,34,0,250>>,[{packet_size,0}]],[{error_info,#{module => erl_erts_errors}}]},{decode_packet_SUITE,decode_pkt,3,[{file,"decode_packet_SUITE.erl"},{line,592}]},{decode_packet_SUITE,'-packet_size/1-fun-0-',1,[{file,"decode_packet_SUITE.erl"},{line,237}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{decode_packet_SUITE,packet_size,1,[{file,"decode_packet_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,decode_packet},{decode_packet_SUITE,decode_pkt,592},{decode_packet_SUITE,'-packet_size/1-fun-0-',237},{lists,foreach_1,2641},{decode_packet_SUITE,packet_size,247},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ssl" = """
+failed:{badarg,[{erlang,decode_packet,[ssl_tls,<<25,34,17,0,9,234,189,73,199,1,32,4,0,254,23,123,203,12,234>>,[]],[{error_info,#{module => erl_erts_errors}}]},{decode_packet_SUITE,decode_pkt,3,[{file,"decode_packet_SUITE.erl"},{line,592}]},{decode_packet_SUITE,'-ssl/1-fun-0-',1,[{file,"decode_packet_SUITE.erl"},{line,561}]},{decode_packet_SUITE,ssl,1,[{file,"decode_packet_SUITE.erl"},{line,563}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,decode_packet},{decode_packet_SUITE,decode_pkt,592},{decode_packet_SUITE,'-ssl/1-fun-0-',561},{decode_packet_SUITE,ssl,563},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "basic"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,decode_packet,[ssl_tls,<<82,31,124,0,5,101,22,203,54,175,123,34,0,250>>,[]],[{error_info,#{module => erl_erts_errors}}]},{decode_packet_SUITE,decode_pkt,3,[{file,"decode_packet_SUITE.erl"},{line,592}]},{decode_packet_SUITE,basic_pack,4,[{file,"decode_packet_SUITE.erl"},{line,78}]},{decode_packet_SUITE,'-basic/1-fun-2-',1,[{file,"decode_packet_SUITE.erl"},{line,71}]},{lists, ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -78,6 +136,12 @@ note = """
 case = "http"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{ok,{http_header,0,"Content--Type","Content--Type","text/xml; charset=utf-8"},<<"Content---Type: text/xml; charset=utf-8\\r\\nCONTENT-type: text/xml; charset=utf-8\\r\\nOTHER-field: with some text\\r\\nMake-sure-a-LONG-HEaDer-fIeLd-is-fORMATTED-NicelY: with some text\\r\\nMulti-Line: Once upon a time in a land far far away,\\r\\n there lived a princess imprisoned in the highest tower\\r\\n o ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -87,6 +151,12 @@ note = """
 case = "ipv6"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{ok,{http_request,'GET',{absoluteURI,http,<<"[FEDC">>,undefined,<<"/echo_components">>},{1,1}},<<"host: orange\\r\\n\\r\\n">>}},[{decode_packet_SUITE,ipv6,1,[{file,"decode_packet_SUITE.erl"},{line,216}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -96,6 +166,12 @@ note = """
 case = "packet_size"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,decode_packet,[ssl_tls,<<128,8,1,46,224,101,22,203,54,175,123,34,0,250>>,[{packet_size,0}]],[{error_info,#{module => erl_erts_errors}}]},{decode_packet_SUITE,decode_pkt,3,[{file,"decode_packet_SUITE.erl"},{line,592}]},{decode_packet_SUITE,'-packet_size/1-fun-0-',1,[{file,"decode_packet_SUITE.erl"},{line,237}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{decode_pac ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -105,6 +181,12 @@ note = """
 case = "ssl"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,decode_packet,[ssl_tls,<<25,34,17,0,9,234,189,73,199,1,32,4,0,254,23,123,203,12,234>>,[]],[{error_info,#{module => erl_erts_errors}}]},{decode_packet_SUITE,decode_pkt,3,[{file,"decode_packet_SUITE.erl"},{line,592}]},{decode_packet_SUITE,'-ssl/1-fun-0-',1,[{file,"decode_packet_SUITE.erl"},{line,561}]},{decode_packet_SUITE,ssl,1,[{file,"decode_packet_SUITE.erl"},{line,563}]}, ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

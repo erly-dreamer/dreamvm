@@ -49,3 +49,38 @@ name = "slave_SUITE.erl"
 "start_link_nodedown" = "failed"
 "t_start" = "failed"
 "t_start_link" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"errors" = """
+failed: not_alive,[{slave,start,336},{slave_SUITE,slave_start_link,258},{slave_SUITE,errors,178},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"start_link_nodedown" = """
+failed: not_alive,[{slave,start,336},{slave_SUITE,start_link_nodedown,112},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_start" = """
+failed: not_alive,[{slave,start,336},{slave_SUITE,t_start,140},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_start_link" = """
+failed: not_alive,[{slave,start,336},{slave_SUITE,t_start_link,67},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""

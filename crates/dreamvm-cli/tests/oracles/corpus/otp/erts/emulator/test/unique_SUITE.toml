@@ -38,7 +38,7 @@ name = "unique_SUITE.erl"
 "end_per_suite" = "ok"
 "init_per_suite" = "ok"
 "unique_integer_white_box" = "ok"
-"unique_monotonic_integer_white_box" = "failed"
+"unique_monotonic_integer_white_box" = "ok"
 
 [suite.dream]
 "end_per_suite" = "ok"
@@ -46,13 +46,78 @@ name = "unique_SUITE.erl"
 "unique_integer_white_box" = "failed"
 "unique_monotonic_integer_white_box" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"unique_integer_white_box" = """
+failed:{badarg,[{unique_SUITE,mk_uniqint,2,[{file,"unique_SUITE.erl"},{line,320}]},{unique_SUITE,check_uniqint,2,[{file,"unique_SUITE.erl"},{line,325}]},{unique_SUITE,'-check_unique_integer_around/2-fun-0-',3,[{file,"unique_SUITE.erl"},{line,352}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{unique_SUITE,unique_integer_white_box,1,[{file,"unique_SUITE.erl"},{line,223}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unique_SUITE,mk_uniqint,320},{unique_SUITE,check_uniqint,325},{unique_SUITE,'-check_unique_integer_around/2-fun-0-',352},{lists,foldl,2465},{unique_SUITE,unique_integer_white_box,223},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unique_monotonic_integer_white_box" = """
+failed:[{test_case_failed,noproc},{end_per_testcase,{"Leaked connections",[<node>]}}],[{unique_SUITE,unique_monotonic_integer_white_box}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "unique_integer_white_box"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{unique_SUITE,mk_uniqint,2,[{file,"unique_SUITE.erl"},{line,320}]},{unique_SUITE,check_uniqint,2,[{file,"unique_SUITE.erl"},{line,325}]},{unique_SUITE,'-check_unique_integer_around/2-fun-0-',3,[{file,"unique_SUITE.erl"},{line,352}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{unique_SUITE,unique_integer_white_box,1,[{file,"unique_SUITE.erl"},{line,223}]},{test_server,ts_tc,3, ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 Asserts the INTERNAL structure of erlang:unique_integer/1 values -- how the counter is composed from scheduler id and a per-scheduler sequence. OTP documents the value as opaque and only guarantees uniqueness and, with the monotonic modifier, ordering. DREAM satisfies the documented contract; reproducing C BEAM's internal composition is C-BEAM internal observability under ADR 0016.
+"""
+
+[[suite.divergence]]
+case = "unique_monotonic_integer_white_box"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:[{test_case_failed,noproc},{end_per_testcase,{"Leaked connections",[<node>]}}],[{unique_SUITE,unique_monotonic_integer_white_box}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """

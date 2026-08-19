@@ -29,25 +29,38 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 513
+budget_secs = 509
 
 [[suite]]
 name = "peer_SUITE.erl"
 
 [suite.otp]
-"attached" = "ok"
-"attached_cntrl_channel_handler_crash" = "ok"
+"attached" = "failed"
+"attached #2" = "ok"
+"attached #3" = "ok"
+"attached_cntrl_channel_handler_crash" = "failed"
+"attached_cntrl_channel_handler_crash #2" = "failed"
+"attached_cntrl_channel_handler_crash #3" = "ok"
 "basic" = "ok"
+"basic #2" = "ok"
 "cast" = "ok"
+"cast #2" = "ok"
 "cntrl_channel_handler_crash" = "failed"
+"cntrl_channel_handler_crash #2" = "failed"
+"cntrl_channel_handler_crash #3" = "failed"
 "cntrl_channel_handler_crash_old_release" = "skipped"
+"cntrl_channel_handler_crash_old_release #2" = "skipped"
+"cntrl_channel_handler_crash_old_release #3" = "skipped"
 "detached" = "ok"
+"detached #2" = "ok"
 "dist" = "failed"
 "dist_io_redirect" = "failed"
 "dist_localhost" = "failed"
 "dist_up_down" = "failed"
 "duplicate_name" = "ok"
+"duplicate_name #2" = "ok"
 "dyn_peer" = "ok"
+"dyn_peer #2" = "ok"
 "end_per_group" = "skipped"
 "end_per_suite" = "ok"
 "errors" = "ok"
@@ -55,36 +68,63 @@ name = "peer_SUITE.erl"
 "init_per_group" = "skipped"
 "init_per_suite" = "ok"
 "io_redirect" = "ok"
+"io_redirect #2" = "ok"
 "multi_node" = "ok"
+"multi_node #2" = "ok"
 "old_release" = "skipped"
 "peer_down_boot" = "ok"
 "peer_down_continue" = "failed"
 "peer_down_crash" = "failed"
 "peer_down_crash_tcp" = "failed"
 "peer_states" = "ok"
+"peer_states #2" = "ok"
 "post_process_args" = "failed"
 "shutdown_close" = "ok"
+"shutdown_close #2" = "ok"
+"shutdown_close #3" = "ok"
 "shutdown_halt" = "ok"
+"shutdown_halt #2" = "ok"
+"shutdown_halt #3" = "ok"
 "shutdown_halt_timeout" = "ok"
+"shutdown_halt_timeout #2" = "ok"
+"shutdown_halt_timeout #3" = "ok"
 "shutdown_stop" = "ok"
+"shutdown_stop #2" = "ok"
+"shutdown_stop #3" = "ok"
 "shutdown_stop_timeout" = "ok"
+"shutdown_stop_timeout #2" = "ok"
+"shutdown_stop_timeout #3" = "ok"
 "ssh" = "skipped"
 "stop_peer" = "ok"
+"stop_peer #2" = "ok"
 
 [suite.dream]
-"attached" = "ok"
-"attached_cntrl_channel_handler_crash" = "ok"
+"attached" = "failed"
+"attached #2" = "failed"
+"attached #3" = "ok"
+"attached_cntrl_channel_handler_crash" = "failed"
+"attached_cntrl_channel_handler_crash #2" = "failed"
+"attached_cntrl_channel_handler_crash #3" = "ok"
 "basic" = "failed"
+"basic #2" = "failed"
 "cast" = "failed"
+"cast #2" = "failed"
 "cntrl_channel_handler_crash" = "failed"
+"cntrl_channel_handler_crash #2" = "failed"
+"cntrl_channel_handler_crash #3" = "failed"
 "cntrl_channel_handler_crash_old_release" = "skipped"
+"cntrl_channel_handler_crash_old_release #2" = "skipped"
+"cntrl_channel_handler_crash_old_release #3" = "skipped"
 "detached" = "failed"
+"detached #2" = "failed"
 "dist" = "failed"
 "dist_io_redirect" = "failed"
 "dist_localhost" = "failed"
 "dist_up_down" = "failed"
 "duplicate_name" = "failed"
+"duplicate_name #2" = "failed"
 "dyn_peer" = "failed"
+"dyn_peer #2" = "failed"
 "end_per_group" = "skipped"
 "end_per_suite" = "ok"
 "errors" = "ok"
@@ -92,29 +132,287 @@ name = "peer_SUITE.erl"
 "init_per_group" = "skipped"
 "init_per_suite" = "ok"
 "io_redirect" = "failed"
+"io_redirect #2" = "failed"
 "multi_node" = "failed"
+"multi_node #2" = "failed"
 "old_release" = "skipped"
 "peer_down_boot" = "failed"
 "peer_down_continue" = "failed"
 "peer_down_crash" = "failed"
 "peer_down_crash_tcp" = "failed"
 "peer_states" = "failed"
+"peer_states #2" = "failed"
 "post_process_args" = "failed"
 "shutdown_close" = "failed"
+"shutdown_close #2" = "failed"
+"shutdown_close #3" = "failed"
 "shutdown_halt" = "failed"
+"shutdown_halt #2" = "failed"
+"shutdown_halt #3" = "failed"
 "shutdown_halt_timeout" = "failed"
+"shutdown_halt_timeout #2" = "failed"
+"shutdown_halt_timeout #3" = "failed"
 "shutdown_stop" = "failed"
+"shutdown_stop #2" = "failed"
+"shutdown_stop #3" = "failed"
 "shutdown_stop_timeout" = "failed"
+"shutdown_stop_timeout #2" = "failed"
+"shutdown_stop_timeout #3" = "failed"
 "ssh" = "skipped"
 "stop_peer" = "failed"
+"stop_peer #2" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"attached" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,attached_test,674},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"attached #2" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,attached_test,674},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"attached_cntrl_channel_handler_crash" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,attached_test,674},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"attached_cntrl_channel_handler_crash #2" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,attached_test,674},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"basic" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,basic,312},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"basic #2" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,basic,312},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cast" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,cast,352},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cast #2" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,cast,352},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cntrl_channel_handler_crash" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,cntrl_channel_handler_crash,702},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cntrl_channel_handler_crash #2" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,cntrl_channel_handler_crash,702},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cntrl_channel_handler_crash #3" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,cntrl_channel_handler_crash,702},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cntrl_channel_handler_crash_old_release" = """
+skipped: "No OTP 27 installation found"
+"""
+"cntrl_channel_handler_crash_old_release #2" = """
+skipped: "No OTP 27 installation found"
+"""
+"cntrl_channel_handler_crash_old_release #3" = """
+skipped: "No OTP 27 installation found"
+"""
+"detached" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,detached,366},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"detached #2" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,detached,366},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dist" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,dist,165},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dist_io_redirect" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,dist_io_redirect,254},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dist_localhost" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,dist_localhost,289},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dist_up_down" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,dist_up_down,278},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"duplicate_name" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,duplicate_name,525},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"duplicate_name #2" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,duplicate_name,525},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dyn_peer" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,dyn_peer,396},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dyn_peer #2" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,dyn_peer,396},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"end_per_group" = """
+skipped: 'ssh localhost echo ok' did not return ok
+"""
+"init_debug" = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"init_per_group" = """
+skipped: "'ssh localhost echo ok' did not return ok"
+"""
+"io_redirect" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,io_redirect,496},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"io_redirect #2" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,io_redirect,496},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"multi_node" = """
+failed: timeout,[{peer_SUITE,<path>,516},{peer_SUITE,multi_node,516},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"multi_node #2" = """
+failed: timeout,[{peer_SUITE,<path>,516},{peer_SUITE,multi_node,516},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"old_release" = """
+skipped: "OTP 27 not found"
+"""
+"peer_down_boot" = """
+failed:{{assertException,[{module,peer_SUITE},{line,244},{expression,"peer : start_link(#{connection => standard_io,name => peer : random_name(),args =>[\\"-no_epmd\\"]})"},{pattern,"{exit,{boot_failed,{exit_status,1}},[...]}"},{unexpected_exception,{exit,{boot_failed,{exit_status,2}},[{peer,start_it,2,[{file,"peer.erl"},{line,934}]},{peer_SUITE,peer_down_boot,1,[{file,"peer_SUITE.erl"},{line,245}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}]},[{peer_SUITE,peer_down_boot,1,[{file,"peer_SUITE.erl"},{line,244}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{peer_SUITE,peer_down_boot,244},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"peer_down_continue" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,peer_down_continue,232},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"peer_down_crash" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,peer_down_crash,182},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"peer_down_crash_tcp" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,peer_down_crash_tcp,206},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"peer_states" = """
+failed: timeout,[{peer_SUITE,peer_states,337},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"peer_states #2" = """
+failed: timeout,[{peer_SUITE,peer_states,337},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"post_process_args" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,post_process_args,542},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_close" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_close,439},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_close #2" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_close,439},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_close #3" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_close,439},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_halt" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_halt #2" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_halt #3" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_halt_timeout" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt_timeout,421},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_halt_timeout #2" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt_timeout,421},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_halt_timeout #3" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt_timeout,421},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_stop" = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"shutdown_stop #2" = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"shutdown_stop #3" = """
+failed:{failed,{boot_failed,{exit_status,2}}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_stop,427},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_stop_timeout" = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"shutdown_stop_timeout #2" = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"shutdown_stop_timeout #3" = """
+failed:{failed,{boot_failed,{exit_status,2}}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_stop_timeout,433},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ssh" = """
+skipped: 'ssh localhost echo ok' did not return ok
+"""
+"stop_peer" = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,stop_peer,407},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"stop_peer #2" = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,stop_peer,407},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "attached #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,attached_test,674},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "attached_cntrl_channel_handler_crash #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{peer_SUITE,cntrl_channel_handler_crash_test,1,[{file,"peer_SUITE.erl"},{line,746}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{peer_SUIT ...
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,attached_test,674},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
 
 [[suite.divergence]]
 case = "basic"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,basic,312},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -132,12 +430,33 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "basic #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,basic,312},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "cast"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,cast,352},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -155,12 +474,63 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "cast #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,cast,352},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "cntrl_channel_handler_crash #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{peer_SUITE,cntrl_channel_handler_crash_test,1,[{file,"peer_SUITE.erl"},{line,746}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{peer_SUIT ...
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,cntrl_channel_handler_crash,702},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "cntrl_channel_handler_crash #3"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{peer_SUITE,cntrl_channel_handler_crash_test,1,[{file,"peer_SUITE.erl"},{line,746}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{peer_SUIT ...
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,cntrl_channel_handler_crash,702},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "detached"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,detached,366},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -178,12 +548,48 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "detached #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,detached,366},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "dist_up_down"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{assertEqual,[{module,peer_SUITE},{line,280},{expression,"net_kernel : connect_node(Node)"},{expected,true},{value,false}]},[{peer_SUITE,dist_up_down,1,[{file,"peer_SUITE.erl"},{line,280}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line, ...
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,dist_up_down,278},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "duplicate_name"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,duplicate_name,525},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -201,12 +607,33 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "duplicate_name #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,duplicate_name,525},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "dyn_peer"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,dyn_peer,396},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -227,9 +654,30 @@ currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
+case = "dyn_peer #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,dyn_peer,396},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "init_debug"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -253,6 +701,12 @@ currently the whole reason this suite has no measurement of `peer` at all.
 case = "io_redirect"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,io_redirect,496},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -270,12 +724,33 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "io_redirect #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,io_redirect,496},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "multi_node"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer_SUITE,<path>,516},{peer_SUITE,multi_node,516},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -293,12 +768,33 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "multi_node #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer_SUITE,<path>,516},{peer_SUITE,multi_node,516},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "peer_down_boot"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{assertException,[{module,peer_SUITE},{line,244},{expression,"peer : start_link(#{connection => standard_io,name => peer : random_name(),args =>[\\"-no_epmd\\"]})"},{pattern,"{exit,{boot_failed,{exit_status,1}},[...]}"},{unexpected_exception,{exit,{boot_failed,{exit_status,2}},[{peer,start_it,2,[{file,"peer.erl"},{line,934}]},{peer_SUITE,peer_down_boot,1,[{file,"peer_SUITE.erl"},{line,245}]} ...
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -316,12 +812,33 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "peer_down_crash_tcp"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed: disconnect_timeout,[{peer_SUITE,peer_down_crash_tcp}]
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,peer_down_crash_tcp,206},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "peer_states"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer_SUITE,peer_states,337},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -339,12 +856,33 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "peer_states #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer_SUITE,peer_states,337},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "shutdown_close"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_close,439},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -362,12 +900,48 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "shutdown_close #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_close,439},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shutdown_close #3"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_close,439},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "shutdown_halt"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -385,12 +959,48 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "shutdown_halt #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shutdown_halt #3"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "shutdown_halt_timeout"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt_timeout,421},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -408,12 +1018,48 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "shutdown_halt_timeout #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt_timeout,421},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shutdown_halt_timeout #3"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt_timeout,421},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "shutdown_stop"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -431,12 +1077,48 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "shutdown_stop #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shutdown_stop #3"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{failed,{boot_failed,{exit_status,2}}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_stop,427},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "shutdown_stop_timeout"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -457,9 +1139,45 @@ currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
+case = "shutdown_stop_timeout #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shutdown_stop_timeout #3"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{failed,{boot_failed,{exit_status,2}}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_stop_timeout,433},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "stop_peer"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{peer,start_it,941},{peer_SUITE,stop_peer,407},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Every peer in this suite fails to boot because DREAM's launcher refuses one
@@ -477,4 +1195,19 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+"""
+
+[[suite.divergence]]
+case = "stop_peer #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,stop_peer,407},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """

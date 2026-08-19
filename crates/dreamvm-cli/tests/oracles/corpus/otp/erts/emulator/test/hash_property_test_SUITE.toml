@@ -51,3 +51,29 @@ name = "hash_property_test_SUITE.erl"
 "test_phash2_no_diff" = "ok"
 "test_phash2_no_diff_between_versions" = "skipped"
 "test_phash2_no_diff_long" = "ok"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"test_phash2_no_diff_between_versions" = """
+skipped:[82,101,108,101,97,115,101,32,"27_latest",32,110,111,116,32,97,118,97,105,108,97,98,108,101,10]
+"""

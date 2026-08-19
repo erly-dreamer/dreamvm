@@ -73,6 +73,27 @@ the divergent Elixir baselines, each non-pass classified. Do it on a binary
 whose md5 is captured before the run and re-checked after -- rebuilding under a
 running corpus silently invalidates it.
 
+### Re-record the two corpus throughput benchmarks on an idle host
+
+`socket_ttest_SUITE` and `socket_traffic_SUITE` still carry baselines written
+before reasons were compared, so their symmetric failures are counted as
+agreement and `corpus run` has no recorded reason to check them against. They
+were held back from the reason re-record deliberately: their verdicts encode
+what the host achieved inside a timetrap, and on a machine whose load ranged to
+127 on 32 cores the reference column itself moved on 100 and 38 cases. A fresh
+record taken under that would be noise rather than measurement. Re-record both
+on an idle host, then confirm the reference column is stable across two runs
+before trusting either.
+
+### Three corpus suites stopped finishing
+
+`efile_SUITE`, `socket_SUITE` and `shell_SUITE` now record as partial where
+they previously ran to the end. `efile_SUITE` aborts on a serial re-record too,
+so it is not a load artifact; the other two were not isolated and could be
+either. A partial record measures nothing, so each of the three is out of
+agreement and divergence counting until the abort is fixed or classified in its
+`[incomplete]` table.
+
 <a id="1-the-interop-buildout"></a>
 
 ### The interop buildout

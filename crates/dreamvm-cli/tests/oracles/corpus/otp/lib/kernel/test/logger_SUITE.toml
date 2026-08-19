@@ -91,7 +91,7 @@ name = "logger_SUITE.erl"
 "log_no_levels" = "ok"
 "macros" = "ok"
 "multiple_handlers" = "ok"
-"other_node" = "failed"
+"other_node" = "ok"
 "pathological" = "ok"
 "pretty_print" = "ok"
 "process_metadata" = "ok"
@@ -102,13 +102,68 @@ name = "logger_SUITE.erl"
 "start_stop" = "ok"
 "via_logger_process" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"app_config" = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_SUITE,app_config,1,[{file,"logger_SUITE.erl"},{line,1045}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_SUITE,app_config,1045},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"handler_failed" = """
+failed:{{badmatch,{error,{handler_not_added,{callback_crashed,{error,undef,[{nomodule,adding_handler,[nomodule],[]}]}}}}},[{logger_SUITE,handler_failed,1,[{file,"logger_SUITE.erl"},{line,670}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_SUITE,handler_failed,670},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"kernel_config" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_SUITE,kernel_config,1,[{file,"logger_SUITE.erl"},{line,1112}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_SUITE,kernel_config,1112},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"via_logger_process" = """
+failed:{test_case_failed,{timeout,no_log,{messages,[]}}},[{logger_SUITE,via_logger_process,941},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "app_config"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_SUITE,app_config,1,[{file,"logger_SUITE.erl"},{line,1045}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_SUITE,app_config,1045},{test_server,ts_tc,1799},{test_server,run_test_cas ...
+"""
 classification = "ADDRESS"
 note = """
 The peer node started for this case is not reachable: the case fails on
@@ -137,6 +192,12 @@ name and cookie, so it may be describing a different path.
 case = "handler_failed"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,{handler_not_added,{callback_crashed,{error,undef,[{nomodule,adding_handler,[nomodule],[]}]}}}}},[{logger_SUITE,handler_failed,1,[{file,"logger_SUITE.erl"},{line,670}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240 ...
+"""
 classification = "ADDRESS"
 note = """
 Adding a deliberately broken handler gives the wrong error. The case expects
@@ -154,6 +215,12 @@ of one.
 case = "kernel_config"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_SUITE,kernel_config,1,[{file,"logger_SUITE.erl"},{line,1112}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_SUITE,kernel_config,1112},{test_server,ts_tc,1799},{ ...
+"""
 classification = "ADDRESS"
 note = """
 The peer node started for this case is not reachable: the case fails on
@@ -179,25 +246,15 @@ name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
-case = "other_node"
-otp = "ok"
-dream = "failed"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-"""
-
-[[suite.divergence]]
 case = "via_logger_process"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{timeout,no_log,{messages,[]}}},[{logger_SUITE,via_logger_process,941},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 A log event routed through the `logger` process itself never reaches the

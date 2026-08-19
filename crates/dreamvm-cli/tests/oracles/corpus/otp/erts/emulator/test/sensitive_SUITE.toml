@@ -66,13 +66,80 @@ name = "sensitive_SUITE.erl"
 "t_process_display" = "failed"
 "t_process_info" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"meta_trace" = """
+failed:{{badmatch,[]},[{sensitive_SUITE,meta_trace,1,[{file,"sensitive_SUITE.erl"},{line,265}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,meta_trace,265},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"proc_trace" = """
+failed:{{badmatch,[{trace,<pid>,spawn,<pid>,{erlang,apply,[#Fun<>,[]]}},{trace,<pid>,register,arne},{trace,<pid>,unregister,arne},{trace,<pid>,spawn,<pid>,{erlang,apply,[#Fun<>,[]]}},{trace,<pid>,getting_linked,<pid>},{trace,<pid>,getting_unlinked,<pid>},{trace,<pid>,spawn,<pid>,{erlang,apply,[#Fun<>,[]]}},{trace,<pid>,link,<pid>}]},[{sensitive_SUITE,proc_trace,1,[{file,"sensitive_SUITE.erl"},{line,188}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,proc_trace,188},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"running_trace" = """
+failed:{{badmatch,[{trace,<pid>,in,{test_server,run_test_case_msgloop,1}}]},[{sensitive_SUITE,running_trace,1,[{file,"sensitive_SUITE.erl"},{line,294}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,running_trace,294},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"save_calls" = """
+failed:{{badmatch,[]},[{sensitive_SUITE,save_calls,1,[{file,"sensitive_SUITE.erl"},{line,456}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,save_calls,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_trace" = """
+failed:{{badmatch,[{trace,<pid>,send,before,<pid>},{trace,<pid>,send,before,<pid>},{trace,<pid>,send,after1,<pid>},{trace,<pid>,send,after2,<pid>},{trace,<pid>,send,after2,<pid>}]},[{sensitive_SUITE,send_trace,1,[{file,"sensitive_SUITE.erl"},{line,109}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,send_trace,109},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"seq_trace" = """
+failed:{{badmatch,[{seq_trace,17,{print,{0,1},<pid>,[],"trace started"}},{seq_trace,17,{send,{0,2},<pid>,<pid>,{<pid>,hello}}},{seq_trace,17,{'receive',{0,2},<pid>,<pid>,{<pid>,hello}}},{seq_trace,17,{send,{2,3},<pid>,<pid>,{reply,hello}}},{seq_trace,17,{'receive',{2,3},<pid>,<pid>,{reply,hello}}}]},[{sensitive_SUITE,seq_trace,1,[{file,"sensitive_SUITE.erl"},{line,362}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,seq_trace,362},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_process_display" = """
+failed:{{badmatch,<<"=proc_stack:<pid>\\nProgram counter: erlang:apply/2\\narity = 2\\nSpawned as: erlang:apply/2\\ndone\\n">>},[{sensitive_SUITE,t_process_display,1,[{file,"sensitive_SUITE.erl"},{line,430}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,t_process_display,430},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_process_info" = """
+failed:{{badmatch,<path>},[{sensitive_SUITE,t_process_info_suppressed,1,[{file,"sensitive_SUITE.erl"},{line,406}]},{sensitive_SUITE,t_process_info,1,[{file,"sensitive_SUITE.erl"},{line,393}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,t_process_info_suppressed,406},{sensitive_SUITE,t_process_info,393},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "meta_trace"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[]},[{sensitive_SUITE,meta_trace,1,[{file,"sensitive_SUITE.erl"},{line,265}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,meta_trace,265},{test_server,ts_tc,1799},{test_server,run_test_case_eval1, ...
+"""
 classification = "ADDRESS"
 note = """
 `process_flag(sensitive, true)` does not hide everything it is supposed to
@@ -103,6 +170,12 @@ disclosure rather than a cosmetic difference.
 case = "proc_trace"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{trace,<pid>,spawn,<pid>,{erlang,apply,[#Fun<>,[]]}},{trace,<pid>,register,arne},{trace,<pid>,unregister,arne},{trace,<pid>,spawn,<pid>,{erlang,apply,[#Fun<>,[]]}},{trace,<pid>,getting_linked,<pid>},{trace,<pid>,getting_unlinked,<pid>},{trace,<pid>,spawn,<pid>,{erlang,apply,[#Fun<>,[]]}},{trace,<pid>,link,<pid>}]},[{sensitive_SUITE,proc_trace,1,[{file,"sensitive_SUITE.erl"},{lin ...
+"""
 classification = "ADDRESS"
 note = """
 `process_flag(sensitive, true)` does not hide everything it is supposed to
@@ -133,6 +206,12 @@ disclosure rather than a cosmetic difference.
 case = "running_trace"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{trace,<pid>,in,{test_server,run_test_case_msgloop,1}}]},[{sensitive_SUITE,running_trace,1,[{file,"sensitive_SUITE.erl"},{line,294}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,running_trace,294 ...
+"""
 classification = "ADDRESS"
 note = """
 `process_flag(sensitive, true)` does not hide everything it is supposed to
@@ -163,6 +242,12 @@ disclosure rather than a cosmetic difference.
 case = "save_calls"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[]},[{sensitive_SUITE,save_calls,1,[{file,"sensitive_SUITE.erl"},{line,456}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{sensitive_SUITE,save_calls,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1, ...
+"""
 classification = "ADDRESS"
 note = """
 `process_flag(sensitive, true)` does not hide everything it is supposed to
@@ -193,6 +278,12 @@ disclosure rather than a cosmetic difference.
 case = "send_trace"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{trace,<pid>,send,before,<pid>},{trace,<pid>,send,before,<pid>},{trace,<pid>,send,after1,<pid>},{trace,<pid>,send,after2,<pid>},{trace,<pid>,send,after2,<pid>}]},[{sensitive_SUITE,send_trace,1,[{file,"sensitive_SUITE.erl"},{line,109}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_ser ...
+"""
 classification = "ADDRESS"
 note = """
 `process_flag(sensitive, true)` does not hide everything it is supposed to
@@ -223,6 +314,12 @@ disclosure rather than a cosmetic difference.
 case = "seq_trace"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{seq_trace,17,{print,{0,1},<pid>,[],"trace started"}},{seq_trace,17,{send,{0,2},<pid>,<pid>,{<pid>,hello}}},{seq_trace,17,{'receive',{0,2},<pid>,<pid>,{<pid>,hello}}},{seq_trace,17,{send,{2,3},<pid>,<pid>,{reply,hello}}},{seq_trace,17,{'receive',{2,3},<pid>,<pid>,{reply,hello}}}]},[{sensitive_SUITE,seq_trace,1,[{file,"sensitive_SUITE.erl"},{line,362}]},{test_server,ts_tc,3,[{fil ...
+"""
 classification = "ADDRESS"
 note = """
 `process_flag(sensitive, true)` does not hide everything it is supposed to
@@ -253,6 +350,12 @@ disclosure rather than a cosmetic difference.
 case = "t_process_display"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,<<"=proc_stack:<pid>\\nProgram counter: erlang:apply/2\\narity = 2\\nSpawned as: erlang:apply/2\\ndone\\n">>},[{sensitive_SUITE,t_process_display,1,[{file,"sensitive_SUITE.erl"},{line,430}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"}, ...
+"""
 classification = "ADDRESS"
 note = """
 `process_flag(sensitive, true)` does not hide everything it is supposed to
@@ -283,6 +386,12 @@ disclosure rather than a cosmetic difference.
 case = "t_process_info"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,<path>},[{sensitive_SUITE,t_process_info_suppressed,1,[{file,"sensitive_SUITE.erl"},{line,406}]},{sensitive_SUITE,t_process_info,1,[{file,"sensitive_SUITE.erl"},{line,393}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}] ...
+"""
 classification = "ADDRESS"
 note = """
 `process_flag(sensitive, true)` does not hide everything it is supposed to

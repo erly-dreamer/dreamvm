@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 330
+budget_secs = 548
 
 [[suite]]
 name = "binary_module_SUITE.erl"
@@ -80,13 +80,71 @@ name = "binary_module_SUITE.erl"
 "referenced" = "ok"
 "scope_return" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"copy" = """
+failed:{badarg,[{binary_module_SUITE,copy,1,[{file,"binary_module_SUITE.erl"},{line,831}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_module_SUITE,copy,831},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"doctests" = """
+failed:{{1,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ct_doctest,run_module_docs,505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"interesting" = """
+failed:{badarg,[{binary,replace,[<<1,2,3,4,5,6,7,8>>,[<<4,5>>,<<pid>>,<<"\\b">>],#Fun<>,[]],[{error_info,#{module => erl_stdlib_errors}}]},{binary_module_SUITE,do_interesting,1,[{file,"binary_module_SUITE.erl"},{line,535}]},{binary_module_SUITE,interesting,1,[{file,"binary_module_SUITE.erl"},{line,383}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary,replace},{binary_module_SUITE,do_interesting,535},{binary_module_SUITE,interesting,383},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"longest_common_trap" = """
+failed:{badarg,[{binary_module_SUITE,longest_common_trap,1,[{file,"binary_module_SUITE.erl"},{line,279}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_module_SUITE,longest_common_trap,279},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"random_ref_comp" = """
+failed:{badarg,[{binary_module_SUITE,random_ref_comp,1,[{file,"binary_module_SUITE.erl"},{line,1022}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_module_SUITE,random_ref_comp,1022},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "copy"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{binary_module_SUITE,copy,1,[{file,"binary_module_SUITE.erl"},{line,831}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_module_SUITE,copy,831},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{ ...
+"""
 classification = "ADDRESS"
 note = """
 `erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
@@ -119,6 +177,12 @@ something real to set.
 case = "doctests"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{1,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ct_doctest,run_module_docs,505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{t ...
+"""
 classification = "ADDRESS"
 note = """
 One remaining doctest, `binary:replace/4` with a FUN replacement:
@@ -140,6 +204,12 @@ implements in Erlang, now supplied.
 case = "interesting"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{binary,replace,[<<1,2,3,4,5,6,7,8>>,[<<4,5>>,<<pid>>,<<"\\b">>],#Fun<>,[]],[{error_info,#{module => erl_stdlib_errors}}]},{binary_module_SUITE,do_interesting,1,[{file,"binary_module_SUITE.erl"},{line,535}]},{binary_module_SUITE,interesting,1,[{file,"binary_module_SUITE.erl"},{line,383}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6 ...
+"""
 classification = "ADDRESS"
 note = """
 `binary:replace(Subject, Pattern, Fun, Options)` with a fun replacement raises
@@ -162,6 +232,12 @@ implementation in `dreamvm-bif-erlang/src/binary_mod.rs`.
 case = "longest_common_trap"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{binary_module_SUITE,longest_common_trap,1,[{file,"binary_module_SUITE.erl"},{line,279}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_module_SUITE,longest_common_trap,279},{test_server,ts_tc,1799},{test_serv ...
+"""
 classification = "ADDRESS"
 note = """
 `erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
@@ -177,6 +253,12 @@ the `binary` BIFs first, the debug knob second.
 case = "random_ref_comp"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{binary_module_SUITE,random_ref_comp,1,[{file,"binary_module_SUITE.erl"},{line,1022}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_module_SUITE,random_ref_comp,1022},{test_server,ts_tc,1799},{test_server,run ...
+"""
 classification = "ADDRESS"
 note = """
 `erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`

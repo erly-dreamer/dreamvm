@@ -29,51 +29,49 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 304
+budget_secs = 281
 
 [[suite]]
 name = "gen_sctp_SUITE.erl"
 
 [suite.otp]
-"active_n" = "ok"
-"api_connect_init" = "ok"
-"api_connectx_init" = "ok"
-"api_listen" = "ok"
-"api_open_close" = "ok"
-"api_opts" = "ok"
-"basic" = "ok"
-"basic_stream" = "ok"
-"buffers" = "ok"
-"def_sndrcvinfo" = "ok"
-"default_options" = "ok"
-"end_per_group" = "ok"
-"end_per_suite" = "ok"
-"implicit_inet6" = "ok"
-"init_per_group" = "ok"
-"init_per_suite" = "ok"
-"names_multihoming_ipv4" = "ok"
-"names_multihoming_ipv6" = "ok"
-"names_unihoming_ipv4" = "ok"
-"names_unihoming_ipv6" = "ok"
-"non_block_send" = "ok"
-"open_multihoming_ipv4_and_ipv6_socket" = "ok"
-"open_multihoming_ipv4_socket" = "ok"
-"open_multihoming_ipv6_socket" = "ok"
-"open_unihoming_ipv6_socket" = "ok"
-"peeloff_active_n" = "ok"
-"peeloff_active_once_ipv4" = "ok"
-"peeloff_active_once_ipv6" = "ok"
-"peeloff_active_true" = "ok"
-"recv_close" = "ok"
-"send_block" = "ok"
-"t_simple_link_local_sockaddr_in6_send_recv" = "ok"
+"active_n" = "skipped"
+"api_connect_init" = "skipped"
+"api_connectx_init" = "skipped"
+"api_listen" = "skipped"
+"api_open_close" = "skipped"
+"api_opts" = "skipped"
+"basic" = "skipped"
+"basic_stream" = "skipped"
+"buffers" = "skipped"
+"def_sndrcvinfo" = "skipped"
+"default_options" = "skipped"
+"end_per_suite" = "skipped"
+"implicit_inet6" = "skipped"
+"init_per_suite" = "skipped"
+"names_multihoming_ipv4" = "skipped"
+"names_multihoming_ipv6" = "skipped"
+"names_unihoming_ipv4" = "skipped"
+"names_unihoming_ipv6" = "skipped"
+"non_block_send" = "skipped"
+"open_multihoming_ipv4_and_ipv6_socket" = "skipped"
+"open_multihoming_ipv4_socket" = "skipped"
+"open_multihoming_ipv6_socket" = "skipped"
+"open_unihoming_ipv6_socket" = "skipped"
+"peeloff_active_n" = "skipped"
+"peeloff_active_once_ipv4" = "skipped"
+"peeloff_active_once_ipv6" = "skipped"
+"peeloff_active_true" = "skipped"
+"recv_close" = "skipped"
+"send_block" = "skipped"
+"t_simple_link_local_sockaddr_in6_send_recv" = "skipped"
 "t_simple_link_local_sockaddr_in_send_recv" = "skipped"
-"t_simple_local_sockaddr_in6_send_recv" = "ok"
-"t_simple_local_sockaddr_in_connectx_init" = "ok"
-"t_simple_local_sockaddr_in_send_recv" = "ok"
-"xfer_active" = "ok"
-"xfer_min" = "ok"
-"xfer_stream_min" = "ok"
+"t_simple_local_sockaddr_in6_send_recv" = "skipped"
+"t_simple_local_sockaddr_in_connectx_init" = "skipped"
+"t_simple_local_sockaddr_in_send_recv" = "skipped"
+"xfer_active" = "skipped"
+"xfer_min" = "skipped"
+"xfer_stream_min" = "skipped"
 
 [suite.dream]
 "active_n" = "failed"
@@ -93,36 +91,157 @@ name = "gen_sctp_SUITE.erl"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "names_multihoming_ipv4" = "failed"
-"names_multihoming_ipv6" = "failed"
+"names_multihoming_ipv6" = "skipped"
 "names_unihoming_ipv4" = "failed"
 "names_unihoming_ipv6" = "failed"
 "non_block_send" = "failed"
-"open_multihoming_ipv4_and_ipv6_socket" = "failed"
+"open_multihoming_ipv4_and_ipv6_socket" = "skipped"
 "open_multihoming_ipv4_socket" = "failed"
-"open_multihoming_ipv6_socket" = "failed"
+"open_multihoming_ipv6_socket" = "skipped"
 "open_unihoming_ipv6_socket" = "ok"
 "peeloff_active_n" = "failed"
 "peeloff_active_once_ipv4" = "failed"
-"peeloff_active_once_ipv6" = "failed"
+"peeloff_active_once_ipv6" = "skipped"
 "peeloff_active_true" = "failed"
 "recv_close" = "failed"
 "send_block" = "ok"
-"t_simple_link_local_sockaddr_in6_send_recv" = "failed"
+"t_simple_link_local_sockaddr_in6_send_recv" = "skipped"
 "t_simple_link_local_sockaddr_in_send_recv" = "skipped"
-"t_simple_local_sockaddr_in6_send_recv" = "failed"
+"t_simple_local_sockaddr_in6_send_recv" = "skipped"
 "t_simple_local_sockaddr_in_connectx_init" = "skipped"
 "t_simple_local_sockaddr_in_send_recv" = "failed"
 "xfer_active" = "ok"
 "xfer_min" = "failed"
 "xfer_stream_min" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"active_n" = """
+failed:{badarg,[{gen_sctp_SUITE,do_active_n,1,[{file,"gen_sctp_SUITE.erl"},{line,1393}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,do_active_n,1393},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"api_connect_init" = """
+failed:{badarg,[{gen_sctp_SUITE,api_connect_init,1,[{file,"gen_sctp_SUITE.erl"},{line,1079}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,api_connect_init,1079},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"api_connectx_init" = """
+skipped: "sctp_connectx unsupported"
+"""
+"api_listen" = """
+failed:{badarg,[{gen_sctp_SUITE,api_listen,1,[{file,"gen_sctp_SUITE.erl"},{line,1023}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,api_listen,1023},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"def_sndrcvinfo" = """
+failed:{{badmatch,{sctp_sndrcvinfo,0,0,[],18,0,0,0,0,0}},[{gen_sctp_SUITE,do_def_sndrcvinfo,1,[{file,"gen_sctp_SUITE.erl"},{line,833}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,do_def_sndrcvinfo,833},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"implicit_inet6" = """
+failed:{{case_clause,{error,nxdomain}},[{gen_sctp_SUITE,do_implicit_inet6,1,[{file,"gen_sctp_SUITE.erl"},{line,1213}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,do_implicit_inet6,1213},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"names_multihoming_ipv4" = """
+failed:{test_case_failed,{unexpected_error,{sctp_assoc_change,cant_assoc,0,0,0,0}}},[{gen_sctp_SUITE,do_open_and_connect,2385},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"names_multihoming_ipv6" = """
+skipped: "Need 2 inet6 address(es)found only 1:[{0,0,0,0,0,0,0,1}]\\n"
+"""
+"names_unihoming_ipv4" = """
+failed:{function_clause,[{prim_inet,socknames,[#Ref<>,{sctp_assoc_change,comm_up,0,10,10,64}],[{file,"prim_inet.erl"},{line,992}]},{gen_sctp_SUITE,'-do_names/3-fun-0-',6,[{file,"gen_sctp_SUITE.erl"},{line,2203}]},{gen_sctp_SUITE,do_open_and_connect,3,[{file,"gen_sctp_SUITE.erl"},{line,2391}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{prim_inet,socknames,992},{gen_sctp_SUITE,'-do_names/3-fun-0-',2203},{gen_sctp_SUITE,do_open_and_connect,2391},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"names_unihoming_ipv6" = """
+failed:{function_clause,[{prim_inet,socknames,[#Ref<>,{sctp_assoc_change,comm_up,0,10,10,66}],[{file,"prim_inet.erl"},{line,992}]},{gen_sctp_SUITE,'-do_names/3-fun-0-',6,[{file,"gen_sctp_SUITE.erl"},{line,2203}]},{gen_sctp_SUITE,do_open_and_connect,3,[{file,"gen_sctp_SUITE.erl"},{line,2391}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{prim_inet,socknames,992},{gen_sctp_SUITE,'-do_names/3-fun-0-',2203},{gen_sctp_SUITE,do_open_and_connect,2391},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"non_block_send" = """
+failed: testcase_aborted_or_killed,unknown_location
+"""
+"open_multihoming_ipv4_and_ipv6_socket" = """
+skipped: "Need 2 inet6 address(es)found only 1:[{0,0,0,0,0,0,0,1}]\\n"
+"""
+"open_multihoming_ipv4_socket" = """
+failed:{test_case_failed,{unexpected_error,{sctp_assoc_change,cant_assoc,0,0,0,0}}},[{gen_sctp_SUITE,do_open_and_connect,2385},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"open_multihoming_ipv6_socket" = """
+skipped: "Need 2 inet6 address(es)found only 1:[{0,0,0,0,0,0,0,1}]\\n"
+"""
+"peeloff_active_n" = """
+failed:{{badmatch,[{priority,0},{sctp_nodelay,true},{linger,{true,7}}]},[{gen_sctp_SUITE,peeloff,3,[{file,"gen_sctp_SUITE.erl"},{line,1952}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,peeloff,1952},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"peeloff_active_once_ipv4" = """
+failed:{{badmatch,[{priority,0},{sctp_nodelay,true},{linger,{true,7}}]},[{gen_sctp_SUITE,peeloff,3,[{file,"gen_sctp_SUITE.erl"},{line,1952}]},{gen_sctp_SUITE,'-peeloff_active_once_ipv4/1-fun-2-',2,[{file,"gen_sctp_SUITE.erl"},{line,1806}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,peeloff,1952},{gen_sctp_SUITE,'-peeloff_active_once_ipv4/1-fun-2-',1806},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"peeloff_active_once_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"peeloff_active_true" = """
+failed:{{badmatch,[{priority,0},{sctp_nodelay,true},{linger,{true,7}}]},[{gen_sctp_SUITE,peeloff,3,[{file,"gen_sctp_SUITE.erl"},{line,1952}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,peeloff,1952},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"recv_close" = """
+failed:{badarg,[{gen_sctp_SUITE,recv_close,1,[{file,"gen_sctp_SUITE.erl"},{line,2430}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,recv_close,2430},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_simple_link_local_sockaddr_in6_send_recv" = """
+skipped: "IPv6 Not Supported"
+"""
+"t_simple_link_local_sockaddr_in_send_recv" = """
+skipped: "No link local address"
+"""
+"t_simple_local_sockaddr_in6_send_recv" = """
+skipped: "IPv6 Not Supported"
+"""
+"t_simple_local_sockaddr_in_connectx_init" = """
+skipped: "sctp_connectx unsupported"
+"""
+"t_simple_local_sockaddr_in_send_recv" = """
+failed:{unexpected_server_failure,{open_failure,{error,badarg,[{gen_sctp_SUITE,'-do_simple_sockaddr_send_recv/2-fun-0-',2,[{file,"gen_sctp_SUITE.erl"},{line,2641}]}]}}},[{gen_sctp_SUITE,do_simple_sockaddr_send_recv,2753},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"xfer_min" = """
+failed:{{badmatch,[{recv_avg,0},{recv_cnt,0},{recv_max,0},{recv_oct,0}]},[{gen_sctp_SUITE,do_xfer_min,2,[{file,"gen_sctp_SUITE.erl"},{line,424}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,do_xfer_min,424},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"xfer_stream_min" = """
+failed:{test_case_failed,{unexpected_error,einval}},[{gen_sctp_SUITE,log_ok,3704},{gen_sctp_SUITE,do_xfer_stream_min,1573},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "active_n"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{badarg,[{gen_sctp_SUITE,do_active_n,1,[{file,"gen_sctp_SUITE.erl"},{line,1393}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,do_active_n, ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -141,8 +260,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "api_connect_init"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{badarg,[{gen_sctp_SUITE,api_connect_init,1,[{file,"gen_sctp_SUITE.erl"},{line,1079}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,api_connect_init,1079},{test_server,ts_tc,1799},{test_server,run_test_case_ev ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -161,8 +286,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "api_connectx_init"
-otp = "ok"
+otp = "skipped"
 dream = "skipped"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+skipped: "sctp_connectx unsupported"
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -181,8 +312,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "api_listen"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{badarg,[{gen_sctp_SUITE,api_listen,1,[{file,"gen_sctp_SUITE.erl"},{line,1023}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,api_listen,1023},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{t ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -197,12 +334,93 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+"""
+
+[[suite.divergence]]
+case = "api_open_close"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "api_opts"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "basic"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "basic_stream"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "buffers"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "def_sndrcvinfo"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{{badmatch,{sctp_sndrcvinfo,0,0,[],18,0,0,0,0,0}},[{gen_sctp_SUITE,do_def_sndrcvinfo,1,[{file,"gen_sctp_SUITE.erl"},{line,833}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl" ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -217,12 +435,60 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+"""
+
+[[suite.divergence]]
+case = "default_options"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "end_per_group"
+otp = "absent"
+dream = "ok"
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "end_per_suite"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "implicit_inet6"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{{case_clause,{error,nxdomain}},[{gen_sctp_SUITE,do_implicit_inet6,1,[{file,"gen_sctp_SUITE.erl"},{line,1213}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]} ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -240,9 +506,42 @@ whether SCTP works.
 """
 
 [[suite.divergence]]
+case = "init_per_group"
+otp = "absent"
+dream = "ok"
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "init_per_suite"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: "SCTP not supported on this machine"
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "names_multihoming_ipv4"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_error,{sctp_assoc_change,cant_assoc,0,0,0,0}}},[{gen_sctp_SUITE,do_open_and_connect,2385},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -261,8 +560,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "names_multihoming_ipv6"
-otp = "ok"
-dream = "failed"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+skipped: "Need 2 inet6 address(es)found only 1:[{0,0,0,0,0,0,0,1}]\\n"
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -281,8 +586,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "names_unihoming_ipv4"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{function_clause,[{prim_inet,socknames,[#Ref<>,{sctp_assoc_change,comm_up,0,10,10,64}],[{file,"prim_inet.erl"},{line,992}]},{gen_sctp_SUITE,'-do_names/3-fun-0-',6,[{file,"gen_sctp_SUITE.erl"},{line,2203}]},{gen_sctp_SUITE,do_open_and_connect,3,[{file,"gen_sctp_SUITE.erl"},{line,2391}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"te ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -301,8 +612,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "names_unihoming_ipv6"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{function_clause,[{prim_inet,socknames,[#Ref<>,{sctp_assoc_change,comm_up,0,10,10,66}],[{file,"prim_inet.erl"},{line,992}]},{gen_sctp_SUITE,'-do_names/3-fun-0-',6,[{file,"gen_sctp_SUITE.erl"},{line,2203}]},{gen_sctp_SUITE,do_open_and_connect,3,[{file,"gen_sctp_SUITE.erl"},{line,2391}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"te ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -321,8 +638,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "non_block_send"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed: testcase_aborted_or_killed,unknown_location
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -341,8 +664,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "open_multihoming_ipv4_and_ipv6_socket"
-otp = "ok"
-dream = "failed"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+skipped: "Need 2 inet6 address(es)found only 1:[{0,0,0,0,0,0,0,1}]\\n"
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -361,8 +690,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "open_multihoming_ipv4_socket"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_error,{sctp_assoc_change,cant_assoc,0,0,0,0}}},[{gen_sctp_SUITE,do_open_and_connect,2385},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -381,8 +716,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "open_multihoming_ipv6_socket"
-otp = "ok"
-dream = "failed"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+skipped: "Need 2 inet6 address(es)found only 1:[{0,0,0,0,0,0,0,1}]\\n"
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -400,9 +741,30 @@ whether SCTP works.
 """
 
 [[suite.divergence]]
+case = "open_unihoming_ipv6_socket"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "peeloff_active_n"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{{badmatch,[{priority,0},{sctp_nodelay,true},{linger,{true,7}}]},[{gen_sctp_SUITE,peeloff,3,[{file,"gen_sctp_SUITE.erl"},{line,1952}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serve ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -421,8 +783,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "peeloff_active_once_ipv4"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{{badmatch,[{priority,0},{sctp_nodelay,true},{linger,{true,7}}]},[{gen_sctp_SUITE,peeloff,3,[{file,"gen_sctp_SUITE.erl"},{line,1952}]},{gen_sctp_SUITE,'-peeloff_active_once_ipv4/1-fun-2-',2,[{file,"gen_sctp_SUITE.erl"},{line,1806}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_ev ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -441,8 +809,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "peeloff_active_once_ipv6"
-otp = "ok"
-dream = "failed"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -461,8 +835,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "peeloff_active_true"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{{badmatch,[{priority,0},{sctp_nodelay,true},{linger,{true,7}}]},[{gen_sctp_SUITE,peeloff,3,[{file,"gen_sctp_SUITE.erl"},{line,1952}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serve ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -481,8 +861,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "recv_close"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{badarg,[{gen_sctp_SUITE,recv_close,1,[{file,"gen_sctp_SUITE.erl"},{line,2430}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_sctp_SUITE,recv_close,2430},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{t ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -497,12 +883,33 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+"""
+
+[[suite.divergence]]
+case = "send_block"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "t_simple_link_local_sockaddr_in6_send_recv"
-otp = "ok"
-dream = "failed"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -520,9 +927,30 @@ whether SCTP works.
 """
 
 [[suite.divergence]]
+case = "t_simple_link_local_sockaddr_in_send_recv"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+skipped: "No link local address"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "t_simple_local_sockaddr_in6_send_recv"
-otp = "ok"
-dream = "failed"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -541,8 +969,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "t_simple_local_sockaddr_in_connectx_init"
-otp = "ok"
+otp = "skipped"
 dream = "skipped"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+skipped: "sctp_connectx unsupported"
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -561,8 +995,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "t_simple_local_sockaddr_in_send_recv"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{unexpected_server_failure,{open_failure,{error,badarg,[{gen_sctp_SUITE,'-do_simple_sockaddr_send_recv/2-fun-0-',2,[{file,"gen_sctp_SUITE.erl"},{line,2641}]}]}}},[{gen_sctp_SUITE,do_simple_sockaddr_send_recv,2753},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -580,9 +1020,30 @@ whether SCTP works.
 """
 
 [[suite.divergence]]
+case = "xfer_active"
+otp = "skipped"
+dream = "ok"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "xfer_min"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{{badmatch,[{recv_avg,0},{recv_cnt,0},{recv_max,0},{recv_oct,0}]},[{gen_sctp_SUITE,do_xfer_min,2,[{file,"gen_sctp_SUITE.erl"},{line,424}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_s ...
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so
@@ -601,8 +1062,14 @@ whether SCTP works.
 
 [[suite.divergence]]
 case = "xfer_stream_min"
-otp = "ok"
+otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP not supported on this machine
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_error,einval}},[{gen_sctp_SUITE,log_ok,3704},{gen_sctp_SUITE,do_xfer_stream_min,1573},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 SCTP is largely unimplemented rather than subtly wrong, and the suite says so

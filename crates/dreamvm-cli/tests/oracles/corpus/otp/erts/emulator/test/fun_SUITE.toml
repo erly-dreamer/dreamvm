@@ -48,7 +48,7 @@ name = "fun_SUITE.erl"
 "md5" = "ok"
 "ordering" = "ok"
 "spurious_badfun" = "ok"
-"t_arity" = "failed"
+"t_arity" = "ok"
 "t_fun_info" = "ok"
 "t_fun_info_mfa" = "ok"
 "t_fun_to_list" = "ok"
@@ -69,7 +69,7 @@ name = "fun_SUITE.erl"
 "init_per_suite" = "ok"
 "md5" = "ok"
 "ordering" = "failed"
-"spurious_badfun" = "failed"
+"spurious_badfun" = "ok"
 "t_arity" = "ok"
 "t_fun_info" = "ok"
 "t_fun_info_mfa" = "ok"
@@ -78,13 +78,62 @@ name = "fun_SUITE.erl"
 "t_phash" = "ok"
 "t_phash2" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"fun_to_port" = """
+failed:{badarg,[{erlang,unlink,[#Port<>],[{error_info,#{module => erl_erts_errors}}]},{fun_SUITE,fun_to_port,1,[{file,"fun_SUITE.erl"},{line,423}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,unlink},{fun_SUITE,fun_to_port,423},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ordering" = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{fun_SUITE,ordering,1,[{file,"fun_SUITE.erl"},{line,351}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{fun_SUITE,ordering,351},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "fun_to_port"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,unlink,[#Port<>],[{error_info,#{module => erl_erts_errors}}]},{fun_SUITE,fun_to_port,1,[{file,"fun_SUITE.erl"},{line,423}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,unlink},{fun_SUITE,fun_to_port, ...
+"""
 classification = "Intentional deviation"
 note = """
 DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry -- OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
@@ -94,25 +143,13 @@ DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() e
 case = "ordering"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{fun_SUITE,ordering,1,[{file,"fun_SUITE.erl"},{line,351}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{fun_SUITE,ordering,351},{test_server,t ...
+"""
 classification = "Intentional deviation"
 note = """
 DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry -- OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
-"""
-
-[[suite.divergence]]
-case = "spurious_badfun"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-A fun that OTP calls raises {badfun, _} on DREAM. Not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "t_arity"
-otp = "failed"
-dream = "ok"
-classification = "ADDRESS"
-note = """
-Not yet isolated.
 """

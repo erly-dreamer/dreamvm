@@ -82,13 +82,110 @@ name = "trace_session_SUITE.erl"
 "timem_basic" = "failed"
 "trace_info_on_load" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"basic" = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,basic_do2,1021},{trace_session_SUITE,basic,967},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"call" = """
+failed:{{badmatch,{<pid>,{trace,<pid>,call,{trace_session_SUITE,foo,[]}}}},[{trace_session_SUITE,receive_nothing,0,[{file,"trace_session_SUITE.erl"},{line,1996}]},{trace_session_SUITE,call_do2,7,[{file,"trace_session_SUITE.erl"},{line,1119}]},{trace_session_SUITE,<path>,7,[{file,"trace_session_SUITE.erl"},{line,1059}]},{trace_session_SUITE,call,1,[{file,"trace_session_SUITE.erl"},{line,1071}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,receive_nothing,1996},{trace_session_SUITE,call_do2,1119},{trace_session_SUITE,<path>,1059},{trace_session_SUITE,call,1071},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"destroy" = """
+failed:{{badmatch,[]},[{trace_session_SUITE,destroy_do,2,[{file,"trace_session_SUITE.erl"},{line,1661}]},{trace_session_SUITE,destroy,1,[{file,"trace_session_SUITE.erl"},{line,1641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,destroy_do,1661},{trace_session_SUITE,destroy,1641},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_info" = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{trace_session_SUITE,error_info,1,[{file,"trace_session_SUITE.erl"},{line,1753}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{trace_session_SUITE,error_info,1753},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"meta" = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,meta_do,1198},{trace_session_SUITE,meta,1179},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ms_enable_flags" = """
+failed:{{badmatch,timeout},[{trace_session_SUITE,'-ms_enable_flags/1-fun-2-',6,[{file,"trace_session_SUITE.erl"},{line,1232}]},{trace_session_SUITE,ms_enable_flags,1,[{file,"trace_session_SUITE.erl"},{line,1251}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,'-ms_enable_flags/1-fun-2-',1232},{trace_session_SUITE,ms_enable_flags,1251},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"negative" = """
+failed:{{badmatch,1},[{trace_session_SUITE,negative,1,[{file,"trace_session_SUITE.erl"},{line,1728}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,negative,1728},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"on_load" = """
+failed:{{badmatch,timeout},[{trace_session_SUITE,on_load1,2,[{file,"trace_session_SUITE.erl"},{line,168}]},{trace_session_SUITE,on_load,1,[{file,"trace_session_SUITE.erl"},{line,132}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,on_load1,168},{trace_session_SUITE,on_load,132},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"procs" = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,procs_do2,901},{trace_session_SUITE,procs,831},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"return_to" = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,<path>,1380},{trace_session_SUITE,return_to_do,1382},{trace_session_SUITE,<path>,1318},{trace_session_SUITE,<path>,1319},{trace_session_SUITE,return_to,1322},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"system_monitor_info" = """
+failed:{badarg,[{erts_internal,system_monitor,[{#Ref<>,{system_monitor,29}},session,[{large_heap,1234567}]],[]},{trace,system,3,[{file,"trace.erl"},{line,1399}]},{trace_session_SUITE,system_monitor_info,1,[{file,"trace_session_SUITE.erl"},{line,1440}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_internal,system_monitor},{trace,system,1399},{trace_session_SUITE,system_monitor_info,1440},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"system_monitor_long_msgq" = """
+failed:{badarg,[{erts_internal,system_monitor,[{#Ref<>,{system_monitor_long_msgq,30}},session,[{long_message_queue,{50,70}}]],[]},{trace,system,3,[{file,"trace.erl"},{line,1399}]},{trace_session_SUITE,sysmon_long_msgq,5,[{file,"trace_session_SUITE.erl"},{line,1532}]},{trace_session_SUITE,system_monitor_long_msgq,1,[{file,"trace_session_SUITE.erl"},{line,1517}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_internal,system_monitor},{trace,system,1399},{trace_session_SUITE,sysmon_long_msgq,1532},{trace_session_SUITE,system_monitor_long_msgq,1517},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_set_on_first_link" = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,set_on_first_link2,768},{trace_session_SUITE,test_set_on_first_link,318},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_set_on_first_spawn" = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,set_on_first_spawn2,472},{trace_session_SUITE,test_set_on_first_spawn,252},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_set_on_link" = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,set_on_link2,584},{trace_session_SUITE,test_set_on_link,285},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_set_on_spawn" = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,set_on_spawn2,382},{trace_session_SUITE,test_set_on_spawn,219},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"timem_basic" = """
+failed:{{badmatch,{call_time,[{<pid>,1,0,16}]}},[{trace_session_SUITE,timem_basic,1,[{file,"trace_session_SUITE.erl"},{line,1830}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,timem_basic,1830},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"trace_info_on_load" = """
+failed:{{badmatch,{all,undefined}},[{trace_session_SUITE,trace_info_on_load,1,[{file,"trace_session_SUITE.erl"},{line,153}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,trace_info_on_load,153},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "basic"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,basic_do2,1021},{trace_session_SUITE,basic,967},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -115,6 +212,12 @@ argues it is broader than one flag.
 case = "call"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{<pid>,{trace,<pid>,call,{trace_session_SUITE,foo,[]}}}},[{trace_session_SUITE,receive_nothing,0,[{file,"trace_session_SUITE.erl"},{line,1996}]},{trace_session_SUITE,call_do2,7,[{file,"trace_session_SUITE.erl"},{line,1119}]},{trace_session_SUITE,<path>,7,[{file,"trace_session_SUITE.erl"},{line,1059}]},{trace_session_SUITE,call,1,[{file,"trace_session_SUITE.erl"},{line,1071}]},{te ...
+"""
 classification = "ADDRESS"
 note = """
 Six separate session-API disagreements that share no cause beyond the module,
@@ -136,6 +239,12 @@ this suite record; they run, get an answer, and disagree with it.
 case = "destroy"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[]},[{trace_session_SUITE,destroy_do,2,[{file,"trace_session_SUITE.erl"},{line,1661}]},{trace_session_SUITE,destroy,1,[{file,"trace_session_SUITE.erl"},{line,1641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tr ...
+"""
 classification = "ADDRESS"
 note = """
 Six separate session-API disagreements that share no cause beyond the module,
@@ -157,6 +266,12 @@ this suite record; they run, get an answer, and disagree with it.
 case = "error_info"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{trace_session_SUITE,error_info,1,[{file,"trace_session_SUITE.erl"},{line,1753}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{trace_session_S ...
+"""
 classification = "ADDRESS"
 note = """
 Six separate session-API disagreements that share no cause beyond the module,
@@ -178,6 +293,12 @@ this suite record; they run, get an answer, and disagree with it.
 case = "meta"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,meta_do,1198},{trace_session_SUITE,meta,1179},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -204,6 +325,12 @@ argues it is broader than one flag.
 case = "ms_enable_flags"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,timeout},[{trace_session_SUITE,'-ms_enable_flags/1-fun-2-',6,[{file,"trace_session_SUITE.erl"},{line,1232}]},{trace_session_SUITE,ms_enable_flags,1,[{file,"trace_session_SUITE.erl"},{line,1251}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_ser ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -230,6 +357,12 @@ argues it is broader than one flag.
 case = "negative"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,1},[{trace_session_SUITE,negative,1,[{file,"trace_session_SUITE.erl"},{line,1728}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,negative,1728},{test_server,ts_tc,1799},{test_server,run_test_ca ...
+"""
 classification = "ADDRESS"
 note = """
 Six separate session-API disagreements that share no cause beyond the module,
@@ -251,6 +384,12 @@ this suite record; they run, get an answer, and disagree with it.
 case = "on_load"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,timeout},[{trace_session_SUITE,on_load1,2,[{file,"trace_session_SUITE.erl"},{line,168}]},{trace_session_SUITE,on_load,1,[{file,"trace_session_SUITE.erl"},{line,132}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{t ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -277,6 +416,12 @@ argues it is broader than one flag.
 case = "procs"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,procs_do2,901},{trace_session_SUITE,procs,831},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -303,6 +448,12 @@ argues it is broader than one flag.
 case = "return_to"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,<path>,1380},{trace_session_SUITE,return_to_do,1382},{trace_session_SUITE,<path>,1318},{trace_session_SUITE,<path>,1319},{trace_session_SUITE,return_to,1322},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -329,6 +480,12 @@ argues it is broader than one flag.
 case = "system_monitor_info"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erts_internal,system_monitor,[{#Ref<>,{system_monitor,29}},session,[{large_heap,1234567}]],[]},{trace,system,3,[{file,"trace.erl"},{line,1399}]},{trace_session_SUITE,system_monitor_info,1,[{file,"trace_session_SUITE.erl"},{line,1440}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_serve ...
+"""
 classification = "ADDRESS"
 note = """
 `erts_internal:system_monitor/3` raises `badarg`, so the per-session system
@@ -344,6 +501,12 @@ reaches it through the documented wrapper.
 case = "system_monitor_long_msgq"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erts_internal,system_monitor,[{#Ref<>,{system_monitor_long_msgq,30}},session,[{long_message_queue,{50,70}}]],[]},{trace,system,3,[{file,"trace.erl"},{line,1399}]},{trace_session_SUITE,sysmon_long_msgq,5,[{file,"trace_session_SUITE.erl"},{line,1532}]},{trace_session_SUITE,system_monitor_long_msgq,1,[{file,"trace_session_SUITE.erl"},{line,1517}]},{test_server,ts_tc,3,[{file,"test_se ...
+"""
 classification = "ADDRESS"
 note = """
 `erts_internal:system_monitor/3` raises `badarg`, so the per-session system
@@ -359,6 +522,12 @@ reaches it through the documented wrapper.
 case = "test_set_on_first_link"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,set_on_first_link2,768},{trace_session_SUITE,test_set_on_first_link,318},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -385,6 +554,12 @@ argues it is broader than one flag.
 case = "test_set_on_first_spawn"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,set_on_first_spawn2,472},{trace_session_SUITE,test_set_on_first_spawn,252},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -411,6 +586,12 @@ argues it is broader than one flag.
 case = "test_set_on_link"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,set_on_link2,584},{trace_session_SUITE,test_set_on_link,285},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -437,6 +618,12 @@ argues it is broader than one flag.
 case = "test_set_on_spawn"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Unexpected messages: timeout"},[{trace_session_SUITE,set_on_spawn2,382},{trace_session_SUITE,test_set_on_spawn,219},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -463,6 +650,12 @@ argues it is broader than one flag.
 case = "timem_basic"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{call_time,[{<pid>,1,0,16}]}},[{trace_session_SUITE,timem_basic,1,[{file,"trace_session_SUITE.erl"},{line,1830}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,timem_basic,1830},{test_server,ts_ ...
+"""
 classification = "ADDRESS"
 note = """
 Six separate session-API disagreements that share no cause beyond the module,
@@ -484,6 +677,12 @@ this suite record; they run, get an answer, and disagree with it.
 case = "trace_info_on_load"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{all,undefined}},[{trace_session_SUITE,trace_info_on_load,1,[{file,"trace_session_SUITE.erl"},{line,153}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_session_SUITE,trace_info_on_load,153},{test_server,ts_t ...
+"""
 classification = "ADDRESS"
 note = """
 Six separate session-API disagreements that share no cause beyond the module,

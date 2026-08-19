@@ -35,7 +35,7 @@ budget_secs = 120
 name = "erts_debug_SUITE.erl"
 
 [suite.otp]
-"alloc_blocks_size" = "failed"
+"alloc_blocks_size" = "ok"
 "df" = "ok"
 "end_per_suite" = "ok"
 "flat_size_big" = "ok"
@@ -47,7 +47,7 @@ name = "erts_debug_SUITE.erl"
 "test_size" = "ok"
 
 [suite.dream]
-"alloc_blocks_size" = "failed"
+"alloc_blocks_size" = "ok"
 "df" = "failed"
 "end_per_suite" = "ok"
 "flat_size_big" = "ok"
@@ -58,12 +58,71 @@ name = "erts_debug_SUITE.erl"
 "term_type" = "failed"
 "test_size" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"df" = """
+failed:{{badmatch,{undef,[{erts_debug,disassemble_function,2,[{file,"erts_debug.erl"},{line,433}]},{erts_debug,'-dff_1/2-fun-0-',2,[{file,"erts_debug.erl"},{line,428}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{erts_debug,dff,2,[{file,"erts_debug.erl"},{line,418}]},{erts_debug_SUITE,df_smoke,1,[{file,"erts_debug_SUITE.erl"},{line,256}]}]}},[{erts_debug_SUITE,df,1,[{file,"erts_debug_SUITE.erl"},{line,227}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_debug_SUITE,df,227},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"stack_check" = """
+failed:{badarg,[{erts_debug_SUITE,stack_check,1,[{file,"erts_debug_SUITE.erl"},{line,249}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_debug_SUITE,stack_check,249},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_copy_shared" = """
+failed:{function_clause,[{lists,last,[[]],[]},{erts_debug_SUITE,rand_term,1,[{file,"erts_debug_SUITE.erl"},{line,357}]},{erts_debug_SUITE,copy_shared_term_1,2,[{file,"erts_debug_SUITE.erl"},{line,313}]},{erts_debug_SUITE,<path>,3,[{file,"erts_debug_SUITE.erl"},{line,308}]},{erts_debug_SUITE,t_copy_shared,1,[{file,"erts_debug_SUITE.erl"},{line,308}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{lists,last},{erts_debug_SUITE,rand_term,357},{erts_debug_SUITE,copy_shared_term_1,313},{erts_debug_SUITE,<path>,308},{erts_debug_SUITE,t_copy_shared,308},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"term_type" = """
+failed:{{badmatch,sub_binary},[{erts_debug_SUITE,'-term_type/1-fun-2-',1,[{file,"erts_debug_SUITE.erl"},{line,213}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{erts_debug_SUITE,term_type,1,[{file,"erts_debug_SUITE.erl"},{line,210}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_debug_SUITE,'-term_type/1-fun-2-',213},{lists,foreach_1,2641},{erts_debug_SUITE,term_type,210},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_size" = """
+failed:{{badmatch,2},[{erts_debug_SUITE,do_test_size,1,[{file,"erts_debug_SUITE.erl"},{line,152}]},{erts_debug_SUITE,test_size,1,[{file,"erts_debug_SUITE.erl"},{line,77}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_debug_SUITE,do_test_size,152},{erts_debug_SUITE,test_size,77},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "df"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{undef,[{erts_debug,disassemble_function,2,[{file,"erts_debug.erl"},{line,433}]},{erts_debug,'-dff_1/2-fun-0-',2,[{file,"erts_debug.erl"},{line,428}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{erts_debug,dff,2,[{file,"erts_debug.erl"},{line,418}]},{erts_debug_SUITE,df_smoke,1,[{file,"erts_debug_SUITE.erl"},{line,256}]}]}},[{erts_debug_SUITE,df,1,[{file,"erts_debug_SUI ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 erts_debug:df/1 disassembles a loaded module to a file in C BEAM's own BEAM assembly listing format. DREAM lowers to its own IR and has no C BEAM instruction stream to print; reproducing the listing is C-BEAM internal observability under ADR 0016.
@@ -73,6 +132,12 @@ erts_debug:df/1 disassembles a loaded module to a file in C BEAM's own BEAM asse
 case = "stack_check"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Stack size: 1030190 bytes
+"""
+dream_reason = """
+failed:{badarg,[{erts_debug_SUITE,stack_check,1,[{file,"erts_debug_SUITE.erl"},{line,249}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_debug_SUITE,stack_check,249},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,13 ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 Probes C BEAM's stack layout through erts_debug internal state (ADR 0016).
@@ -82,6 +147,12 @@ Probes C BEAM's stack layout through erts_debug internal state (ADR 0016).
 case = "t_copy_shared"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{function_clause,[{lists,last,[[]],[]},{erts_debug_SUITE,rand_term,1,[{file,"erts_debug_SUITE.erl"},{line,357}]},{erts_debug_SUITE,copy_shared_term_1,2,[{file,"erts_debug_SUITE.erl"},{line,313}]},{erts_debug_SUITE,<path>,3,[{file,"erts_debug_SUITE.erl"},{line,308}]},{erts_debug_SUITE,t_copy_shared,1,[{file,"erts_debug_SUITE.erl"},{line,308}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{ ...
+"""
 classification = "ADDRESS"
 note = """
 erts_debug:copy_shared/2 must preserve sharing; DREAM has no structural sharing and copies flat, so the shared-structure assertions differ. Recorded in the register alongside the lists:merge term-sharing row -- both are the same absent-sharing question seen from different sides.
@@ -91,6 +162,12 @@ erts_debug:copy_shared/2 must preserve sharing; DREAM has no structural sharing 
 case = "term_type"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,sub_binary},[{erts_debug_SUITE,'-term_type/1-fun-2-',1,[{file,"erts_debug_SUITE.erl"},{line,213}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{erts_debug_SUITE,term_type,1,[{file,"erts_debug_SUITE.erl"},{line,210}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_tes ...
+"""
 classification = "ADDRESS"
 note = """
 erts_debug:term_type/1 reports DREAM's own term classification where the suite expects C BEAM's. Some answers are reproducible from DREAM's representation and some name C BEAM layouts that do not exist here; needs a per-answer comparison before it is split between ADDRESS and OUT-OF-DOMAIN.
@@ -100,6 +177,12 @@ erts_debug:term_type/1 reports DREAM's own term classification where the suite e
 case = "test_size"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,2},[{erts_debug_SUITE,do_test_size,1,[{file,"erts_debug_SUITE.erl"},{line,152}]},{erts_debug_SUITE,test_size,1,[{file,"erts_debug_SUITE.erl"},{line,77}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_debug_SUI ...
+"""
 classification = "DEFERRED"
 note = """
 erts_debug:size/1 counts C BEAM Eterm words. DREAM's representation does not match that layout, which the crate's own scope doc already records as a documented approximation: the BEAM-compatible contract is a finite non-negative word count, not an exact match.

@@ -29,80 +29,299 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 425
+budget_secs = 809
 
 [[suite]]
 name = "trace_local_SUITE.erl"
 
 [suite.otp]
 "basic" = "ok"
+"basic #2" = "ok"
 "bit_syntax" = "ok"
+"bit_syntax #2" = "ok"
 "concurrency" = "ok"
+"concurrency #2" = "ok"
 "delete" = "ok"
+"delete #2" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "exception" = "ok"
+"exception #2" = "ok"
 "exception_apply" = "ok"
+"exception_apply #2" = "ok"
 "exception_apply_function" = "ok"
+"exception_apply_function #2" = "ok"
 "exception_function" = "ok"
+"exception_function #2" = "ok"
 "exception_meta" = "ok"
+"exception_meta #2" = "ok"
 "exception_meta_apply" = "ok"
+"exception_meta_apply #2" = "ok"
 "exception_meta_apply_function" = "ok"
+"exception_meta_apply_function #2" = "ok"
 "exception_meta_function" = "ok"
+"exception_meta_function #2" = "ok"
 "exception_meta_nocatch" = "ok"
+"exception_meta_nocatch #2" = "ok"
 "exception_meta_nocatch_apply" = "ok"
+"exception_meta_nocatch_apply #2" = "ok"
 "exception_meta_nocatch_apply_function" = "ok"
+"exception_meta_nocatch_apply_function #2" = "ok"
 "exception_meta_nocatch_function" = "ok"
+"exception_meta_nocatch_function #2" = "ok"
 "exception_nocatch" = "ok"
+"exception_nocatch #2" = "ok"
 "exception_nocatch_apply" = "ok"
+"exception_nocatch_apply #2" = "ok"
 "exception_nocatch_apply_function" = "ok"
+"exception_nocatch_apply_function #2" = "ok"
 "exception_nocatch_function" = "ok"
+"exception_nocatch_function #2" = "ok"
 "info" = "ok"
+"info #2" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "on_and_off" = "ok"
+"on_and_off #2" = "ok"
 "return" = "ok"
+"return #2" = "ok"
 "stack_grow" = "ok"
+"stack_grow #2" = "ok"
 "systematic_on_off" = "ok"
+"systematic_on_off #2" = "ok"
 
 [suite.dream]
-"basic" = "skipped"
-"bit_syntax" = "skipped"
-"concurrency" = "skipped"
-"delete" = "skipped"
-"end_per_group" = "skipped"
-"end_per_suite" = "failed"
-"exception" = "skipped"
-"exception_apply" = "skipped"
-"exception_apply_function" = "skipped"
-"exception_function" = "skipped"
-"exception_meta" = "skipped"
-"exception_meta_apply" = "skipped"
-"exception_meta_apply_function" = "skipped"
-"exception_meta_function" = "skipped"
-"exception_meta_nocatch" = "skipped"
-"exception_meta_nocatch_apply" = "skipped"
-"exception_meta_nocatch_apply_function" = "skipped"
-"exception_meta_nocatch_function" = "skipped"
-"exception_nocatch" = "skipped"
-"exception_nocatch_apply" = "skipped"
-"exception_nocatch_apply_function" = "skipped"
-"exception_nocatch_function" = "skipped"
-"info" = "skipped"
-"init_per_group" = "failed"
+"basic" = "failed"
+"basic #2" = "failed"
+"bit_syntax" = "ok"
+"bit_syntax #2" = "ok"
+"concurrency" = "ok"
+"concurrency #2" = "ok"
+"delete" = "ok"
+"delete #2" = "ok"
+"end_per_group" = "ok"
+"end_per_suite" = "ok"
+"exception" = "failed"
+"exception #2" = "failed"
+"exception_apply" = "failed"
+"exception_apply #2" = "failed"
+"exception_apply_function" = "failed"
+"exception_apply_function #2" = "failed"
+"exception_function" = "failed"
+"exception_function #2" = "failed"
+"exception_meta" = "failed"
+"exception_meta #2" = "failed"
+"exception_meta_apply" = "failed"
+"exception_meta_apply #2" = "failed"
+"exception_meta_apply_function" = "failed"
+"exception_meta_apply_function #2" = "failed"
+"exception_meta_function" = "failed"
+"exception_meta_function #2" = "failed"
+"exception_meta_nocatch" = "failed"
+"exception_meta_nocatch #2" = "failed"
+"exception_meta_nocatch_apply" = "failed"
+"exception_meta_nocatch_apply #2" = "failed"
+"exception_meta_nocatch_apply_function" = "failed"
+"exception_meta_nocatch_apply_function #2" = "failed"
+"exception_meta_nocatch_function" = "failed"
+"exception_meta_nocatch_function #2" = "failed"
+"exception_nocatch" = "failed"
+"exception_nocatch #2" = "failed"
+"exception_nocatch_apply" = "failed"
+"exception_nocatch_apply #2" = "failed"
+"exception_nocatch_apply_function" = "failed"
+"exception_nocatch_apply_function #2" = "failed"
+"exception_nocatch_function" = "failed"
+"exception_nocatch_function #2" = "failed"
+"info" = "ok"
+"info #2" = "ok"
+"init_per_group" = "ok"
 "init_per_suite" = "ok"
-"on_and_off" = "skipped"
-"return" = "skipped"
-"stack_grow" = "skipped"
-"systematic_on_off" = "skipped"
+"on_and_off" = "failed"
+"on_and_off #2" = "failed"
+"return" = "failed"
+"return #2" = "failed"
+"stack_grow" = "failed"
+"stack_grow #2" = "failed"
+"systematic_on_off" = "failed"
+"systematic_on_off #2" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"basic" = """
+failed:{{badmatch,{trace,<pid>,call,{trace_local_SUITE,exported,[1]}}},[{trace_local_SUITE,basic_test,0,[{file,"trace_local_SUITE.erl"},{line,327}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,basic_test,327},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"basic #2" = """
+failed:{{badmatch,{trace,<pid>,call,{trace_local_SUITE,exported,[1]}}},[{trace_local_SUITE,basic_test,0,[{file,"trace_local_SUITE.erl"},{line,327}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,basic_test,327},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641}]
+"""
+"exception #2" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641}]
+"""
+"exception_apply" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641}]
+"""
+"exception_apply #2" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641}]
+"""
+"exception_apply_function" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,'-exception_test/3-fun-0-'},[{erlang,exit},[done]]}|{ctt,{trace_local_SUITE,exc},[{erlang,exit},[done]]}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,expect_pid,2,[{file,"trace_local_SUITE.erl"},{line,263}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1105}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,expect_pid,263},{trace_local_SUITE,x_exc_func,1105},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866}]
+"""
+"exception_apply_function #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,'-exception_test/3-fun-0-'},[{erlang,exit},[done]]}|{ctt,{trace_local_SUITE,exc},[{erlang,exit},[done]]}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,expect_pid,2,[{file,"trace_local_SUITE.erl"},{line,263}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1105}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,expect_pid,263},{trace_local_SUITE,x_exc_func,1105},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866}]
+"""
+"exception_function" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1109}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc_func,1109},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866}]
+"""
+"exception_function #2" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1109}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc_func,1109},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866}]
+"""
+"exception_meta" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,exit},[done]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,772}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,772},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_meta #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,exit},[done]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,772}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,772},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_meta_apply" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,apply},[{erlang,exit},[done]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,772}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,772},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_meta_apply #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,apply},[{erlang,exit},[done]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,772}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,772},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_meta_apply_function" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,apply},[#Fun<>,[{erlang,exit},[done]]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,772}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,772},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_meta_apply_function #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,apply},[#Fun<>,[{erlang,exit},[done]]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,772}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,772},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_meta_function" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},#Fun<>,[{erlang,exit},[done]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,772}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,772},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_meta_function #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},#Fun<>,[{erlang,exit},[done]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,772}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,772},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_meta_nocatch" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,exit},[done]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,788}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,788},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"exception_meta_nocatch #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,exit},[done]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,788}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,788},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"exception_meta_nocatch_apply" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,apply},[{erlang,exit},[done]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,788}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,788},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"exception_meta_nocatch_apply #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,apply},[{erlang,exit},[done]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,788}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,788},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"exception_meta_nocatch_apply_function" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,apply},[#Fun<>,[{erlang,exit},[done]]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,788}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,788},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"exception_meta_nocatch_apply_function #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,apply},[#Fun<>,[{erlang,exit},[done]]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,788}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,788},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"exception_meta_nocatch_function" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},#Fun<>,[{erlang,exit},[done]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,788}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,788},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"exception_meta_nocatch_function #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},#Fun<>,[{erlang,exit},[done]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_local_SUITE,exception_test,1,[{file,"trace_local_SUITE.erl"},{line,788}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_top,995},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793},{lists,foreach_1,2641},{trace_local_SUITE,exception_test,788},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"exception_nocatch" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793}]
+"""
+"exception_nocatch #2" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793}]
+"""
+"exception_nocatch_apply" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793}]
+"""
+"exception_nocatch_apply #2" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4,[{file,"trace_local_SUITE.erl"},{line,793}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866},{trace_local_SUITE,'-exception_test/1-fun-2-',793}]
+"""
+"exception_nocatch_apply_function" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,'-exception_test/3-fun-0-'},[{erlang,exit},[done]]}|{ctt,{trace_local_SUITE,exc},[{erlang,exit},[done]]}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,expect_pid,2,[{file,"trace_local_SUITE.erl"},{line,263}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1105}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,expect_pid,263},{trace_local_SUITE,x_exc_func,1105},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866}]
+"""
+"exception_nocatch_apply_function #2" = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,'-exception_test/3-fun-0-'},[{erlang,exit},[done]]}|{ctt,{trace_local_SUITE,exc},[{erlang,exit},[done]]}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,expect_pid,2,[{file,"trace_local_SUITE.erl"},{line,263}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1105}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,expect_pid,263},{trace_local_SUITE,x_exc_func,1105},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866}]
+"""
+"exception_nocatch_function" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1109}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc_func,1109},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866}]
+"""
+"exception_nocatch_function #2" = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1109}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_jump,3,[{file,"trace_local_SUITE.erl"},{line,1022}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,996}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]}]},[{trace_local_SUITE,same,312},{trace_local_SUITE,x_exc_body,1158},{trace_local_SUITE,x_exc_func,1109},{trace_local_SUITE,x_exc,1048},{trace_local_SUITE,x_exc,1038},{trace_local_SUITE,x_exc_jump,1022},{trace_local_SUITE,x_exc_top,996},{trace_local_SUITE,exception_test,866}]
+"""
+"on_and_off" = """
+failed:{test_case_failed,{unexpected_message,[{trace,<pid>,call,{trace_local_SUITE,local_tail,[1]}},{trace,<pid>,return_to,{trace_local_SUITE,slave,2}}]}},[{trace_local_SUITE,on_and_off_test,489},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"on_and_off #2" = """
+failed:{test_case_failed,{unexpected_message,[{trace,<pid>,call,{trace_local_SUITE,local_tail,[1]}},{trace,<pid>,return_to,{trace_local_SUITE,slave,2}}]}},[{trace_local_SUITE,on_and_off_test,489},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"return" = """
+failed:{{badmatch,{trace,<pid>,call,{trace_local_SUITE,exported,[1]}}},[{trace_local_SUITE,return_test,0,[{file,"trace_local_SUITE.erl"},{line,409}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,return_test,409},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"return #2" = """
+failed:{{badmatch,{trace,<pid>,call,{trace_local_SUITE,exported,[1]}}},[{trace_local_SUITE,return_test,0,[{file,"trace_local_SUITE.erl"},{line,409}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,return_test,409},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"stack_grow" = """
+failed: timeout,[{trace_local_SUITE,'-stack_grow_test/0-fun-0-',671},{trace_local_SUITE,stack_grow_test,682},{trace_local_SUITE,stack_grow,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"stack_grow #2" = """
+failed: timeout,[{trace_local_SUITE,'-stack_grow_test/0-fun-0-',671},{trace_local_SUITE,stack_grow_test,682},{trace_local_SUITE,stack_grow,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"systematic_on_off" = """
+failed:{test_case_failed,"Line 621:{meta,false},false,[local,meta,call_count,call_time]\\n"},[{trace_local_SUITE,<path>,606},{trace_local_SUITE,verify_trace_info,606},{trace_local_SUITE,systematic_on_off_1,569},{trace_local_SUITE,<path>,557},{trace_local_SUITE,systematic_on_off,557},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"systematic_on_off #2" = """
+failed:{test_case_failed,"Line 621:{meta,false},false,[local,meta,call_count,call_time]\\n"},[{trace_local_SUITE,<path>,606},{trace_local_SUITE,verify_trace_info,606},{trace_local_SUITE,systematic_on_off_1,569},{trace_local_SUITE,<path>,557},{trace_local_SUITE,systematic_on_off,557},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "basic"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{trace,<pid>,call,{trace_local_SUITE,exported,[1]}}},[{trace_local_SUITE,basic_test,0,[{file,"trace_local_SUITE.erl"},{line,327}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,basic_test,327},{te ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -122,135 +341,30 @@ the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
-case = "bit_syntax"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "concurrency"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "delete"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "end_per_group"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "end_per_suite"
+case = "basic #2"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{trace,<pid>,call,{trace_local_SUITE,exported,[1]}}},[{trace_local_SUITE,basic_test,0,[{file,"trace_local_SUITE.erl"},{line,327}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,basic_test,327},{te ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
 """
 
 [[suite.divergence]]
 case = "exception"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{t ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -267,12 +381,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{t ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_apply"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{t ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -289,12 +424,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_apply #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{t ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_apply_function"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,'-exception_test/3-fun-0-'},[{erlang,exit},[done]]}|{ctt,{trace_local_SUITE,exc},[{erlang,exit},[done]]}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,expect_pid,2,[{file,"trace_local_SUITE.erl"},{line,263}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1105}]},{trace_local_SUITE,x ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -311,12 +467,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_apply_function #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,'-exception_test/3-fun-0-'},[{erlang,exit},[done]]}|{ctt,{trace_local_SUITE,exc},[{erlang,exit},[done]]}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,expect_pid,2,[{file,"trace_local_SUITE.erl"},{line,263}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1105}]},{trace_local_SUITE,x ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_function"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1109}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048} ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -333,12 +510,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_function #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{eft,{trace_local_SUITE,exc,2},{exit,done}}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1109}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048} ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_meta"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,exit},[done]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_loc ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -355,12 +553,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_meta #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,exit},[done]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{trace_loc ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_meta_apply"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,apply},[{erlang,exit},[done]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2 ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -377,12 +596,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_meta_apply #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,apply},[{erlang,exit},[done]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2 ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_meta_apply_function"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,apply},[#Fun<>,[{erlang,exit},[done]]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl" ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -399,12 +639,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_meta_apply_function #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},{erlang,apply},[#Fun<>,[{erlang,exit},[done]]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl" ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_meta_function"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},#Fun<>,[{erlang,exit},[done]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{ ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -421,12 +682,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_meta_function #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,false,true},#Fun<>,[{erlang,exit},[done]]]}|{nm}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_meta_nocatch"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,exit},[done]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4, ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -443,12 +725,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_meta_nocatch #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,exit},[done]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-fun-2-',4, ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_meta_nocatch_apply"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,apply},[{erlang,exit},[done]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_ ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -465,12 +768,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_meta_nocatch_apply #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,apply},[{erlang,exit},[done]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_meta_nocatch_apply_function"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,apply},[#Fun<>,[{erlang,exit},[done]]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-e ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -487,12 +811,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_meta_nocatch_apply_function #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},{erlang,apply},[#Fun<>,[{erlang,exit},[done]]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-e ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_meta_nocatch_function"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},#Fun<>,[{erlang,exit},[done]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-f ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -509,12 +854,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_meta_nocatch_function #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,exc_top},[{exc_opts,true,true},#Fun<>,[{erlang,exit},[done]]]}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_top,3,[{file,"trace_local_SUITE.erl"},{line,995}]},{trace_local_SUITE,exception_test,3,[{file,"trace_local_SUITE.erl"},{line,866}]},{trace_local_SUITE,'-exception_test/1-f ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_nocatch"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_ ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -531,12 +897,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_nocatch #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_nocatch_apply"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_ ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -553,12 +940,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_nocatch_apply #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1038}]},{trace_local_SUITE,x_exc_ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_nocatch_apply_function"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,'-exception_test/3-fun-0-'},[{erlang,exit},[done]]}|{ctt,{trace_local_SUITE,exc},[{erlang,exit},[done]]}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,expect_pid,2,[{file,"trace_local_SUITE.erl"},{line,263}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1105}]},{trace_local_SUITE,x ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -575,12 +983,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "exception_nocatch_apply_function #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{ctt,{trace_local_SUITE,'-exception_test/3-fun-0-'},[{erlang,exit},[done]]}|{ctt,{trace_local_SUITE,exc},[{erlang,exit},[done]]}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,expect_pid,2,[{file,"trace_local_SUITE.erl"},{line,263}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1105}]},{trace_local_SUITE,x ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "exception_nocatch_function"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1109}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -600,69 +1029,30 @@ the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
-case = "info"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "init_per_group"
+case = "exception_nocatch_function #2"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{case_clause,[{eft,{erlang,exit,1},{exit,done}}|{trace_ts,exit,done}]},[{trace_local_SUITE,same,2,[{file,"trace_local_SUITE.erl"},{line,312}]},{trace_local_SUITE,x_exc_body,4,[{file,"trace_local_SUITE.erl"},{line,1158}]},{trace_local_SUITE,x_exc_func,4,[{file,"trace_local_SUITE.erl"},{line,1109}]},{trace_local_SUITE,x_exc,4,[{file,"trace_local_SUITE.erl"},{line,1048}]},{trace_local_SUITE,x ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
 """
 
 [[suite.divergence]]
 case = "on_and_off"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_message,[{trace,<pid>,call,{trace_local_SUITE,local_tail,[1]}},{trace,<pid>,return_to,{trace_local_SUITE,slave,2}}]}},[{trace_local_SUITE,on_and_off_test,489},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -679,12 +1069,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "on_and_off #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_message,[{trace,<pid>,call,{trace_local_SUITE,local_tail,[1]}},{trace,<pid>,return_to,{trace_local_SUITE,slave,2}}]}},[{trace_local_SUITE,on_and_off_test,489},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "return"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{trace,<pid>,call,{trace_local_SUITE,exported,[1]}}},[{trace_local_SUITE,return_test,0,[{file,"trace_local_SUITE.erl"},{line,409}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,return_test,409},{ ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -701,12 +1112,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "return #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{trace,<pid>,call,{trace_local_SUITE,exported,[1]}}},[{trace_local_SUITE,return_test,0,[{file,"trace_local_SUITE.erl"},{line,409}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_local_SUITE,return_test,409},{ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "stack_grow"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{trace_local_SUITE,'-stack_grow_test/0-fun-0-',671},{trace_local_SUITE,stack_grow_test,682},{trace_local_SUITE,stack_grow,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -726,9 +1158,30 @@ the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
+case = "stack_grow #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{trace_local_SUITE,'-stack_grow_test/0-fun-0-',671},{trace_local_SUITE,stack_grow_test,682},{trace_local_SUITE,stack_grow,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "systematic_on_off"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Line 621:{meta,false},false,[local,meta,call_count,call_time]\\n"},[{trace_local_SUITE,<path>,606},{trace_local_SUITE,verify_trace_info,606},{trace_local_SUITE,systematic_on_off_1,569},{trace_local_SUITE,<path>,557},{trace_local_SUITE,systematic_on_off,557},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -745,4 +1198,19 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "systematic_on_off #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,"Line 621:{meta,false},false,[local,meta,call_count,call_time]\\n"},[{trace_local_SUITE,<path>,606},{trace_local_SUITE,verify_trace_info,606},{trace_local_SUITE,systematic_on_off_1,569},{trace_local_SUITE,<path>,557},{trace_local_SUITE,systematic_on_off,557},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """

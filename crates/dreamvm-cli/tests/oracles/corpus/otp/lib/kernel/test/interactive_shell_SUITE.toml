@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 1184
+budget_secs = 1079
 
 [[suite]]
 name = "interactive_shell_SUITE.erl"
@@ -102,9 +102,9 @@ name = "interactive_shell_SUITE.erl"
 "shell_insert #4" = "skipped"
 "shell_invalid_ansi" = "ok"
 "shell_invalid_unicode" = "failed"
-"shell_multiline_navigation" = "failed"
+"shell_multiline_navigation" = "ok"
 "shell_multiline_navigation #2" = "skipped"
-"shell_multiline_navigation #3" = "ok"
+"shell_multiline_navigation #3" = "failed"
 "shell_multiline_navigation #4" = "skipped"
 "shell_multiline_prompt" = "ok"
 "shell_multiline_prompt #2" = "skipped"
@@ -268,13 +268,380 @@ name = "interactive_shell_SUITE.erl"
 "test_valid_keymap" = "failed"
 "wrap" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"ctrl_keys" = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{interactive_shell_SUITE,ctrl_keys,1,[{file,"interactive_shell_SUITE.erl"},{line,2676}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnode,run,64},{interactive_shell_SUITE,ctrl_keys,2676},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exit_initial" = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{interactive_shell_SUITE,exit_initial,1,[{file,"interactive_shell_SUITE.erl"},{line,1934}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnode,run,64},{interactive_shell_SUITE,exit_initial,1934},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"external_editor" = """
+skipped: "nano is not installed"
+"""
+"external_editor_unicode" = """
+skipped: "nano is not installed"
+"""
+"external_editor_visual" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,external_editor_visual,1586},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"get_columns_and_rows" = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{interactive_shell_SUITE,test_columns_and_rows,2,[{file,"interactive_shell_SUITE.erl"},{line,371}]},{interactive_shell_SUITE,get_columns_and_rows,1,[{file,"interactive_shell_SUITE.erl"},{line,363}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnode,run,64},{interactive_shell_SUITE,test_columns_and_rows,371},{interactive_shell_SUITE,get_columns_and_rows,363},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"get_columns_and_rows_escript" = """
+skipped: "The unbuffer tool(<path>)does not seem to be installed.~nOn Ubuntu/Debian: \\"sudo apt-get install expect\\""
+"""
+"init_per_group" = """
+skipped: "latin1 tests not implemented yet"
+"""
+"job_control_local" = """
+skipped: "No new shell found"
+"""
+"job_control_remote" = """
+skipped: "No new shell found"
+"""
+"job_control_remote_noshell" = """
+skipped: "No new shell found"
+"""
+"remsh_basic" = """
+skipped: Not supported in old shell
+"""
+"remsh_dont_terminate_remote" = """
+skipped: Not supported in old shell
+"""
+"remsh_error" = """
+skipped: Not supported in old shell
+"""
+"remsh_expand_compatibility_25" = """
+skipped: Not supported in old shell
+"""
+"remsh_expand_compatibility_later_version" = """
+skipped: Not supported in old shell
+"""
+"remsh_longnames" = """
+skipped: Not supported in old shell
+"""
+"remsh_no_epmd" = """
+skipped: Not supported in old shell
+"""
+"shell_clear" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_clear,620},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_clear #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_clear #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_clear,620},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_clear #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_combining_unicode" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_combining_unicode,979},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_combining_unicode #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_delete" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_delete,755},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_delete #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_delete #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_delete,755},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_delete #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_escape_sequence_end_of_prompt_followed_by_unicode" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_escape_sequence_end_of_prompt_followed_by_unicode,1420},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_expand_location_above" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_expand_location_above,1372},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_expand_location_above #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_expand_location_above #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_expand_location_above,1372},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_expand_location_above #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_expand_location_below" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_expand_location_below,1225},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_expand_location_below #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_expand_location_below #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_expand_location_below,1225},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_expand_location_below #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_format" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_format,527},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_format #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_full_queue" = """
+skipped: "Need unbuffer(apt install expect)to run"
+"""
+"shell_get_password" = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{interactive_shell_SUITE,shell_get_password,1,[{file,"interactive_shell_SUITE.erl"},{line,1475}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnode,run,64},{interactive_shell_SUITE,shell_get_password,1475},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_help" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_help,1393},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_history" = """
+skipped: Not supported in old shell
+"""
+"shell_history_corrupt" = """
+skipped: Not supported in old shell
+"""
+"shell_history_custom" = """
+skipped: Not supported in old shell
+"""
+"shell_history_custom_errors" = """
+skipped: Not supported in old shell
+"""
+"shell_history_eaccess" = """
+skipped: Not supported in old shell
+"""
+"shell_history_repair" = """
+skipped: Not supported in old shell
+"""
+"shell_history_repair_corrupt" = """
+skipped: Not supported in old shell
+"""
+"shell_history_resize" = """
+skipped: Not supported in old shell
+"""
+"shell_history_toggle" = """
+skipped: Not supported in old shell
+"""
+"shell_huge_input" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_huge_input,1122},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_huge_input #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_huge_input #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_huge_input,1122},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_huge_input #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_ignore_pager_commands" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_ignore_pager_commands,1501},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_ignore_pager_commands #2" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_ignore_pager_commands,1501},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_insert" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_insert,1011},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_insert #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_insert #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_insert,1011},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_insert #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_invalid_ansi" = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnode,run,64},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_invalid_unicode" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_invalid_unicode,1156},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_multiline_navigation" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_multiline_navigation,462},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_multiline_navigation #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_multiline_navigation #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_multiline_navigation,462},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_multiline_navigation #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_multiline_prompt" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_multiline_prompt,577},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_multiline_prompt #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_multiline_prompt_ssh" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_multiline_prompt_ssh,565},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_multiline_prompt_ssh #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_navigation" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_navigation,422},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_navigation #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_navigation #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_navigation,422},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_navigation #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_output_automatic_newline_ansi_escape_sequence" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_output_automatic_newline_ansi_escape_sequence,1434},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_receive_standard_out" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_receive_standard_out,1144},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_receive_standard_out #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_receive_standard_out #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_receive_standard_out,1144},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_receive_standard_out #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_search" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_search,940},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_search #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_search #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_search,940},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_search #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_small_window_multiline_navigation" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_small_window_multiline_navigation,1077},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_small_window_multiline_navigation #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_small_window_multiline_navigation #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_small_window_multiline_navigation,1077},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_small_window_multiline_navigation #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_standard_error_nlcr #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_support_ansi_input" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_support_ansi_input,1191},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_support_ansi_input #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_support_ansi_input #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_support_ansi_input,1191},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_support_ansi_input #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_suspend" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_suspend,1679},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_transpose" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_transpose,896},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_transpose #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_transpose #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_transpose,896},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_transpose #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_update_window" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_update_window,1039},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_update_window #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_update_window #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_update_window,1039},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_update_window #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_xnfix" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_xnfix,639},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_xnfix #2" = """
+skipped: latin1 tests not implemented yet
+"""
+"shell_xnfix #3" = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_xnfix,639},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shell_xnfix #4" = """
+skipped: latin1 tests not implemented yet
+"""
+"test_invalid_keymap" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,test_invalid_keymap,1542},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_valid_keymap" = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,test_valid_keymap,1527},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "ctrl_keys"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{interactive_shell_SUITE,ctrl_keys,1,[{file,"interactive_shell_SUITE.erl"},{line,2676}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnode,run,64} ...
+"""
 classification = "ADDRESS"
 note = """
 A DREAM node driven through `run_erl` and `to_erl` never produces the output
@@ -299,6 +666,12 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 case = "exit_initial"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{interactive_shell_SUITE,exit_initial,1,[{file,"interactive_shell_SUITE.erl"},{line,1934}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnode,run, ...
+"""
 classification = "ADDRESS"
 note = """
 A DREAM node driven through `run_erl` and `to_erl` never produces the output
@@ -323,6 +696,12 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 case = "external_editor_visual"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,external_editor_visual,1586},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -356,6 +735,12 @@ evidence.
 case = "get_columns_and_rows"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{interactive_shell_SUITE,test_columns_and_rows,2,[{file,"interactive_shell_SUITE.erl"},{line,371}]},{interactive_shell_SUITE,get_columns_and_rows,1,[{file,"interactive_shell_SUITE.erl"},{line,363}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.er ...
+"""
 classification = "ADDRESS"
 note = """
 A DREAM node driven through `run_erl` and `to_erl` never produces the output
@@ -380,6 +765,12 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 case = "job_control_local"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "No new shell found"
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -403,6 +794,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "job_control_remote"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "No new shell found"
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -426,6 +823,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "job_control_remote_noshell"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "No new shell found"
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -449,6 +852,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "remsh_basic"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,noconnection}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{interactive_shell_SUITE,remsh_basic,1,[{file,"interactive_shell_SUITE.erl"},{line,2738}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnode, ...
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -472,6 +881,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "remsh_dont_terminate_remote"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,nomatch},[{interactive_shell_SUITE,remsh_dont_terminate_remote,1,[{file,"interactive_shell_SUITE.erl"},{line,2788}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{interactive_shell_SUITE,remsh_dont_terminate_remote ...
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -495,6 +910,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "remsh_error"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -515,9 +936,45 @@ unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
+case = "remsh_expand_compatibility_25"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: "Could not find release 25"
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "remsh_expand_compatibility_later_version"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: "25 not available"
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "remsh_longnames"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -541,6 +998,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "remsh_no_epmd"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -564,6 +1027,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_clear"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_clear,620},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -573,6 +1042,12 @@ note = """
 case = "shell_clear #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_clear,620},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -582,6 +1057,12 @@ note = """
 case = "shell_combining_unicode"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_combining_unicode,979},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -591,6 +1072,12 @@ note = """
 case = "shell_delete"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_delete,755},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -600,6 +1087,12 @@ note = """
 case = "shell_delete #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_delete,755},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -609,6 +1102,12 @@ note = """
 case = "shell_escape_sequence_end_of_prompt_followed_by_unicode"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_escape_sequence_end_of_prompt_followed_by_unicode,1420},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -642,6 +1141,12 @@ evidence.
 case = "shell_expand_location_above"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_expand_location_above,1372},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -651,6 +1156,12 @@ note = """
 case = "shell_expand_location_above #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_expand_location_above,1372},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -660,6 +1171,12 @@ note = """
 case = "shell_expand_location_below"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_expand_location_below,1225},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -669,6 +1186,12 @@ note = """
 case = "shell_expand_location_below #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_expand_location_below,1225},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -678,6 +1201,12 @@ note = """
 case = "shell_format"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_format,527},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -687,6 +1216,12 @@ note = """
 case = "shell_get_password"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{interactive_shell_SUITE,shell_get_password,1,[{file,"interactive_shell_SUITE.erl"},{line,1475}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnod ...
+"""
 classification = "ADDRESS"
 note = """
 A DREAM node driven through `run_erl` and `to_erl` never produces the output
@@ -711,6 +1246,12 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 case = "shell_help"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_help,1393},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -744,6 +1285,12 @@ evidence.
 case = "shell_history"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -767,6 +1314,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_history_corrupt"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -790,6 +1343,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_history_custom"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -813,6 +1372,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_history_custom_errors"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -836,6 +1401,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_history_eaccess"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -859,6 +1430,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_history_repair"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -882,6 +1459,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_history_repair_corrupt"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -905,6 +1488,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_history_resize"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -928,6 +1517,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_history_toggle"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Not supported in old shell
+"""
 classification = "ADDRESS"
 note = """
 The suite decides DREAM has the OLD shell and skips the group. The gate is
@@ -951,6 +1546,12 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_huge_input"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_huge_input,1122},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -960,6 +1561,12 @@ note = """
 case = "shell_huge_input #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_huge_input,1122},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -969,6 +1576,12 @@ note = """
 case = "shell_ignore_pager_commands"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_ignore_pager_commands,1501},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -1002,6 +1615,12 @@ evidence.
 case = "shell_ignore_pager_commands #2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_ignore_pager_commands,1501},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1011,6 +1630,12 @@ note = """
 case = "shell_insert"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_insert,1011},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1020,6 +1645,12 @@ note = """
 case = "shell_insert #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_insert,1011},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1029,6 +1660,12 @@ note = """
 case = "shell_invalid_ansi"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,timeout}},[{rtnode,run,4,[{file,"rtnode.erl"},{line,64}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rtnode,run,64},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_ca ...
+"""
 classification = "ADDRESS"
 note = """
 A DREAM node driven through `run_erl` and `to_erl` never produces the output
@@ -1050,9 +1687,45 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 """
 
 [[suite.divergence]]
-case = "shell_multiline_navigation #3"
+case = "shell_invalid_unicode"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{exception,badarg,[{erlang,display_string,[stdin,<<"åäö">>],[{error_info,#{cause => eio,module => erl_erts_errors}}]},{erlang,display_string,2,[]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{interactive_shell_SUITE,shell_invalid_unicode,1,[{file,"interactive_shell_SUITE.erl"},{line,1166}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6 ...
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_invalid_unicode,1156},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_multiline_navigation"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_multiline_navigation,462},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_multiline_navigation #3"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,{wrong_location,{expected,[{-1,0}]},{got,{-2,3},{{57,21},{59,18}}}}},[{interactive_shell_SUITE,<path>,516},{interactive_shell_SUITE,shell_multiline_navigation,520},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_multiline_navigation,462},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1062,6 +1735,12 @@ note = """
 case = "shell_multiline_prompt"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_multiline_prompt,577},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1071,6 +1750,12 @@ note = """
 case = "shell_multiline_prompt_ssh"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_multiline_prompt_ssh,565},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1080,6 +1765,12 @@ note = """
 case = "shell_navigation"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_navigation,422},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1089,6 +1780,12 @@ note = """
 case = "shell_navigation #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_navigation,422},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1098,6 +1795,12 @@ note = """
 case = "shell_output_automatic_newline_ansi_escape_sequence"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_output_automatic_newline_ansi_escape_sequence,1434},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -1131,6 +1834,12 @@ evidence.
 case = "shell_receive_standard_out"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_receive_standard_out,1144},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1140,6 +1849,12 @@ note = """
 case = "shell_receive_standard_out #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_receive_standard_out,1144},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1149,6 +1864,12 @@ note = """
 case = "shell_search"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_search,940},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1158,6 +1879,12 @@ note = """
 case = "shell_search #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_search,940},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1167,6 +1894,12 @@ note = """
 case = "shell_small_window_multiline_navigation"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_small_window_multiline_navigation,1077},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1176,6 +1909,12 @@ note = """
 case = "shell_small_window_multiline_navigation #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_small_window_multiline_navigation,1077},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1185,6 +1924,12 @@ note = """
 case = "shell_support_ansi_input"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: "Do not support ansi input"
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_support_ansi_input,1191},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1194,6 +1939,12 @@ note = """
 case = "shell_support_ansi_input #3"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: "Do not support ansi input"
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_support_ansi_input,1191},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1203,6 +1954,12 @@ note = """
 case = "shell_suspend"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_suspend,1679},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -1236,6 +1993,12 @@ evidence.
 case = "shell_transpose"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_transpose,896},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1245,6 +2008,42 @@ note = """
 case = "shell_transpose #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_transpose,896},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_update_window"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,{wrong_location,{expected,[{0,-18}]},{got,{0,-12},{{59,6},{59,18}}}}},[{interactive_shell_SUITE,shell_update_window,1048},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_update_window,1039},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "shell_update_window #3"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{test_case_failed,{wrong_location,{expected,[{0,-18}]},{got,{0,-12},{{59,6},{59,18}}}}},[{interactive_shell_SUITE,shell_update_window,1048},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_update_window,1039},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1254,6 +2053,12 @@ note = """
 case = "shell_xnfix"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_xnfix,639},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1263,6 +2068,12 @@ note = """
 case = "shell_xnfix #3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_xnfix,639},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1272,6 +2083,12 @@ note = """
 case = "test_invalid_keymap"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,test_invalid_keymap,1542},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -1305,6 +2122,12 @@ evidence.
 case = "test_valid_keymap"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,test_valid_keymap,1527},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a

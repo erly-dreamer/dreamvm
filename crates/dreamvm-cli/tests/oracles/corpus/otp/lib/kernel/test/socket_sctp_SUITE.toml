@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 285
+budget_secs = 279
 
 [[suite]]
 name = "socket_sctp_SUITE.erl"
@@ -104,13 +104,134 @@ name = "socket_sctp_SUITE.erl"
 "t_exchange_st_ipv4" = "failed"
 "t_exchange_st_ipv6" = "skipped"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"b_open_and_close_ipv4" = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{invalid,{socket_option,{otp,controlling_process}}},{#{domain => inet,parent => <pid>,protocol => sctp,socket =>{'$socket',#Ref<>},type => seqpacket},{error,{invalid,{socket_option,{otp,controlling_process}}}}}}}]},[{socket_sctp_SUITE,b_open_and_close,1,[{file,"socket_sctp_SUITE.erl"},{line,749}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{socket_sctp_SUITE,b_open_and_close,749},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"b_open_and_close_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"b_open_and_info_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"b_open_bind_and_close_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"b_open_connect_and_close_ipv4" = """
+failed:{{badmatch,[{<pid>,{command_failed,5,{invalid,{socket_option,{sctp,events}}},#{addr =>{10,74,0,18},domain => inet,events => #{adaptation_layer => false,address => true,association => true,authentication => false,data_io => true,partial_delivery => true,peer_error => true,send_failure => true,sender_dry => false,shutdown => true},lport => 50783,lsock =>{'$socket',#Ref<>},parent => <pid>,protocol => sctp,type => seqpacket}}}]},[{socket_sctp_SUITE,b_open_connect_and_close,1,[{file,"socket_sctp_SUITE.erl"},{line,1439}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{socket_sctp_SUITE,b_open_connect_and_close,1439},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"b_open_connect_and_close_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"b_open_listen_and_close_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"b_simple_open_and_close_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"b_stream" = """
+failed:{{badmatch,{error,einval}},[{socket_sctp_SUITE,do_b_stream,1,[{file,"socket_sctp_SUITE.erl"},{line,1483}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{socket_sctp_SUITE,do_b_stream,1483},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"m_buffers" = """
+failed: timeout,[{socket_test_evaluator,await_finish,193},{socket_sctp_SUITE,do_buffers,6342},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"m_min_data_exchange_ipv4" = """
+failed: timeout,[{socket_test_evaluator,await_finish,193},{socket_sctp_SUITE,m_min_data_exchange,2173},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"m_min_data_exchange_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"m_multihoming_ipv4" = """
+skipped: "bindx not supported"
+"""
+"m_multihoming_ipv4_and_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"m_multihoming_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"m_peeloff_ipv4" = """
+skipped: "Not Supported: sctp option nodelay"
+"""
+"m_peeloff_ipv6" = """
+skipped: "Not Supported: sctp option nodelay"
+"""
+"m_recv_close" = """
+failed:{{badmatch,{error,{invalid,{socket_option,{sctp,events}}}}},[{socket_sctp_SUITE,do_recv_close,1,[{file,"socket_sctp_SUITE.erl"},{line,5222}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{socket_sctp_SUITE,do_recv_close,5222},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"m_stream_min_data_exchange_ipv4" = """
+failed: timeout,[{socket_test_evaluator,await_finish,193},{socket_sctp_SUITE,m_stream_min_data_exchange,3414},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"m_stream_min_data_exchange_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"m_unihoming_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"o_default_sri_ipv4" = """
+failed:{{badmatch,{error,{invalid,{socket_option,{sctp,default_send_param}}}}},[{socket_sctp_SUITE,o_default_sri,1,[{file,"socket_sctp_SUITE.erl"},{line,6395}]},{socket_sctp_SUITE,'-o_default_sri_ipv4/1-fun-2-',1,[{file,"socket_sctp_SUITE.erl"},{line,6374}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{socket_sctp_SUITE,o_default_sri,6395},{socket_sctp_SUITE,'-o_default_sri_ipv4/1-fun-2-',6374},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_exchange_mt_ipv4" = """
+skipped: "peeloff not supported"
+"""
+"t_exchange_mt_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+"t_exchange_st_ipv4" = """
+failed:{failed_starting_server,{setopt_events,{invalid,{socket_option,{sctp,events}}}}},[{socket_sctp_SUITE,t_exc_start_server,6898},{socket_sctp_SUITE,t_exchange,6834},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_exchange_st_ipv6" = """
+skipped: "IPv6 Not Supported"
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "b_open_and_close_ipv4"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,10,{invalid,{socket_option,{otp,controlling_process}}},{#{domain => inet,parent => <pid>,protocol => sctp,socket =>{'$socket',#Ref<>},type => seqpacket},{error,{invalid,{socket_option,{otp,controlling_process}}}}}}}]},[{socket_sctp_SUITE,b_open_and_close,1,[{file,"socket_sctp_SUITE.erl"},{line,749}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"}, ...
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -131,12 +252,33 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+"""
+
+[[suite.divergence]]
+case = "b_open_and_close_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "b_open_and_info_ipv4"
 otp = "skipped"
 dream = "ok"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+ok
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -157,12 +299,33 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+"""
+
+[[suite.divergence]]
+case = "b_open_and_info_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "b_open_bind_and_close_ipv4"
 otp = "skipped"
 dream = "ok"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+ok
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -183,12 +346,33 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+"""
+
+[[suite.divergence]]
+case = "b_open_bind_and_close_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "b_open_connect_and_close_ipv4"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+failed:{{badmatch,[{<pid>,{command_failed,5,{invalid,{socket_option,{sctp,events}}},#{addr =>{10,74,0,18},domain => inet,events => #{adaptation_layer => false,address => true,association => true,authentication => false,data_io => true,partial_delivery => true,peer_error => true,send_failure => true,sender_dry => false,shutdown => true},lport => 50783,lsock =>{'$socket',#Ref<>},parent => <pid>,prot ...
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -209,12 +393,33 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+"""
+
+[[suite.divergence]]
+case = "b_open_connect_and_close_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "b_open_listen_and_close_ipv4"
 otp = "skipped"
 dream = "ok"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+ok
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -235,12 +440,33 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+"""
+
+[[suite.divergence]]
+case = "b_open_listen_and_close_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "b_simple_open_and_close_ipv4"
 otp = "skipped"
 dream = "ok"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+ok
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -264,9 +490,30 @@ classify once a run finishes.
 """
 
 [[suite.divergence]]
+case = "b_simple_open_and_close_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "b_stream"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+failed:{{badmatch,{error,einval}},[{socket_sctp_SUITE,do_b_stream,1,[{file,"socket_sctp_SUITE.erl"},{line,1483}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{so ...
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -293,6 +540,9 @@ classify once a run finishes.
 case = "end_per_group"
 otp = "absent"
 dream = "ok"
+dream_reason = """
+ok
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -319,6 +569,12 @@ classify once a run finishes.
 case = "end_per_suite"
 otp = "skipped"
 dream = "ok"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+ok
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -345,6 +601,9 @@ classify once a run finishes.
 case = "init_per_group"
 otp = "absent"
 dream = "ok"
+dream_reason = """
+ok
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -371,6 +630,12 @@ classify once a run finishes.
 case = "init_per_suite"
 otp = "skipped"
 dream = "ok"
+otp_reason = """
+skipped: "SCTP Not Supported"
+"""
+dream_reason = """
+ok
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -397,6 +662,12 @@ classify once a run finishes.
 case = "m_buffers"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+failed: timeout,[{socket_test_evaluator,await_finish,193},{socket_sctp_SUITE,do_buffers,6342},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -423,6 +694,12 @@ classify once a run finishes.
 case = "m_min_data_exchange_ipv4"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+failed: timeout,[{socket_test_evaluator,await_finish,193},{socket_sctp_SUITE,m_min_data_exchange,2173},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -446,9 +723,105 @@ classify once a run finishes.
 """
 
 [[suite.divergence]]
+case = "m_min_data_exchange_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "m_multihoming_ipv4"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "bindx not supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "m_multihoming_ipv4_and_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "m_multihoming_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "m_peeloff_ipv4"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "Not Supported: sctp option nodelay"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "m_peeloff_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "Not Supported: sctp option nodelay"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "m_recv_close"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+failed:{{badmatch,{error,{invalid,{socket_option,{sctp,events}}}}},[{socket_sctp_SUITE,do_recv_close,1,[{file,"socket_sctp_SUITE.erl"},{line,5222}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"tes ...
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -475,6 +848,12 @@ classify once a run finishes.
 case = "m_stream_min_data_exchange_ipv4"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+failed: timeout,[{socket_test_evaluator,await_finish,193},{socket_sctp_SUITE,m_stream_min_data_exchange,3414},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -495,12 +874,48 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+"""
+
+[[suite.divergence]]
+case = "m_stream_min_data_exchange_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "m_unihoming_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "o_default_sri_ipv4"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+failed:{{badmatch,{error,{invalid,{socket_option,{sctp,default_send_param}}}}},[{socket_sctp_SUITE,o_default_sri,1,[{file,"socket_sctp_SUITE.erl"},{line,6395}]},{socket_sctp_SUITE,'-o_default_sri_ipv4/1-fun-2-',1,[{file,"socket_sctp_SUITE.erl"},{line,6374}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_serv ...
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -524,9 +939,45 @@ classify once a run finishes.
 """
 
 [[suite.divergence]]
+case = "t_exchange_mt_ipv4"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "peeloff not supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "t_exchange_mt_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "t_exchange_st_ipv4"
 otp = "skipped"
 dream = "failed"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+failed:{failed_starting_server,{setopt_events,{invalid,{socket_option,{sctp,events}}}}},[{socket_sctp_SUITE,t_exc_start_server,6898},{socket_sctp_SUITE,t_exchange,6834},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 Not a parity finding as recorded, and stale in a second way. These verdicts
@@ -547,4 +998,19 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+"""
+
+[[suite.divergence]]
+case = "t_exchange_st_ipv6"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: SCTP Not Supported
+"""
+dream_reason = """
+skipped: "IPv6 Not Supported"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """

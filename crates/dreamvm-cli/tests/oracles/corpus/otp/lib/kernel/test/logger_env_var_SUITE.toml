@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 138
+budget_secs = 120
 
 [[suite]]
 name = "logger_env_var_SUITE.erl"
@@ -113,6 +113,122 @@ name = "logger_env_var_SUITE.erl"
 "sasl_compatible" = "failed"
 "sasl_compatible_false" = "failed"
 "sasl_compatible_false_no_progress" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"all_logger_level" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,all_logger_level,2,[{file,"logger_env_var_SUITE.erl"},{line,615}]},{logger_env_var_SUITE,<path>,2,[{file,"logger_env_var_SUITE.erl"},{line,602}]},{logger_env_var_SUITE,all_logger_level,1,[{file,"logger_env_var_SUITE.erl"},{line,602}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,all_logger_level,615},{logger_env_var_SUITE,<path>,602},{logger_env_var_SUITE,all_logger_level,602},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"default" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,default,1,[{file,"logger_env_var_SUITE.erl"},{line,86}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,default,86},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"default_sasl_compatible" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,default_sasl_compatible,1,[{file,"logger_env_var_SUITE.erl"},{line,99}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,default_sasl_compatible,99},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_logger_false" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,error_logger_false,1,[{file,"logger_env_var_SUITE.erl"},{line,140}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,error_logger_false,140},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_logger_false_progress" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,error_logger_false_progress,1,[{file,"logger_env_var_SUITE.erl"},{line,155}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,error_logger_false_progress,155},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_logger_false_sasl_compatible" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,error_logger_false_sasl_compatible,1,[{file,"logger_env_var_SUITE.erl"},{line,170}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,error_logger_false_sasl_compatible,170},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_logger_file" = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"logger_env_var_SUITE.erl"},{line,665}]},{logger_env_var_SUITE,check_default_log,5,[{file,"logger_env_var_SUITE.erl"},{line,637}]},{logger_env_var_SUITE,error_logger_file,1,[{file,"logger_env_var_SUITE.erl"},{line,207}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,check_log,665},{logger_env_var_SUITE,check_default_log,637},{logger_env_var_SUITE,error_logger_file,207},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_logger_silent" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,error_logger_silent,1,[{file,"logger_env_var_SUITE.erl"},{line,186}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,error_logger_silent,186},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_logger_silent_sasl_compatible" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,error_logger_silent_sasl_compatible,1,[{file,"logger_env_var_SUITE.erl"},{line,194}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,error_logger_silent_sasl_compatible,194},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_logger_tty" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,error_logger_tty,1,[{file,"logger_env_var_SUITE.erl"},{line,112}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,error_logger_tty,112},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_logger_tty_sasl_compatible" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,error_logger_tty_sasl_compatible,1,[{file,"logger_env_var_SUITE.erl"},{line,125}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,error_logger_tty_sasl_compatible,125},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_disk_log" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_disk_log,1,[{file,"logger_env_var_SUITE.erl"},{line,419}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_disk_log,419},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_disk_log_formatter" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_disk_log_formatter,1,[{file,"logger_env_var_SUITE.erl"},{line,439}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_disk_log_formatter,439},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_file" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_file,1,[{file,"logger_env_var_SUITE.erl"},{line,215}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_file,215},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_file_formatter" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_file_formatter,1,[{file,"logger_env_var_SUITE.erl"},{line,322}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_file_formatter,322},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_file_log_progress" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_file_log_progress,1,[{file,"logger_env_var_SUITE.erl"},{line,258}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_file_log_progress,258},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_file_no_filter" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_file_no_filter,1,[{file,"logger_env_var_SUITE.erl"},{line,281}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_file_no_filter,281},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_file_no_filter_level" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_file_no_filter_level,1,[{file,"logger_env_var_SUITE.erl"},{line,301}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_file_no_filter_level,301},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_file_sasl_compatible" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_file_sasl_compatible,1,[{file,"logger_env_var_SUITE.erl"},{line,236}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_file_sasl_compatible,236},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_filters" = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_filters,1,[{file,"logger_env_var_SUITE.erl"},{line,343}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_filters,343},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_filters_stop" = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_filters_stop,1,[{file,"logger_env_var_SUITE.erl"},{line,369}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_filters_stop,369},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_many_handlers_default_first" = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,536}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_many_handlers,536},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_many_handlers_default_last" = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,536}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_many_handlers,536},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_many_handlers_default_last_broken_filter" = """
+failed:{{badmatch,error},[{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,536}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_many_handlers,536},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_metadata" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_metadata,1,[{file,"logger_env_var_SUITE.erl"},{line,564}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_metadata,564},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_module_level" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_module_level,1,[{file,"logger_env_var_SUITE.erl"},{line,395}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_module_level,395},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_proxy" = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,logger_proxy,1,[{file,"logger_env_var_SUITE.erl"},{line,558}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_proxy,558},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"logger_undefined" = """
+failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,logger_undefined,1,[{file,"logger_env_var_SUITE.erl"},{line,459}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_undefined,459},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sasl_compatible" = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"logger_env_var_SUITE.erl"},{line,665}]},{logger_env_var_SUITE,check_default_log,5,[{file,"logger_env_var_SUITE.erl"},{line,637}]},{logger_env_var_SUITE,sasl_compatible,1,[{file,"logger_env_var_SUITE.erl"},{line,596}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,check_log,665},{logger_env_var_SUITE,check_default_log,637},{logger_env_var_SUITE,sasl_compatible,596},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sasl_compatible_false" = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"logger_env_var_SUITE.erl"},{line,665}]},{logger_env_var_SUITE,check_default_log,5,[{file,"logger_env_var_SUITE.erl"},{line,637}]},{logger_env_var_SUITE,sasl_compatible_false,1,[{file,"logger_env_var_SUITE.erl"},{line,575}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,check_log,665},{logger_env_var_SUITE,check_default_log,637},{logger_env_var_SUITE,sasl_compatible_false,575},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sasl_compatible_false_no_progress" = """
+failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"logger_env_var_SUITE.erl"},{line,665}]},{logger_env_var_SUITE,check_default_log,5,[{file,"logger_env_var_SUITE.erl"},{line,637}]},{logger_env_var_SUITE,sasl_compatible_false_no_progress,1,[{file,"logger_env_var_SUITE.erl"},{line,586}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,check_log,665},{logger_env_var_SUITE,check_default_log,637},{logger_env_var_SUITE,sasl_compatible_false_no_progress,586},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.

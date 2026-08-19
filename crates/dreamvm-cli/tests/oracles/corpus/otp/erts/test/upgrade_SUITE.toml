@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 396
+budget_secs = 389
 
 [[suite]]
 name = "upgrade_SUITE.erl"
@@ -48,13 +48,86 @@ name = "upgrade_SUITE.erl"
 "major" = "skipped"
 "minor" = "skipped"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"ancient_major" = """
+skipped: Need a real release running to create other releases
+"""
+"end_per_suite" = """
+skipped: Need a real release running to create other releases
+"""
+"init_per_suite" = """
+skipped: "Need a real release running to create other releases"
+"""
+"major" = """
+skipped: Need a real release running to create other releases
+"""
+"minor" = """
+skipped: Need a real release running to create other releases
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "ancient_major"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: "no previous release available"
+"""
+dream_reason = """
+skipped: Need a real release running to create other releases
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
 
 [[suite.divergence]]
 case = "end_per_suite"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: Need a real release running to create other releases
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -64,6 +137,27 @@ note = """
 case = "init_per_suite"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+skipped: "Need a real release running to create other releases"
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "major"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: "no previous release available"
+"""
+dream_reason = """
+skipped: Need a real release running to create other releases
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -73,6 +167,12 @@ note = """
 case = "minor"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{badarg,[{io,format,[user,"\\n----------------------------------------------------\\n2026-08-19 09:31:53.439\\nwait_node_up -> fail~nLogs: ~n~ts~n~n\\n\\n",[{"erpc:call",error,{erpc,noconnection}}]],[{file,"io.erl"},{line,205},{error_info,#{cause =>{device,format},module => erl_stdlib_errors}}]},{ct_logs,tc_print,5,[{file,"ct_logs.erl"},{line,570}]},{ct_logs,tc_pal,5,[{file,"ct_logs.erl"},{line, ...
+"""
+dream_reason = """
+skipped: Need a real release running to create other releases
+"""
 classification = "UNCLASSIFIED"
 note = """
 

@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 2058
+budget_secs = 1834
 
 [[suite]]
 name = "persistent_term_SUITE.erl"
@@ -86,13 +86,110 @@ name = "persistent_term_SUITE.erl"
 "sharing" = "failed"
 "whole_message" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"basic" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,basic,1,[{file,"persistent_term_SUITE.erl"},{line,87}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,basic,87},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"collisions" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,collisions,1,[{file,"persistent_term_SUITE.erl"},{line,592}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,collisions,592},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"destruction" = """
+failed:{{badmatch,{error,{load,not_supported}}},[{persistent_term_SUITE,destruction,1,[{file,"persistent_term_SUITE.erl"},{line,224}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,destruction,224},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"get_all_race" = """
+failed:{'EXIT',badarg},unknown_location
+"""
+"get_put_colliding_bucket" = """
+failed:{badarg,[{persistent_term_SUITE,internal_hash,1,[{file,"persistent_term_SUITE.erl"},{line,751}]},{persistent_term_SUITE,colliding_keys,0,[{file,"persistent_term_SUITE.erl"},{line,738}]},{persistent_term_SUITE,get_put_colliding_bucket,1,[{file,"persistent_term_SUITE.erl"},{line,1240}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,internal_hash,751},{persistent_term_SUITE,colliding_keys,738},{persistent_term_SUITE,get_put_colliding_bucket,1240},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"get_trapping" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,get_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,330}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,get_trapping,330},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"info" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,info,1,[{file,"persistent_term_SUITE.erl"},{line,377}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,info,377},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"info_trapping" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,info_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,461}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,info_trapping,461},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"init_restart" = """
+failed: timeout,[{persistent_term_SUITE,init_restart,778},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"keys" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,keys,1,[{file,"persistent_term_SUITE.erl"},{line,573}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,keys,573},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"killed_while_trapping" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,killed_while_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,511}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,killed_while_trapping,511},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"killed_while_trapping_erase" = """
+failed:{badarg,[{persistent_term_SUITE,do_puts_iter,3,[{file,"persistent_term_SUITE.erl"},{line,997}]},{persistent_term_SUITE,'-killed_while_trapping_erase/1-fun-1-',0,[{file,"persistent_term_SUITE.erl"},{line,968}]},{persistent_term_SUITE,repeat,2,[{file,"persistent_term_SUITE.erl"},{line,1013}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,do_puts_iter,997},{persistent_term_SUITE,'-killed_while_trapping_erase/1-fun-1-',968},{persistent_term_SUITE,repeat,1013},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"killed_while_trapping_put" = """
+failed:{badarg,[{persistent_term_SUITE,do_puts_iter,3,[{file,"persistent_term_SUITE.erl"},{line,997}]},{persistent_term_SUITE,'-killed_while_trapping_put/1-fun-1-',0,[{file,"persistent_term_SUITE.erl"},{line,937}]},{persistent_term_SUITE,repeat,2,[{file,"persistent_term_SUITE.erl"},{line,1013}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,do_puts_iter,997},{persistent_term_SUITE,'-killed_while_trapping_put/1-fun-1-',937},{persistent_term_SUITE,repeat,1013},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"non_message_signal" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{persistent_term_SUITE,non_message_signal_test,1,[{file,"persistent_term_SUITE.erl"},{line,1169}]},{persistent_term_SUITE,non_message_signal,1,[{file,"persistent_term_SUITE.erl"},{line,1163}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{persistent_term_SUITE,non_message_signal_test,1169},{persistent_term_SUITE,non_message_signal,1163},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"off_heap_values" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,off_heap_values,1,[{file,"persistent_term_SUITE.erl"},{line,548}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,off_heap_values,548},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"purging" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,purging,1,[{file,"persistent_term_SUITE.erl"},{line,151}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,purging,151},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"put_erase_trapping" = """
+failed:{badarg,[{persistent_term_SUITE,do_puts_iter,3,[{file,"persistent_term_SUITE.erl"},{line,997}]},{persistent_term_SUITE,put_erase_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,982}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,do_puts_iter,997},{persistent_term_SUITE,put_erase_trapping,982},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sharing" = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,sharing,1,[{file,"persistent_term_SUITE.erl"},{line,302}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,xtra_info,903},{persistent_term_SUITE,chk,869},{persistent_term_SUITE,sharing,302},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "basic"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,basic,1,[{file,"persistent_term_SUITE.erl"},{line,87}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_s ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -102,6 +199,27 @@ note = """
 case = "collisions"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,collisions,1,[{file,"persistent_term_SUITE.erl"},{line,592}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "destruction"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot open shared object file: No such file or directory'"}}},[{persistent_term_SUITE,destruction,1,[{file,"persistent_term_SUITE.erl"},{line,224}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,{load,not_supported}}},[{persistent_term_SUITE,destruction,1,[{file,"persistent_term_SUITE.erl"},{line,224}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,destruction,224},{test_server ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -111,6 +229,12 @@ note = """
 case = "get_all_race"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',badarg},unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -120,6 +244,12 @@ note = """
 case = "get_put_colliding_bucket"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,internal_hash,1,[{file,"persistent_term_SUITE.erl"},{line,751}]},{persistent_term_SUITE,colliding_keys,0,[{file,"persistent_term_SUITE.erl"},{line,738}]},{persistent_term_SUITE,get_put_colliding_bucket,1,[{file,"persistent_term_SUITE.erl"},{line,1240}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"tes ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -129,6 +259,12 @@ note = """
 case = "get_trapping"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,get_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,330}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]} ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -138,6 +274,12 @@ note = """
 case = "info"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,info,1,[{file,"persistent_term_SUITE.erl"},{line,377}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_s ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -147,6 +289,12 @@ note = """
 case = "info_trapping"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,info_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,461}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}] ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -156,6 +304,12 @@ note = """
 case = "init_restart"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{persistent_term_SUITE,init_restart,778},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -165,6 +319,12 @@ note = """
 case = "keys"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,keys,1,[{file,"persistent_term_SUITE.erl"},{line,573}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_s ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -174,6 +334,12 @@ note = """
 case = "killed_while_trapping"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,killed_while_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,511}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{lin ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -183,6 +349,12 @@ note = """
 case = "killed_while_trapping_erase"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,do_puts_iter,3,[{file,"persistent_term_SUITE.erl"},{line,997}]},{persistent_term_SUITE,'-killed_while_trapping_erase/1-fun-1-',0,[{file,"persistent_term_SUITE.erl"},{line,968}]},{persistent_term_SUITE,repeat,2,[{file,"persistent_term_SUITE.erl"},{line,1013}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{fil ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -192,6 +364,12 @@ note = """
 case = "killed_while_trapping_put"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,do_puts_iter,3,[{file,"persistent_term_SUITE.erl"},{line,997}]},{persistent_term_SUITE,'-killed_while_trapping_put/1-fun-1-',0,[{file,"persistent_term_SUITE.erl"},{line,937}]},{persistent_term_SUITE,repeat,2,[{file,"persistent_term_SUITE.erl"},{line,1013}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file, ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -201,6 +379,12 @@ note = """
 case = "non_message_signal"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{persistent_term_SUITE,non_message_signal_test,1,[{file,"persistent_term_SUITE.erl"},{line,1169}]},{persistent_term_SUITE,non_message_signal,1,[{file,"persistent_term_SUITE.erl"},{line,1163}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_se ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -210,6 +394,12 @@ note = """
 case = "off_heap_values"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,off_heap_values,1,[{file,"persistent_term_SUITE.erl"},{line,548}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -219,6 +409,12 @@ note = """
 case = "purging"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,purging,1,[{file,"persistent_term_SUITE.erl"},{line,151}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{tes ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -228,6 +424,12 @@ note = """
 case = "put_erase_trapping"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,do_puts_iter,3,[{file,"persistent_term_SUITE.erl"},{line,997}]},{persistent_term_SUITE,put_erase_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,982}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -237,6 +439,12 @@ note = """
 case = "sharing"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,sharing,1,[{file,"persistent_term_SUITE.erl"},{line,302}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{tes ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

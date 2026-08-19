@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 568
+budget_secs = 580
 
 [[suite]]
 name = "hash_SUITE.erl"
@@ -51,20 +51,34 @@ name = "hash_SUITE.erl"
 "test_phash2_10MB_plus_bin" = "ok"
 "test_phash2_4GB_plus_bin" = "ok"
 "test_phash2_binary_aligned_and_unaligned_equal" = "ok"
-"test_phash2_deep_list" = "ok"
-"test_phash2_deep_tiny" = "ok"
-"test_phash2_deep_tuple" = "ok"
-"test_phash2_large_map" = "ok"
-"test_phash2_shallow_long_list" = "ok"
-"test_phash2_with_42" = "ok"
-"test_phash2_with_large_bin" = "ok"
-"test_phash2_with_large_unaligned_sub_binary" = "ok"
-"test_phash2_with_short_list" = "ok"
-"test_phash2_with_short_tuple" = "ok"
-"test_phash2_with_small_unaligned_sub_binary" = "ok"
-"test_phash2_with_super_large_unaligned_sub_binary" = "ok"
-"test_phash2_with_tiny_bin" = "ok"
-"test_phash2_with_tiny_unaligned_sub_binary" = "ok"
+"test_phash2_deep_list" = "skipped"
+"test_phash2_deep_list #2" = "ok"
+"test_phash2_deep_tiny" = "skipped"
+"test_phash2_deep_tiny #2" = "ok"
+"test_phash2_deep_tuple" = "skipped"
+"test_phash2_deep_tuple #2" = "ok"
+"test_phash2_large_map" = "skipped"
+"test_phash2_large_map #2" = "ok"
+"test_phash2_shallow_long_list" = "skipped"
+"test_phash2_shallow_long_list #2" = "ok"
+"test_phash2_with_42" = "skipped"
+"test_phash2_with_42 #2" = "ok"
+"test_phash2_with_large_bin" = "skipped"
+"test_phash2_with_large_bin #2" = "ok"
+"test_phash2_with_large_unaligned_sub_binary" = "skipped"
+"test_phash2_with_large_unaligned_sub_binary #2" = "ok"
+"test_phash2_with_short_list" = "skipped"
+"test_phash2_with_short_list #2" = "ok"
+"test_phash2_with_short_tuple" = "skipped"
+"test_phash2_with_short_tuple #2" = "ok"
+"test_phash2_with_small_unaligned_sub_binary" = "skipped"
+"test_phash2_with_small_unaligned_sub_binary #2" = "ok"
+"test_phash2_with_super_large_unaligned_sub_binary" = "skipped"
+"test_phash2_with_super_large_unaligned_sub_binary #2" = "ok"
+"test_phash2_with_tiny_bin" = "skipped"
+"test_phash2_with_tiny_bin #2" = "ok"
+"test_phash2_with_tiny_unaligned_sub_binary" = "skipped"
+"test_phash2_with_tiny_unaligned_sub_binary #2" = "ok"
 "test_range" = "ok"
 "test_spread" = "ok"
 
@@ -85,30 +99,144 @@ name = "hash_SUITE.erl"
 "test_phash2_10MB_plus_bin" = "failed"
 "test_phash2_4GB_plus_bin" = "failed"
 "test_phash2_binary_aligned_and_unaligned_equal" = "failed"
-"test_phash2_deep_list" = "ok"
-"test_phash2_deep_tiny" = "ok"
-"test_phash2_deep_tuple" = "ok"
-"test_phash2_large_map" = "ok"
-"test_phash2_shallow_long_list" = "ok"
-"test_phash2_with_42" = "ok"
-"test_phash2_with_large_bin" = "ok"
-"test_phash2_with_large_unaligned_sub_binary" = "ok"
-"test_phash2_with_short_list" = "ok"
-"test_phash2_with_short_tuple" = "ok"
-"test_phash2_with_small_unaligned_sub_binary" = "ok"
-"test_phash2_with_super_large_unaligned_sub_binary" = "ok"
-"test_phash2_with_tiny_bin" = "ok"
-"test_phash2_with_tiny_unaligned_sub_binary" = "ok"
+"test_phash2_deep_list" = "skipped"
+"test_phash2_deep_list #2" = "ok"
+"test_phash2_deep_tiny" = "skipped"
+"test_phash2_deep_tiny #2" = "ok"
+"test_phash2_deep_tuple" = "skipped"
+"test_phash2_deep_tuple #2" = "ok"
+"test_phash2_large_map" = "skipped"
+"test_phash2_large_map #2" = "ok"
+"test_phash2_shallow_long_list" = "skipped"
+"test_phash2_shallow_long_list #2" = "ok"
+"test_phash2_with_42" = "skipped"
+"test_phash2_with_42 #2" = "ok"
+"test_phash2_with_large_bin" = "skipped"
+"test_phash2_with_large_bin #2" = "ok"
+"test_phash2_with_large_unaligned_sub_binary" = "skipped"
+"test_phash2_with_large_unaligned_sub_binary #2" = "ok"
+"test_phash2_with_short_list" = "skipped"
+"test_phash2_with_short_list #2" = "ok"
+"test_phash2_with_short_tuple" = "skipped"
+"test_phash2_with_short_tuple #2" = "ok"
+"test_phash2_with_small_unaligned_sub_binary" = "skipped"
+"test_phash2_with_small_unaligned_sub_binary #2" = "ok"
+"test_phash2_with_super_large_unaligned_sub_binary" = "skipped"
+"test_phash2_with_super_large_unaligned_sub_binary #2" = "ok"
+"test_phash2_with_tiny_bin" = "skipped"
+"test_phash2_with_tiny_bin #2" = "ok"
+"test_phash2_with_tiny_unaligned_sub_binary" = "skipped"
+"test_phash2_with_tiny_unaligned_sub_binary #2" = "ok"
 "test_range" = "ok"
 "test_spread" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"test_native_record" = """
+failed:{undefined,[{erlang,nif_error,[undefined],[{error_info,#{module => erl_erts_errors}}]},{records,create,4,[{file,"records.erl"},{line,227}]},{hash_SUITE,<path>,1,[{file,"hash_SUITE.erl"},{line,877}]},{hash_SUITE,test_native_record,1,[{file,"hash_SUITE.erl"},{line,890}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{records,create,227},{hash_SUITE,<path>,877},{hash_SUITE,test_native_record,890},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_phash2" = """
+failed:{{badmatch,[{#hash_SUITE:a{x = 1,y = 10},1020908739,1847153903},{#hash_SUITE:a{x = 2,y = 10},535979803,4136807624},{#hash_SUITE:a{x = 1,y = 11},4240758587,2772490371}]},[{hash_SUITE,phash2_test,0,[{file,"hash_SUITE.erl"},{line,533}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{hash_SUITE,phash2_test,533},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_phash2_10MB_plus_bin" = """
+failed:{badarg,[{hash_SUITE,test_phash2_gc,0,[{file,"hash_SUITE.erl"},{line,683}]},{hash_SUITE,test_phash2_10MB_plus_bin,1,[{file,"hash_SUITE.erl"},{line,613}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{hash_SUITE,test_phash2_gc,683},{hash_SUITE,test_phash2_10MB_plus_bin,613},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_phash2_4GB_plus_bin" = """
+failed:[{{exception,badarg,[{hash_SUITE,test_phash2_gc,0,[{file,"hash_SUITE.erl"},{line,683}]},{hash_SUITE,test_phash2_4GB_plus_bin_tc,0,[{file,"hash_SUITE.erl"},{line,601}]},{erlang,apply,2,[]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{hash_SUITE,'-test_phash2_4GB_plus_bin/1-fun-1-',0,[{file,"hash_SUITE.erl"},{line,592}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leaked connections",[<node>]}}],[{hash_SUITE,test_phash2_4GB_plus_bin}]
+"""
+"test_phash2_binary_aligned_and_unaligned_equal" = """
+failed:{badarg,[{hash_SUITE,test_aligned_and_unaligned_equal,1,[{file,"hash_SUITE.erl"},{line,564}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{hash_SUITE,test_aligned_and_unaligned_equal_up_to,1,[{file,"hash_SUITE.erl"},{line,543}]},{hash_SUITE,test_phash2_binary_aligned_and_unaligned_equal,1,[{file,"hash_SUITE.erl"},{line,538}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{hash_SUITE,test_aligned_and_unaligned_equal,564},{lists,map,2384},{hash_SUITE,test_aligned_and_unaligned_equal_up_to,543},{hash_SUITE,test_phash2_binary_aligned_and_unaligned_equal,538},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_phash2_deep_list" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_deep_tiny" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_deep_tuple" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_large_map" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_shallow_long_list" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_with_42" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_with_large_bin" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_with_large_unaligned_sub_binary" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_with_short_list" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_with_short_tuple" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_with_small_unaligned_sub_binary" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_with_super_large_unaligned_sub_binary" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_with_tiny_bin" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+"test_phash2_with_tiny_unaligned_sub_binary" = """
+auto_skipped:{failed,{hash_SUITE,init_per_testcase,bad_return}}
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "test_native_record"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{undefined,[{erlang,nif_error,[undefined],[{error_info,#{module => erl_erts_errors}}]},{records,create,4,[{file,"records.erl"},{line,227}]},{hash_SUITE,<path>,1,[{file,"hash_SUITE.erl"},{line,877}]},{hash_SUITE,test_native_record,1,[{file,"hash_SUITE.erl"},{line,890}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -118,6 +246,12 @@ note = """
 case = "test_phash2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{#hash_SUITE:a{x = 1,y = 10},1020908739,1847153903},{#hash_SUITE:a{x = 2,y = 10},535979803,4136807624},{#hash_SUITE:a{x = 1,y = 11},4240758587,2772490371}]},[{hash_SUITE,phash2_test,0,[{file,"hash_SUITE.erl"},{line,533}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_c ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -127,6 +261,12 @@ note = """
 case = "test_phash2_10MB_plus_bin"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{hash_SUITE,test_phash2_gc,0,[{file,"hash_SUITE.erl"},{line,683}]},{hash_SUITE,test_phash2_10MB_plus_bin,1,[{file,"hash_SUITE.erl"},{line,613}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{hash_SUITE,test_phash2_gc ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -136,6 +276,12 @@ note = """
 case = "test_phash2_4GB_plus_bin"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:[{{exception,badarg,[{hash_SUITE,test_phash2_gc,0,[{file,"hash_SUITE.erl"},{line,683}]},{hash_SUITE,test_phash2_4GB_plus_bin_tc,0,[{file,"hash_SUITE.erl"},{line,601}]},{erlang,apply,2,[]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{hash_SUITE,'-test_phash2_4GB_plus_bin/1-fun-1-',0,[{file,"hash_SUITE.erl"},{line,592}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -145,6 +291,12 @@ note = """
 case = "test_phash2_binary_aligned_and_unaligned_equal"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{hash_SUITE,test_aligned_and_unaligned_equal,1,[{file,"hash_SUITE.erl"},{line,564}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{hash_SUITE,test_aligned_and_unaligned_equal_up_to,1,[{file,"hash_SUITE.erl"},{line,543}]},{hash_SUITE,test_phash2_binary_aligned_and_unaligned_equal,1,[{file,"hash_SUITE.erl"},{line,538}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

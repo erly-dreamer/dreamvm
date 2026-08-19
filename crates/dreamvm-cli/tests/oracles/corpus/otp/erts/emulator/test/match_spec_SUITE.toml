@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 120
+budget_secs = 2706
 
 [[suite]]
 name = "match_spec_SUITE.erl"
@@ -38,6 +38,7 @@ name = "match_spec_SUITE.erl"
 "bad_match_spec_bin" = "ok"
 "boxed_and_small" = "ok"
 "caller_and_return_to" = "ok"
+"caller_and_return_to #2" = "ok"
 "destructive_in_test_bif" = "ok"
 "empty_list" = "ok"
 "end_per_group" = "ok"
@@ -51,66 +52,268 @@ name = "match_spec_SUITE.erl"
 "maps" = "ok"
 "moving_labels" = "ok"
 "ms_trace2" = "ok"
+"ms_trace2 #2" = "ok"
 "ms_trace3" = "ok"
+"ms_trace3 #2" = "ok"
 "ms_trace_dead" = "ok"
+"ms_trace_dead #2" = "ok"
 "otp_9422" = "ok"
+"otp_9422 #2" = "ok"
 "silent" = "ok"
+"silent #2" = "ok"
 "silent_no_ms" = "ok"
+"silent_no_ms #2" = "ok"
 "silent_test" = "ok"
+"silent_test #2" = "ok"
 "test_1" = "ok"
+"test_1 #2" = "ok"
 "test_2" = "ok"
+"test_2 #2" = "ok"
 "test_3" = "ok"
+"test_3 #2" = "ok"
 "test_4a" = "ok"
+"test_4a #2" = "ok"
 "test_4b" = "ok"
+"test_4b #2" = "ok"
 "test_5a" = "ok"
+"test_5a #2" = "ok"
 "test_5b" = "ok"
+"test_5b #2" = "ok"
 "test_6" = "ok"
+"test_6 #2" = "ok"
 "trace_control_word" = "ok"
+"trace_control_word #2" = "ok"
 "unary_minus" = "ok"
 "unary_plus" = "ok"
 
 [suite.dream]
-"bad_match_spec_bin" = "ok"
+"bad_match_spec_bin" = "failed"
 "boxed_and_small" = "ok"
-"caller_and_return_to" = "skipped"
+"caller_and_return_to" = "failed"
+"caller_and_return_to #2" = "failed"
 "destructive_in_test_bif" = "failed"
 "empty_list" = "ok"
-"end_per_group" = "skipped"
-"end_per_suite" = "failed"
+"end_per_group" = "ok"
+"end_per_suite" = "ok"
 "faulty_seq_trace" = "failed"
 "fpe" = "ok"
 "guard_bifs" = "failed"
 "guard_exceptions" = "ok"
-"init_per_group" = "failed"
+"init_per_group" = "ok"
 "init_per_suite" = "ok"
 "maps" = "ok"
 "moving_labels" = "ok"
-"ms_trace2" = "skipped"
-"ms_trace3" = "skipped"
-"ms_trace_dead" = "skipped"
-"otp_9422" = "skipped"
-"silent" = "skipped"
-"silent_no_ms" = "skipped"
-"silent_test" = "skipped"
-"test_1" = "skipped"
-"test_2" = "skipped"
-"test_3" = "skipped"
-"test_4a" = "skipped"
-"test_4b" = "skipped"
-"test_5a" = "skipped"
-"test_5b" = "skipped"
-"test_6" = "skipped"
-"trace_control_word" = "skipped"
+"ms_trace2" = "failed"
+"ms_trace2 #2" = "failed"
+"ms_trace3" = "failed"
+"ms_trace3 #2" = "failed"
+"ms_trace_dead" = "failed"
+"ms_trace_dead #2" = "failed"
+"otp_9422" = "ok"
+"otp_9422 #2" = "ok"
+"silent" = "failed"
+"silent #2" = "failed"
+"silent_no_ms" = "failed"
+"silent_no_ms #2" = "failed"
+"silent_test" = "ok"
+"silent_test #2" = "ok"
+"test_1" = "failed"
+"test_1 #2" = "failed"
+"test_2" = "ok"
+"test_2 #2" = "ok"
+"test_3" = "failed"
+"test_3 #2" = "failed"
+"test_4a" = "failed"
+"test_4a #2" = "failed"
+"test_4b" = "failed"
+"test_4b #2" = "failed"
+"test_5a" = "failed"
+"test_5a #2" = "failed"
+"test_5b" = "failed"
+"test_5b #2" = "failed"
+"test_6" = "failed"
+"test_6 #2" = "failed"
+"trace_control_word" = "failed"
+"trace_control_word #2" = "failed"
 "unary_minus" = "ok"
 "unary_plus" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"bad_match_spec_bin" = """
+failed: "Unexpected trace messages",[{match_spec_SUITE,bad_match_spec_bin}]
+"""
+"caller_and_return_to" = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{erlang,put,[test,"1"]},{match_spec_SUITE,do_the_put,1}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"caller_and_return_to #2" = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{erlang,put,[test,"1"]},{match_spec_SUITE,do_the_put,1}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"destructive_in_test_bif" = """
+failed:{{badmatch,{error,[{error,"clause 0 body: Tuple([Atom(Atom{inner: \\"get_seq_token\\"})])is neither a supported function call nor a tuple in expr position(tuples are written{{...}}); OTP erl_db_util.c::dmc_fun consults guard_tab[]for legal call forms."}]}},[{match_spec_SUITE,destructive_in_test_bif,1,[{file,"match_spec_SUITE.erl"},{line,860}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{match_spec_SUITE,destructive_in_test_bif,860},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"faulty_seq_trace" = """
+failed:{{badmatch,{badrpc,{'EXIT',{{badmatch,{error,[{error,"clause 0 body: Tuple([Atom(Atom{inner: \\"set_seq_token\\"}),Atom(Atom{inner: \\"yxa\\"}),Atom(Atom{inner: \\"true\\"})])is neither a supported function call nor a tuple in expr position(tuples are written{{...}}); OTP erl_db_util.c::dmc_fun consults guard_tab[]for legal call forms."}]}},[{match_spec_SUITE,do_faulty_seq_trace,0,[{file,"match_spec_SUITE.erl"},{line,900}]}]}}}},[{match_spec_SUITE,faulty_seq_trace,1,[{file,"match_spec_SUITE.erl"},{line,896}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{match_spec_SUITE,faulty_seq_trace,896},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"guard_bifs" = """
+failed:{{badmatch,[{error,[{error,"clause 0 guard: element/2: first argument must be an integer literal,got Atom(Atom{inner: \\"$1\\"})"}]},{error,[{error,"clause 0 guard: element/2: first argument must be an integer literal,got Atom(Atom{inner: \\"$1\\"})"}]}]},[{match_spec_SUITE,guard_bifs,1,[{file,"match_spec_SUITE.erl"},{line,1211}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{match_spec_SUITE,guard_bifs,1211},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ms_trace2" = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,ms_trace2,687},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ms_trace2 #2" = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,ms_trace2,687},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ms_trace3" = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ms_trace3 #2" = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ms_trace_dead" = """
+failed:{{badmatch,{tracer,[]}},[{match_spec_SUITE,ms_trace_dead,1,[{file,"match_spec_SUITE.erl"},{line,845}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{match_spec_SUITE,ms_trace_dead,845},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"ms_trace_dead #2" = """
+failed:{{badmatch,{tracer,[]}},[{match_spec_SUITE,ms_trace_dead,1,[{file,"match_spec_SUITE.erl"},{line,845}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{match_spec_SUITE,ms_trace_dead,845},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"silent" = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f1,[d]},d}}},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,silent,531},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"silent #2" = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f1,[d]},d}}},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,silent,531},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"silent_no_ms" = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f2,[h,i]}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"silent_no_ms #2" = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f2,[h,i]}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_1" = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f2,[a,a]},kakalorum}}},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,test_1,187},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_1 #2" = """
+failed: "Unexpected trace messages",[{match_spec_SUITE,test_1}]
+"""
+"test_3" = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_3 #2" = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_4a" = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test4,2},[{'_',[],[{message,{caller_line}}]}],[global]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_4a,1,[{file,"match_spec_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace,function,1510},{trace_sessions,erlang_trace_pattern,127},{match_spec_SUITE,test_4a,238},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_4a #2" = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test4,2},[{'_',[],[{message,{caller_line}}]}],[global]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_4a,1,[{file,"match_spec_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,trace_pattern},{trace_sessions,erlang_trace_pattern,120},{match_spec_SUITE,test_4a,238},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_4b" = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test4,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[global]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_4b,1,[{file,"match_spec_SUITE.erl"},{line,251}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace,function,1510},{trace_sessions,erlang_trace_pattern,127},{match_spec_SUITE,test_4b,251},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_4b #2" = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test4,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[global]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_4b,1,[{file,"match_spec_SUITE.erl"},{line,251}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,trace_pattern},{trace_sessions,erlang_trace_pattern,120},{match_spec_SUITE,test_4b,251},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_5a" = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test5,2},[{'_',[],[{message,{caller_line}}]}],[local]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_5a,1,[{file,"match_spec_SUITE.erl"},{line,267}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace,function,1510},{trace_sessions,erlang_trace_pattern,127},{match_spec_SUITE,test_5a,267},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_5a #2" = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test5,2},[{'_',[],[{message,{caller_line}}]}],[local]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_5a,1,[{file,"match_spec_SUITE.erl"},{line,267}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,trace_pattern},{trace_sessions,erlang_trace_pattern,120},{match_spec_SUITE,test_5a,267},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_5b" = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test5,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[local]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_5b,1,[{file,"match_spec_SUITE.erl"},{line,280}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace,function,1510},{trace_sessions,erlang_trace_pattern,127},{match_spec_SUITE,test_5b,280},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_5b #2" = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test5,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[local]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_5b,1,[{file,"match_spec_SUITE.erl"},{line,280}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,trace_pattern},{trace_sessions,erlang_trace_pattern,120},{match_spec_SUITE,test_5b,280},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_6" = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test6,1},[{'_',[],[{message,{current_stacktrace}}]}],[local]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_6,1,[{file,"match_spec_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace,function,1510},{trace_sessions,erlang_trace_pattern,127},{match_spec_SUITE,test_6,309},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_6 #2" = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test6,1},[{'_',[],[{message,{current_stacktrace}}]}],[local]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_6,1,[{file,"match_spec_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,trace_pattern},{trace_sessions,erlang_trace_pattern,120},{match_spec_SUITE,test_6,309},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"trace_control_word" = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f1,1},[{'_',[{'=:=',{get_tcw},17}],[]}],[global]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,'-tr/6-fun-1-',6,[{file,"match_spec_SUITE.erl"},{line,1231}]},{match_spec_SUITE,tr,2,[{file,"match_spec_SUITE.erl"},{line,1241}]},{match_spec_SUITE,trace_control_word,1,[{file,"match_spec_SUITE.erl"},{line,466}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace,function,1510},{trace_sessions,erlang_trace_pattern,127},{match_spec_SUITE,'-tr/6-fun-1-',1231},{match_spec_SUITE,tr,1241},{match_spec_SUITE,trace_control_word,466},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"trace_control_word #2" = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f1,1},[{'_',[{'=:=',{get_tcw},17}],[]}],[global]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,'-tr/6-fun-1-',6,[{file,"match_spec_SUITE.erl"},{line,1231}]},{match_spec_SUITE,tr,2,[{file,"match_spec_SUITE.erl"},{line,1241}]},{match_spec_SUITE,trace_control_word,1,[{file,"match_spec_SUITE.erl"},{line,466}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,trace_pattern},{trace_sessions,erlang_trace_pattern,120},{match_spec_SUITE,'-tr/6-fun-1-',1231},{match_spec_SUITE,tr,1241},{match_spec_SUITE,trace_control_word,466},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "bad_match_spec_bin"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: "Unexpected trace messages",[{match_spec_SUITE,bad_match_spec_bin}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
 
 [[suite.divergence]]
 case = "caller_and_return_to"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{erlang,put,[test,"1"]},{match_spec_SUITE,do_the_put,1}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "caller_and_return_to #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{erlang,put,[test,"1"]},{match_spec_SUITE,do_the_put,1}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -120,24 +323,12 @@ note = """
 case = "destructive_in_test_bif"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "end_per_group"
-otp = "ok"
-dream = "skipped"
-classification = "UNCLASSIFIED"
-note = """
-
+dream_reason = """
+failed:{{badmatch,{error,[{error,"clause 0 body: Tuple([Atom(Atom{inner: \\"get_seq_token\\"})])is neither a supported function call nor a tuple in expr position(tuples are written{{...}}); OTP erl_db_util.c::dmc_fun consults guard_tab[]for legal call forms."}]}},[{match_spec_SUITE,destructive_in_test_bif,1,[{file,"match_spec_SUITE.erl"},{line,860}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{l ...
 """
-
-[[suite.divergence]]
-case = "end_per_suite"
-otp = "ok"
-dream = "failed"
 classification = "UNCLASSIFIED"
 note = """
 
@@ -147,6 +338,12 @@ note = """
 case = "faulty_seq_trace"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{badrpc,{'EXIT',{{badmatch,{error,[{error,"clause 0 body: Tuple([Atom(Atom{inner: \\"set_seq_token\\"}),Atom(Atom{inner: \\"yxa\\"}),Atom(Atom{inner: \\"true\\"})])is neither a supported function call nor a tuple in expr position(tuples are written{{...}}); OTP erl_db_util.c::dmc_fun consults guard_tab[]for legal call forms."}]}},[{match_spec_SUITE,do_faulty_seq_trace,0,[{file,"match_s ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -156,15 +353,12 @@ note = """
 case = "guard_bifs"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "init_per_group"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,[{error,[{error,"clause 0 guard: element/2: first argument must be an integer literal,got Atom(Atom{inner: \\"$1\\"})"}]},{error,[{error,"clause 0 guard: element/2: first argument must be an integer literal,got Atom(Atom{inner: \\"$1\\"})"}]}]},[{match_spec_SUITE,guard_bifs,1,[{file,"match_spec_SUITE.erl"},{line,1211}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{te ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -173,7 +367,28 @@ note = """
 [[suite.divergence]]
 case = "ms_trace2"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,ms_trace2,687},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "ms_trace2 #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,ms_trace2,687},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -182,7 +397,28 @@ note = """
 [[suite.divergence]]
 case = "ms_trace3"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "ms_trace3 #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -191,16 +427,28 @@ note = """
 [[suite.divergence]]
 case = "ms_trace_dead"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{tracer,[]}},[{match_spec_SUITE,ms_trace_dead,1,[{file,"match_spec_SUITE.erl"},{line,845}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{match_spec_SUITE,ms_trace_dead,845},{test_server,ts_tc,1799},{test_server,ru ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "otp_9422"
+case = "ms_trace_dead #2"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{tracer,[]}},[{match_spec_SUITE,ms_trace_dead,1,[{file,"match_spec_SUITE.erl"},{line,845}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{match_spec_SUITE,ms_trace_dead,845},{test_server,ts_tc,1799},{test_server,ru ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -209,7 +457,28 @@ note = """
 [[suite.divergence]]
 case = "silent"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f1,[d]},d}}},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,silent,531},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "silent #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f1,[d]},d}}},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,silent,531},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -218,16 +487,28 @@ note = """
 [[suite.divergence]]
 case = "silent_no_ms"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f2,[h,i]}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "silent_test"
+case = "silent_no_ms #2"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f2,[h,i]}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -236,16 +517,28 @@ note = """
 [[suite.divergence]]
 case = "test_1"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f2,[a,a]},kakalorum}}},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,test_1,187},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "test_2"
+case = "test_1 #2"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: "Unexpected trace messages",[{match_spec_SUITE,test_1}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -254,7 +547,28 @@ note = """
 [[suite.divergence]]
 case = "test_3"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "test_3 #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -263,7 +577,28 @@ note = """
 [[suite.divergence]]
 case = "test_4a"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test4,2},[{'_',[],[{message,{caller_line}}]}],[global]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_4a,1,[{file,"match_spec_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"t ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "test_4a #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test4,2},[{'_',[],[{message,{caller_line}}]}],[global]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_4a,1,[{file,"match_spec_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_cas ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -272,7 +607,28 @@ note = """
 [[suite.divergence]]
 case = "test_4b"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test4,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[global]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_4b,1,[{file,"match_spec_SUITE.erl"},{line,251}]},{test_server,ts ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "test_4b #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test4,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[global]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_4b,1,[{file,"match_spec_SUITE.erl"},{line,251}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_serv ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -281,7 +637,28 @@ note = """
 [[suite.divergence]]
 case = "test_5a"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test5,2},[{'_',[],[{message,{caller_line}}]}],[local]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_5a,1,[{file,"match_spec_SUITE.erl"},{line,267}]},{test_server,ts_tc,3,[{file,"te ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "test_5a #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test5,2},[{'_',[],[{message,{caller_line}}]}],[local]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_5a,1,[{file,"match_spec_SUITE.erl"},{line,267}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -290,7 +667,28 @@ note = """
 [[suite.divergence]]
 case = "test_5b"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test5,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[local]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_5b,1,[{file,"match_spec_SUITE.erl"},{line,280}]},{test_server,ts_ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "test_5b #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test5,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[local]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_5b,1,[{file,"match_spec_SUITE.erl"},{line,280}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_serve ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -299,7 +697,28 @@ note = """
 [[suite.divergence]]
 case = "test_6"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test6,1},[{'_',[],[{message,{current_stacktrace}}]}],[local]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_6,1,[{file,"match_spec_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{fi ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "test_6 #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test6,1},[{'_',[],[{message,{current_stacktrace}}]}],[local]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_6,1,[{file,"match_spec_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_tes ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -308,7 +727,28 @@ note = """
 [[suite.divergence]]
 case = "trace_control_word"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f1,1},[{'_',[{'=:=',{get_tcw},17}],[]}],[global]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,'-tr/6-fun-1-',6,[{file,"match_spec_SUITE.erl"},{line,1231}]},{match_spec_SUITE,tr,2,[{file," ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "trace_control_word #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f1,1},[{'_',[{'=:=',{get_tcw},17}],[]}],[global]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,'-tr/6-fun-1-',6,[{file,"match_spec_SUITE.erl"},{line,1231}]},{match_spec_SUITE,tr,2,[{file,"match_spec_SUITE.erl"},{line,1241}]},{match_spec_SUITE,t ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

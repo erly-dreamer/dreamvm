@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 154
+budget_secs = 406
 
 [[suite]]
 name = "unicode_SUITE.erl"
@@ -65,7 +65,7 @@ name = "unicode_SUITE.erl"
 "category" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
-"error_info" = "failed"
+"error_info" = "ok"
 "ex_binaries_errors_utf16_big" = "ok"
 "ex_binaries_errors_utf16_little" = "ok"
 "ex_binaries_errors_utf32_big" = "ok"
@@ -84,30 +84,98 @@ name = "unicode_SUITE.erl"
 "utf16_illegal_sequences_bif" = "failed"
 "utf8_illegal_sequences_bif" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"binaries_errors_limit" = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,binaries_errors_limit,1,[{file,"unicode_SUITE.erl"},{line,79}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{unicode_SUITE,binaries_errors_limit,79},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exceptions" = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,exceptions,1,[{file,"unicode_SUITE.erl"},{line,196}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{unicode_SUITE,exceptions,196},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"is_id" = """
+failed:{{badmatch,{error,enoent}},[{unicode_SUITE,parse_properties,1,[{file,"unicode_SUITE.erl"},{line,1571}]},{unicode_SUITE,is_id,1,[{file,"unicode_SUITE.erl"},{line,1519}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,parse_properties,1571},{unicode_SUITE,is_id,1519},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"is_whitespace" = """
+failed:{{badmatch,{error,enoent}},[{unicode_SUITE,parse_properties,1,[{file,"unicode_SUITE.erl"},{line,1571}]},{unicode_SUITE,is_whitespace,1,[{file,"unicode_SUITE.erl"},{line,1505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,parse_properties,1571},{unicode_SUITE,is_whitespace,1505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"latin1" = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,latin1,1,[{file,"unicode_SUITE.erl"},{line,313}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{unicode_SUITE,latin1,313},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"random_lists" = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,random_lists,1,[{file,"unicode_SUITE.erl"},{line,513}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{unicode_SUITE,random_lists,513},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"roundtrips" = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,roundtrips,1,[{file,"unicode_SUITE.erl"},{line,446}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{unicode_SUITE,roundtrips,446},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"utf16_illegal_sequences_bif" = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,utf16_illegal_sequences_bif,1,[{file,"unicode_SUITE.erl"},{line,690}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{unicode_SUITE,utf16_illegal_sequences_bif,690},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"utf8_illegal_sequences_bif" = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,utf8_illegal_sequences_bif,1,[{file,"unicode_SUITE.erl"},{line,765}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{unicode_SUITE,utf8_illegal_sequences_bif,765},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "binaries_errors_limit"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,binaries_errors_limit,1,[{file,"unicode_SUITE.erl"},{line,79}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit, ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 Same setlimit/1 helper as bin_is_7bit: erts_debug:set_internal_state(unicode_loop_limit, _). See that entry.
 """
 
 [[suite.divergence]]
-case = "error_info"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-One of the BIF error_info map mismatches already carried as an ADDRESS row in the parity register. error_info_lib compares each BIF's error_info map against OTP's; this suite covers the unicode module's share.
-"""
-
-[[suite.divergence]]
 case = "exceptions"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,exceptions,1,[{file,"unicode_SUITE.erl"},{line,196}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{uni ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 Same setlimit/1 helper as bin_is_7bit.
@@ -117,6 +185,12 @@ Same setlimit/1 helper as bin_is_7bit.
 case = "latin1"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,latin1,1,[{file,"unicode_SUITE.erl"},{line,313}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{unicode ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 Same setlimit/1 helper as bin_is_7bit.
@@ -126,6 +200,12 @@ Same setlimit/1 helper as bin_is_7bit.
 case = "random_lists"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,random_lists,1,[{file,"unicode_SUITE.erl"},{line,513}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{u ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 Same setlimit/1 helper as bin_is_7bit.
@@ -135,6 +215,12 @@ Same setlimit/1 helper as bin_is_7bit.
 case = "roundtrips"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,roundtrips,1,[{file,"unicode_SUITE.erl"},{line,446}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,setlimit,1559},{uni ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 Same setlimit/1 helper as bin_is_7bit.
@@ -144,6 +230,12 @@ Same setlimit/1 helper as bin_is_7bit.
 case = "utf16_illegal_sequences_bif"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,utf16_illegal_sequences_bif,1,[{file,"unicode_SUITE.erl"},{line,690}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,se ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 Same setlimit/1 helper as bin_is_7bit.
@@ -153,6 +245,12 @@ Same setlimit/1 helper as bin_is_7bit.
 case = "utf8_illegal_sequences_bif"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{unicode_SUITE,setlimit,1,[{file,"unicode_SUITE.erl"},{line,1559}]},{unicode_SUITE,utf8_illegal_sequences_bif,1,[{file,"unicode_SUITE.erl"},{line,765}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{unicode_SUITE,set ...
+"""
 classification = "OUT-OF-DOMAIN"
 note = """
 Same setlimit/1 helper as bin_is_7bit.

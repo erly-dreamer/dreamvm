@@ -47,7 +47,7 @@ name = "port_bif_SUITE.erl"
 "port_info1" = "failed"
 "port_info2" = "failed"
 "port_info_os_pid" = "ok"
-"port_info_race" = "ok"
+"port_info_race" = "failed"
 
 [suite.dream]
 "busy_options" = "failed"
@@ -64,13 +64,155 @@ name = "port_bif_SUITE.erl"
 "port_info_os_pid" = "ok"
 "port_info_race" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"busy_options" = """
+failed:{{badmatch,false},[{port_bif_SUITE,busy_options,1,[{file,"port_bif_SUITE.erl"},{line,512}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{port_bif_SUITE,busy_options,512},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"command" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,command,1,[{file,"port_bif_SUITE.erl"},{line,52}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{port_bif_SUITE,load_driver,438},{port_bif_SUITE,load_control_drv,435},{port_bif_SUITE,command,52},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"connect" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,connect,1,[{file,"port_bif_SUITE.erl"},{line,286}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{port_bif_SUITE,load_driver,438},{port_bif_SUITE,load_control_drv,435},{port_bif_SUITE,connect,286},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"control" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,control,1,[{file,"port_bif_SUITE.erl"},{line,336}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{port_bif_SUITE,load_driver,438},{port_bif_SUITE,load_control_drv,435},{port_bif_SUITE,control,336},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"echo_to_busy" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,echo_to_busy,1,[{file,"port_bif_SUITE.erl"},{line,394}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{port_bif_SUITE,load_driver,438},{port_bif_SUITE,load_control_drv,435},{port_bif_SUITE,echo_to_busy,394},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"port_info1" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,port_info1,1,[{file,"port_bif_SUITE.erl"},{line,168}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{port_bif_SUITE,load_driver,438},{port_bif_SUITE,load_control_drv,435},{port_bif_SUITE,port_info1,168},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"port_info2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,port_info2,1,[{file,"port_bif_SUITE.erl"},{line,188}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{port_bif_SUITE,load_driver,438},{port_bif_SUITE,load_control_drv,435},{port_bif_SUITE,port_info2,188},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"port_info_race" = """
+failed:{'EXIT',{badmatch,undefined}},unknown_location
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
-case = "port_info_race"
-otp = "ok"
+case = "command"
+otp = "failed"
 dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,command,1,[{file,"port_bif_SUITE.erl"},{line,52}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]} ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,command,1,[{file,"port_bif_SU ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "connect"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,connect,1,[{file,"port_bif_SUITE.erl"},{line,286}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}] ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,connect,1,[{file,"port_bif_SU ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "control"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,control,1,[{file,"port_bif_SUITE.erl"},{line,336}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}] ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,control,1,[{file,"port_bif_SU ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "echo_to_busy"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,echo_to_busy,1,[{file,"port_bif_SUITE.erl"},{line,394}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,124 ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,echo_to_busy,1,[{file,"port_b ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "port_info1"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,port_info1,1,[{file,"port_bif_SUITE.erl"},{line,168}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240} ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,port_info1,1,[{file,"port_bif ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "port_info2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,port_info2,1,[{file,"port_bif_SUITE.erl"},{line,188}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240} ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,port_info2,1,[{file,"port_bif ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

@@ -45,7 +45,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 4880
+budget_secs = 8105
 
 # Classify the ABORT itself: ADDRESS / DEFERRED / OUT-OF-DOMAIN. A suite
 # DREAM cannot finish is data about the suite, so it is recorded with a
@@ -57,50 +57,103 @@ note = """
 """
 
 [[incomplete.abort]]
+engine = "cbeam"
+reason = "timeout"
+recovered_cases = 33
+detail = """
+e/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-port-SUITE-erl-cbeam/port_SUITE_data/port_test: No such file or directory
+sh: line 1: /home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-port-SUITE-erl-cbeam/port_SUITE_data/port_test: No such file or directory
+sh: line 1: /home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-port-SUITE-erl-cbeam/port_SUITE_data/port_test: No such file or directory
+sh: line 1: /home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-port-SUITE-erl-cbeam/port_SUITE_data/port_test: No such file or directory
+sh: line 1: /home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-port-SUITE-erl-cbeam/port_SUITE_data/port_test: No such file or directory
+Error! Failed to load module 'port_test' because it cannot be found.\u000D
+Make sure that the module name is correct and that its .beam file\u000D
+is in the code path.\u000D
+\u000D
+Runtime terminating during boot ({undef,[{init,start_it,1,[]},{init,start_em,1,[]},{init,do_boot,3,[]}]})\u000D
+\u000D
+Crash dump is being written to: erl_crash.dump...done\u000D
+Error! Failed to load module 'port_test' because it cannot be found.\u000D
+Make sure that the module name is correct and that its .beam file\u000D
+is in the code path.\u000D
+\u000D
+Runtime terminating during boot ({undef,[{init,start_it,1,[]},{init,start_em,1,[]},{init,do_boot,3,[]}]})\u000D
+\u000D
+Crash dump is being written to: erl_crash.dump...done\u000D
+sh: line 1: /home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-port-SUITE-erl-cbeam/port_SUITE_data/port_test: No such file or directory
+sh: line 1: /home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-port-SUITE-erl-cbeam/port_SUITE_data/port_test: No such file or directory
+sh: line 1: /home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-port-SUITE-erl-cbeam/port_SUITE_data/port_test: No such file or directory
+sh: line 1: /home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-port-SUITE-erl-cbeam/port_SUITE_data/port_test: No such file or directory
+"""
+
+[[incomplete.abort]]
 engine = "dream"
 reason = "exit"
 recovered_cases = 4
 detail = """
 ing module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=74 name=ct_logs kind=task status=Waiting module=ct_logs:logger_loop/1 ip=1550 mbox=0
-  pid=75 name=test_server_io kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+  pid=82 name=ct_logs kind=task status=Waiting module=ct_logs:logger_loop/1 ip=1550 mbox=0
+  pid=83 name=test_server_io kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=78 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
-  pid=79 name=cth_log_redirect kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
-      callers=proc_lib:init_p_do_apply/3
-  pid=81 name=test_server_ctrl kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
-      callers=proc_lib:init_p_do_apply/3
-  pid=82 name=test_server_sup kind=task status=Waiting module=test_server_sup:util_loop/1 ip=2299 mbox=0
-  pid=83 kind=task status=Waiting module=test_server:run_test_case_msgloop/1 ip=917 mbox=2
-      callers=test_server:run_test_case_apply/1 <- test_server_ctrl:run_test_case1/9 <- test_server_ctrl:run_test_cases_loop/5 <- test_server_ctrl:run_test_cases/3 <- test_server_ctrl:ts_tc/3 <- test_server_ctrl:init_tester/10
-      msg[0]={'EXIT',<1786404977.113.0>,normal}
-      msg[1]={'EXIT',<1786404977.116.0>,normal}
-  pid=84 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
-      callers=proc_lib:init_p_do_apply/3
-  pid=85 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
   pid=86 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
-  pid=87 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
-  pid=117 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
-  pid=118 kind=task status=Waiting module=port_SUITE:stream_receive_all1/2 ip=6408 mbox=0
+  pid=87 name=cth_log_redirect kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=89 name=test_server_ctrl kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=90 name=test_server_sup kind=task status=Waiting module=test_server_sup:util_loop/1 ip=2299 mbox=0
+  pid=91 kind=task status=Waiting module=test_server:run_test_case_msgloop/1 ip=917 mbox=2
+      callers=test_server:run_test_case_apply/1 <- test_server_ctrl:run_test_case1/9 <- test_server_ctrl:run_test_cases_loop/5 <- test_server_ctrl:run_test_cases/3 <- test_server_ctrl:ts_tc/3 <- test_server_ctrl:init_tester/10
+      msg[0]={'EXIT',<1787130162.121.0>,normal}
+      msg[1]={'EXIT',<1787130162.124.0>,normal}
+  pid=92 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=93 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=94 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=95 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=125 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=126 kind=task status=Waiting module=port_SUITE:stream_receive_all1/2 ip=6408 mbox=0
       callers=port_SUITE:port_expect/3 <- port_SUITE:port_expect/5 <- port_SUITE:stream_big/1 <- test_server:ts_tc/3 <- test_server:run_test_case_eval1/6 <- test_server:run_test_case_eval/9
-  pid=120 kind=task status=Waiting module=test_server_sup:timetrap/4 ip=42 mbox=0
+  pid=128 kind=task status=Waiting module=test_server_sup:timetrap/4 ip=42 mbox=0
 """
 
 [[suite]]
 name = "port_SUITE.erl"
 
 [suite.otp]
+"bad_args" = "ok"
+"bad_env" = "ok"
 "bad_packet" = "ok"
 "bad_port_messages" = "ok"
+"badarg_port_with_atom" = "ok"
 "basic_ping" = "failed"
+"cd" = "failed"
+"cd_relative" = "failed"
+"count_fds" = "failed"
+"dropped_commands" = "failed"
+"dying_port" = "ok"
 "end_per_group" = "ok"
+"env" = "ok"
+"eof" = "ok"
+"exit_status" = "failed"
+"huge_env" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
+"input_only" = "failed"
+"iter_max_ports" = "ok"
+"mul_basic" = "failed"
+"mul_slow_writes" = "failed"
+"name1" = "failed"
 "otp_6224" = "failed"
+"output_only" = "failed"
+"parallell" = "failed"
+"pipe_limit_env" = "ok"
+"port_program_with_path" = "failed"
 "slow_writes" = "failed"
 "stream_big" = "failed"
 "stream_small" = "failed"
+"t_binary" = "failed"
+"t_exit" = "ok"
 
 [suite.dream]
 "init_per_group" = "ok"
@@ -108,15 +161,85 @@ name = "port_SUITE.erl"
 "otp_6224" = "failed"
 "stream_small" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"otp_6224" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_SUITE,load_driver,2,[{file,"port_SUITE.erl"},{line,2514}]},{port_SUITE,otp_6224,1,[{file,"port_SUITE.erl"},{line,1969}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{port_SUITE,load_driver,2514},{port_SUITE,otp_6224,1969},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"stream_small" = """
+failed: timeout,[{port_SUITE,stream_receive_all1,2296},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,stream_small,292},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 # This run did not finish, so these are not a review queue: see
 # `[incomplete]` above.
+
+[[suite.divergence]]
+case = "bad_args"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "bad_env"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
 
 [[suite.divergence]]
 case = "bad_packet"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -126,6 +249,21 @@ note = """
 case = "bad_port_messages"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "badarg_port_with_atom"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -135,6 +273,69 @@ note = """
 case = "basic_ping"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,basic_ping,313},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "cd"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed: timeout,[{port_SUITE,cd,1133},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "cd_relative"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed:{test_case_failed,{cd_relative,"ERROR:{#Port<>,{exit_status,1}}"}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "count_fds"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,enoent}},[{port_SUITE,'-count_fds/1-fun-0-',3,[{file,"port_SUITE.erl"},{line,693}]},{port_SUITE,count_fds,1,[{file,"port_SUITE.erl"},{line,696}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{port_SUITE,'-co ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "dropped_commands"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{port_SUITE,dropped_commands,3,[{file,"port_SUITE.erl"},{line,588}]},{port_SUITE,dropped_commands,1,[{file,"port_SUITE.erl"},{line,581}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{por ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "dying_port"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -144,6 +345,180 @@ note = """
 case = "end_per_group"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "env"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "eof"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "exit_status"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed:{test_case_failed,unexpected_message},[{port_SUITE,receive_all,2286},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,exit_status,1533},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "huge_env"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "input_only"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,input_only,435},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "iter_max_ports"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok: Max ports: 2043
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "mul_basic"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,mul_basic,481},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "mul_slow_writes"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,mul_slow_writes,493},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "name1"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed: timeout,[{port_SUITE,name1,402},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "otp_6224"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{port_SUITE,otp_6224,1,[{file,"port_SUITE.erl"},{line,1969}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{port_SUITE,otp_6224,1969},{test_server,ts_tc,1799},{test_server,run_test_case_e ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_SUITE,load_driver,2,[{file,"port_SUITE.erl"},{line,2514}]},{port_SUITE,otp_6224,1,[{file,"port_SUITE.erl"},{line,1969}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "output_only"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,enoent}},[{port_SUITE,output_only,1,[{file,"port_SUITE.erl"},{line,454}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{port_SUITE,output_only,454},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1 ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "parallell"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed:{test_case_failed,{bad_exit,{'EXIT',<pid>,{timetrap_timeout,300000,[{port_SUITE,wait_for,526},{port_SUITE,parallell,520},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]}}}},[{port_SUITE,parallell,520},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "pipe_limit_env"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "port_program_with_path"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,enoent}},[{port_SUITE,port_program_with_path,1,[{file,"port_SUITE.erl"},{line,639}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{port_SUITE,port_program_with_path,639},{test_server,ts_tc,1799},{test_server ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -153,6 +528,9 @@ note = """
 case = "slow_writes"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,slow_writes,323},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -162,6 +540,33 @@ note = """
 case = "stream_big"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{port_SUITE,stream_receive_all1,2296},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,stream_big,303},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "t_binary"
+otp = "failed"
+dream = "absent"
+otp_reason = """
+failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,t_binary,384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "t_exit"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 

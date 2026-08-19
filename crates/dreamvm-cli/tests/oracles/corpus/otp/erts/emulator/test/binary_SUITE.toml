@@ -61,15 +61,15 @@ engine = "dream"
 reason = "timeout"
 recovered_cases = 25
 detail = """
-"/"},[]}}
-=INFO REPORT==== 11-Aug-2026::01:43:56.740654 ===
-    alarm_handler: {set,{{disk_almost_full,"/.snapshots"},[]}}
-=INFO REPORT==== 11-Aug-2026::01:43:56.741647 ===
-    alarm_handler: {set,{{disk_almost_full,"/var/log"},[]}}
-=INFO REPORT==== 11-Aug-2026::01:43:56.744560 ===
-    alarm_handler: {set,{{disk_almost_full,"/var/lib/containers"},[]}}
-=INFO REPORT==== 11-Aug-2026::01:43:56.746348 ===
-    alarm_handler: {set,{{disk_almost_full,"/.swap"},[]}}
+n/otp-erts-emulator-test-binary-SUITE-erl-dream)
+
+
+
+CWD set to: "/home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-binary-SUITE-erl-dream/logs/ct_run.corpus_otp_erts_emulator_test_binary_SUITE_erl_dream@mizu.2026-08-19_10.31.55"
+
+TEST INFO: 1 test(s), 54 case(s) in 1 suite(s)
+
+Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: Starting test, 54 test cases
 
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 erlang:hd at erlang.erl failed
@@ -79,22 +79,22 @@ Reason: {badarg,[{erlang,...},{...}|...]}
 Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 1 of 54 ***
 
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-erlang:system_info at erlang.erl failed
-Reason: {badarg,[{erlang,...},{...}|...]}
+binary_SUITE:set_reds at binary_SUITE.erl:2282 failed
+Reason: {badarg,[{binary_SUITE,...},{...}|...]}
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 9 of 54 ***
 
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-erlang:system_info at erlang.erl failed
-Reason: {badarg,[{erlang,...},{...}|...]}
+binary_SUITE:set_reds at binary_SUITE.erl:2282 failed
+Reason: {badarg,[{binary_SUITE,...},{...}|...]}
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 10 of 54 ***
 
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-erlang:system_info at erlang.erl failed
-Reason: {badarg,[{erlang,...},{...}|...]}
+binary_SUITE:set_reds at binary_SUITE.erl:2282 failed
+Reason: {badarg,[{binary_SUITE,...},{...}|...]}
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 11 of 54 ***
@@ -193,8 +193,60 @@ name = "binary_SUITE.erl"
 "terms" = "failed"
 "terms_float" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"b2t_used_big" = """
+skipped: "This is not a 32-bit machine"
+"""
+"copy_terms" = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{binary_SUITE,make_port,0,[{file,"binary_SUITE.erl"},{line,1775}]},{binary_SUITE,test_terms,1,[{file,"binary_SUITE.erl"},{line,1666}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{binary_SUITE,make_port,1775},{binary_SUITE,test_terms,1666},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"float_middle_endian" = """
+failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,float_middle_endian,1,[{file,"binary_SUITE.erl"},{line,704}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_SUITE,set_reds,2282},{binary_SUITE,b2t,2277},{binary_SUITE,binary_to_term_stress,2255},{binary_SUITE,float_middle_endian,704},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"terms" = """
+failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,'-terms/1-fun-0-',1,[{file,"binary_SUITE.erl"},{line,618}]},{binary_SUITE,test_terms,1,[{file,"binary_SUITE.erl"},{line,1622}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_SUITE,set_reds,2282},{binary_SUITE,b2t,2277},{binary_SUITE,binary_to_term_stress,2255},{binary_SUITE,'-terms/1-fun-0-',618},{binary_SUITE,test_terms,1622},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"terms_float" = """
+failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,'-terms_float/1-fun-0-',1,[{file,"binary_SUITE.erl"},{line,689}]},{binary_SUITE,test_floats,1,[{file,"binary_SUITE.erl"},{line,1759}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_SUITE,set_reds,2282},{binary_SUITE,b2t,2277},{binary_SUITE,binary_to_term_stress,2255},{binary_SUITE,'-terms_float/1-fun-0-',689},{binary_SUITE,test_floats,1759},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 # This run did not finish, so these are not a review queue: see
 # `[incomplete]` above.
 
@@ -202,6 +254,9 @@ name = "binary_SUITE.erl"
 case = "bad_binary_to_term"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -211,6 +266,9 @@ note = """
 case = "bad_binary_to_term_2"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -220,6 +278,9 @@ note = """
 case = "bad_size"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -229,6 +290,9 @@ note = """
 case = "bad_term_to_binary"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -238,6 +302,9 @@ note = """
 case = "bad_terms"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -247,6 +314,9 @@ note = """
 case = "big_binary_to_term"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -256,6 +326,9 @@ note = """
 case = "bit_sized_binary_sizes"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -265,6 +338,9 @@ note = """
 case = "cmp_old_impl"
 otp = "skipped"
 dream = "absent"
+otp_reason = """
+skipped: "No OTP 28 available"
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -274,6 +350,12 @@ note = """
 case = "copy_terms"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{binary_SUITE,make_port,0,[{file,"binary_SUITE.erl"},{line,1775}]},{binary_SUITE,test_terms,1,[{file,"binary_SUITE.erl"},{line,1666}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serve ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -283,6 +365,9 @@ note = """
 case = "deep"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -292,6 +377,9 @@ note = """
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -301,6 +389,9 @@ note = """
 case = "error_after_yield"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -310,6 +401,12 @@ note = """
 case = "float_middle_endian"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,float_middle_endian,1,[{file,"binary_SUITE.erl"},{line,704}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -319,6 +416,9 @@ note = """
 case = "gc_test"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -328,6 +428,9 @@ note = """
 case = "is_binary_test"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -337,6 +440,9 @@ note = """
 case = "large"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -346,6 +452,9 @@ note = """
 case = "local_ext"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{binary_SUITE,'-local_ext/1-fun-3-',6,[{file,"binary_SUITE.erl"},{line,2391}]},{peer,'-do_call/4-fun-0-',5,[{file,"peer.erl"},{line,1560}]}]},[{binary_SUITE,'-local_ext/1-fun-3-',2391},{peer,'-do_call/4-fun-0-',1560}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -355,6 +464,9 @@ note = """
 case = "more_bad_terms"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -364,6 +476,9 @@ note = """
 case = "ordering"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -373,6 +488,9 @@ note = """
 case = "otp_5484"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -382,6 +500,9 @@ note = """
 case = "otp_5933"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -391,6 +512,9 @@ note = """
 case = "otp_6817"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -400,6 +524,9 @@ note = """
 case = "otp_8117"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -409,6 +536,9 @@ note = """
 case = "otp_8180"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -418,6 +548,9 @@ note = """
 case = "robustness"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -427,6 +560,9 @@ note = """
 case = "safe_binary_to_term2"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -436,6 +572,9 @@ note = """
 case = "sub_bin_copy"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -445,6 +584,9 @@ note = """
 case = "t2b_deterministic"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -454,6 +596,9 @@ note = """
 case = "t2b_minor_version"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -463,6 +608,9 @@ note = """
 case = "t2b_system_limit"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -472,6 +620,9 @@ note = """
 case = "t_hash"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -481,6 +632,9 @@ note = """
 case = "term_to_iovec"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -490,6 +644,12 @@ note = """
 case = "terms"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,'-terms/1-fun-0-',1,[{file,"binary_SUITE.erl"},{line,618}]},{binary_SUITE,test_terms,1,[{file,"binary_SUITE.erl"},{line,1622}]},{test_server,ts_tc,3,[{file,"test_se ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -499,6 +659,12 @@ note = """
 case = "terms_float"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,'-terms_float/1-fun-0-',1,[{file,"binary_SUITE.erl"},{line,689}]},{binary_SUITE,test_floats,1,[{file,"binary_SUITE.erl"},{line,1759}]},{test_server,ts_tc,3,[{file," ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -508,6 +674,9 @@ note = """
 case = "trapping"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -517,6 +686,9 @@ note = """
 case = "unaligned_order"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -526,6 +698,9 @@ note = """
 case = "unsorted_map_in_map"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 

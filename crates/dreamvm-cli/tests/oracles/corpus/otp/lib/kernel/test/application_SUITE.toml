@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 2497
+budget_secs = 2457
 
 [[suite]]
 name = "application_SUITE.erl"
@@ -137,6 +137,125 @@ name = "application_SUITE.erl"
 "shutdown_func" = "failed"
 "shutdown_timeout" = "failed"
 "start_phases" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"config_relative_paths" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,config_relative_paths,1,[{file,"application_SUITE.erl"},{line,2687}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,config_relative_paths,2687},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"configfd_bash" = """
+failed:{{badmatch,"error: configuration from file descriptor 3: resolver failed for include path <path> No such file or directory(os error 2)\\n"},[{application_SUITE,'-do_configfd_test_bash/0-fun-1-',2,[{file,"application_SUITE.erl"},{line,2141}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{application_SUITE,do_configfd_test_bash,0,[{file,"application_SUITE.erl"},{line,2139}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,'-do_configfd_test_bash/0-fun-1-',2141},{lists,foreach_1,2641},{application_SUITE,do_configfd_test_bash,2139},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"distr_changed_tc1" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,distr_changed_prep,1,[{file,"application_SUITE.erl"},{line,3503}]},{application_SUITE,distr_changed_tc1,1,[{file,"application_SUITE.erl"},{line,1791}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,distr_changed_prep,3503},{application_SUITE,distr_changed_tc1,1791},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"distr_changed_tc2" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,distr_changed_prep,1,[{file,"application_SUITE.erl"},{line,3503}]},{application_SUITE,distr_changed_tc2,1,[{file,"application_SUITE.erl"},{line,1875}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,distr_changed_prep,3503},{application_SUITE,distr_changed_tc2,1875},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"failover" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,failover,1,[{file,"application_SUITE.erl"},{line,139}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,failover,139},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"failover_comp" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,failover_comp,1,[{file,"application_SUITE.erl"},{line,243}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,failover_comp,243},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"get_key" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,get_key,1,[{file,"application_SUITE.erl"},{line,1693}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,get_key,1693},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"handle_many_config_files" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,handle_many_config_files,1,[{file,"application_SUITE.erl"},{line,2511}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,handle_many_config_files,2511},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"load" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,load,1,[{file,"application_SUITE.erl"},{line,423}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,load,423},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"load_use_cache" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,load_use_cache,1,[{file,"application_SUITE.erl"},{line,458}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,load_use_cache,458},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"nodedown_start" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,nodedown_start,1,[{file,"application_SUITE.erl"},{line,930}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,nodedown_start,930},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_2078" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,otp_2078,1,[{file,"application_SUITE.erl"},{line,1152}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,otp_2078,1152},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_2718" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,otp_2718,1,[{file,"application_SUITE.erl"},{line,1226}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,otp_2718,1226},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_2973" = """
+failed:{test_case_failed,"Illegal results from start{error,\\n{bad_return,\\n{{app_start_error,start,[normal,[]]},\\n{'EXIT',\\n{undef,\\n[{app_start_error,start,[normal,[]],[]},\\n{application_master,start_it_old,4,\\n[{file,\\"application_master.erl\\"},\\n{line,299}]}]}}}}}{error,\\n{bad_return,\\n{{app_start_error,\\n start,\\n[normal,[]]},\\n{'EXIT',\\n{undef,\\n[{app_start_error,\\n start,\\n[normal,[]],\\n[]},\\n{application_master,\\n start_it_old,4,\\n[{file,\\n \\"application_master.erl\\"},\\n{line,\\n 299}]}]}}}}}"},[{application_SUITE,otp_2973,1325},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_3002" = """
+failed:{{badmatch,false},[{application_SUITE,create_script_3002,1,[{file,"application_SUITE.erl"},{line,3443}]},{application_SUITE,otp_3002,1,[{file,"application_SUITE.erl"},{line,1386}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,create_script_3002,3443},{application_SUITE,otp_3002,1386},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_3184" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,otp_3184,1,[{file,"application_SUITE.erl"},{line,1345}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,otp_3184,1345},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_4066" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,otp_4066,1,[{file,"application_SUITE.erl"},{line,1437}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,otp_4066,1437},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_4227" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,otp_4227,1,[{file,"application_SUITE.erl"},{line,1499}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,otp_4227,1499},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_5363" = """
+failed:{{badmatch,{error,{bad_return,{{group_leader_sup,start,[normal,[]]},{'EXIT',{undef,[{group_leader_sup,start,[normal,[]],[]},{application_master,start_it_old,4,[{file,"application_master.erl"},{line,299}]}]}}}}}},[{application_SUITE,otp_5363,1,[{file,"application_SUITE.erl"},{line,1561}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,otp_5363,1561},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_5606" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,otp_5606,1,[{file,"application_SUITE.erl"},{line,1596}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,otp_5606,1596},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"permissions" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,permissions,1,[{file,"application_SUITE.erl"},{line,346}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,permissions,346},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"permit_false_start_dist" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,permit_false_start_dist,1,[{file,"application_SUITE.erl"},{line,797}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,permit_false_start_dist,797},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"permit_false_start_local" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,permit_false_start_local,1,[{file,"application_SUITE.erl"},{line,669}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,permit_false_start_local,669},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"persistent_env" = """
+failed:{{badmatch,{error,{already_loaded,{application,appinc,[{description,"Test of new app file,including appnew"},{id,"CXC 138 ai"},{vsn,"2.0"},{applications,[kernel]},{modules,[]},{registered,[]},{env,[{own_env1,value1},{own2,val2}]},{included_applications,[appinc1,appinc2]},{start_phases,[{init,[kalle]},{takeover,[]},{go,[sune]}]},{mod,{application_starter,[ch_sup,{appinc,41,43}]}}]}}}},[{application_SUITE,persistent_env,1,[{file,"application_SUITE.erl"},{line,2449}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,persistent_env,2449},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"script_start" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,script_start,1,[{file,"application_SUITE.erl"},{line,572}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,script_start,572},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"set_env" = """
+failed:{{badmatch,{error,{"no such file or directory","appinc1.app"}}},[{application_SUITE,set_env,1,[{file,"application_SUITE.erl"},{line,2365}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,set_env,2365},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"set_env_persistent" = """
+failed:{{badmatch,{ok,value1}},[{application_SUITE,set_env_persistent,1,[{file,"application_SUITE.erl"},{line,2388}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,set_env_persistent,2388},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_application_call" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,shutdown_application_call,2,[{file,"application_SUITE.erl"},{line,2618}]},{application_SUITE,shutdown_application_call,1,[{file,"application_SUITE.erl"},{line,2590}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,shutdown_application_call,2618},{application_SUITE,shutdown_application_call,2590},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_deadlock" = """
+failed:{{badmatch,{error,{not_started,sasl}}},[{application_SUITE,shutdown_deadlock,1,[{file,"application_SUITE.erl"},{line,2644}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,shutdown_deadlock,2644},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_func" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,shutdown_func,1,[{file,"application_SUITE.erl"},{line,2527}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,shutdown_func,2527},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shutdown_timeout" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,shutdown_timeout,1,[{file,"application_SUITE.erl"},{line,2565}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,shutdown_timeout,2565},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"start_phases" = """
+failed:{{badmatch,{error,timeout}},[{application_SUITE,start_phases,1,[{file,"application_SUITE.erl"},{line,495}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{application_SUITE,start_phases,495},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.

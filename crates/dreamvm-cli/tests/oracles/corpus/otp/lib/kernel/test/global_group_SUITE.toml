@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 3528
+budget_secs = 2887
 
 [[suite]]
 name = "global_group_SUITE.erl"
@@ -54,21 +54,82 @@ name = "global_group_SUITE.erl"
 "global_disconnect" = "failed"
 "hidden_groups" = "failed"
 "init_per_suite" = "ok"
-"no_gg_proc" = "failed"
+"no_gg_proc" = "ok"
 "no_gg_proc_sync" = "failed"
-"one_grp" = "failed"
-"one_grp_x" = "failed"
+"one_grp" = "ok"
+"one_grp_x" = "ok"
 "start_gg_proc" = "failed"
-"test_exit" = "failed"
+"test_exit" = "ok"
 "two_grp" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"compatible" = """
+failed: timeout,[{gen,do_call,262},{gen_server,call,1217},{global_group_SUITE,get_known,1341},{global_group_SUITE,'-wait_for_ready_net/0-fun-0-',1333},{lists,all,2312},{global_group_SUITE,'-wait_for_ready_net/0-fun-2-',1333},{global_group_SUITE,loop_until_true,1521},{global_group_SUITE,compatible,597}]
+"""
+"global_disconnect" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{global_group_SUITE,global_disconnect,1,[{file,"global_group_SUITE.erl"},{line,1232}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{global_group_SUITE,global_disconnect,1232},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"hidden_groups" = """
+failed:{{badmatch,undefined},[{global_group_SUITE,hidden_groups,1,[{file,"global_group_SUITE.erl"},{line,1071}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{global_group_SUITE,hidden_groups,1071},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"no_gg_proc_sync" = """
+failed: timeout,[{gen,do_call,262},{gen_server,call,1217},{global_group_SUITE,get_known,1341},{global_group_SUITE,'-wait_for_ready_net/0-fun-0-',1333},{lists,all,2312},{global_group_SUITE,'-wait_for_ready_net/0-fun-2-',1333},{global_group_SUITE,loop_until_true,1521},{global_group_SUITE,no_gg_proc_sync,421}]
+"""
+"start_gg_proc" = """
+failed:{{badmatch,[test_server]},[{global_group_SUITE,start_gg_proc,1,[{file,"global_group_SUITE.erl"},{line,114}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{global_group_SUITE,start_gg_proc,114},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"two_grp" = """
+failed:{{badmatch,undefined},[{global_group_SUITE,two_grp,1,[{file,"global_group_SUITE.erl"},{line,782}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{global_group_SUITE,two_grp,782},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "compatible"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{gen,do_call,262},{gen_server,call,1217},{global_group_SUITE,get_known,1341},{global_group_SUITE,'-wait_for_ready_net/0-fun-0-',1333},{lists,all,2312},{global_group_SUITE,'-wait_for_ready_net/0-fun-2-',1333},{global_group_SUITE,loop_until_true,1521},{global_group_SUITE,compatible,597}]
+"""
 classification = "VERIFY"
 note = """
 Stale as recorded: this case PASSES on today's main. A re-run of the whole
@@ -85,6 +146,12 @@ suite, which drops the entry if the pass holds.
 case = "global_disconnect"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{global_group_SUITE,global_disconnect,1,[{file,"global_group_SUITE.erl"},{line,1232}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{global_ ...
+"""
 classification = "ADDRESS"
 note = """
 Global groups do not partition the global namespace on DREAM. The clearest of
@@ -111,32 +178,12 @@ batch.
 case = "hidden_groups"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-Global groups do not partition the global namespace on DREAM. The clearest of
-the five is `start_gg_proc`: three peers are started with a
-`kernel:global_groups` config and each is asked for its own group's names, and
-DREAM answers `[test_server]` where OTP answers `[]`
-(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
-registered name, so the peer is seeing across a boundary the configuration was
-supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
-they expect to find a name inside their own group, which is the same boundary
-seen from the other side.
-
-The remaining two are connectivity rather than grouping: `global_disconnect`
-gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
-minute timetrap.
-
-ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
-main, so the feature is moving; what is left is the namespace boundary itself
-plus the peer connectivity these cases share with the other peer rows in this
-batch.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "no_gg_proc"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,undefined},[{global_group_SUITE,hidden_groups,1,[{file,"global_group_SUITE.erl"},{line,1071}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{global_group_SUITE,hidden_groups,1071},{test_server,ts_tc,1799},{test_ser ...
+"""
 classification = "ADDRESS"
 note = """
 Global groups do not partition the global namespace on DREAM. The clearest of
@@ -163,38 +210,12 @@ batch.
 case = "no_gg_proc_sync"
 otp = "ok"
 dream = "failed"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "one_grp"
-otp = "ok"
-dream = "failed"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
+dream_reason = """
+failed: timeout,[{gen,do_call,262},{gen_server,call,1217},{global_group_SUITE,get_known,1341},{global_group_SUITE,'-wait_for_ready_net/0-fun-0-',1333},{lists,all,2312},{global_group_SUITE,'-wait_for_ready_net/0-fun-2-',1333},{global_group_SUITE,loop_until_true,1521},{global_group_SUITE,no_gg_proc_sync,421}]
 """
-
-[[suite.divergence]]
-case = "one_grp_x"
-otp = "ok"
-dream = "failed"
 classification = "VERIFY"
 note = """
 Stale as recorded: this case PASSES on today's main. A re-run of the whole
@@ -211,6 +232,12 @@ suite, which drops the entry if the pass holds.
 case = "start_gg_proc"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[test_server]},[{global_group_SUITE,start_gg_proc,1,[{file,"global_group_SUITE.erl"},{line,114}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{global_group_SUITE,start_gg_proc,114},{test_server,ts_tc,1799},{test_s ...
+"""
 classification = "ADDRESS"
 note = """
 Global groups do not partition the global namespace on DREAM. The clearest of
@@ -234,25 +261,15 @@ batch.
 """
 
 [[suite.divergence]]
-case = "test_exit"
-otp = "ok"
-dream = "failed"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-"""
-
-[[suite.divergence]]
 case = "two_grp"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,undefined},[{global_group_SUITE,two_grp,1,[{file,"global_group_SUITE.erl"},{line,782}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{global_group_SUITE,two_grp,782},{test_server,ts_tc,1799},{test_server,run_test_c ...
+"""
 classification = "ADDRESS"
 note = """
 Global groups do not partition the global namespace on DREAM. The clearest of

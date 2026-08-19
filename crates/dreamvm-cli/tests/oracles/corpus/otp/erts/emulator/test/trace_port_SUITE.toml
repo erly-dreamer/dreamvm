@@ -29,50 +29,173 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 120
+budget_secs = 139
 
 [[suite]]
 name = "trace_port_SUITE.erl"
 
 [suite.otp]
 "call_trace" = "failed"
+"call_trace #2" = "failed"
 "default_tracer" = "failed"
+"default_tracer #2" = "failed"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "gc" = "failed"
+"gc #2" = "failed"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "process_events" = "failed"
+"process_events #2" = "failed"
 "receive_trace" = "failed"
+"receive_trace #2" = "failed"
 "receive_trace_non_scheduler" = "failed"
+"receive_trace_non_scheduler #2" = "failed"
 "return_trace" = "failed"
+"return_trace #2" = "failed"
 "schedule" = "failed"
+"schedule #2" = "failed"
 "send" = "failed"
+"send #2" = "failed"
 "tracer_port_crash" = "failed"
+"tracer_port_crash #2" = "failed"
 
 [suite.dream]
-"call_trace" = "skipped"
-"default_tracer" = "skipped"
-"end_per_group" = "skipped"
-"end_per_suite" = "failed"
-"gc" = "skipped"
-"init_per_group" = "failed"
+"call_trace" = "failed"
+"call_trace #2" = "failed"
+"default_tracer" = "failed"
+"default_tracer #2" = "failed"
+"end_per_group" = "ok"
+"end_per_suite" = "ok"
+"gc" = "failed"
+"gc #2" = "failed"
+"init_per_group" = "ok"
 "init_per_suite" = "ok"
-"process_events" = "skipped"
-"receive_trace" = "skipped"
-"receive_trace_non_scheduler" = "skipped"
-"return_trace" = "skipped"
-"schedule" = "skipped"
-"send" = "skipped"
-"tracer_port_crash" = "skipped"
+"process_events" = "failed"
+"process_events #2" = "failed"
+"receive_trace" = "failed"
+"receive_trace #2" = "failed"
+"receive_trace_non_scheduler" = "failed"
+"receive_trace_non_scheduler #2" = "failed"
+"return_trace" = "failed"
+"return_trace #2" = "failed"
+"schedule" = "failed"
+"schedule #2" = "failed"
+"send" = "failed"
+"send #2" = "failed"
+"tracer_port_crash" = "failed"
+"tracer_port_crash #2" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"call_trace" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,call_trace,1,[{file,"trace_port_SUITE.erl"},{line,97}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,call_trace,97},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"call_trace #2" = """
+failed: "Unexpected trace messages",[{trace_port_SUITE,call_trace}]
+"""
+"default_tracer" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,default_tracer,1,[{file,"trace_port_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,default_tracer,309},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"default_tracer #2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,default_tracer,1,[{file,"trace_port_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,default_tracer,309},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"gc" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,gc,1,[{file,"trace_port_SUITE.erl"},{line,290}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,gc,290},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"gc #2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,gc,1,[{file,"trace_port_SUITE.erl"},{line,290}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,gc,290},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"process_events" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,process_events,1,[{file,"trace_port_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,process_events,247},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"process_events #2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,process_events,1,[{file,"trace_port_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,process_events,247},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"receive_trace" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace,1,[{file,"trace_port_SUITE.erl"},{line,211}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,receive_trace,211},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"receive_trace #2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace,1,[{file,"trace_port_SUITE.erl"},{line,211}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,receive_trace,211},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"receive_trace_non_scheduler" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace_non_scheduler,1,[{file,"trace_port_SUITE.erl"},{line,226}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,receive_trace_non_scheduler,226},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"receive_trace_non_scheduler #2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace_non_scheduler,1,[{file,"trace_port_SUITE.erl"},{line,226}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,receive_trace_non_scheduler,226},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"return_trace" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,return_trace,1,[{file,"trace_port_SUITE.erl"},{line,143}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,return_trace,143},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"return_trace #2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,return_trace,1,[{file,"trace_port_SUITE.erl"},{line,143}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,return_trace,143},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"schedule" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,schedule,1,[{file,"trace_port_SUITE.erl"},{line,272}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,schedule,272},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"schedule #2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,schedule,1,[{file,"trace_port_SUITE.erl"},{line,272}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,schedule,272},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"send" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,send,1,[{file,"trace_port_SUITE.erl"},{line,172}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,send,172},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"send #2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,send,1,[{file,"trace_port_SUITE.erl"},{line,172}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,send,172},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"tracer_port_crash" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,tracer_port_crash,1,[{file,"trace_port_SUITE.erl"},{line,342}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,tracer_port_crash,342},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"tracer_port_crash #2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,tracer_port_crash,1,[{file,"trace_port_SUITE.erl"},{line,342}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{trace_port_SUITE,load_driver,498},{trace_port_SUITE,start_tracer,488},{trace_port_SUITE,tracer_port_crash,342},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "call_trace"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,call_trace,1,[{file,"trace_port_SUITE.erl"},{line,97}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,call_trace,1,[{file,"tr ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -89,12 +212,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "call_trace #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,call_trace,1,[{file,"trace_port_SUITE.erl"},{line,97}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
+"""
+dream_reason = """
+failed: "Unexpected trace messages",[{trace_port_SUITE,call_trace}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "default_tracer"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,default_tracer,1,[{file,"trace_port_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{li ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,default_tracer,1,[{file ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -114,69 +258,30 @@ regression.
 """
 
 [[suite.divergence]]
-case = "end_per_group"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "end_per_suite"
-otp = "ok"
+case = "default_tracer #2"
+otp = "failed"
 dream = "failed"
-classification = "ADDRESS"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,default_tracer,1,[{file,"trace_port_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{li ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,default_tracer,1,[{file ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
 """
 
 [[suite.divergence]]
 case = "gc"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,gc,1,[{file,"trace_port_SUITE.erl"},{line,290}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]} ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,gc,1,[{file,"trace_port ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -196,47 +301,30 @@ regression.
 """
 
 [[suite.divergence]]
-case = "init_per_group"
-otp = "ok"
+case = "gc #2"
+otp = "failed"
 dream = "failed"
-classification = "ADDRESS"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,gc,1,[{file,"trace_port_SUITE.erl"},{line,290}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]} ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,gc,1,[{file,"trace_port ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
 """
 
 [[suite.divergence]]
 case = "process_events"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,process_events,1,[{file,"trace_port_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{li ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,process_events,1,[{file ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -253,12 +341,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "process_events #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,process_events,1,[{file,"trace_port_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{li ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,process_events,1,[{file ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "receive_trace"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace,1,[{file,"trace_port_SUITE.erl"},{line,211}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{lin ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace,1,[{file, ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -275,12 +384,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "receive_trace #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace,1,[{file,"trace_port_SUITE.erl"},{line,211}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{lin ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace,1,[{file, ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "receive_trace_non_scheduler"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace_non_scheduler,1,[{file,"trace_port_SUITE.erl"},{line,226}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_ser ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace_non_sched ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -297,12 +427,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "receive_trace_non_scheduler #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace_non_scheduler,1,[{file,"trace_port_SUITE.erl"},{line,226}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_ser ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,receive_trace_non_sched ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "return_trace"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,return_trace,1,[{file,"trace_port_SUITE.erl"},{line,143}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,return_trace,1,[{file," ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -319,12 +470,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "return_trace #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,return_trace,1,[{file,"trace_port_SUITE.erl"},{line,143}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,return_trace,1,[{file," ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "schedule"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,schedule,1,[{file,"trace_port_SUITE.erl"},{line,272}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,124 ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,schedule,1,[{file,"trac ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -341,12 +513,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "schedule #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,schedule,1,[{file,"trace_port_SUITE.erl"},{line,272}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,124 ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,schedule,1,[{file,"trac ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "send"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,send,1,[{file,"trace_port_SUITE.erl"},{line,172}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]} ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,send,1,[{file,"trace_po ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -366,9 +559,30 @@ regression.
 """
 
 [[suite.divergence]]
+case = "send #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,send,1,[{file,"trace_port_SUITE.erl"},{line,172}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]} ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,send,1,[{file,"trace_po ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "tracer_port_crash"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,tracer_port_crash,1,[{file,"trace_port_SUITE.erl"},{line,342}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"}, ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,tracer_port_crash,1,[{f ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -385,4 +599,19 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "tracer_port_crash #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,tracer_port_crash,1,[{file,"trace_port_SUITE.erl"},{line,342}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"}, ...
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{trace_port_SUITE,load_driver,2,[{file,"trace_port_SUITE.erl"},{line,498}]},{trace_port_SUITE,start_tracer,1,[{file,"trace_port_SUITE.erl"},{line,488}]},{trace_port_SUITE,tracer_port_crash,1,[{f ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """

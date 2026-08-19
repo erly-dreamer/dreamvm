@@ -36,33 +36,92 @@ name = "trace_call_count_SUITE.erl"
 
 [suite.otp]
 "basic" = "ok"
+"basic #2" = "ok"
 "combo" = "ok"
+"combo #2" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "info" = "ok"
+"info #2" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "on_and_off" = "ok"
+"on_and_off #2" = "ok"
 "pause_and_restart" = "ok"
+"pause_and_restart #2" = "ok"
 
 [suite.dream]
 "basic" = "ok"
+"basic #2" = "ok"
 "combo" = "failed"
+"combo #2" = "failed"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "info" = "ok"
+"info #2" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
-"on_and_off" = "failed"
+"on_and_off" = "ok"
+"on_and_off #2" = "ok"
 "pause_and_restart" = "ok"
+"pause_and_restart #2" = "ok"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"combo" = """
+failed:{{badmatch,{meta,false}},[{trace_call_count_SUITE,combo_test,0,[{file,"trace_call_count_SUITE.erl"},{line,268}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_count_SUITE,combo_test,268},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"combo #2" = """
+failed:{{badmatch,{meta,false}},[{trace_call_count_SUITE,combo_test,0,[{file,"trace_call_count_SUITE.erl"},{line,268}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_count_SUITE,combo_test,268},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "combo"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{meta,false}},[{trace_call_count_SUITE,combo_test,0,[{file,"trace_call_count_SUITE.erl"},{line,268}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_count_SUITE,combo_test,268},{test_server,ts_tc,1799},{t ...
+"""
 classification = "ADDRESS"
 note = """
 The case now runs. It fails at line 268,
@@ -82,27 +141,16 @@ the case that pins it.
 """
 
 [[suite.divergence]]
-case = "on_and_off"
+case = "combo #2"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{meta,false}},[{trace_call_count_SUITE,combo_test,0,[{file,"trace_call_count_SUITE.erl"},{line,268}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_count_SUITE,combo_test,268},{test_server,ts_tc,1799},{t ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-The case now runs. `trace:send/3` answers 1, so `trace_sessions:init_group/2`
-completes and this is a real measurement rather than a skip.
-
-It fails at line 192, `{call_count,false} = erlang:trace_info({?MODULE,seq,3},
-call_count)`, where DREAM answers `{call_count,0}`. The preceding lines arm the
-global wildcard `{'_','_','_'}` with `[call_count]` and then clear the narrower
-`{?MODULE,seq,'_'}`. OTP installs a breakpoint per FUNCTION, so clearing the
-narrow pattern removes `seq/3`'s breakpoint outright and the read back is
-`false`. DREAM stores patterns as KEYS and resolves a read by probing exact,
-then arity wildcard, then function wildcard, then catch all, so the surviving
-`{'_','_','_'}` key still covers `seq/3` and answers with its zeroed counter.
-
-ADDRESS. The observable is exactly this pair: `false` means no breakpoint,
-`0` means a breakpoint that has not counted yet, and the two are not
-interchangeable. Closing it means a narrower clear masking a broader pattern
-for the functions it names, rather than the key table alone deciding coverage.
 """

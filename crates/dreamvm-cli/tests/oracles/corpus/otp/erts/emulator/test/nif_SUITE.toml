@@ -102,6 +102,8 @@ name = "nif_SUITE.erl"
 "resource" = "failed"
 "resource_binary" = "failed"
 "resource_takeover" = "failed"
+"resource_takeover #2" = "failed"
+"resource_takeover #3" = "failed"
 "reverse_list_test" = "failed"
 "select" = "failed"
 "select_error" = "failed"
@@ -116,9 +118,13 @@ name = "nif_SUITE.erl"
 "t_load_race" = "failed"
 "t_nifs_attrib" = "failed"
 "t_on_load" = "failed"
+"t_on_load #2" = "failed"
+"t_on_load #3" = "failed"
 "threading" = "failed"
 "types" = "failed"
 "upgrade" = "failed"
+"upgrade #2" = "failed"
+"upgrade #3" = "failed"
 
 [suite.dream]
 "api_macros" = "failed"
@@ -188,6 +194,8 @@ name = "nif_SUITE.erl"
 "resource" = "failed"
 "resource_binary" = "failed"
 "resource_takeover" = "failed"
+"resource_takeover #2" = "failed"
+"resource_takeover #3" = "failed"
 "reverse_list_test" = "failed"
 "select" = "failed"
 "select_error" = "failed"
@@ -202,6 +210,338 @@ name = "nif_SUITE.erl"
 "t_load_race" = "failed"
 "t_nifs_attrib" = "failed"
 "t_on_load" = "failed"
+"t_on_load #2" = "failed"
+"t_on_load #3" = "failed"
 "threading" = "failed"
 "types" = "failed"
 "upgrade" = "failed"
+"upgrade #2" = "failed"
+"upgrade #3" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"api_macros" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,api_macros}]
+"""
+"basic" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,basic}]
+"""
+"binaries" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,binaries}]
+"""
+"consume_timeslice" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,consume_timeslice}]
+"""
+"demonitor_process" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,demonitor_process}]
+"""
+"from_array" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,from_array}]
+"""
+"get_atom" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,get_atom}]
+"""
+"get_atom_length" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,get_atom_length}]
+"""
+"get_length" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,get_length}]
+"""
+"get_string" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,get_string}]
+"""
+"get_string_length" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,get_string_length}]
+"""
+"heap_frag" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,heap_frag}]
+"""
+"iolist_as_binary" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,iolist_as_binary}]
+"""
+"is_checks" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,is_checks}]
+"""
+"load_traced_nif" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,load_traced_nif}]
+"""
+"make_atom" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,make_atom}]
+"""
+"make_existing_atoms" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,make_existing_atoms}]
+"""
+"make_new_atoms" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,make_new_atoms}]
+"""
+"make_string" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,make_string}]
+"""
+"many_args" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,many_args}]
+"""
+"maps" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,maps}]
+"""
+"match_state_arg" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,match_state_arg}]
+"""
+"monitor_frenzy" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,monitor_frenzy}]
+"""
+"monitor_process_a" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,monitor_process_a}]
+"""
+"monitor_process_b" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,monitor_process_b}]
+"""
+"monitor_process_c" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,monitor_process_c}]
+"""
+"monitor_process_d" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,monitor_process_d}]
+"""
+"monitor_process_purge" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,monitor_process_purge}]
+"""
+"neg" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,neg}]
+"""
+"nif_atom_out_cache_index" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_atom_out_cache_index}]
+"""
+"nif_atom_too_long" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_atom_too_long}]
+"""
+"nif_binary_to_term" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_binary_to_term}]
+"""
+"nif_convert_time_unit" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_convert_time_unit}]
+"""
+"nif_cpu_time" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_cpu_time}]
+"""
+"nif_exception" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_exception}]
+"""
+"nif_internal_hash" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_internal_hash}]
+"""
+"nif_internal_hash_salted" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_internal_hash_salted}]
+"""
+"nif_ioq" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_ioq}]
+"""
+"nif_is_port_alive" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_is_port_alive}]
+"""
+"nif_is_process_alive" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_is_process_alive}]
+"""
+"nif_monotonic_time" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_monotonic_time}]
+"""
+"nif_nan_and_inf" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_nan_and_inf}]
+"""
+"nif_now_time" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_now_time}]
+"""
+"nif_phash2" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_phash2}]
+"""
+"nif_port_command" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_port_command}]
+"""
+"nif_schedule" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_schedule}]
+"""
+"nif_snprintf" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_snprintf}]
+"""
+"nif_term_size" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_term_size}]
+"""
+"nif_term_to_binary" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_term_to_binary}]
+"""
+"nif_term_type" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_term_type}]
+"""
+"nif_time_offset" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_time_offset}]
+"""
+"nif_unique_integer" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_unique_integer}]
+"""
+"nif_whereis" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_whereis}]
+"""
+"nif_whereis_parallel" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_whereis_parallel}]
+"""
+"nif_whereis_threaded" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,nif_whereis_threaded}]
+"""
+"non_exported_nif" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,non_exported_nif}]
+"""
+"otp_9668" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,otp_9668}]
+"""
+"otp_9828" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,otp_9828}]
+"""
+"pid" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,pid}]
+"""
+"reload_error" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,reload_error}]
+"""
+"resource" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,resource}]
+"""
+"resource_binary" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,resource_binary}]
+"""
+"resource_takeover" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,resource_takeover}]
+"""
+"resource_takeover #2" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,resource_takeover}]
+"""
+"resource_takeover #3" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,resource_takeover}]
+"""
+"reverse_list_test" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,reverse_list_test}]
+"""
+"select" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,select}]
+"""
+"select_error" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,select_error}]
+"""
+"select_scheduler" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,select_scheduler}]
+"""
+"select_steal" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,select_steal}]
+"""
+"send" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,send}]
+"""
+"send2" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,send2}]
+"""
+"send3" = """
+failed:{'EXIT',{nif_not_loaded,module,nif_SUITE,line,4651}},unknown_location
+"""
+"send_threaded" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,send_threaded}]
+"""
+"t_call_nif_early" = """
+failed:{failed,{{badmatch,{error,{load,not_supported}}},[{nif_SUITE,t_call_nif_early,1,[{file,"nif_SUITE.erl"},{line,755}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}},[{nif_SUITE,t_call_nif_early,755},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_dynamic_resource_call" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,t_dynamic_resource_call}]
+"""
+"t_load_race" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,t_load_race}]
+"""
+"t_nifs_attrib" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,t_nifs_attrib}]
+"""
+"t_on_load" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,t_on_load}]
+"""
+"t_on_load #2" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,t_on_load}]
+"""
+"t_on_load #3" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,t_on_load}]
+"""
+"threading" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,threading}]
+"""
+"types" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,types}]
+"""
+"upgrade" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,upgrade}]
+"""
+"upgrade #2" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,upgrade}]
+"""
+"upgrade #3" = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,upgrade}]
+"""
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "t_call_nif_early"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{failed,{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot open shared object file: No such file or directory'"}}},[{nif_SUITE,t_call_nif_early,1,[{file,"nif_SUITE.erl"},{line,755}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serv ...
+"""
+dream_reason = """
+failed:{failed,{{badmatch,{error,{load,not_supported}}},[{nif_SUITE,t_call_nif_early,1,[{file,"nif_SUITE.erl"},{line,755}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}},[{nif_SUITE,t_call_nif_early,755},{test_server,ts_tc,1799},{tes ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "t_load_race"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot open shared object file: No such file or directory'"}}}},unknown_location
+"""
+dream_reason = """
+failed:{check_io_debug,error,undef},[{nif_SUITE,t_load_race}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""

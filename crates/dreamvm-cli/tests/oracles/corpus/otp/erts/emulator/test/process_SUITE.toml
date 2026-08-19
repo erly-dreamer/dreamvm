@@ -45,7 +45,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 1082
+budget_secs = 1288
 
 # Classify the ABORT itself: ADDRESS / DEFERRED / OUT-OF-DOMAIN. A suite
 # DREAM cannot finish is data about the suite, so it is recorded with a
@@ -66,48 +66,34 @@ than a reading of this record.
 
 [[incomplete.abort]]
 engine = "dream"
-reason = "out-of-memory"
-recovered_cases = 16
+reason = "exit"
+recovered_cases = 28
 detail = """
-OR REPORT==== 11-Aug-2026::01:15:11.347965 ===
-Error in process <0.358.0> on node corpus_otp_erts_emulator_test_process_SUITE_erl_dream@cidergum with exit value:
-{badarg,[{erlang,node,[1],[{error_info,#{module => erl_erts_errors}}]},
-         {erlang,node,1,[]}]}
-
-=ERROR REPORT==== 11-Aug-2026::01:15:11.348164 ===
-Error in process <0.360.0> on node corpus_otp_erts_emulator_test_process_SUITE_erl_dream@cidergum with exit value:
-{badarg,[{erlang,node,[1],[{error_info,#{module => erl_erts_errors}}]},
-         {erlang,node,1,[]}]}
-
-=ERROR REPORT==== 11-Aug-2026::01:15:11.348235 ===
-Error in process <0.361.0> on node corpus_otp_erts_emulator_test_process_SUITE_erl_dream@cidergum with exit value:
-{badarg,[{erlang,node,[1],[{error_info,#{module => erl_erts_errors}}]},
-         {erlang,node,1,[]}]}
-
-=ERROR REPORT==== 11-Aug-2026::01:15:11.348334 ===
-Error in process <0.362.0> on node corpus_otp_erts_emulator_test_process_SUITE_erl_dream@cidergum with exit value:
-{badarg,[{erlang,node,[1],[{error_info,#{module => erl_erts_errors}}]},
-         {erlang,node,1,[]}]}
-
-=ERROR REPORT==== 11-Aug-2026::01:15:11.348413 ===
-Error in process <0.363.0> on node corpus_otp_erts_emulator_test_process_SUITE_erl_dream@cidergum with exit value:
-{badarg,[{erlang,node,[1],[{error_info,#{module => erl_erts_errors}}]},
-         {erlang,node,1,[]}]}
-
-=ERROR REPORT==== 11-Aug-2026::01:15:11.348762 ===
-Error in process <0.364.0> on node corpus_otp_erts_emulator_test_process_SUITE_erl_dream@cidergum with exit value:
-{badarg,[{erlang,node,[1],[{error_info,#{module => erl_erts_errors}}]},
-         {erlang,node,1,[]}]}
-
-
-- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-process_SUITE:bump_reductions at process_SUITE.erl:2113 failed
-Reason: {test_case_failed,{small_diff,4}}
-- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-
-Testing corpus-run.otp-erts-emulator-test-process-SUITE-erl-dream.process_SUITE: *** FAILED test case 13 of 103 ***
-
-stderr:
+pid=110 kind=task status=Waiting module=application_master:main_loop/2 ip=320 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=111 kind=task status=Waiting module=application_master:loop_it/4 ip=916 mbox=0
+  pid=112 name=sasl_sup kind=task status=Waiting module=gen_server:loop_wakeup/4 ip=1582 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=113 name=sasl_safe_sup kind=task status=Waiting module=gen_server:loop_wakeup/4 ip=1582 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=114 name=alarm_handler kind=task status=Waiting module=gen_event:fetch_msg/6 ip=852 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=115 name=release_handler kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=116 kind=task status=Waiting module=application_master:main_loop/2 ip=320 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=117 kind=task status=Waiting module=application_master:loop_it/4 ip=916 mbox=0
+  pid=118 name=os_mon_sup kind=task status=Waiting module=gen_server:loop_wakeup/4 ip=1582 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=120 name=disksup kind=native status=Runnable module=dreamvm_native:gen_server/0 ip=0 mbox=0
+  pid=122 name=memsup kind=native status=Runnable module=dreamvm_native:gen_server/0 ip=0 mbox=0
+  pid=124 name=cpu_sup kind=native status=Runnable module=dreamvm_native:gen_server/0 ip=0 mbox=0
+  pid=524 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=525 kind=task status=Waiting module=process_SUITE:max_heap_size_test/5 ip=9069 mbox=0
+      callers=process_SUITE:spawn_opt_max_heap_size_do/1 <- process_SUITE:spawn_opt_max_heap_size/1 <- test_server:ts_tc/3 <- test_server:run_test_case_eval1/6 <- test_server:run_test_case_eval/9
+  pid=526 kind=task status=Waiting module=test_server_sup:timetrap/4 ip=42 mbox=0
+  pid=528 name=error_logger kind=task status=Waiting module=gen_event:fetch_msg/6 ip=852 mbox=0
+      callers=proc_lib:init_p_do_apply/3
 """
 
 [[suite]]
@@ -224,14 +210,24 @@ name = "process_SUITE.erl"
 
 [suite.dream]
 "abnormal_suicide_exit" = "ok"
+"bad_register" = "ok"
 "bump_reductions" = "failed"
+"command_line_max_heap_size" = "failed"
+"dist_unlink_ack_exit_leak" = "failed"
 "end_per_group" = "ok"
 "exit_and_timeout" = "ok"
-"exit_twice" = "failed"
+"exit_twice" = "ok"
+"garbage_collect" = "failed"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
+"low_prio" = "ok"
 "normal_suicide_exit" = "ok"
+"otp_4725" = "ok"
+"process_flag_badarg" = "failed"
+"process_flag_fullsweep_after" = "ok"
+"process_flag_heap_size" = "ok"
 "self_exit" = "ok"
+"spawn_opt_heap_size" = "failed"
 "spawn_with_binaries" = "ok"
 "t_exit_1" = "ok"
 "t_exit_2_catch" = "ok"
@@ -239,9 +235,72 @@ name = "process_SUITE.erl"
 "t_exit_2_other_normal" = "ok"
 "trap_exit_badarg" = "ok"
 "trap_exit_badarg_in_bif" = "ok"
+"yield" = "failed"
+"yield2" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"bump_reductions" = """
+failed:{test_case_failed,{small_diff,4}},[{process_SUITE,bump_reductions,2113},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"command_line_max_heap_size" = """
+failed:[{{badmatch,{max_heap_size,#{error_logger => true,include_shared_binaries => false,kill => true,size => 0}}},[{process_SUITE,command_line_max_heap_size,1,[{file,"process_SUITE.erl"},{line,3186}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leaked connections",[<node>]}}],[{process_SUITE,command_line_max_heap_size}]
+"""
+"dist_unlink_ack_exit_leak" = """
+failed:[{test_case_failed,crashed_nc_refc_check},{end_per_testcase,{"Leaked connections",[<node>]}}],[{process_SUITE,dist_unlink_ack_exit_leak}]
+"""
+"garbage_collect" = """
+failed:{{badmatch,false},[{process_SUITE,'-garbage_collect/1-fun-1-',1,[{file,"process_SUITE.erl"},{line,2444}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{process_SUITE,garbage_collect,1,[{file,"process_SUITE.erl"},{line,2426}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{process_SUITE,'-garbage_collect/1-fun-1-',2444},{lists,foreach_1,2641},{process_SUITE,garbage_collect,2426},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"process_flag_badarg" = """
+failed: testcase_aborted_or_killed,unknown_location
+"""
+"spawn_opt_heap_size" = """
+failed:{"Leaked connections",[<node>]},[{process_SUITE,spawn_opt_heap_size}]
+"""
+"yield" = """
+failed:{test_case_failed,{measurement_error,15990,4}},[{process_SUITE,yield,2222},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"yield2" = """
+failed:{{badmatch,{trace,<pid>,out,{process_SUITE,'-yield2/1-fun-0-',4}}},[{process_SUITE,yield2,1,[{file,"process_SUITE.erl"},{line,2332}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{process_SUITE,yield2,2332},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 # This run did not finish, so these are not a review queue: see
 # `[incomplete]` above.
 
@@ -249,15 +308,9 @@ name = "process_SUITE.erl"
 case = "alias_bif"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "bad_register"
-otp = "ok"
-dream = "absent"
 classification = "UNCLASSIFIED"
 note = """
 
@@ -267,6 +320,12 @@ note = """
 case = "bump_reductions"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{small_diff,4}},[{process_SUITE,bump_reductions,2113},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -275,7 +334,13 @@ note = """
 [[suite.divergence]]
 case = "command_line_max_heap_size"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:[{{badmatch,{max_heap_size,#{error_logger => true,include_shared_binaries => false,kill => true,size => 0}}},[{process_SUITE,command_line_max_heap_size,1,[{file,"process_SUITE.erl"},{line,3186}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -285,6 +350,9 @@ note = """
 case = "demonitor_aliasmonitor"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -294,6 +362,9 @@ note = """
 case = "dist_frag_alias"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -303,6 +374,9 @@ note = """
 case = "dist_frag_unaliased"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -312,6 +386,9 @@ note = """
 case = "dist_spawn_arg_list_mixup"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -321,6 +398,9 @@ note = """
 case = "dist_spawn_monitor"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -329,7 +409,13 @@ note = """
 [[suite.divergence]]
 case = "dist_unlink_ack_exit_leak"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:[{test_case_failed,crashed_nc_refc_check},{end_per_testcase,{"Leaked connections",[<node>]}}],[{process_SUITE,dist_unlink_ack_exit_leak}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -339,6 +425,9 @@ note = """
 case = "down_aliasmonitor"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -348,15 +437,9 @@ note = """
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "exit_twice"
-otp = "ok"
-dream = "failed"
 classification = "UNCLASSIFIED"
 note = """
 
@@ -366,6 +449,9 @@ note = """
 case = "garb_other_running"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -374,7 +460,13 @@ note = """
 [[suite.divergence]]
 case = "garbage_collect"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,false},[{process_SUITE,'-garbage_collect/1-fun-1-',1,[{file,"process_SUITE.erl"},{line,2444}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{process_SUITE,garbage_collect,1,[{file,"process_SUITE.erl"},{line,2426}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_c ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -384,6 +476,9 @@ note = """
 case = "gc_request_blast_when_gc_disabled"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -393,15 +488,9 @@ note = """
 case = "gc_request_when_gc_disabled"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "low_prio"
-otp = "ok"
-dream = "absent"
 classification = "UNCLASSIFIED"
 note = """
 
@@ -411,6 +500,9 @@ note = """
 case = "monitor_alias"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -420,6 +512,9 @@ note = """
 case = "monitor_tag"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -429,6 +524,9 @@ note = """
 case = "no_pid_wrap"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -438,6 +536,9 @@ note = """
 case = "no_priority_inversion"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -447,6 +548,9 @@ note = """
 case = "no_priority_inversion2"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -456,6 +560,9 @@ note = """
 case = "otp_16436"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -465,15 +572,9 @@ note = """
 case = "otp_16642"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "otp_4725"
-otp = "ok"
-dream = "absent"
 classification = "UNCLASSIFIED"
 note = """
 
@@ -483,6 +584,9 @@ note = """
 case = "otp_6237"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -492,6 +596,9 @@ note = """
 case = "otp_7738_resume"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -501,6 +608,9 @@ note = """
 case = "otp_7738_suspended"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -510,6 +620,9 @@ note = """
 case = "otp_7738_waiting"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -518,25 +631,13 @@ note = """
 [[suite.divergence]]
 case = "process_flag_badarg"
 otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
+dream = "failed"
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "process_flag_fullsweep_after"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
+dream_reason = """
+failed: testcase_aborted_or_killed,unknown_location
 """
-
-[[suite.divergence]]
-case = "process_flag_heap_size"
-otp = "ok"
-dream = "absent"
 classification = "UNCLASSIFIED"
 note = """
 
@@ -546,6 +647,9 @@ note = """
 case = "process_info_2_list"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -555,6 +659,9 @@ note = """
 case = "process_info_dict_lookup"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -564,6 +671,9 @@ note = """
 case = "process_info_garbage_collection"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -573,6 +683,9 @@ note = """
 case = "process_info_label"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -582,6 +695,9 @@ note = """
 case = "process_info_lock_reschedule"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -591,6 +707,9 @@ note = """
 case = "process_info_lock_reschedule2"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -600,6 +719,9 @@ note = """
 case = "process_info_lock_reschedule3"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -609,6 +731,9 @@ note = """
 case = "process_info_messages"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -618,6 +743,9 @@ note = """
 case = "process_info_msgq_len_no_very_long_delay"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -627,6 +755,9 @@ note = """
 case = "process_info_other"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -636,6 +767,9 @@ note = """
 case = "process_info_other_dist_msg"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -645,6 +779,9 @@ note = """
 case = "process_info_other_message_queue_len_signal_race"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -654,6 +791,9 @@ note = """
 case = "process_info_other_msg"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -663,6 +803,9 @@ note = """
 case = "process_info_other_status"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -672,6 +815,9 @@ note = """
 case = "process_info_parent"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -681,6 +827,9 @@ note = """
 case = "process_info_reductions"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -690,6 +839,9 @@ note = """
 case = "process_info_self_msgq_len"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -699,6 +851,9 @@ note = """
 case = "process_info_self_msgq_len_messages"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -708,6 +863,9 @@ note = """
 case = "process_info_self_msgq_len_more"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -717,6 +875,9 @@ note = """
 case = "process_info_self_signal"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -726,6 +887,9 @@ note = """
 case = "process_info_smoke_all"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -735,6 +899,9 @@ note = """
 case = "process_info_status_handled_signal"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -744,6 +911,9 @@ note = """
 case = "processes_apply_trap"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -753,6 +923,9 @@ note = """
 case = "processes_default_tab"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok: WARNING: Test processes still hanging around!
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -762,6 +935,9 @@ note = """
 case = "processes_gc_trap"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -771,6 +947,9 @@ note = """
 case = "processes_iter"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -780,6 +959,9 @@ note = """
 case = "processes_large_tab"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -789,6 +971,9 @@ note = """
 case = "processes_last_call_trap"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -798,6 +983,9 @@ note = """
 case = "processes_send_infant"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -807,6 +995,9 @@ note = """
 case = "processes_small_tab"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -816,6 +1007,9 @@ note = """
 case = "processes_term_proc_list"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -825,6 +1019,9 @@ note = """
 case = "processes_this_tab"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -834,6 +1031,9 @@ note = """
 case = "spawn_against_ei_node"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{args,["-sname","process_SUITE-ei_node-1787133243-10759","-cookie","dream_corpus_cookie","-creation","999"]}]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -843,6 +1043,9 @@ note = """
 case = "spawn_against_new_node"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -852,6 +1055,9 @@ note = """
 case = "spawn_against_old_node"
 otp = "skipped"
 dream = "absent"
+otp_reason = """
+skipped: "No OTP 27 available"
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -861,6 +1067,9 @@ note = """
 case = "spawn_huge_arglist"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -870,6 +1079,9 @@ note = """
 case = "spawn_monitor_alias"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -878,7 +1090,13 @@ note = """
 [[suite.divergence]]
 case = "spawn_opt_heap_size"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{"Leaked connections",[<node>]},[{process_SUITE,spawn_opt_heap_size}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -888,6 +1106,9 @@ note = """
 case = "spawn_opt_max_heap_size"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -897,6 +1118,9 @@ note = """
 case = "spawn_request_abandon_bif"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok: Got 93 and 37 abandoneds of 2*1000 ops!
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -906,6 +1130,9 @@ note = """
 case = "spawn_request_bif"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -915,6 +1142,9 @@ note = """
 case = "spawn_request_link_child_exit"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -924,6 +1154,9 @@ note = """
 case = "spawn_request_link_parent_exit"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok: Got 9979 node local 'kaboom' exits! Got 9998 node remote 'kaboom' exits!
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -933,6 +1166,9 @@ note = """
 case = "spawn_request_link_parent_exit_compound_reason"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok: Got 9965 node local "kaboom" exits! Got 10000 node remote "kaboom" exits!
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -942,6 +1178,9 @@ note = """
 case = "spawn_request_link_parent_exit_nodedown"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok: In total 1000 exits. Detected exits: noconnection exit 761 times; bye exit 2 times.
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -951,6 +1190,9 @@ note = """
 case = "spawn_request_monitor_child_exit"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -960,6 +1202,9 @@ note = """
 case = "spawn_request_monitor_demonitor"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -969,6 +1214,9 @@ note = """
 case = "spawn_request_reply_option"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -978,6 +1226,9 @@ note = """
 case = "suspend_process_bif_timer_on_suspended"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -987,6 +1238,9 @@ note = """
 case = "suspend_process_pausing_bif_timer"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -996,6 +1250,9 @@ note = """
 case = "suspend_process_pausing_bif_timer_mass"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1005,6 +1262,9 @@ note = """
 case = "suspend_process_pausing_bif_timer_multi_suspend"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1014,6 +1274,9 @@ note = """
 case = "suspend_process_pausing_proc_timer"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1023,6 +1286,9 @@ note = """
 case = "suspend_process_pausing_proc_timer_multi_suspend"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1032,6 +1298,9 @@ note = """
 case = "system_task_blast"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1041,6 +1310,9 @@ note = """
 case = "system_task_failed_enqueue"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1050,6 +1322,9 @@ note = """
 case = "system_task_on_suspended"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1059,6 +1334,9 @@ note = """
 case = "t_process_info"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1067,7 +1345,13 @@ note = """
 [[suite.divergence]]
 case = "yield"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{measurement_error,15990,4}},[{process_SUITE,yield,2222},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -1076,7 +1360,13 @@ note = """
 [[suite.divergence]]
 case = "yield2"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{trace,<pid>,out,{process_SUITE,'-yield2/1-fun-0-',4}}},[{process_SUITE,yield2,1,[{file,"process_SUITE.erl"},{line,2332}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{process_SUITE,yield2,2332},{test_server,ts_tc ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

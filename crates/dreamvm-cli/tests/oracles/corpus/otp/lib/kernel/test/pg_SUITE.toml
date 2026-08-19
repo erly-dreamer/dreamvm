@@ -116,13 +116,98 @@ name = "pg_SUITE.erl"
 "two" = "failed"
 "two #2" = "skipped"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"empty_group_by_remote_leave" = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,304},{expression,"pg : get_members(? FUNCTION_NAME,? FUNCTION_NAME)"},{expected,[<pid>]},{value,[]}]},[{pg_SUITE,empty_group_by_remote_leave,1,[{file,"pg_SUITE.erl"},{line,304}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{pg_SUITE,empty_group_by_remote_leave,304},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"empty_group_by_remote_leave #2" = """
+skipped: No OTP 28 release found
+"""
+"end_per_group" = """
+skipped: No OTP 28 release found
+"""
+"exchange" = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,457},{expression,"lists : sort(pg : get_members(? FUNCTION_NAME,? FUNCTION_NAME))"},{expected,[<pid>,<pid>,<pid>,<pid>,<pid>,<pid>,<pid>,<pid>,<pid>,<pid>]},{value,[]}]},[{pg_SUITE,exchange,1,[{file,"pg_SUITE.erl"},{line,457}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{pg_SUITE,exchange,457},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"init_per_group" = """
+skipped: "No OTP 28 release found"
+"""
+"initial #2" = """
+skipped: No OTP 28 release found
+"""
+"netsplit" = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,374},{expression,"pg : get_members(? FUNCTION_NAME,'$invisible')"},{expected,[<pid>]},{value,[]}]},[{pg_SUITE,netsplit,1,[{file,"pg_SUITE.erl"},{line,374}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{pg_SUITE,netsplit,374},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"netsplit #2" = """
+skipped: No OTP 28 release found
+"""
+"nolocal #2" = """
+skipped: No OTP 28 release found
+"""
+"overlay_missing #2" = """
+skipped: No OTP 28 release found
+"""
+"process_owner_check #2" = """
+skipped: No OTP 28 release found
+"""
+"trisplit" = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,423},{expression,"rpc : call(Node2,pg,get_members,[? FUNCTION_NAME,one])"},{expected,[<pid>]},{value,[]}]},[{pg_SUITE,trisplit,1,[{file,"pg_SUITE.erl"},{line,423}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{pg_SUITE,trisplit,423},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"two" = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,287},{expression,"lists : sort(pg : get_members(? FUNCTION_NAME,? FUNCTION_NAME))"},{expected,[<pid>,<pid>]},{value,[]}]},[{pg_SUITE,two,1,[{file,"pg_SUITE.erl"},{line,287}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{pg_SUITE,two,287},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"two #2" = """
+skipped: No OTP 28 release found
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "empty_group_by_remote_leave"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,304},{expression,"pg : get_members(? FUNCTION_NAME,? FUNCTION_NAME)"},{expected,[<pid>]},{value,[]}]},[{pg_SUITE,empty_group_by_remote_leave,1,[{file,"pg_SUITE.erl"},{line,304}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{fil ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -132,6 +217,12 @@ note = """
 case = "exchange"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,457},{expression,"lists : sort(pg : get_members(? FUNCTION_NAME,? FUNCTION_NAME))"},{expected,[<pid>,<pid>,<pid>,<pid>,<pid>,<pid>,<pid>,<pid>,<pid>,<pid>]},{value,[]}]},[{pg_SUITE,exchange,1,[{file,"pg_SUITE.erl"},{line,457}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{lin ...
+"""
 classification = "ADDRESS"
 note = """
 `pg` group membership does not converge across nodes, and the failures are not
@@ -162,6 +253,12 @@ fixed: some of these five may be that rather than `pg`.
 case = "netsplit"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,374},{expression,"pg : get_members(? FUNCTION_NAME,'$invisible')"},{expected,[<pid>]},{value,[]}]},[{pg_SUITE,netsplit,1,[{file,"pg_SUITE.erl"},{line,374}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -171,6 +268,12 @@ note = """
 case = "trisplit"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,423},{expression,"rpc : call(Node2,pg,get_members,[? FUNCTION_NAME,one])"},{expected,[<pid>]},{value,[]}]},[{pg_SUITE,trisplit,1,[{file,"pg_SUITE.erl"},{line,423}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server ...
+"""
 classification = "ADDRESS"
 note = """
 `pg` group membership does not converge across nodes, and the failures are not
@@ -201,6 +304,12 @@ fixed: some of these five may be that rather than `pg`.
 case = "two"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{assertEqual,[{module,pg_SUITE},{line,287},{expression,"lists : sort(pg : get_members(? FUNCTION_NAME,? FUNCTION_NAME))"},{expected,[<pid>,<pid>]},{value,[]}]},[{pg_SUITE,two,1,[{file,"pg_SUITE.erl"},{line,287}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"t ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 230
+budget_secs = 233
 
 # SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one
 # structural reason, so its divergences are not reviewed case by case.
@@ -220,13 +220,266 @@ name = "driver_SUITE.erl"
 "z_test #4" = "skipped"
 "zero_extended_marker_garb_drv" = "skipped"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"a_test" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"a_test #2" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"a_test #3" = """
+auto_skipped: init_per_group failed
+"""
+"a_test #4" = """
+auto_skipped: init_per_group failed
+"""
+"async_blast" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"bad_fd_in_pollset" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"bad_fd_in_pollset #2" = """
+auto_skipped: init_per_group failed
+"""
+"bad_fd_in_pollset #3" = """
+auto_skipped: init_per_group failed
+"""
+"caller" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"consume_timeslice" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"driver_monitor" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"driver_select_use" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"driver_select_use #2" = """
+auto_skipped: init_per_group failed
+"""
+"driver_select_use #3" = """
+auto_skipped: init_per_group failed
+"""
+"driver_system_info_base_ver" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"driver_system_info_current_ver" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"driver_system_info_prev_ver" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"driver_unloaded" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"env" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"erl_errno_id" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"fd_change" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"fd_change #2" = """
+auto_skipped: init_per_group failed
+"""
+"fd_change #3" = """
+auto_skipped: init_per_group failed
+"""
+"invalid_extended_marker_drv" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"io_ready_exit" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"ioq_exit_ready_async" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"ioq_exit_ready_input" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"ioq_exit_ready_input_async" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"ioq_exit_ready_output" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"ioq_exit_ready_output_async" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"ioq_exit_timeout" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"ioq_exit_timeout_async" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"larger_major_vsn_drv" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"larger_minor_vsn_drv" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"lots_of_used_fds_on_boot" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"lots_of_used_fds_on_boot #2" = """
+auto_skipped: init_per_group failed
+"""
+"lots_of_used_fds_on_boot #3" = """
+auto_skipped: init_per_group failed
+"""
+"many_events" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"missing_callbacks" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"otp_6602" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"otp_6879" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"otp_9302" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"outputv_echo" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"outputv_errors" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"peek_non_existing_queue" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"poll_pipe" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"queue_echo" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"smaller_major_vsn_drv" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"smaller_minor_vsn_drv" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"smp_select" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"smp_select #2" = """
+auto_skipped: init_per_group failed
+"""
+"smp_select #3" = """
+auto_skipped: init_per_group failed
+"""
+"steal_control" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"steal_control #2" = """
+auto_skipped: init_per_group failed
+"""
+"steal_control #3" = """
+auto_skipped: init_per_group failed
+"""
+"thr_free_drv" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"thr_msg_blast" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"thread_mseg_alloc_cache_clean" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"timer_cancel" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"timer_change" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"timer_delay" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"timer_measure" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"use_fallback_pollset" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"use_fallback_pollset #2" = """
+auto_skipped: init_per_group failed
+"""
+"use_fallback_pollset #3" = """
+auto_skipped: init_per_group failed
+"""
+"z_test" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"z_test #2" = """
+auto_skipped: init_per_group failed
+"""
+"z_test #3" = """
+auto_skipped: init_per_group failed
+"""
+"z_test #4" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"zero_extended_marker_garb_drv" = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "a_test"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,1},[{driver_SUITE,check_io_debug,0,[{file,"driver_SUITE.erl"},{line,2550}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,check_io_debug,2550},{test_server,ts_tc,1799},{test_server,run_test_case_eval1, ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -236,6 +489,12 @@ note = """
 case = "a_test #2"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,1},[{driver_SUITE,check_io_debug,0,[{file,"driver_SUITE.erl"},{line,2550}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,check_io_debug,2550},{test_server,ts_tc,1799},{test_server,run_test_case_eval1, ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -245,6 +504,12 @@ note = """
 case = "a_test #3"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -254,6 +519,12 @@ note = """
 case = "a_test #4"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -263,6 +534,12 @@ note = """
 case = "async_blast"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,async_blast,1,[{file,"driver_SUITE.erl"},{line,2101}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,async_blast,2101},{test_server,ts_tc,1799},{test_server,run ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -272,6 +549,12 @@ note = """
 case = "bad_fd_in_pollset"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,'-bad_fd_in_pollset/1-fun-1-',1,[{file,"driver_SUITE.erl"},{line,919}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{ ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -281,6 +564,12 @@ note = """
 case = "bad_fd_in_pollset #2"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,'-bad_fd_in_pollset/1-fun-1-',1,[{file,"driver_SUITE.erl"},{line,919}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,chkio_test_init,986},{driver_SUITE,'-bad_fd_in_pollset/1-fun-1-',919},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -290,6 +579,12 @@ note = """
 case = "bad_fd_in_pollset #3"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,'-bad_fd_in_pollset/1-fun-1-',1,[{file,"driver_SUITE.erl"},{line,919}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,chkio_test_init,986},{driver_SUITE,'-bad_fd_in_pollset/1-fun-1-',919},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -299,6 +594,12 @@ note = """
 case = "caller"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,run_caller_test,2,[{file,"driver_SUITE.erl"},{line,1723}]},{driver_SUITE,caller,1,[{file,"driver_SUITE.erl"},{line,1708}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driv ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -308,6 +609,12 @@ note = """
 case = "consume_timeslice"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,consume_timeslice,1,[{file,"driver_SUITE.erl"},{line,2239}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,consume_timeslice,2239},{test_server,ts_tc,1799},{tes ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -317,6 +624,12 @@ note = """
 case = "driver_monitor"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,driver_monitor,1,[{file,"driver_SUITE.erl"},{line,1335}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[ ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -326,6 +639,12 @@ note = """
 case = "driver_select_use"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,driver_select_use0,1,[{file,"driver_SUITE.erl"},{line,1878}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,driver_select_use0,1878},{test_server,ts_tc,1799},{t ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -335,6 +654,12 @@ note = """
 case = "driver_select_use #2"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,driver_select_use0,1,[{file,"driver_SUITE.erl"},{line,1878}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,driver_select_use0,1878},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -344,6 +669,12 @@ note = """
 case = "driver_select_use #3"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,driver_select_use0,1,[{file,"driver_SUITE.erl"},{line,1878}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,driver_select_use0,1878},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -353,6 +684,12 @@ note = """
 case = "driver_system_info_base_ver"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,driver_system_info_test,2,[{file,"driver_SUITE.erl"},{line,1235}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -362,6 +699,12 @@ note = """
 case = "driver_system_info_current_ver"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,driver_system_info_test,2,[{file,"driver_SUITE.erl"},{line,1235}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -371,6 +714,12 @@ note = """
 case = "driver_system_info_prev_ver"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,driver_system_info_test,2,[{file,"driver_SUITE.erl"},{line,1235}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -380,6 +729,12 @@ note = """
 case = "driver_unloaded"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed: testcase_aborted_or_killed,unknown_location
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -389,6 +744,12 @@ note = """
 case = "env"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,env,1,[{file,"driver_SUITE.erl"},{line,2483}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,env,2483},{test_server,ts_tc,1799},{test_server,run_test_case_eval1 ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -398,6 +759,12 @@ note = """
 case = "erl_errno_id"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,erl_errno_id,1,[{file,"driver_SUITE.erl"},{line,1917}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,erl_errno_id,1917},{test_server,ts_tc,1799},{test_server,r ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -407,6 +774,12 @@ note = """
 case = "fd_change"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,'-fd_change/1-fun-1-',1,[{file,"driver_SUITE.erl"},{line,927}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,124 ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -416,6 +789,12 @@ note = """
 case = "fd_change #2"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,'-fd_change/1-fun-1-',1,[{file,"driver_SUITE.erl"},{line,927}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,chkio_test_init,986},{driver_SUITE,'-fd_change/1-fun-1-',927},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -425,6 +804,12 @@ note = """
 case = "fd_change #3"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,'-fd_change/1-fun-1-',1,[{file,"driver_SUITE.erl"},{line,927}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,chkio_test_init,986},{driver_SUITE,'-fd_change/1-fun-1-',927},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -434,6 +819,12 @@ note = """
 case = "invalid_extended_marker_drv"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,vsn_mismatch_test,2,[{file,"driver_SUITE.erl"},{line,1568}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,vsn_mismatch_test,1568},{test_server,ts_tc,1799},{tes ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -443,6 +834,12 @@ note = """
 case = "io_ready_exit"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,io_ready_exit,1,[{file,"driver_SUITE.erl"},{line,833}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,io_ready_exit,833},{test_server,ts_tc,1799},{test_server,r ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -452,6 +849,12 @@ note = """
 case = "ioq_exit_ready_async"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{test_case_failed,{load_error,{error,{open_error,-10}}}},[{driver_SUITE,ioq_exit_test,1512},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -461,6 +864,12 @@ note = """
 case = "ioq_exit_ready_input"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{test_case_failed,{load_error,{error,{open_error,-10}}}},[{driver_SUITE,ioq_exit_test,1512},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -470,6 +879,12 @@ note = """
 case = "ioq_exit_ready_input_async"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{test_case_failed,{load_error,{error,{open_error,-10}}}},[{driver_SUITE,ioq_exit_test,1512},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -479,6 +894,12 @@ note = """
 case = "ioq_exit_ready_output"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{test_case_failed,{load_error,{error,{open_error,-10}}}},[{driver_SUITE,ioq_exit_test,1512},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -488,6 +909,12 @@ note = """
 case = "ioq_exit_ready_output_async"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{test_case_failed,{load_error,{error,{open_error,-10}}}},[{driver_SUITE,ioq_exit_test,1512},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -497,6 +924,12 @@ note = """
 case = "ioq_exit_timeout"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{test_case_failed,{load_error,{error,{open_error,-10}}}},[{driver_SUITE,ioq_exit_test,1512},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -506,6 +939,12 @@ note = """
 case = "ioq_exit_timeout_async"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{test_case_failed,{load_error,{error,{open_error,-10}}}},[{driver_SUITE,ioq_exit_test,1512},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -515,6 +954,12 @@ note = """
 case = "larger_major_vsn_drv"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,vsn_mismatch_test,2,[{file,"driver_SUITE.erl"},{line,1568}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,vsn_mismatch_test,1568},{test_server,ts_tc,1799},{tes ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -524,6 +969,12 @@ note = """
 case = "larger_minor_vsn_drv"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,vsn_mismatch_test,2,[{file,"driver_SUITE.erl"},{line,1568}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,vsn_mismatch_test,1568},{test_server,ts_tc,1799},{tes ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -533,6 +984,12 @@ note = """
 case = "lots_of_used_fds_on_boot"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[{args,["erl","-sname","driver_SUITE-lots_of_used_fds_on_boot_test-2-1556173","-setcookie","dream_corpus_cookie","-pa",<path>,"-env","ERL_CRASH_DUMP",<path>,"-user","peer"]},{env,[]},hide,binary,exit_status,stderr_to_stdout]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -542,6 +999,12 @@ note = """
 case = "lots_of_used_fds_on_boot #2"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[{args,["erl","-sname","driver_SUITE-lots_of_used_fds_on_boot_test-1411-1556173","-setcookie","dream_corpus_cookie","-pa",<path>,"-env","ERL_CRASH_DUMP",<path>,"-user","peer"]},{env,[]},hide,binary,exit_status,stderr_to_stdout]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -551,6 +1014,12 @@ note = """
 case = "lots_of_used_fds_on_boot #3"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[{args,["erl","-sname","driver_SUITE-lots_of_used_fds_on_boot_test-2819-1556173","-setcookie","dream_corpus_cookie","-pa",<path>,"-env","ERL_CRASH_DUMP",<path>,"-user","peer"]},{env,[]},hide,binary,exit_status,stderr_to_stdout]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -560,6 +1029,12 @@ note = """
 case = "many_events"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,many_events,1,[{file,"driver_SUITE.erl"},{line,1760}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dr ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -569,6 +1044,12 @@ note = """
 case = "missing_callbacks"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,missing_callbacks,1,[{file,"driver_SUITE.erl"},{line,1779}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}] ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -578,6 +1059,12 @@ note = """
 case = "otp_6602"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -587,6 +1074,12 @@ note = """
 case = "otp_6879"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,otp_6879,1,[{file,"driver_SUITE.erl"},{line,1661}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,otp_6879,1661},{test_server,ts_tc,1799},{test_server,run_test_ ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -596,6 +1089,12 @@ note = """
 case = "otp_9302"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,otp_9302,1,[{file,"driver_SUITE.erl"},{line,2027}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,otp_9302,2027},{test_server,ts_tc,1799},{test_server,run_test_ ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -605,6 +1104,12 @@ note = """
 case = "outputv_echo"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,outputv_echo,1,[{file,"driver_SUITE.erl"},{line,361}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dr ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -614,6 +1119,12 @@ note = """
 case = "outputv_errors"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,outputv_errors,1,[{file,"driver_SUITE.erl"},{line,278}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,outputv_errors,278},{test_server,ts_tc,1799},{test_server ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -623,6 +1134,12 @@ note = """
 case = "peek_non_existing_queue"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{test_case_failed,{load_error,{error,{open_error,-10}}}},[{driver_SUITE,peek_non_existing_queue,1617},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -632,6 +1149,12 @@ note = """
 case = "poll_pipe"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -641,6 +1164,12 @@ note = """
 case = "queue_echo"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,queue_echo,1,[{file,"driver_SUITE.erl"},{line,610}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driv ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -650,6 +1179,12 @@ note = """
 case = "smaller_major_vsn_drv"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,vsn_mismatch_test,2,[{file,"driver_SUITE.erl"},{line,1568}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,vsn_mismatch_test,1568},{test_server,ts_tc,1799},{tes ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -659,6 +1194,12 @@ note = """
 case = "smaller_minor_vsn_drv"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,vsn_mismatch_test,2,[{file,"driver_SUITE.erl"},{line,1568}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,vsn_mismatch_test,1568},{test_server,ts_tc,1799},{tes ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -668,6 +1209,12 @@ note = """
 case = "smp_select"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,smp_select0,1,[{file,"driver_SUITE.erl"},{line,1804}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,smp_select0,1804},{test_server,ts_tc,1799},{test_server,run ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -677,6 +1224,12 @@ note = """
 case = "smp_select #2"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,smp_select0,1,[{file,"driver_SUITE.erl"},{line,1804}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,smp_select0,1804},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -686,6 +1239,12 @@ note = """
 case = "smp_select #3"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,smp_select0,1,[{file,"driver_SUITE.erl"},{line,1804}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,smp_select0,1804},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -695,6 +1254,12 @@ note = """
 case = "steal_control"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,'-steal_control/1-fun-0-',1,[{file,"driver_SUITE.erl"},{line,935}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -704,6 +1269,12 @@ note = """
 case = "steal_control #2"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,'-steal_control/1-fun-0-',1,[{file,"driver_SUITE.erl"},{line,935}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,chkio_test_init,986},{driver_SUITE,'-steal_control/1-fun-0-',935},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -713,6 +1284,12 @@ note = """
 case = "steal_control #3"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,'-steal_control/1-fun-0-',1,[{file,"driver_SUITE.erl"},{line,935}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,chkio_test_init,986},{driver_SUITE,'-steal_control/1-fun-0-',935},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -722,6 +1299,12 @@ note = """
 case = "thr_free_drv"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,thr_free_drv_do,1,[{file,"driver_SUITE.erl"},{line,2069}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,thr_free_drv_do,2069},{test_server,ts_tc,1799},{test_se ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -731,6 +1314,12 @@ note = """
 case = "thr_msg_blast"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,thr_msg_blast,1,[{file,"driver_SUITE.erl"},{line,2162}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,thr_msg_blast,2162},{test_server,ts_tc,1799},{test_server ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -740,6 +1329,12 @@ note = """
 case = "thread_mseg_alloc_cache_clean"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,thread_mseg_alloc_cache_clean,1,[{file,"driver_SUITE.erl"},{line,1948}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,thread_mseg_alloc_cache_clean,1948},{test ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -749,6 +1344,12 @@ note = """
 case = "timer_cancel"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,timer_cancel,1,[{file,"driver_SUITE.erl"},{line,503}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dr ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -758,6 +1359,12 @@ note = """
 case = "timer_change"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,timer_change,1,[{file,"driver_SUITE.erl"},{line,571}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dr ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -767,6 +1374,12 @@ note = """
 case = "timer_delay"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,timer_delay,1,[{file,"driver_SUITE.erl"},{line,542}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dri ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -776,6 +1389,12 @@ note = """
 case = "timer_measure"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,start_driver,3,[{file,"driver_SUITE.erl"},{line,2680}]},{driver_SUITE,timer_measure,1,[{file,"driver_SUITE.erl"},{line,473}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{d ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -785,6 +1404,12 @@ note = """
 case = "use_fallback_pollset"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,use_fallback_pollset_t,1,[{file,"driver_SUITE.erl"},{line,890}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -794,6 +1419,12 @@ note = """
 case = "use_fallback_pollset #2"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,use_fallback_pollset_t,1,[{file,"driver_SUITE.erl"},{line,890}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,chkio_test_init,986},{driver_SUITE,use_fallback_pollset_t,890},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -803,6 +1434,12 @@ note = """
 case = "use_fallback_pollset #3"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,chkio_test_init,1,[{file,"driver_SUITE.erl"},{line,986}]},{driver_SUITE,use_fallback_pollset_t,1,[{file,"driver_SUITE.erl"},{line,890}]},{driver_SUITE,'-rpc/2-fun-0-',3,[{file,"driver_SUITE.erl"},{line,2762}]}]},[{driver_SUITE,chkio_test_init,986},{driver_SUITE,use_fallback_pollset_t,890},{driver_SUITE,'-rpc/2-fun-0-',2762}]
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -812,6 +1449,12 @@ note = """
 case = "z_test"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,1},[{driver_SUITE,check_io_debug,0,[{file,"driver_SUITE.erl"},{line,2550}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,check_io_debug,2550},{test_server,ts_tc,1799},{test_server,run_test_case_eval1, ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -821,6 +1464,12 @@ note = """
 case = "z_test #2"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -830,6 +1479,12 @@ note = """
 case = "z_test #3"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -839,6 +1494,12 @@ note = """
 case = "z_test #4"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,1},[{driver_SUITE,check_io_debug,0,[{file,"driver_SUITE.erl"},{line,2550}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,check_io_debug,2550},{test_server,ts_tc,1799},{test_server,run_test_case_eval1, ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -848,6 +1509,12 @@ note = """
 case = "zero_extended_marker_garb_drv"
 otp = "failed"
 dream = "skipped"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{driver_SUITE,vsn_mismatch_test,2,[{file,"driver_SUITE.erl"},{line,1568}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{driver_SUITE,vsn_mismatch_test,1568},{test_server,ts_tc,1799},{tes ...
+"""
+dream_reason = """
+auto_skipped:{failed,{driver_SUITE,init_per_testcase,{badarg,[{driver_SUITE,'-init_per_testcase/2-fun-0-',0,[{file,"driver_SUITE.erl"},{line,240}]},{driver_SUITE,init_per_testcase,2,[{file,"driver_SUITE.erl"},{line,234}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

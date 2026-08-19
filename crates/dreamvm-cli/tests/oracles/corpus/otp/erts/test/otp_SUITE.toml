@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 684
+budget_secs = 990
 
 [[suite]]
 name = "otp_SUITE.erl"
@@ -66,13 +66,113 @@ name = "otp_SUITE.erl"
 "undefined_functions" = "failed"
 "xml_file_encoding" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"call_to_deprecated" = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_base.erl"},{line,1736}]},{xref_base,do_set_up,1,[{file,"xref_base.erl"},{line,1447}]},{xref_base,do_set_up,2,[{file,"xref_base.erl"},{line,1390}]}]}}},[{otp_SUITE,call_to_deprecated,1,[{file,"otp_SUITE.erl"},{line,220}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{otp_SUITE,call_to_deprecated,220},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"call_to_now_0" = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_base.erl"},{line,1736}]},{xref_base,do_set_up,1,[{file,"xref_base.erl"},{line,1447}]},{xref_base,do_set_up,2,[{file,"xref_base.erl"},{line,1390}]}]}}},[{otp_SUITE,all_otp_applications,1,[{file,"otp_SUITE.erl"},{line,292}]},{otp_SUITE,call_to_now_0,1,[{file,"otp_SUITE.erl"},{line,234}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{otp_SUITE,all_otp_applications,292},{otp_SUITE,call_to_now_0,234},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"call_to_size_1" = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_base.erl"},{line,1736}]},{xref_base,do_set_up,1,[{file,"xref_base.erl"},{line,1447}]},{xref_base,do_set_up,2,[{file,"xref_base.erl"},{line,1390}]}]}}},[{otp_SUITE,all_otp_applications,1,[{file,"otp_SUITE.erl"},{line,292}]},{otp_SUITE,call_to_size_1,1,[{file,"otp_SUITE.erl"},{line,229}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{otp_SUITE,all_otp_applications,292},{otp_SUITE,call_to_size_1,229},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"deprecated_not_in_obsolete" = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_base.erl"},{line,1736}]},{xref_base,do_set_up,1,[{file,"xref_base.erl"},{line,1447}]},{xref_base,do_set_up,2,[{file,"xref_base.erl"},{line,1390}]}]}}},[{otp_SUITE,deprecated_not_in_obsolete,1,[{file,"otp_SUITE.erl"},{line,174}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{otp_SUITE,deprecated_not_in_obsolete,174},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"obsolete_but_not_deprecated" = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_base.erl"},{line,1736}]},{xref_base,do_set_up,1,[{file,"xref_base.erl"},{line,1447}]},{xref_base,do_set_up,2,[{file,"xref_base.erl"},{line,1390}]}]}}},[{otp_SUITE,obsolete_but_not_deprecated,1,[{file,"otp_SUITE.erl"},{line,196}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{otp_SUITE,obsolete_but_not_deprecated,196},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"runtime_dependencies_functions" = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_base.erl"},{line,1736}]},{xref_base,do_set_up,1,[{file,"xref_base.erl"},{line,1447}]},{xref_base,do_set_up,2,[{file,"xref_base.erl"},{line,1390}]}]}}},[{otp_SUITE,runtime_dependencies,1,[{file,"otp_SUITE.erl"},{line,415}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{otp_SUITE,runtime_dependencies,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"strong_components" = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_base.erl"},{line,1736}]},{xref_base,do_set_up,1,[{file,"xref_base.erl"},{line,1447}]},{xref_base,do_set_up,2,[{file,"xref_base.erl"},{line,1390}]}]}}},[{otp_SUITE,strong_components,1,[{file,"otp_SUITE.erl"},{line,310}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{otp_SUITE,strong_components,310},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_runtime_dependencies_versions" = """
+failed:{{badmatch,{error,enoent}},[{otp_SUITE,read_otp_version_table,1,[{file,"otp_SUITE.erl"},{line,748}]},{otp_SUITE,get_first_app_versions,1,[{file,"otp_SUITE.erl"},{line,566}]},{otp_SUITE,test_runtime_dependencies_versions,1,[{file,"otp_SUITE.erl"},{line,511}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{otp_SUITE,read_otp_version_table,748},{otp_SUITE,get_first_app_versions,566},{otp_SUITE,test_runtime_dependencies_versions,511},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"undefined_functions" = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_base.erl"},{line,1736}]},{xref_base,do_set_up,1,[{file,"xref_base.erl"},{line,1447}]},{xref_base,do_set_up,2,[{file,"xref_base.erl"},{line,1390}]}]}}},[{otp_SUITE,undefined_functions,1,[{file,"otp_SUITE.erl"},{line,72}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{otp_SUITE,undefined_functions,72},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "call_to_deprecated"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: 74 calls to deprecated functions
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "call_to_now_0"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,enoent}},[{otp_SUITE,read_otp_version_table,1,[{file,"otp_SUITE.erl"},{line,748}]},{otp_SUITE,get_otp_applications,1,[{file,"otp_SUITE.erl"},{line,298}]},{otp_SUITE,all_otp_applications,1,[{file,"otp_SUITE.erl"},{line,293}]},{otp_SUITE,call_to_now_0,1,[{file,"otp_SUITE.erl"},{line,234}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_cas ...
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "call_to_size_1"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,enoent}},[{otp_SUITE,read_otp_version_table,1,[{file,"otp_SUITE.erl"},{line,748}]},{otp_SUITE,get_otp_applications,1,[{file,"otp_SUITE.erl"},{line,298}]},{otp_SUITE,all_otp_applications,1,[{file,"otp_SUITE.erl"},{line,293}]},{otp_SUITE,call_to_size_1,1,[{file,"otp_SUITE.erl"},{line,229}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_ca ...
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -82,6 +182,12 @@ note = """
 case = "deprecated_not_in_obsolete"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -91,6 +197,12 @@ note = """
 case = "obsolete_but_not_deprecated"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -100,6 +212,12 @@ note = """
 case = "runtime_dependencies_functions"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Ignored applications:[diameter]Ignored failures:[{missing_runtime_dependency,<path>,syntax_tools},{missing_runtime_dependency,<path>,runtime_tools}]
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -109,6 +227,12 @@ note = """
 case = "strong_components"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -118,6 +242,12 @@ note = """
 case = "undefined_functions"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

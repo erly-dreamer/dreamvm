@@ -94,6 +94,107 @@ name = "ddll_SUITE.erl"
 "unload_reload_thingie_2" = "failed"
 "unload_reload_thingie_3" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"ddll_test" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,loaded_drivers,0,[{file,"erl_ddll.erl"},{line,737}]},{ddll_SUITE,load_echo_driver,1,[{file,"ddll_SUITE.erl"},{line,966}]},{ddll_SUITE,ddll_test,1,[{file,"ddll_SUITE.erl"},{line,743}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,loaded_drivers,737},{ddll_SUITE,load_echo_driver,966},{ddll_SUITE,ddll_test,743},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"delayed_unload_with_ports" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,delayed_unload_with_ports,1,[{file,"ddll_SUITE.erl"},{line,108}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,delayed_unload_with_ports,108},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dont_kill_port" = """
+failed:{test_case_failed,"echo_loader failed to start."},[{ddll_SUITE,dont_kill_port,883},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"errors" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,loaded_drivers,0,[{file,"erl_ddll.erl"},{line,737}]},{ddll_SUITE,errors,1,[{file,"ddll_SUITE.erl"},{line,773}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,loaded_drivers,737},{ddll_SUITE,errors,773},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"forced_port_killing" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,forced_port_killing,1,[{file,"ddll_SUITE.erl"},{line,578}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,forced_port_killing,578},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"kill_port" = """
+failed:{test_case_failed,"echo_loader failed to start."},[{ddll_SUITE,kill_port,849},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"load_and_unload" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,loaded_drivers,0,[{file,"erl_ddll.erl"},{line,737}]},{ddll_SUITE,load_and_unload,1,[{file,"ddll_SUITE.erl"},{line,938}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,loaded_drivers,737},{ddll_SUITE,load_and_unload,938},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"load_fail_init" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,load_fail_init,1,[{file,"ddll_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,load_fail_init,403},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"lock_driver" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,lock_driver,1,[{file,"ddll_SUITE.erl"},{line,953}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,lock_driver,953},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_demonitor" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,monitor_demonitor,1,[{file,"ddll_SUITE.erl"},{line,639}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,monitor_demonitor,639},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_demonitor_load" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,monitor_demonitor_load,1,[{file,"ddll_SUITE.erl"},{line,652}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,monitor_demonitor_load,652},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"more_error_codes" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,more_error_codes,1,[{file,"ddll_SUITE.erl"},{line,564}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,more_error_codes,564},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"new_interface" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{ddll_SUITE,new_interface,1,[{file,"ddll_SUITE.erl"},{line,679}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{ddll_SUITE,new_interface,679},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"no_trap_exit_and_kill_ports" = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-no_trap_exit_and_kill_ports/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,612}]}]}}}},[{ddll_SUITE,no_trap_exit_and_kill_ports,1,[{file,"ddll_SUITE.erl"},{line,622}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,no_trap_exit_and_kill_ports,622},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"no_unload_due_to_process_exit" = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-no_unload_due_to_process_exit/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,164}]}]}}}},[{ddll_SUITE,no_unload_due_to_process_exit,1,[{file,"ddll_SUITE.erl"},{line,173}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,no_unload_due_to_process_exit,173},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"no_unload_due_to_process_exit_2" = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-no_unload_due_to_process_exit_2/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,196}]}]}}}},[{ddll_SUITE,no_unload_due_to_process_exit_2,1,[{file,"ddll_SUITE.erl"},{line,205}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,no_unload_due_to_process_exit_2,205},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"properties" = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"reference_count" = """
+failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"reload_pending" = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-reload_pending/1-fun-1-',3,[{file,"ddll_SUITE.erl"},{line,350}]}]}}}},[{ddll_SUITE,reload_pending,1,[{file,"ddll_SUITE.erl"},{line,361}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,reload_pending,361},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"reload_pending_fail_init" = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-reload_pending_fail_init/1-fun-2-',3,[{file,"ddll_SUITE.erl"},{line,435}]}]}}}},[{ddll_SUITE,reload_pending_fail_init,1,[{file,"ddll_SUITE.erl"},{line,446}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,reload_pending_fail_init,446},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"reload_pending_kill" = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-reload_pending_kill/1-fun-1-',3,[{file,"ddll_SUITE.erl"},{line,483}]}]}}}},[{ddll_SUITE,reload_pending_kill,1,[{file,"ddll_SUITE.erl"},{line,503}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,reload_pending_kill,503},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unload_due_to_process_exit" = """
+failed:{{badmatch,{error,{'DOWN',#Ref<>,process,<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,'-unload_due_to_process_exit/1-fun-1-',2,[{file,"ddll_SUITE.erl"},{line,135}]}]}}}},[{ddll_SUITE,unload_due_to_process_exit,1,[{file,"ddll_SUITE.erl"},{line,144}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ddll_SUITE,unload_due_to_process_exit,144},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unload_on_process_exit" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,loaded_drivers,0,[{file,"erl_ddll.erl"},{line,737}]},{ddll_SUITE,unload_on_process_exit,1,[{file,"ddll_SUITE.erl"},{line,79}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,loaded_drivers,737},{ddll_SUITE,unload_on_process_exit,79},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unload_reload_thingie" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,unload_reload_thingie,1,[{file,"ddll_SUITE.erl"},{line,222}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,unload_reload_thingie,222},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unload_reload_thingie_2" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,unload_reload_thingie_2,1,[{file,"ddll_SUITE.erl"},{line,262}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,unload_reload_thingie_2,262},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unload_reload_thingie_3" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{ddll_SUITE,unload_reload_thingie_3,1,[{file,"ddll_SUITE.erl"},{line,302}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{ddll_SUITE,unload_reload_thingie_3,302},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
 #

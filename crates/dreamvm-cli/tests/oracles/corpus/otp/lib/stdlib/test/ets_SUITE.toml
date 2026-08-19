@@ -45,7 +45,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 8110
+budget_secs = 8111
 
 # Classify the ABORT itself: ADDRESS / DEFERRED / OUT-OF-DOMAIN. A suite
 # DREAM cannot finish is data about the suite, so it is recorded with a
@@ -434,8 +434,267 @@ name = "ets_SUITE.erl"
 "update_element_default" = "ok"
 "verybadnew" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"badfile" = """
+failed:{{error,badfile},[{ets,file2tab,[<path>],[]},{ets_SUITE,badfile,1,[{file,"ets_SUITE.erl"},{line,6359}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets,file2tab},{ets_SUITE,badfile,6359},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"badinsert" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,badinsert_do,1,[{file,"ets_SUITE.erl"},{line,4284}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,badinsert_do,4284},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"delete_elem" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,delete_elem_do,1,[{file,"ets_SUITE.erl"},{line,4481}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,delete_elem_do,4481},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"delete_large_named_table" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,delete_large_named_table_2,4,[{file,"ets_SUITE.erl"},{line,4639}]},{ets_SUITE,delete_large_named_table_do,2,[{file,"ets_SUITE.erl"},{line,4624}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,delete_large_named_table,1,[{file,"ets_SUITE.erl"},{line,4610}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,delete_large_named_table_2,4639},{ets_SUITE,delete_large_named_table_do,4624},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,delete_large_named_table,4610},{test_server,ts_tc,1799}]
+"""
+"delete_large_tab" = """
+failed:{test_case_failed,failed},[{ets_SUITE,delete_large_tab_2,4598},{ets_SUITE,delete_large_tab_do,4520},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{ets_SUITE,delete_large_tab,4513},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"delete_tab" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,delete_tab_do,1,[{file,"ets_SUITE.erl"},{line,4500}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,delete_tab_do,4500},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"empty" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,empty_do,1,[{file,"ets_SUITE.erl"},{line,4269}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,empty_do,4269},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"evil_delete" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,evil_delete_not_owner_1,4,[{file,"ets_SUITE.erl"},{line,4699}]},{ets_SUITE,evil_delete_do,2,[{file,"ets_SUITE.erl"},{line,4685}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,evil_delete_not_owner_1,4699},{ets_SUITE,evil_delete_do,4685},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"exit_large_table_owner" = """
+failed: timeout,[{ets_SUITE,count_exit_sched,4836},{ets_SUITE,'-verify_rescheduling_exit/6-fun-9-',4928},{lists,foreach_1,2641},{ets_SUITE,verify_rescheduling_exit,4927},{ets_SUITE,exit_large_table_owner_do,4770},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{ets_SUITE,exit_large_table_owner,4762}]
+"""
+"firstnext" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,firstnext_do,3,[{file,"ets_SUITE.erl"},{line,5030}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,firstnext_do,5030},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"firstnext_concurrent" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,ets_init,3,[{file,"ets_SUITE.erl"},{line,5063}]},{ets_SUITE,'-firstnext_concurrent_do/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,5054}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,ets_init,5063},{ets_SUITE,'-firstnext_concurrent_do/3-fun-1-',5054},{lists,foreach_1,2641},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"firstnext_lookup" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,firstnext_do,3,[{file,"ets_SUITE.erl"},{line,5030}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,firstnext_do,5030},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"firstnext_lookup_concurrent" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,ets_init,3,[{file,"ets_SUITE.erl"},{line,5063}]},{ets_SUITE,'-firstnext_concurrent_do/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,5054}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,ets_init,5063},{ets_SUITE,'-firstnext_concurrent_do/3-fun-1-',5054},{lists,foreach_1,2641},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"fixtable_next" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,fixtable_next_do,1,[{file,"ets_SUITE.erl"},{line,3142}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,fixtable_next_do,3142},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"fold_empty" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-fold_empty/1-fun-2-',1,[{file,"ets_SUITE.erl"},{line,6500}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,fold_empty,1,[{file,"ets_SUITE.erl"},{line,6497}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,make_table,6740},{ets_SUITE,'-fold_empty/1-fun-2-',6500},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,fold_empty,6497},{test_server,ts_tc,1799}]
+"""
+"foldl" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-foldl/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,6519}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,foldl,1,[{file,"ets_SUITE.erl"},{line,6514}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,make_table,6740},{ets_SUITE,'-foldl/1-fun-1-',6519},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,foldl,6514},{test_server,ts_tc,1799}]
+"""
+"foldl_ordered" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-foldl_ordered/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,6545}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,foldl_ordered,1,[{file,"ets_SUITE.erl"},{line,6540}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,make_table,6740},{ets_SUITE,'-foldl_ordered/1-fun-1-',6545},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,foldl_ordered,6540},{test_server,ts_tc,1799}]
+"""
+"foldr" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-foldr/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,6532}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,foldr,1,[{file,"ets_SUITE.erl"},{line,6527}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,make_table,6740},{ets_SUITE,'-foldr/1-fun-1-',6532},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,foldr,6527},{test_server,ts_tc,1799}]
+"""
+"foldr_ordered" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-foldr_ordered/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,6558}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,foldr_ordered,1,[{file,"ets_SUITE.erl"},{line,6553}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,make_table,6740},{ets_SUITE,'-foldr_ordered/1-fun-1-',6558},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,foldr_ordered,6553},{test_server,ts_tc,1799}]
+"""
+"grow_pseudo_deleted" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,grow_pseudo_deleted_do,1,[{file,"ets_SUITE.erl"},{line,7279}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{ets_SUITE,grow_pseudo_deleted_do,7279},{lists,foreach_1,2641},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"grow_shrink" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-grow_shrink/1-fun-0-',1,[{file,"ets_SUITE.erl"},{line,7241}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,'-grow_shrink/1-fun-0-',7241},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"hash_clash" = """
+failed:{badarg,[{erlang,phash2,[<<"123">>,0],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,hash_clash,1,[{file,"ets_SUITE.erl"},{line,5123}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,phash2},{ets_SUITE,hash_clash,5123},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"heavy_concurrent" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,do_heavy_concurrent,1,[{file,"ets_SUITE.erl"},{line,6463}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,do_heavy_concurrent,6463},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"heavy_lookup" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,heavy_lookup_do,1,[{file,"ets_SUITE.erl"},{line,6409}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,heavy_lookup_do,6409},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"heavy_lookup_element" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,heavy_lookup_element_do,1,[{file,"ets_SUITE.erl"},{line,6433}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,heavy_lookup_element_do,6433},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"info" = """
+failed:{{badmatch,[]},[{ets_SUITE,info_do,1,[{file,"ets_SUITE.erl"},{line,5540}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,info,1,[{file,"ets_SUITE.erl"},{line,5404}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,info_do,5540},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{ets_SUITE,info,5404},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"interface_equality" = """
+failed:{{badmatch,a},[{ets_SUITE,equal_results,5,[{file,"ets_SUITE.erl"},{line,3989}]},{ets_SUITE,interface_equality_do,1,[{file,"ets_SUITE.erl"},{line,3964}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,equal_results,3989},{ets_SUITE,interface_equality_do,3964},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"keypos2" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-keypos2/1-fun-0-',1,[{file,"ets_SUITE.erl"},{line,4168}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{ets_SUITE,keypos2,1,[{file,"ets_SUITE.erl"},{line,4167}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,make_table,6740},{ets_SUITE,'-keypos2/1-fun-0-',4168},{lists,foreach_1,2641},{ets_SUITE,keypos2,4167},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"match1" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,match1_do,1,[{file,"ets_SUITE.erl"},{line,5135}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,match1_do,5135},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"match2" = """
+failed:{{badmatch,[[key2],[key2_wannabe]]},[{ets_SUITE,match2_do,1,[{file,"ets_SUITE.erl"},{line,5185}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,match2_do,5185},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"match_delete" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,match_delete_do,1,[{file,"ets_SUITE.erl"},{line,4967}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,match_delete,1,[{file,"ets_SUITE.erl"},{line,4961}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,match_delete_do,4967},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,match_delete,4961},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"match_object" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,match_object_do,1,[{file,"ets_SUITE.erl"},{line,5198}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,match_object_do,5198},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"match_object2" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,match_object2_do,1,[{file,"ets_SUITE.erl"},{line,5299}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,match_object2_do,5299},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"member" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,member_do,1,[{file,"ets_SUITE.erl"},{line,6571}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,member_do,6571},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"memory" = """
+failed:{badarg,[{ets_SUITE,adjust_xmem,3,[{file,"ets_SUITE.erl"},{line,902}]},{ets_SUITE,memory_do,1,[{file,"ets_SUITE.erl"},{line,809}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,memory,1,[{file,"ets_SUITE.erl"},{line,799}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,adjust_xmem,902},{ets_SUITE,memory_do,809},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{ets_SUITE,memory,799},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"meta_wb" = """
+failed:{badarg,[{ets_SUITE,colliding_names,1,[{file,"ets_SUITE.erl"},{line,7231}]},{ets_SUITE,meta_wb_do,1,[{file,"ets_SUITE.erl"},{line,7174}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,meta_wb,1,[{file,"ets_SUITE.erl"},{line,7168}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,colliding_names,7231},{ets_SUITE,meta_wb_do,7174},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{ets_SUITE,meta_wb,7168},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"misc1" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,misc1_do,1,[{file,"ets_SUITE.erl"},{line,5330}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,misc1_do,5330},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_6338" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-otp_6338/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,7038}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,otp_6338,1,[{file,"ets_SUITE.erl"},{line,7029}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,'-otp_6338/1-fun-1-',7038},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,otp_6338,7029},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"otp_6842_select_1000" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-otp_6842_select_1000/1-fun-3-',1,[{file,"ets_SUITE.erl"},{line,6996}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,otp_6842_select_1000,1,[{file,"ets_SUITE.erl"},{line,6993}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,'-otp_6842_select_1000/1-fun-3-',6996},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,otp_6842_select_1000,6993},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"otp_8166" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,otp_8166_do,1,[{file,"ets_SUITE.erl"},{line,7621}]},{ets_SUITE,'-otp_8166/1-fun-0-',0,[{file,"ets_SUITE.erl"},{line,7614}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{ets_SUITE,otp_8166_do,7621},{ets_SUITE,'-otp_8166/1-fun-0-',7614},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_8732" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-otp_8732/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,7741}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,otp_8732,1,[{file,"ets_SUITE.erl"},{line,7737}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,'-otp_8732/1-fun-1-',7741},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,otp_8732,7737},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"partly_bound" = """
+failed:{{badmatch,false},[{ets_SUITE,fifty_percent_success,4,[{file,"ets_SUITE.erl"},{line,6659}]},{ets_SUITE,make_better,0,[{file,"ets_SUITE.erl"},{line,2215}]},{ets_SUITE,partly_bound,1,[{file,"ets_SUITE.erl"},{line,2198}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,fifty_percent_success,6659},{ets_SUITE,make_better,2215},{ets_SUITE,partly_bound,2198},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"rename" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,rename_do,1,[{file,"ets_SUITE.erl"},{line,3851}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,rename_do,3851},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"rename_unnamed" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,rename_unnamed_do,1,[{file,"ets_SUITE.erl"},{line,3867}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,rename_unnamed_do,3867},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"safe_fixtable" = """
+failed:{{badmatch,false},[{ets_SUITE,safe_fixtable_do,1,[{file,"ets_SUITE.erl"},{line,5364}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,safe_fixtable_do,5364},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"select_bound_chunk" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,select_bound_chunk_do,1,[{file,"ets_SUITE.erl"},{line,951}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,select_bound_chunk_do,951},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"select_fail" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,select_fail_do,1,[{file,"ets_SUITE.erl"},{line,773}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,select_fail,1,[{file,"ets_SUITE.erl"},{line,768}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,select_fail_do,773},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,select_fail,768},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"select_mbuf_trapping" = """
+failed: testcase_aborted_or_killed,unknown_location
+"""
+"setbag" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-setbag/1-fun-0-',1,[{file,"ets_SUITE.erl"},{line,4116}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{ets_SUITE,setbag,1,[{file,"ets_SUITE.erl"},{line,4115}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,'-setbag/1-fun-0-',4116},{lists,foreach_1,2641},{ets_SUITE,setbag,4115},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shrink_pseudo_deleted" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,shrink_pseudo_deleted_do,1,[{file,"ets_SUITE.erl"},{line,7332}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{ets_SUITE,shrink_pseudo_deleted_do,7332},{lists,foreach_1,2641},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"slot" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,slot_do,1,[{file,"ets_SUITE.erl"},{line,5095}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,slot_do,5095},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"smp_insert" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,smp_insert_do,1,[{file,"ets_SUITE.erl"},{line,7448}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,smp_insert_do,7448},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"smp_ordered_iteration" = """
+failed:{badarg,[{erts_test_utils,check_node_dist,1,[{file,"erts_test_utils.erl"},{line,247}]},{ets_SUITE,smp_ordered_iteration_do,1,[{file,"ets_SUITE.erl"},{line,7948}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_test_utils,check_node_dist,247},{ets_SUITE,smp_ordered_iteration_do,7948},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"smp_select_delete" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,smp_select_delete_do,1,[{file,"ets_SUITE.erl"},{line,7758}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,smp_select_delete_do,7758},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"smp_select_replace" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,smp_select_replace_do,1,[{file,"ets_SUITE.erl"},{line,7822}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,smp_select_replace_do,7822},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"smp_unfix_fix" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,smp_unfix_fix_do,0,[{file,"ets_SUITE.erl"},{line,7549}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{ets_SUITE,smp_unfix_fix_do,7549},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_delete_all_objects" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,t_delete_all_objects_do,1,[{file,"ets_SUITE.erl"},{line,1008}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,t_delete_all_objects,1,[{file,"ets_SUITE.erl"},{line,995}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,t_delete_all_objects_do,1008},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,t_delete_all_objects,995},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"t_delete_all_objects_trap" = """
+failed:{'EXIT',{test_case_failed,"No trap detected"}},unknown_location
+"""
+"t_insert_list_delete_parallel" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,t_insert_list_delete_parallel_do,5,[{file,"ets_SUITE.erl"},{line,1444}]},{ets_SUITE,<path>,2,[{file,"ets_SUITE.erl"},{line,1435}]},{ets_SUITE,t_insert_list_delete_parallel_do,1,[{file,"ets_SUITE.erl"},{line,1439}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,t_insert_list_delete_parallel,1,[{file,"ets_SUITE.erl"},{line,1430}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,t_insert_list_delete_parallel_do,1444},{ets_SUITE,<path>,1435},{ets_SUITE,t_insert_list_delete_parallel_do,1439},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,t_insert_list_delete_parallel,1430}]
+"""
+"t_insert_list_delete_set" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,<path>,7,[{file,"ets_SUITE.erl"},{line,1531}]},{ets_SUITE,t_insert_list_delete_set_do,5,[{file,"ets_SUITE.erl"},{line,1548}]},{ets_SUITE,<path>,2,[{file,"ets_SUITE.erl"},{line,1518}]},{ets_SUITE,t_insert_list_delete_set_do,1,[{file,"ets_SUITE.erl"},{line,1522}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,<path>,1531},{ets_SUITE,t_insert_list_delete_set_do,1548},{ets_SUITE,<path>,1518},{ets_SUITE,t_insert_list_delete_set_do,1522},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470}]
+"""
+"t_insert_list_kill_process" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,<path>,3,[{file,"ets_SUITE.erl"},{line,1564}]},{ets_SUITE,<path>,2,[{file,"ets_SUITE.erl"},{line,1571}]},{ets_SUITE,t_insert_list_kill_process_do,1,[{file,"ets_SUITE.erl"},{line,1572}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,t_insert_list_kill_process,1,[{file,"ets_SUITE.erl"},{line,1557}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,<path>,1564},{ets_SUITE,<path>,1571},{ets_SUITE,t_insert_list_kill_process_do,1572},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,t_insert_list_kill_process,1557}]
+"""
+"t_insert_list_parallel" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,t_insert_list_parallel_do,5,[{file,"ets_SUITE.erl"},{line,1419}]},{ets_SUITE,<path>,2,[{file,"ets_SUITE.erl"},{line,1411}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,t_insert_list_parallel,1,[{file,"ets_SUITE.erl"},{line,1393}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,t_insert_list_parallel_do,1419},{ets_SUITE,<path>,1411},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,t_insert_list_parallel,1393},{test_server,ts_tc,1799}]
+"""
+"t_insert_list_set" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,t_insert_list_set_do,5,[{file,"ets_SUITE.erl"},{line,1385}]},{ets_SUITE,t_insert_list_set_do,1,[{file,"ets_SUITE.erl"},{line,1369}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,t_insert_list_set,1,[{file,"ets_SUITE.erl"},{line,1364}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,t_insert_list_set_do,1385},{ets_SUITE,t_insert_list_set_do,1369},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{ets_SUITE,t_insert_list_set,1364},{test_server,ts_tc,1799}]
+"""
+"t_match_spec_run" = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,make_port,0,[{file,"ets_SUITE.erl"},{line,10003}]},{ets_SUITE,test_terms,2,[{file,"ets_SUITE.erl"},{line,9430}]},{ets_SUITE,t_match_spec_run,1,[{file,"ets_SUITE.erl"},{line,525}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{ets_SUITE,make_port,10003},{ets_SUITE,test_terms,9430},{ets_SUITE,t_match_spec_run,525},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_named_select" = """
+failed:{{badmatch,'$end_of_table'},[{ets_SUITE,t_named_select_do,1,[{file,"ets_SUITE.erl"},{line,361}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,t_named_select_do,361},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_repair_continuation" = """
+failed:{badarg,[{erlang,setelement,[5,{'$dream_ets_cont',[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true],5},<<>>],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,'-t_repair_continuation_do/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,628}]},{ets_SUITE,t_repair_continuation_do,1,[{file,"ets_SUITE.erl"},{line,621}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,setelement},{ets_SUITE,'-t_repair_continuation_do/1-fun-1-',628},{ets_SUITE,t_repair_continuation_do,621},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"tab2file" = """
+failed:{{badmatch,false},[{ets_SUITE,tab2file_do,3,[{file,"ets_SUITE.erl"},{line,6119}]},{ets_SUITE,tab2file,1,[{file,"ets_SUITE.erl"},{line,6085}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,tab2file_do,6119},{ets_SUITE,tab2file,6085},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"tab2list" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-tab2list/1-fun-0-',1,[{file,"ets_SUITE.erl"},{line,5315}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,make_table,6740},{ets_SUITE,'-tab2list/1-fun-0-',5315},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"tabfile_ext1" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,tabfile_ext1_do,2,[{file,"ets_SUITE.erl"},{line,6200}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,tabfile_ext1_do,6200},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"tabfile_ext2" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,tabfile_ext2_do,2,[{file,"ets_SUITE.erl"},{line,6239}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,tabfile_ext2_do,6239},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"tabfile_ext3" = """
+failed:{badarg,[{ets,file2tab,[<path>],[{error_info,#{cause => already_exists,module => erl_stdlib_errors}}]},{ets_SUITE,'-tabfile_ext3/1-fun-1-',2,[{file,"ets_SUITE.erl"},{line,6279}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,tabfile_ext3,1,[{file,"ets_SUITE.erl"},{line,6270}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets,file2tab},{ets_SUITE,'-tabfile_ext3/1-fun-1-',6279},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{ets_SUITE,tabfile_ext3,6270},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"tabfile_ext4" = """
+failed:{{error,badfile},[{ets,file2tab,[<path>],[]},{ets_SUITE,<path>,3,[{file,"ets_SUITE.erl"},{line,6327}]},{ets_SUITE,'-tabfile_ext4/1-fun-2-',2,[{file,"ets_SUITE.erl"},{line,6337}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,tabfile_ext4,1,[{file,"ets_SUITE.erl"},{line,6304}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets,file2tab},{ets_SUITE,<path>,6327},{ets_SUITE,'-tabfile_ext4/1-fun-2-',6337},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{ets_SUITE,tabfile_ext4,6304},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"update_counter_with_default_bad_default" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,update_counter_with_default_bad_default_do,1,[{file,"ets_SUITE.erl"},{line,3101}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,update_counter_with_default_bad_default_do,3101},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"update_counter_with_default_bad_pos" = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,update_counter_with_default_bad_pos_do,1,[{file,"ets_SUITE.erl"},{line,3087}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,stimulate_contention,10331},{ets_SUITE,ets_new,10314},{ets_SUITE,update_counter_with_default_bad_pos_do,3087},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl_1,2470},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 # This run did not finish, so these are not a review queue: see
 # `[incomplete]` above.
 
@@ -443,6 +702,9 @@ name = "ets_SUITE.erl"
 case = "bad_table"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -471,6 +733,12 @@ it is not the map order.
 case = "badfile"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{error,badfile},[{ets,file2tab,[<path>],[]},{ets_SUITE,badfile,1,[{file,"ets_SUITE.erl"},{line,6359}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets,file2tab},{ets_SUITE,badfile,6359},{test_server,ts_tc,1799},{test_serve ...
+"""
 classification = "ADDRESS"
 note = """
 `ets:file2tab/1` RAISES where OTP RETURNS an error value. Measured directly on
@@ -495,6 +763,12 @@ inside DREAM.
 case = "badinsert"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,badinsert_do,1,[{file,"ets_SUITE.erl"},{line,4284}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,179 ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -523,6 +797,9 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "bound_maps"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -551,6 +828,9 @@ it is not the map order.
 case = "compress_magic_ref"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -579,6 +859,12 @@ it is not the map order.
 case = "delete_elem"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,delete_elem_do,1,[{file,"ets_SUITE.erl"},{line,4481}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1 ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -607,6 +893,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "delete_large_named_table"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,delete_large_named_table_2,4,[{file,"ets_SUITE.erl"},{line,4639}]},{ets_SUITE,delete_large_named_table_do,2,[{file,"ets_SUITE.erl"},{line,4624}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1 ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -635,6 +927,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "delete_large_tab"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,failed},[{ets_SUITE,delete_large_tab_2,4598},{ets_SUITE,delete_large_tab_do,4520},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{ets_SUITE,delete_large_tab,4513},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
 classification = "ADDRESS"
 note = """
 `ets_SUITE:delete_large_tab_2/4` fails its own check with a bare
@@ -651,6 +949,12 @@ hand since the case gives the reader nothing to go on.
 case = "delete_tab"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,delete_tab_do,1,[{file,"ets_SUITE.erl"},{line,4500}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,17 ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -679,6 +983,9 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "delete_unfix_race"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -707,6 +1014,9 @@ it is not the map order.
 case = "doctests"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -735,6 +1045,12 @@ it is not the map order.
 case = "empty"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,empty_do,1,[{file,"ets_SUITE.erl"},{line,4269}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]} ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -763,6 +1079,9 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -791,6 +1110,9 @@ it is not the map order.
 case = "error_info"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -819,6 +1141,9 @@ it is not the map order.
 case = "ets_all"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -847,6 +1172,12 @@ it is not the map order.
 case = "evil_delete"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,evil_delete_not_owner_1,4,[{file,"ets_SUITE.erl"},{line,4699}]},{ets_SUITE,evil_delete_do,2,[{file,"ets_SUITE.erl"},{line,4685}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -875,6 +1206,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "exit_large_table_owner"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{ets_SUITE,count_exit_sched,4836},{ets_SUITE,'-verify_rescheduling_exit/6-fun-9-',4928},{lists,foreach_1,2641},{ets_SUITE,verify_rescheduling_exit,4927},{ets_SUITE,exit_large_table_owner_do,4770},{ets_SUITE,'-repeat_for_opts/3-fun-1-',10194},{lists,foldl,2465},{ets_SUITE,exit_large_table_owner,4762}]
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -902,6 +1239,9 @@ triage against what the case actually does now.
 case = "exit_many_large_table_owner"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -930,6 +1270,9 @@ it is not the map order.
 case = "exit_many_many_tables_owner"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -958,6 +1301,9 @@ it is not the map order.
 case = "exit_many_tables_owner"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -986,6 +1332,12 @@ it is not the map order.
 case = "firstnext"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,firstnext_do,3,[{file,"ets_SUITE.erl"},{line,5030}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,179 ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1014,6 +1366,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "firstnext_concurrent"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,ets_init,3,[{file,"ets_SUITE.erl"},{line,5063}]},{ets_SUITE,'-firstnext_concurrent_do/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,5054}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{lin ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1042,6 +1400,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "firstnext_lookup"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,firstnext_do,3,[{file,"ets_SUITE.erl"},{line,5030}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,179 ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1070,6 +1434,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "firstnext_lookup_concurrent"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,ets_init,3,[{file,"ets_SUITE.erl"},{line,5063}]},{ets_SUITE,'-firstnext_concurrent_do/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,5054}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{lin ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1098,6 +1468,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "fixtable_next"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,fixtable_next_do,1,[{file,"ets_SUITE.erl"},{line,3142}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1126,6 +1502,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "fold_empty"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-fold_empty/1-fun-2-',1,[{file,"ets_SUITE.erl"},{line,6500}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl" ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1154,6 +1536,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "foldl"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-foldl/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,6519}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{li ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1182,6 +1570,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "foldl_ordered"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-foldl_ordered/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,6545}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.e ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1210,6 +1604,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "foldr"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-foldr/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,6532}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{li ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1238,6 +1638,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "foldr_ordered"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-foldr_ordered/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,6558}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.e ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1266,6 +1672,9 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "give_away"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1294,6 +1703,12 @@ it is not the map order.
 case = "grow_pseudo_deleted"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,grow_pseudo_deleted_do,1,[{file,"ets_SUITE.erl"},{line,7279}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file, ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1321,6 +1736,12 @@ triage against what the case actually does now.
 case = "grow_shrink"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-grow_shrink/1-fun-0-',1,[{file,"ets_SUITE.erl"},{line,7241}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl" ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1348,6 +1769,12 @@ triage against what the case actually does now.
 case = "hash_clash"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,phash2,[<<"123">>,0],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,hash_clash,1,[{file,"ets_SUITE.erl"},{line,5123}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,phash2},{ets_SUITE,hash_cla ...
+"""
 classification = "ADDRESS"
 note = """
 `ets:info(Tab, stats)` reports zero buckets, and the case turns that into a
@@ -1368,6 +1795,12 @@ suite, seen through a different caller: `stats` is not being reported. The
 case = "heavy_concurrent"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,do_heavy_concurrent,1,[{file,"ets_SUITE.erl"},{line,6463}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{l ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1396,6 +1829,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "heavy_lookup"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,heavy_lookup_do,1,[{file,"ets_SUITE.erl"},{line,6409}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line, ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1424,6 +1863,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "heavy_lookup_element"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,heavy_lookup_element_do,1,[{file,"ets_SUITE.erl"},{line,6433}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl" ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1452,6 +1897,9 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "heir"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1480,6 +1928,9 @@ it is not the map order.
 case = "heir_2"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1508,6 +1959,12 @@ it is not the map order.
 case = "info"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[]},[{ets_SUITE,info_do,1,[{file,"ets_SUITE.erl"},{line,5540}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,info,1,[{file,"ets_SUITE.erl"},{line,5404}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308} ...
+"""
 classification = "ADDRESS"
 note = """
 `ets:info(Tab, binary)` does not report the off-heap binaries a table holds:
@@ -1524,6 +1981,12 @@ error.
 case = "interface_equality"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,a},[{ets_SUITE,equal_results,5,[{file,"ets_SUITE.erl"},{line,3989}]},{ets_SUITE,interface_equality_do,1,[{file,"ets_SUITE.erl"},{line,3964}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_se ...
+"""
 classification = "ADDRESS"
 note = """
 The same `ets` call answers differently depending on whether the table is named
@@ -1541,6 +2004,12 @@ exists to pin.
 case = "keypos2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-keypos2/1-fun-0-',1,[{file,"ets_SUITE.erl"},{line,4168}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{ets_SUITE,keypos2,1,[{file,"ets_SUITE.erl"},{line,4167}]},{test_ ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1569,6 +2038,9 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "massive_ets_all"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1597,6 +2069,12 @@ it is not the map order.
 case = "match1"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,match1_do,1,[{file,"ets_SUITE.erl"},{line,5135}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}] ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1625,6 +2103,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "match2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[[key2],[key2_wannabe]]},[{ets_SUITE,match2_do,1,[{file,"ets_SUITE.erl"},{line,5185}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eva ...
+"""
 classification = "ADDRESS"
 note = """
 `ets:match/2` returns the right answers in a different ORDER.
@@ -1644,6 +2128,12 @@ suite's `stats` rows.
 case = "match_delete"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,match_delete_do,1,[{file,"ets_SUITE.erl"},{line,4967}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,match_delete,1,[{file,"ets_SUITE.erl"},{li ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1672,6 +2162,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "match_object"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,match_object_do,1,[{file,"ets_SUITE.erl"},{line,5198}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line, ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1700,6 +2196,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "match_object2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,match_object2_do,1,[{file,"ets_SUITE.erl"},{line,5299}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1728,6 +2230,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "member"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,member_do,1,[{file,"ets_SUITE.erl"},{line,6571}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}] ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1756,6 +2264,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "memory"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,adjust_xmem,3,[{file,"ets_SUITE.erl"},{line,902}]},{ets_SUITE,memory_do,1,[{file,"ets_SUITE.erl"},{line,809}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,memory,1,[{file,"ets_SUITE.erl"},{line,799}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,ru ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1783,6 +2297,12 @@ triage against what the case actually does now.
 case = "meta_wb"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,colliding_names,1,[{file,"ets_SUITE.erl"},{line,7231}]},{ets_SUITE,meta_wb_do,1,[{file,"ets_SUITE.erl"},{line,7174}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,meta_wb,1,[{file,"ets_SUITE.erl"},{line,7168}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_ ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1810,6 +2330,12 @@ triage against what the case actually does now.
 case = "misc1"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,misc1_do,1,[{file,"ets_SUITE.erl"},{line,5330}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]} ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -1838,6 +2364,9 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "ms_excessive_nesting"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok: match_spec_compile()got system_limit; select_replace(_,[ordered_set])got system_limit; select_replace(_,[set])got system_limit
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1866,6 +2395,9 @@ it is not the map order.
 case = "otp_10182"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1894,6 +2426,12 @@ it is not the map order.
 case = "otp_6338"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-otp_6338/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,7038}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,otp_6338,1,[{file,"ets_SUITE.erl"},{l ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1921,6 +2459,12 @@ triage against what the case actually does now.
 case = "otp_6842_select_1000"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-otp_6842_select_1000/1-fun-3-',1,[{file,"ets_SUITE.erl"},{line,6996}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,otp_6842_select_1000,1,[{ ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1948,6 +2492,12 @@ triage against what the case actually does now.
 case = "otp_8166"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,otp_8166_do,1,[{file,"ets_SUITE.erl"},{line,7621}]},{ets_SUITE,'-otp_8166/1-fun-0-',0,[{file,"ets_SUITE.erl"},{line,7614}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9 ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -1975,6 +2525,12 @@ triage against what the case actually does now.
 case = "otp_8732"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-otp_8732/1-fun-1-',1,[{file,"ets_SUITE.erl"},{line,7741}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,otp_8732,1,[{file,"ets_SUITE.erl"},{l ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2002,6 +2558,9 @@ triage against what the case actually does now.
 case = "otp_9423"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2030,6 +2589,9 @@ it is not the map order.
 case = "otp_9932"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2058,6 +2620,12 @@ it is not the map order.
 case = "partly_bound"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,false},[{ets_SUITE,fifty_percent_success,4,[{file,"ets_SUITE.erl"},{line,6659}]},{ets_SUITE,make_better,0,[{file,"ets_SUITE.erl"},{line,2215}]},{ets_SUITE,partly_bound,1,[{file,"ets_SUITE.erl"},{line,2198}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{fi ...
+"""
 classification = "ADDRESS"
 note = """
 A partially-bound key does not make the lookup cheaper.
@@ -2075,6 +2643,9 @@ than slow.
 case = "racy_rename"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2103,6 +2674,12 @@ it is not the map order.
 case = "rename"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,rename_do,1,[{file,"ets_SUITE.erl"},{line,3851}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}] ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2131,6 +2708,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "rename_unnamed"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,rename_unnamed_do,1,[{file,"ets_SUITE.erl"},{line,3867}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{lin ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2159,6 +2742,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "safe_fixtable"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,false},[{ets_SUITE,safe_fixtable_do,1,[{file,"ets_SUITE.erl"},{line,5364}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file, ...
+"""
 classification = "ADDRESS"
 note = """
 A fixed table does not report its fixation. `ets:info(Tab, safe_fixed)` and
@@ -2175,6 +2764,12 @@ table fixed or since when.
 case = "select_bound_chunk"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,select_bound_chunk_do,1,[{file,"ets_SUITE.erl"},{line,951}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{ ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2203,6 +2798,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "select_fail"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,select_fail_do,1,[{file,"ets_SUITE.erl"},{line,773}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,select_fail,1,[{file,"ets_SUITE.erl"},{line, ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2230,6 +2831,12 @@ triage against what the case actually does now.
 case = "select_mbuf_trapping"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: testcase_aborted_or_killed,unknown_location
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2257,6 +2864,12 @@ triage against what the case actually does now.
 case = "setbag"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,'-setbag/1-fun-0-',1,[{file,"ets_SUITE.erl"},{line,4116}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{ets_SUITE,setbag,1,[{file,"ets_SUITE.erl"},{line,4115}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_ser ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2285,6 +2898,9 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "setopts"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2313,6 +2929,12 @@ it is not the map order.
 case = "shrink_pseudo_deleted"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,shrink_pseudo_deleted_do,1,[{file,"ets_SUITE.erl"},{line,7332}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{fil ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2340,6 +2962,12 @@ triage against what the case actually does now.
 case = "slot"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,slot_do,1,[{file,"ets_SUITE.erl"},{line,5095}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}, ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2368,6 +2996,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "smp_insert"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,smp_insert_do,1,[{file,"ets_SUITE.erl"},{line,7448}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,17 ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2395,6 +3029,12 @@ triage against what the case actually does now.
 case = "smp_ordered_iteration"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erts_test_utils,check_node_dist,1,[{file,"erts_test_utils.erl"},{line,247}]},{ets_SUITE,smp_ordered_iteration_do,1,[{file,"ets_SUITE.erl"},{line,7948}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{fil ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2422,6 +3062,12 @@ triage against what the case actually does now.
 case = "smp_select_delete"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,smp_select_delete_do,1,[{file,"ets_SUITE.erl"},{line,7758}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{ ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2449,6 +3095,12 @@ triage against what the case actually does now.
 case = "smp_select_replace"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,smp_select_replace_do,1,[{file,"ets_SUITE.erl"},{line,7822}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"}, ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2476,6 +3128,12 @@ triage against what the case actually does now.
 case = "smp_unfix_fix"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,smp_unfix_fix_do,0,[{file,"ets_SUITE.erl"},{line,7549}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{ ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2503,6 +3161,12 @@ triage against what the case actually does now.
 case = "t_delete_all_objects"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,t_delete_all_objects_do,1,[{file,"ets_SUITE.erl"},{line,1008}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{ets_SUITE,t_delete_all_objects,1,[{file,"ets ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2531,6 +3195,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "t_delete_all_objects_trap"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{test_case_failed,"No trap detected"}},unknown_location
+"""
 classification = "ADDRESS"
 note = """
 `ets:delete_all_objects/1` does not yield. The case fills a large table, calls
@@ -2548,6 +3218,12 @@ helper, so the pair is not yet a clean comparison.
 case = "t_insert_list_delete_parallel"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,t_insert_list_delete_parallel_do,5,[{file,"ets_SUITE.erl"},{line,1444}]},{ets_SUITE,<path>,2,[{file,"ets_SUITE.erl"},{line,1435}]},{ets_SUITE,t_insert_list_delete_parallel_do,1,[{file,"ets_SUITE.erl"},{line,1439}]},{ets_SUITE,'-repeat_for_o ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2576,6 +3252,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "t_insert_list_delete_set"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,<path>,7,[{file,"ets_SUITE.erl"},{line,1531}]},{ets_SUITE,t_insert_list_delete_set_do,5,[{file,"ets_SUITE.erl"},{line,1548}]},{ets_SUITE,<path>,2,[{file,"ets_SUITE.erl"},{line,1518}]},{ets_SUITE,t_insert_list_delete_set_do,1,[{file,"ets_SUI ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2604,6 +3286,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "t_insert_list_kill_process"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,<path>,3,[{file,"ets_SUITE.erl"},{line,1564}]},{ets_SUITE,<path>,2,[{file,"ets_SUITE.erl"},{line,1571}]},{ets_SUITE,t_insert_list_kill_process_do,1,[{file,"ets_SUITE.erl"},{line,1572}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_S ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2632,6 +3320,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "t_insert_list_parallel"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,t_insert_list_parallel_do,5,[{file,"ets_SUITE.erl"},{line,1419}]},{ets_SUITE,<path>,2,[{file,"ets_SUITE.erl"},{line,1411}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"} ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2660,6 +3354,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "t_insert_list_set"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,t_insert_list_set_do,5,[{file,"ets_SUITE.erl"},{line,1385}]},{ets_SUITE,t_insert_list_set_do,1,[{file,"ets_SUITE.erl"},{line,1369}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"li ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2688,6 +3388,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "t_match_spec_run"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{ets_SUITE,make_port,0,[{file,"ets_SUITE.erl"},{line,10003}]},{ets_SUITE,test_terms,2,[{file,"ets_SUITE.erl"},{line,9430}]},{ets_SUITE,t_match_spec_run,1,[{file,"ets_SUITE.erl"},{line,525}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308 ...
+"""
 classification = "Intentional deviation"
 note = """
 DREAM has no boot-time port where OTP has one. The case reaches `erlang:ports()`
@@ -2707,6 +3413,12 @@ put in a term.
 case = "t_named_select"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,'$end_of_table'},[{ets_SUITE,t_named_select_do,1,[{file,"ets_SUITE.erl"},{line,361}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2734,6 +3446,12 @@ triage against what the case actually does now.
 case = "t_repair_continuation"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,setelement,[5,{'$dream_ets_cont',[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,tr ...
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2761,6 +3479,12 @@ triage against what the case actually does now.
 case = "tab2file"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,false},[{ets_SUITE,tab2file_do,3,[{file,"ets_SUITE.erl"},{line,6119}]},{ets_SUITE,tab2file,1,[{file,"ets_SUITE.erl"},{line,6085}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ets_SUITE,tab2file_do,6119},{ets_SUIT ...
+"""
 classification = "ADDRESS"
 note = """
 The `compressed` option does not survive a round trip through a file:
@@ -2776,6 +3500,12 @@ longer compressed.
 case = "tab2list"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,make_table,3,[{file,"ets_SUITE.erl"},{line,6740}]},{ets_SUITE,'-tab2list/1-fun-0-',1,[{file,"ets_SUITE.erl"},{line,5315}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"}, ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2804,6 +3534,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "tabfile_ext1"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,tabfile_ext1_do,2,[{file,"ets_SUITE.erl"},{line,6200}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line, ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2832,6 +3568,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "tabfile_ext2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,tabfile_ext2_do,2,[{file,"ets_SUITE.erl"},{line,6239}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line, ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -2860,6 +3602,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "tabfile_ext3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets,file2tab,[<path>],[{error_info,#{cause => already_exists,module => erl_stdlib_errors}}]},{ets_SUITE,'-tabfile_ext3/1-fun-1-',2,[{file,"ets_SUITE.erl"},{line,6279}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,tabfile_ext3,1,[{file,"ets_SUITE.erl"},{line,6270}]},{test_server,ts_tc,3, ...
+"""
 classification = "ADDRESS"
 note = """
 `ets:file2tab/1` RAISES where OTP RETURNS an error value. Measured directly on
@@ -2884,6 +3632,12 @@ inside DREAM.
 case = "tabfile_ext4"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{error,badfile},[{ets,file2tab,[<path>],[]},{ets_SUITE,<path>,3,[{file,"ets_SUITE.erl"},{line,6327}]},{ets_SUITE,'-tabfile_ext4/1-fun-2-',2,[{file,"ets_SUITE.erl"},{line,6337}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{ets_SUITE,tabfile_ext4,1,[{file,"ets_SUITE.erl"},{line,6304}]},{test_server,ts_tc,3, ...
+"""
 classification = "ADDRESS"
 note = """
 `ets:file2tab/1` RAISES where OTP RETURNS an error value. Measured directly on
@@ -2908,6 +3662,9 @@ inside DREAM.
 case = "take"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2936,6 +3693,9 @@ it is not the map order.
 case = "test_decentralized_counters_setting"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2964,6 +3724,9 @@ it is not the map order.
 case = "test_delete_table_while_size_snapshot"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -2992,6 +3755,9 @@ it is not the map order.
 case = "test_table_memory_concurrency"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -3020,6 +3786,9 @@ it is not the map order.
 case = "test_table_size_concurrency"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -3048,6 +3817,9 @@ it is not the map order.
 case = "test_throughput_benchmark"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok: <a <path> visualization</a>
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -3076,6 +3848,9 @@ it is not the map order.
 case = "types"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -3104,6 +3879,12 @@ it is not the map order.
 case = "update_counter_with_default_bad_default"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,update_counter_with_default_bad_default_do,1,[{file,"ets_SUITE.erl"},{line,3101}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{fil ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -3132,6 +3913,12 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "update_counter_with_default_bad_pos"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets_SUITE,stimulate_contention,3,[{file,"ets_SUITE.erl"},{line,10331}]},{ets_SUITE,ets_new,4,[{file,"ets_SUITE.erl"},{line,10314}]},{ets_SUITE,update_counter_with_default_bad_pos_do,1,[{file,"ets_SUITE.erl"},{line,3087}]},{ets_SUITE,'-repeat_for_opts/3-fun-1-',3,[{file,"ets_SUITE.erl"},{line,10194}]},{lists,foldl_1,3,[{file,"lists.erl"},{line,2470}]},{test_server,ts_tc,3,[{file,"t ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's shared table constructor cannot run, so 42 cases fail before
@@ -3160,6 +3947,9 @@ the shape OTP does. Only then do these 42 cases say anything about `ets`.
 case = "whereis_table"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer
@@ -3188,6 +3978,9 @@ it is not the map order.
 case = "write_concurrency"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 The map-iteration wedge this row used to describe is CLOSED. DREAM no longer

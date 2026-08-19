@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 205
+budget_secs = 200
 
 [[suite]]
 name = "system_profile_SUITE.erl"
@@ -54,13 +54,83 @@ name = "system_profile_SUITE.erl"
 "scheduler" = "failed"
 "system_profile_on_and_off" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"dont_profile_profiler" = """
+failed:{{badmatch,{<pid>,[scheduler]}},[{system_profile_SUITE,dont_profile_profiler,1,[{file,"system_profile_SUITE.erl"},{line,179}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{system_profile_SUITE,dont_profile_profiler,179},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"runnable_ports" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{system_profile_SUITE,echo,1,[{file,"system_profile_SUITE.erl"},{line,420}]},{system_profile_SUITE,do_runnable_ports,2,[{file,"system_profile_SUITE.erl"},{line,136}]},{system_profile_SUITE,'-runnable_ports/1-fun-0-',2,[{file,"system_profile_SUITE.erl"},{line,127}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{erlang,nif_error},{erl_ddll,try_load,574},{erl_ddll,do_load_driver,836},{system_profile_SUITE,echo,420},{system_profile_SUITE,do_runnable_ports,136},{system_profile_SUITE,'-runnable_ports/1-fun-0-',127},{lists,foreach_1,2641},{test_server,ts_tc,1799}]
+"""
+"runnable_procs" = """
+failed:{test_case_failed,{unexpected_timestamp,{1787,124533,383982}}},[{system_profile_SUITE,check_ts,498},{system_profile_SUITE,'-has_runnable_event/2-fun-0-',554},{lists,any,2349},{system_profile_SUITE,do_runnable_procs,111},{system_profile_SUITE,'-runnable_procs/1-fun-0-',88},{lists,foreach_1,2641},{test_server,ts_tc,1799}]
+"""
+"scheduler" = """
+failed:{{badmatch,{<pid>,[runnable_ports]}},[{system_profile_SUITE,check_block_system,2,[{file,"system_profile_SUITE.erl"},{line,239}]},{system_profile_SUITE,'-scheduler/1-fun-0-',1,[{file,"system_profile_SUITE.erl"},{line,164}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{system_profile_SUITE,check_block_system,239},{system_profile_SUITE,'-scheduler/1-fun-0-',164},{lists,foreach_1,2641},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "runnable_ports"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed: timeout,[{system_profile_SUITE,echo_message,431},{system_profile_SUITE,do_runnable_ports,140},{system_profile_SUITE,'-runnable_ports/1-fun-0-',127},{lists,foreach_1,2641},{system_profile_SUITE,runnable_ports,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{system_profile_SUITE,echo,1,[{file,"system_profile_SUITE.erl"},{line,420}]},{system_profile_SUITE,do_runnable_ports,2,[{file,"system_profile_SUITE.erl"},{line,136}]},{system_profile_SUITE,'-run ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
 
 [[suite.divergence]]
 case = "runnable_procs"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_timestamp,{1787,124533,383982}}},[{system_profile_SUITE,check_ts,498},{system_profile_SUITE,'-has_runnable_event/2-fun-0-',554},{lists,any,2349},{system_profile_SUITE,do_runnable_procs,111},{system_profile_SUITE,'-runnable_procs/1-fun-0-',88},{lists,foreach_1,2641},{test_server,ts_tc,1799}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 

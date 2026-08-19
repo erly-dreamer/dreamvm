@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 1257
+budget_secs = 1313
 
 [[suite]]
 name = "erpc_SUITE.erl"
@@ -88,15 +88,136 @@ name = "erpc_SUITE.erl"
 "send_request_receive_reqtmo" = "failed"
 "send_request_wait_reqid_collection" = "failed"
 "send_request_wait_reqtmo" = "failed"
-"timeout_limit" = "failed"
+"timeout_limit" = "ok"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"call" = """
+failed:{{exception,badarg,[{erlang,error,[oops|invalid],[]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{erpc_SUITE,call_test,5,[{file,"erpc_SUITE.erl"},{line,233}]},{erpc_SUITE,call_test,4,[{file,"erpc_SUITE.erl"},{line,148}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1380},{erpc_SUITE,call_test,233},{erpc_SUITE,call_test,148},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"call_against_ei_node" = """
+failed:{'EXIT',badarg},unknown_location
+"""
+"call_against_old_node" = """
+skipped: "Not able to start an OTP 27 node"
+"""
+"call_from_old_node" = """
+skipped: "Not able to start an OTP 27 node"
+"""
+"call_reqtmo" = """
+failed:{test_case_failed,unexpected},[{erpc_SUITE,'-call_reqtmo/1-fun-0-',427},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cast" = """
+failed:{badarg,[{erlang,spawn_request,[badnodename,erpc,execute_cast,[erlang,send,[hej]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]},{erpc,cast,4,[{file,"erpc.erl"},{line,1247}]},{erpc_SUITE,cast,1,[{file,"erpc_SUITE.erl"},{line,491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,spawn_request,13498},{erpc,cast,1247},{erpc_SUITE,cast,491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"multicall" = """
+failed:{'EXIT',badarg},unknown_location
+"""
+"multicall_recv_opt" = """
+failed: timeout,[{erpc,mcall_receive_replies,1573},{erpc,mcall_receive_replies,1563},{erpc,multicall,1138},{erpc_SUITE,do_time_multicall,1751},{erpc_SUITE,time_multicall,1742},{erpc_SUITE,multicall_recv_opt,1667},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"multicall_recv_opt2" = """
+failed: timeout,[{erpc,mcall_receive_replies,1573},{erpc,mcall_receive_replies,1563},{erpc,multicall,1138},{erpc_SUITE,do_time_multicall,1751},{erpc_SUITE,time_multicall,1742},{erpc_SUITE,multicall_recv_opt2,1700},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"multicall_recv_opt3" = """
+failed: timeout,[{erpc,mcall_receive_replies,1573},{erpc,mcall_receive_replies,1563},{erpc,multicall,1138},{erpc_SUITE,do_time_multicall,1748},{erpc_SUITE,time_multicall,1742},{erpc_SUITE,multicall_recv_opt3,1727},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"multicall_reqtmo" = """
+failed:{{badmatch,[{ok,done},{ok,done},{ok,done}]},[{erpc_SUITE,'-multicall_reqtmo/1-fun-1-',5,[{file,"erpc_SUITE.erl"},{line,1647}]},{erpc_SUITE,reqtmo_test,1,[{file,"erpc_SUITE.erl"},{line,456}]},{erpc_SUITE,multicall_reqtmo,1,[{file,"erpc_SUITE.erl"},{line,1652}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc_SUITE,'-multicall_reqtmo/1-fun-1-',1647},{erpc_SUITE,reqtmo_test,456},{erpc_SUITE,multicall_reqtmo,1652},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"multicast" = """
+failed:{{erpc,badarg},[{erpc,multicast,4,[{file,"erpc.erl"},{line,1196}]},{erpc_SUITE,multicast,1,[{file,"erpc_SUITE.erl"},{line,1814}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,multicast,1196},{erpc_SUITE,multicast,1814},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_request" = """
+failed:{'EXIT',badarg},unknown_location
+"""
+"send_request_against_ei_node" = """
+failed:{'EXIT',badarg},unknown_location
+"""
+"send_request_check_reqid_collection" = """
+failed:{{{erpc,noconnection},req1,#{#Ref<> =>[#Ref<>|req2],#Ref<> =>[#Ref<>|req3]}},[{erpc,check_response,3,[{file,"erpc.erl"},{line,1454}]},{erpc_SUITE,send_request_check_reqid_collection_success,1,[{file,"erpc_SUITE.erl"},{line,1226}]},{erpc_SUITE,send_request_check_reqid_collection,1,[{file,"erpc_SUITE.erl"},{line,1202}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,check_response,1454},{erpc_SUITE,send_request_check_reqid_collection_success,1226},{erpc_SUITE,send_request_check_reqid_collection,1202},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_request_check_reqtmo" = """
+failed:{test_case_failed,unexpected},[{erpc_SUITE,'-send_request_check_reqtmo/1-fun-0-',893},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_request_fun" = """
+failed:{'EXIT',badarg},unknown_location
+"""
+"send_request_receive_reqid_collection" = """
+failed:{{{erpc,noconnection},req1,#{#Ref<> =>[#Ref<>|req2],#Ref<> =>[#Ref<>|req3]}},[{erpc,receive_response,3,[{file,"erpc.erl"},{line,1454}]},{erpc_SUITE,send_request_receive_reqid_collection_success,1,[{file,"erpc_SUITE.erl"},{line,988}]},{erpc_SUITE,send_request_receive_reqid_collection,1,[{file,"erpc_SUITE.erl"},{line,967}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,receive_response,1454},{erpc_SUITE,send_request_receive_reqid_collection_success,988},{erpc_SUITE,send_request_receive_reqid_collection,967},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_request_receive_reqtmo" = """
+failed:{test_case_failed,unexpected},[{erpc_SUITE,'-send_request_receive_reqtmo/1-fun-0-',860},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_request_wait_reqid_collection" = """
+failed:{{{erpc,noconnection},req1,#{#Ref<> =>[#Ref<>|req2],#Ref<> =>[#Ref<>|req3]}},[{erpc,wait_response,3,[{file,"erpc.erl"},{line,1454}]},{erpc_SUITE,send_request_wait_reqid_collection_success,1,[{file,"erpc_SUITE.erl"},{line,1106}]},{erpc_SUITE,send_request_wait_reqid_collection,1,[{file,"erpc_SUITE.erl"},{line,1085}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,wait_response,1454},{erpc_SUITE,send_request_wait_reqid_collection_success,1106},{erpc_SUITE,send_request_wait_reqid_collection,1085},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_request_wait_reqtmo" = """
+failed:{{badmatch,{response,#Ref<>}},[{erpc_SUITE,'-send_request_wait_reqtmo/1-fun-0-',3,[{file,"erpc_SUITE.erl"},{line,872}]},{erpc_SUITE,reqtmo_test,1,[{file,"erpc_SUITE.erl"},{line,456}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc_SUITE,'-send_request_wait_reqtmo/1-fun-0-',872},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "call"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{exception,badarg,[{erlang,error,[oops|invalid],[]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{erpc_SUITE,call_test,5,[{file,"erpc_SUITE.erl"},{line,233}]},{erpc_SUITE,call_test,4,[{file,"erpc_SUITE.erl"},{line,148}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "call_against_ei_node"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{args,["-sname","erpc_SUITE-ei_node-1787125115-5128","-cookie","dream_corpus_cookie","-creation","8797"]}]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',badarg},unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -106,6 +227,42 @@ note = """
 case = "call_reqtmo"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Timeout = 500 Actual = 500
+"""
+dream_reason = """
+failed:{test_case_failed,unexpected},[{erpc_SUITE,'-call_reqtmo/1-fun-0-',427},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "cast"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{args,["-sname","erpc_SUITE-ei_node-1787125116-5384","-cookie","dream_corpus_cookie","-creation","23349"]}]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+failed:{badarg,[{erlang,spawn_request,[badnodename,erpc,execute_cast,[erlang,send,[hej]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]},{erpc,cast,4,[{file,"erpc.erl"},{line,1247}]},{erpc_SUITE,cast,1,[{file,"erpc_SUITE.erl"},{line,491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server. ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "multicall"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{args,["-sname","erpc_SUITE-ei_node-1787125167-2182","-cookie","dream_corpus_cookie","-creation","29596"]}]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',badarg},unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -115,6 +272,12 @@ note = """
 case = "multicall_recv_opt"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Ratio: 1.46332399800506474108e+00
+"""
+dream_reason = """
+failed: timeout,[{erpc,mcall_receive_replies,1573},{erpc,mcall_receive_replies,1563},{erpc,multicall,1138},{erpc_SUITE,do_time_multicall,1751},{erpc_SUITE,time_multicall,1742},{erpc_SUITE,multicall_recv_opt,1667},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -124,6 +287,12 @@ note = """
 case = "multicall_recv_opt2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Ratio: 9.65667725231170059885e-01
+"""
+dream_reason = """
+failed: timeout,[{erpc,mcall_receive_replies,1573},{erpc,mcall_receive_replies,1563},{erpc,multicall,1138},{erpc_SUITE,do_time_multicall,1751},{erpc_SUITE,time_multicall,1742},{erpc_SUITE,multicall_recv_opt2,1700},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -133,6 +302,12 @@ note = """
 case = "multicall_recv_opt3"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Ratio: 4.31617817635737005544e-02
+"""
+dream_reason = """
+failed: timeout,[{erpc,mcall_receive_replies,1573},{erpc,mcall_receive_replies,1563},{erpc,multicall,1138},{erpc_SUITE,do_time_multicall,1748},{erpc_SUITE,time_multicall,1742},{erpc_SUITE,multicall_recv_opt3,1727},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -142,6 +317,57 @@ note = """
 case = "multicall_reqtmo"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Timeout = 500 Actual = 500
+"""
+dream_reason = """
+failed:{{badmatch,[{ok,done},{ok,done},{ok,done}]},[{erpc_SUITE,'-multicall_reqtmo/1-fun-1-',5,[{file,"erpc_SUITE.erl"},{line,1647}]},{erpc_SUITE,reqtmo_test,1,[{file,"erpc_SUITE.erl"},{line,456}]},{erpc_SUITE,multicall_reqtmo,1,[{file,"erpc_SUITE.erl"},{line,1652}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308 ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "multicast"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{args,["-sname","erpc_SUITE-ei_node-1787125171-514","-cookie","dream_corpus_cookie","-creation","25832"]}]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+failed:{{erpc,badarg},[{erpc,multicast,4,[{file,"erpc.erl"},{line,1196}]},{erpc_SUITE,multicast,1,[{file,"erpc_SUITE.erl"},{line,1814}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,multicast,1196},{erpc_SUITE,multicast,1814}, ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "send_request"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{args,["-sname","erpc_SUITE-ei_node-1787125136-266","-cookie","dream_corpus_cookie","-creation","27394"]}]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',badarg},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "send_request_against_ei_node"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{args,["-sname","erpc_SUITE-ei_node-1787125160-1418","-cookie","dream_corpus_cookie","-creation","7289"]}]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',badarg},unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -151,6 +377,12 @@ note = """
 case = "send_request_check_reqid_collection"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{{erpc,noconnection},req1,#{#Ref<> =>[#Ref<>|req2],#Ref<> =>[#Ref<>|req3]}},[{erpc,check_response,3,[{file,"erpc.erl"},{line,1454}]},{erpc_SUITE,send_request_check_reqid_collection_success,1,[{file,"erpc_SUITE.erl"},{line,1226}]},{erpc_SUITE,send_request_check_reqid_collection,1,[{file,"erpc_SUITE.erl"},{line,1202}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -160,6 +392,27 @@ note = """
 case = "send_request_check_reqtmo"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Timeout = 500 Actual = 501
+"""
+dream_reason = """
+failed:{test_case_failed,unexpected},[{erpc_SUITE,'-send_request_check_reqtmo/1-fun-0-',893},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "send_request_fun"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{args,["-sname","erpc_SUITE-ei_node-1787125157-906","-cookie","dream_corpus_cookie","-creation","14411"]}]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+dream_reason = """
+failed:{'EXIT',badarg},unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -169,6 +422,12 @@ note = """
 case = "send_request_receive_reqid_collection"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{{erpc,noconnection},req1,#{#Ref<> =>[#Ref<>|req2],#Ref<> =>[#Ref<>|req3]}},[{erpc,receive_response,3,[{file,"erpc.erl"},{line,1454}]},{erpc_SUITE,send_request_receive_reqid_collection_success,1,[{file,"erpc_SUITE.erl"},{line,988}]},{erpc_SUITE,send_request_receive_reqid_collection,1,[{file,"erpc_SUITE.erl"},{line,967}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_se ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -178,6 +437,12 @@ note = """
 case = "send_request_receive_reqtmo"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Timeout = 500 Actual = 501
+"""
+dream_reason = """
+failed:{test_case_failed,unexpected},[{erpc_SUITE,'-send_request_receive_reqtmo/1-fun-0-',860},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -187,6 +452,12 @@ note = """
 case = "send_request_wait_reqid_collection"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{{erpc,noconnection},req1,#{#Ref<> =>[#Ref<>|req2],#Ref<> =>[#Ref<>|req3]}},[{erpc,wait_response,3,[{file,"erpc.erl"},{line,1454}]},{erpc_SUITE,send_request_wait_reqid_collection_success,1,[{file,"erpc_SUITE.erl"},{line,1106}]},{erpc_SUITE,send_request_wait_reqid_collection,1,[{file,"erpc_SUITE.erl"},{line,1085}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,ru ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -196,15 +467,12 @@ note = """
 case = "send_request_wait_reqtmo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
+otp_reason = """
+ok: Timeout = 500 Actual = 501
 """
-
-[[suite.divergence]]
-case = "timeout_limit"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,{response,#Ref<>}},[{erpc_SUITE,'-send_request_wait_reqtmo/1-fun-0-',3,[{file,"erpc_SUITE.erl"},{line,872}]},{erpc_SUITE,reqtmo_test,1,[{file,"erpc_SUITE.erl"},{line,456}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]} ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

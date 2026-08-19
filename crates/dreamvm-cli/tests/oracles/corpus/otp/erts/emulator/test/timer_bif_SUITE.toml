@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 219
+budget_secs = 257
 
 [[suite]]
 name = "timer_bif_SUITE.erl"
@@ -69,7 +69,7 @@ name = "timer_bif_SUITE.erl"
 "cleanup" = "failed"
 "end_per_suite" = "ok"
 "evil_timers" = "ok"
-"huge_timeout" = "failed"
+"huge_timeout" = "ok"
 "init_per_suite" = "ok"
 "multizero_timeout_in_timeout" = "failed"
 "read_timer" = "failed"
@@ -88,13 +88,89 @@ name = "timer_bif_SUITE.erl"
 "start_timer_e" = "ok"
 "suspended_scheduler_timeout" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"auto_cancel_yielding" = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,auto_cancel_yielding,1,[{file,"timer_bif_SUITE.erl"},{line,713}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,921},{timer_bif_SUITE,auto_cancel_yielding,713},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cancel_timer_sync" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,cancel_timer_sync_test,1,[{file,"timer_bif_SUITE.erl"},{line,177}]},{timer_bif_SUITE,cancel_timer_sync,1,[{file,"timer_bif_SUITE.erl"},{line,173}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{timer_bif_SUITE,cancel_timer_sync_test,177},{timer_bif_SUITE,cancel_timer_sync,173},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cleanup" = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,cleanup,1,[{file,"timer_bif_SUITE.erl"},{line,326}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,921},{timer_bif_SUITE,cleanup,326},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"multizero_timeout_in_timeout" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,32],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,multizero_timeout_in_timeout,1,[{file,"timer_bif_SUITE.erl"},{line,762}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{timer_bif_SUITE,multizero_timeout_in_timeout,762},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"read_timer" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,read_timer,1,[{file,"timer_bif_SUITE.erl"},{line,272}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{timer_bif_SUITE,read_timer,272},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"read_timer_async" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,read_timer_async,1,[{file,"timer_bif_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{timer_bif_SUITE,read_timer_async,296},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"registered_process" = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,registered_process,1,[{file,"timer_bif_SUITE.erl"},{line,511}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,921},{timer_bif_SUITE,registered_process,511},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"same_time_yielding" = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,same_time_yielding,1,[{file,"timer_bif_SUITE.erl"},{line,548}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,921},{timer_bif_SUITE,same_time_yielding,548},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"same_time_yielding_with_cancel" = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,same_time_yielding_with_cancel_test,2,[{file,"timer_bif_SUITE.erl"},{line,641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,921},{timer_bif_SUITE,same_time_yielding_with_cancel_test,641},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"same_time_yielding_with_cancel_other" = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,same_time_yielding_with_cancel_test,2,[{file,"timer_bif_SUITE.erl"},{line,641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,921},{timer_bif_SUITE,same_time_yielding_with_cancel_test,641},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"suspended_scheduler_timeout" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,'-suspended_scheduler_timeout/1-fun-0-',2,[{file,"timer_bif_SUITE.erl"},{line,736}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{timer_bif_SUITE,suspended_scheduler_timeout,1,[{file,"timer_bif_SUITE.erl"},{line,735}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{timer_bif_SUITE,'-suspended_scheduler_timeout/1-fun-0-',736},{lists,foreach_1,2641},{timer_bif_SUITE,suspended_scheduler_timeout,735},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "auto_cancel_yielding"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,auto_cancel_yielding,1,[{file,"timer_bif_SUITE.erl"},{line,713}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,9 ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -114,6 +190,12 @@ refusal.
 case = "cancel_timer_sync"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,cancel_timer_sync_test,1,[{file,"timer_bif_SUITE.erl"},{line,177}]},{timer_bif_SUITE,cancel_timer_sync,1,[{file,"timer_bif_SUITE.erl"},{line,173}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{te ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -133,25 +215,12 @@ refusal.
 case = "cleanup"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
-own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
-`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
-`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
-`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
-matches `true` against something else.
-
-ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
-itself refusing an argument OTP accepts, and they are the ones to isolate
-first, because the six helper-frame rows are likely downstream of the same
-refusal.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "huge_timeout"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,cleanup,1,[{file,"timer_bif_SUITE.erl"},{line,326}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,921},{timer_bi ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -171,6 +240,12 @@ refusal.
 case = "multizero_timeout_in_timeout"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,32],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,multizero_timeout_in_timeout,1,[{file,"timer_bif_SUITE.erl"},{line,762}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}, ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -190,6 +265,12 @@ refusal.
 case = "read_timer"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,read_timer,1,[{file,"timer_bif_SUITE.erl"},{line,272}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_fl ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -209,6 +290,12 @@ refusal.
 case = "read_timer_async"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,read_timer_async,1,[{file,"timer_bif_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,proc ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -228,6 +315,12 @@ refusal.
 case = "registered_process"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,registered_process,1,[{file,"timer_bif_SUITE.erl"},{line,511}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,921 ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -247,6 +340,12 @@ refusal.
 case = "same_time_yielding"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,same_time_yielding,1,[{file,"timer_bif_SUITE.erl"},{line,548}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_bif_SUITE,mem,921 ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -266,6 +365,12 @@ refusal.
 case = "same_time_yielding_with_cancel"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Timeouts: 0 Cancels: 2107
+"""
+dream_reason = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,same_time_yielding_with_cancel_test,2,[{file,"timer_bif_SUITE.erl"},{line,641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_ ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -285,6 +390,12 @@ refusal.
 case = "same_time_yielding_with_cancel_other"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Timeouts: 500 Cancels: 1607
+"""
+dream_reason = """
+failed:{badarg,[{timer_bif_SUITE,mem,0,[{file,"timer_bif_SUITE.erl"},{line,921}]},{timer_bif_SUITE,same_time_yielding_with_cancel_test,2,[{file,"timer_bif_SUITE.erl"},{line,641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{timer_ ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
@@ -304,6 +415,12 @@ refusal.
 case = "suspended_scheduler_timeout"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{timer_bif_SUITE,'-suspended_scheduler_timeout/1-fun-0-',2,[{file,"timer_bif_SUITE.erl"},{line,736}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{timer_bif_SUITE,suspended_scheduler_timeout,1,[{file,"timer_bif_SUITE.erl"},{line,735}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}] ...
+"""
 classification = "ADDRESS"
 note = """
 Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's

@@ -118,6 +118,89 @@ name = "inet_SUITE.erl"
 "t_gethostbyname_v6" = "skipped"
 "t_gethostnative" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"gethostnative_debug_level" = """
+auto_skipped:{require_failed,{not_available,test_hosts}}
+"""
+"gethostnative_parallell" = """
+skipped: "Not running native gethostbyname"
+"""
+"gethostnative_soft_restart" = """
+auto_skipped:{require_failed,{not_available,test_hosts}}
+"""
+"getif" = """
+failed:{function_clause,[{inet,do_getiflist2,[inet,#Ref<>],[{file,"inet.erl"},{line,1990}]},{inet,inet_withsocket,2,[{file,"inet.erl"},{line,2399}]},{inet_SUITE,do_getif2,2,[{file,"inet_SUITE.erl"},{line,1751}]},{inet_SUITE,do_getif,2,[{file,"inet_SUITE.erl"},{line,1721}]},{inet_SUITE,getif,1,[{file,"inet_SUITE.erl"},{line,1659}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet,do_getiflist2,1990},{inet,inet_withsocket,2399},{inet_SUITE,do_getif2,1751},{inet_SUITE,do_getif,1721},{inet_SUITE,getif,1659},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"getif_ifr_name_overflow" = """
+failed:{{badmatch,{error,einval}},[{inet_SUITE,do_getif_ifr_name_overflow,1,[{file,"inet_SUITE.erl"},{line,1809}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,do_getif_ifr_name_overflow,1809},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"getifaddrs" = """
+failed:{function_clause,[{prim_inet,getifaddrs,[#Ref<>],[{file,"prim_inet.erl"},{line,1108}]},{inet,inet_withsocket,2,[{file,"inet.erl"},{line,2399}]},{inet_SUITE,do_getifaddrs2,1,[{file,"inet_SUITE.erl"},{line,1846}]},{inet_SUITE,do_getifaddrs,1,[{file,"inet_SUITE.erl"},{line,1827}]},{inet_SUITE,getifaddrs,1,[{file,"inet_SUITE.erl"},{line,1822}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{prim_inet,getifaddrs,1108},{inet,inet_withsocket,2399},{inet_SUITE,do_getifaddrs2,1846},{inet_SUITE,do_getifaddrs,1827},{inet_SUITE,getifaddrs,1822},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"host_and_addr" = """
+auto_skipped:{require_failed,{not_available,test_hosts}}
+"""
+"ipv4_to_ipv6" = """
+auto_skipped:{require_failed,{not_available,test_host_ipv4_only}}
+"""
+"parse_address" = """
+failed:{{badmatch,{error,einval}},[{inet_SUITE,t_parse_address,3,[{file,"inet_SUITE.erl"},{line,936}]},{inet_SUITE,parse_address,1,[{file,"inet_SUITE.erl"},{line,914}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,t_parse_address,936},{inet_SUITE,parse_address,914},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"simple_bind_to_device" = """
+skipped: "insufficient capabilities,CAP_NET_RAW not granted"
+"""
+"simple_bind_to_device_open" = """
+skipped: "insufficient capabilities,CAP_NET_RAW not granted"
+"""
+"simple_netns" = """
+failed:{{badmatch,{ok,[]}},[{inet_SUITE,jog_netns_opt,1,[{file,"inet_SUITE.erl"},{line,2319}]},{inet_SUITE,simple_netns,1,[{file,"inet_SUITE.erl"},{line,2298}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,jog_netns_opt,2319},{inet_SUITE,simple_netns,2298},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"socknames_sctp" = """
+skipped: not_implemented_yet
+"""
+"t_getaddr" = """
+auto_skipped:{require_failed,{not_available,test_host_ipv4_only}}
+"""
+"t_getaddr_v6" = """
+auto_skipped:{require_failed,{not_available,test_host_ipv4_only}}
+"""
+"t_gethostbyaddr" = """
+auto_skipped:{require_failed,{not_available,test_host_ipv4_only}}
+"""
+"t_gethostbyaddr_v6" = """
+auto_skipped:{require_failed,{not_available,test_host_ipv6_only}}
+"""
+"t_gethostbyname" = """
+auto_skipped:{require_failed,{not_available,test_host_ipv4_only}}
+"""
+"t_gethostbyname_v6" = """
+auto_skipped:{require_failed,{not_available,test_host_ipv6_only}}
+"""
+"t_gethostnative" = """
+failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{inet_SUITE,t_gethostnative,1081},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
 #

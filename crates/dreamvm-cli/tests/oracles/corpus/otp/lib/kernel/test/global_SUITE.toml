@@ -170,15 +170,139 @@ name = "global_SUITE.erl"
 "simple_ring" = "failed"
 "stress_partition" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"advanced_partition" = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,advanced_partition,1449},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"basic_name_partition" = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,basic_name_partition,1346},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"basic_partition" = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,basic_partition,1280},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"lock_die" = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,lock_die,1181},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"locks" = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,locks,880},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"locks_hidden" = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,locks_hidden,1006},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"name_die" = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,name_die,1219},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"names" = """
+skipped: "TC failure with system events"
+"""
+"names_and_locks" = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,names_and_locks,1110},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"names_hidden" = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,names_hidden,785},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"simple_line" = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,simple_line,1911},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"simple_ring" = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,simple_ring,1771},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"stress_partition" = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,stress_partition,1562},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 # This run did not finish, so these are not a review queue: see
 # `[incomplete]` above.
+
+[[suite.divergence]]
+case = "advanced_partition"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,setup_partitions,2,[{file,"global_SUITE.erl"},{line,4728}]},{global_SUITE,advanced_partition,1,[{file,"global_SUITE.erl"},{line,1454}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,13 ...
+"""
+dream_reason = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,advanced_partition,1449},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "basic_name_partition"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,setup_partitions,2,[{file,"global_SUITE.erl"},{line,4728}]},{global_SUITE,basic_name_partition,1,[{file,"global_SUITE.erl"},{line,1365}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line, ...
+"""
+dream_reason = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,basic_name_partition,1346},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "basic_partition"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,setup_partitions,4728},{global_SUITE,basic_partition,1286},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,basic_partition,1280},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
 
 [[suite.divergence]]
 case = "both_known_1"
 otp = "skipped"
 dream = "absent"
+otp_reason = """
+skipped: "Prevent overlapping partitions enabled"
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -226,6 +350,9 @@ master, which is worth confirming before anything else is assumed.
 case = "connect_all_false"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,connect_all_false_test,2,[{file,"global_SUITE.erl"},{line,2207}]},{global_SUITE,connect_all_false,1,[{file,"global_SUITE.erl"},{line,2199}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]} ...
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -273,6 +400,9 @@ master, which is worth confirming before anything else is assumed.
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -320,6 +450,9 @@ master, which is worth confirming before anything else is assumed.
 case = "external_nodes"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,setup_partitions,4728},{global_SUITE,external_nodes,2932},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -367,6 +500,9 @@ master, which is worth confirming before anything else is assumed.
 case = "flaw1"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,flaw1_test,1,[{file,"global_SUITE.erl"},{line,4352}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}, ...
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -414,6 +550,9 @@ master, which is worth confirming before anything else is assumed.
 case = "garbage_messages"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,garbage_messages,4312},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -461,6 +600,9 @@ master, which is worth confirming before anything else is assumed.
 case = "global_disconnect"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,global_disconnect,4437},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -508,6 +650,9 @@ master, which is worth confirming before anything else is assumed.
 case = "global_groups_change"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -555,6 +700,9 @@ master, which is worth confirming before anything else is assumed.
 case = "global_lost_nodes"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,global_lost_nodes,1,[{file,"global_SUITE.erl"},{line,4026}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{global_SUITE,global_lost_nodes,4026},{test_server,ts_tc,1799},{test_server, ...
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -602,6 +750,9 @@ master, which is worth confirming before anything else is assumed.
 case = "leftover_name"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,setup_partitions,4728},{global_SUITE,leftover_name,2719},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -649,6 +800,9 @@ master, which is worth confirming before anything else is assumed.
 case = "line"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,setup_partitions,2,[{file,"global_SUITE.erl"},{line,4728}]},{global_SUITE,line,1,[{file,"global_SUITE.erl"},{line,1842}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_se ...
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -696,6 +850,9 @@ master, which is worth confirming before anything else is assumed.
 case = "lost_connection"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,setup_partitions,4728},{global_SUITE,lost_connection_test,465},{global_SUITE,lost_connection,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -743,6 +900,9 @@ master, which is worth confirming before anything else is assumed.
 case = "lost_connection2"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,setup_partitions,4728},{global_SUITE,lost_connection2_test,532},{global_SUITE,lost_connection2,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -790,6 +950,9 @@ master, which is worth confirming before anything else is assumed.
 case = "lost_unregister"
 otp = "skipped"
 dream = "absent"
+otp_reason = """
+skipped: "Prevent overlapping partitions enabled"
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -837,6 +1000,9 @@ master, which is worth confirming before anything else is assumed.
 case = "many_nodes"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,setup_partitions,2,[{file,"global_SUITE.erl"},{line,4728}]},{global_SUITE,many_nodes,1,[{file,"global_SUITE.erl"},{line,3078}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{t ...
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -884,6 +1050,9 @@ master, which is worth confirming before anything else is assumed.
 case = "mass_death"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,<path>,2,[{file,"global_SUITE.erl"},{line,4099}]},{global_SUITE,mass_death,1,[{file,"global_SUITE.erl"},{line,4100}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{global_SUITE,<path ...
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -928,9 +1097,27 @@ master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
+case = "name_die"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,setup_partitions,4728},{global_SUITE,name_die,1232},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,name_die,1219},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "name_exit"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -978,6 +1165,9 @@ master, which is worth confirming before anything else is assumed.
 case = "otp_1849"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,otp_1849,1971},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1025,6 +1215,9 @@ master, which is worth confirming before anything else is assumed.
 case = "otp_3162"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,setup_partitions,4728},{global_SUITE,do_otp_3162,2065},{global_SUITE,otp_3162,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1072,6 +1265,9 @@ master, which is worth confirming before anything else is assumed.
 case = "otp_5640"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,otp_5640,2108},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1119,6 +1315,9 @@ master, which is worth confirming before anything else is assumed.
 case = "otp_5737"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1166,6 +1365,9 @@ master, which is worth confirming before anything else is assumed.
 case = "re_register_name"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1213,6 +1415,9 @@ master, which is worth confirming before anything else is assumed.
 case = "register_1"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{gen,do_call,243},{gen_server,call,1297},{global_SUITE,register_1,254},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1260,6 +1465,9 @@ master, which is worth confirming before anything else is assumed.
 case = "ring"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,setup_partitions,2,[{file,"global_SUITE.erl"},{line,4728}]},{global_SUITE,ring,1,[{file,"global_SUITE.erl"},{line,1701}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_se ...
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1307,6 +1515,9 @@ master, which is worth confirming before anything else is assumed.
 case = "simple_disconnect"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,simple_disconnect,2235},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1351,9 +1562,27 @@ master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
+case = "simple_line"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,setup_partitions,2,[{file,"global_SUITE.erl"},{line,4728}]},{global_SUITE,simple_line,1,[{file,"global_SUITE.erl"},{line,1916}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{ ...
+"""
+dream_reason = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,simple_line,1911},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "simple_resolve"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,simple_resolve,1,[{file,"global_SUITE.erl"},{line,2314}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}] ...
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1401,6 +1630,9 @@ master, which is worth confirming before anything else is assumed.
 case = "simple_resolve2"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,simple_resolve2,2453},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1448,6 +1680,9 @@ master, which is worth confirming before anything else is assumed.
 case = "simple_resolve3"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{global_SUITE,start_partition_controller,4733},{global_SUITE,simple_resolve3,2492},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record
@@ -1492,9 +1727,42 @@ master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
+case = "simple_ring"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,setup_partitions,2,[{file,"global_SUITE.erl"},{line,4728}]},{global_SUITE,simple_ring,1,[{file,"global_SUITE.erl"},{line,1776}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{ ...
+"""
+dream_reason = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,simple_ring,1771},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "stress_partition"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[{file,"global_SUITE.erl"},{line,4733}]},{global_SUITE,setup_partitions,2,[{file,"global_SUITE.erl"},{line,4728}]},{global_SUITE,stress_partition,1,[{file,"global_SUITE.erl"},{line,1568}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308 ...
+"""
+dream_reason = """
+failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,stress_partition,1562},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "sync_0"
 otp = "failed"
 dream = "absent"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{global_SUITE,start_and_sync,1,[{file,"global_SUITE.erl"},{line,3199}]},{global_SUITE,sync_0,1,[{file,"global_SUITE.erl"},{line,3188}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{global_SUITE,s ...
+"""
 classification = "ADDRESS"
 note = """
 `dream = "absent"` means the case never started. The run behind this record

@@ -29,72 +29,283 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 120
+budget_secs = 2588
 
 [[suite]]
 name = "tracer_SUITE.erl"
 
 [suite.otp]
 "call" = "failed"
+"call #2" = "failed"
 "call_return" = "failed"
+"call_return #2" = "failed"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "exit" = "failed"
+"exit #2" = "failed"
 "gc_end" = "failed"
+"gc_end #2" = "failed"
 "gc_start" = "failed"
+"gc_start #2" = "failed"
 "getting_linked" = "failed"
+"getting_linked #2" = "failed"
 "getting_unlinked" = "failed"
+"getting_unlinked #2" = "failed"
 "in" = "failed"
+"in #2" = "failed"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "invalid_tracers" = "ok"
+"invalid_tracers #2" = "ok"
 "link" = "failed"
+"link #2" = "failed"
 "load" = "failed"
+"load #2" = "failed"
 "out" = "failed"
+"out #2" = "failed"
 "recv" = "failed"
+"recv #2" = "failed"
 "register" = "failed"
+"register #2" = "failed"
 "reload" = "failed"
+"reload #2" = "failed"
 "send" = "failed"
+"send #2" = "failed"
 "seq_trace" = "failed"
+"seq_trace #2" = "failed"
 "spawn" = "failed"
+"spawn #2" = "failed"
 "unlink" = "failed"
+"unlink #2" = "failed"
 "unload" = "failed"
+"unload #2" = "failed"
 "unregister" = "failed"
+"unregister #2" = "failed"
 
 [suite.dream]
-"call" = "skipped"
-"call_return" = "skipped"
-"end_per_group" = "skipped"
-"end_per_suite" = "failed"
-"exit" = "skipped"
-"gc_end" = "skipped"
-"gc_start" = "skipped"
-"getting_linked" = "skipped"
-"getting_unlinked" = "skipped"
-"in" = "skipped"
-"init_per_group" = "failed"
+"call" = "failed"
+"call #2" = "skipped"
+"call_return" = "failed"
+"call_return #2" = "skipped"
+"end_per_group" = "ok"
+"end_per_suite" = "ok"
+"exit" = "failed"
+"exit #2" = "skipped"
+"gc_end" = "failed"
+"gc_end #2" = "skipped"
+"gc_start" = "failed"
+"gc_start #2" = "skipped"
+"getting_linked" = "failed"
+"getting_linked #2" = "skipped"
+"getting_unlinked" = "failed"
+"getting_unlinked #2" = "skipped"
+"in" = "failed"
+"in #2" = "skipped"
+"init_per_group" = "ok"
 "init_per_suite" = "ok"
-"invalid_tracers" = "skipped"
-"link" = "skipped"
-"load" = "skipped"
-"out" = "skipped"
-"recv" = "skipped"
-"register" = "skipped"
-"reload" = "skipped"
-"send" = "skipped"
-"seq_trace" = "skipped"
-"spawn" = "skipped"
-"unlink" = "skipped"
-"unload" = "skipped"
-"unregister" = "skipped"
+"invalid_tracers" = "failed"
+"invalid_tracers #2" = "skipped"
+"link" = "failed"
+"link #2" = "skipped"
+"load" = "failed"
+"load #2" = "failed"
+"out" = "failed"
+"out #2" = "skipped"
+"recv" = "failed"
+"recv #2" = "skipped"
+"register" = "failed"
+"register #2" = "skipped"
+"reload" = "failed"
+"reload #2" = "failed"
+"send" = "failed"
+"send #2" = "skipped"
+"seq_trace" = "failed"
+"seq_trace #2" = "skipped"
+"spawn" = "failed"
+"spawn #2" = "skipped"
+"unlink" = "failed"
+"unlink #2" = "skipped"
+"unload" = "failed"
+"unload #2" = "failed"
+"unregister" = "failed"
+"unregister #2" = "skipped"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"call" = """
+failed: timeout,[{tracer_SUITE,'-call/1-fun-2-',322},{tracer_SUITE,test,650},{tracer_SUITE,call,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"call #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"call_return" = """
+failed: timeout,[{tracer_SUITE,'-call_return/1-fun-2-',341},{tracer_SUITE,test,650},{tracer_SUITE,call_return,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"call_return #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"exit" = """
+failed: timeout,[{tracer_SUITE,'-exit/1-fun-2-',382},{tracer_SUITE,test,650},{tracer_SUITE,exit,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exit #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"gc_end" = """
+failed: timeout,[{tracer_SUITE,'-gc_end/1-fun-2-',604},{tracer_SUITE,test,650},{tracer_SUITE,gc_end,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"gc_end #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"gc_start" = """
+failed: timeout,[{tracer_SUITE,'-gc_start/1-fun-2-',584},{tracer_SUITE,test,650},{tracer_SUITE,gc_start,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"gc_start #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"getting_linked" = """
+failed: timeout,[{tracer_SUITE,'-getting_linked/1-fun-3-',449},{tracer_SUITE,test,650},{tracer_SUITE,getting_linked,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"getting_linked #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"getting_unlinked" = """
+failed: timeout,[{tracer_SUITE,'-getting_unlinked/1-fun-3-',473},{tracer_SUITE,test,650},{tracer_SUITE,getting_unlinked,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"getting_unlinked #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"in" = """
+failed:{{badmatch,false},[{tracer_SUITE,'-in/1-fun-3-',3,[{file,"tracer_SUITE.erl"},{line,545}]},{tracer_SUITE,test,6,[{file,"tracer_SUITE.erl"},{line,650}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tracer_SUITE,'-in/1-fun-3-',545},{tracer_SUITE,test,650},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"in #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"invalid_tracers" = """
+failed:{test_case_failed,[{tracer,lists,[]},call]},[{tracer_SUITE,invalid_tracers,261},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"invalid_tracers #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"link" = """
+failed: timeout,[{tracer_SUITE,'-link/1-fun-3-',403},{tracer_SUITE,test,650},{tracer_SUITE,link,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"link #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"load" = """
+failed:{undef,[{tracer_test,enabled,[trace_status,<pid>,[]],[]},{trace,process,4,[{file,"trace.erl"},{line,621}]},{tracer_SUITE,load,1,[{file,"tracer_SUITE.erl"},{line,158}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tracer_test,enabled},{trace,process,621},{tracer_SUITE,load,158},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"load #2" = """
+failed: "Unexpected trace messages",[{tracer_SUITE,load}]
+"""
+"out" = """
+failed:{{badmatch,false},[{tracer_SUITE,'-out/1-fun-3-',3,[{file,"tracer_SUITE.erl"},{line,569}]},{tracer_SUITE,test,6,[{file,"tracer_SUITE.erl"},{line,650}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tracer_SUITE,'-out/1-fun-3-',569},{tracer_SUITE,test,650},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"out #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"recv" = """
+failed: timeout,[{tracer_SUITE,'-recv/1-fun-1-',302},{tracer_SUITE,test,650},{tracer_SUITE,recv,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"recv #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"register" = """
+failed: timeout,[{tracer_SUITE,'-register/1-fun-2-',495},{tracer_SUITE,test,650},{tracer_SUITE,register,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"register #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"reload" = """
+failed:{undef,[{tracer_test,enabled,[trace_status,<pid>,{#{call => trace},<pid>,[#Ref<>]}],[]},{trace,process,4,[{file,"trace.erl"},{line,621}]},{tracer_SUITE,<path>,3,[{file,"tracer_SUITE.erl"},{line,220}]},{tracer_SUITE,reload,1,[{file,"tracer_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tracer_test,enabled},{trace,process,621},{tracer_SUITE,<path>,220},{tracer_SUITE,reload,238},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"reload #2" = """
+failed:{{badmatch,{error,on_load_failure}},[{tracer_SUITE,<path>,3,[{file,"tracer_SUITE.erl"},{line,224}]},{tracer_SUITE,reload,1,[{file,"tracer_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tracer_SUITE,<path>,224},{tracer_SUITE,reload,238},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send" = """
+failed: timeout,[{tracer_SUITE,'-send/1-fun-2-',286},{tracer_SUITE,test,650},{tracer_SUITE,send,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"seq_trace" = """
+failed:{badarg,[{erlang,system_flag,[sequential_tracer,{tracer_test,{#{seq_trace => trace},<pid>,[]}}],[{error_info,#{module => erl_erts_errors}}]},{seq_trace,set_system_tracer,1,[{file,"seq_trace.erl"},{line,580}]},{tracer_SUITE,seq_trace,1,[{file,"tracer_SUITE.erl"},{line,616}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,system_flag},{seq_trace,set_system_tracer,580},{tracer_SUITE,seq_trace,616},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"seq_trace #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"spawn" = """
+failed: timeout,[{tracer_SUITE,'-spawn/1-fun-2-',365},{tracer_SUITE,test,650},{tracer_SUITE,spawn,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"spawn #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"unlink" = """
+failed: timeout,[{tracer_SUITE,'-unlink/1-fun-3-',427},{tracer_SUITE,test,650},{tracer_SUITE,unlink,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unlink #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
+"unload" = """
+failed:{test_case_failed,timeout},[{tracer_SUITE,unload,192},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unload #2" = """
+failed:{test_case_failed,timeout},[{tracer_SUITE,unload,192},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unregister" = """
+failed: timeout,[{tracer_SUITE,'-unregister/1-fun-2-',516},{tracer_SUITE,test,650},{tracer_SUITE,unregister,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unregister #2" = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "call"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[call,{tracer,tracer_test,{#{call => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{fil ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-call/1-fun-2-',322},{tracer_SUITE,test,650},{tracer_SUITE,call,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -111,12 +322,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "call #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[call,{tracer,tracer_test,{#{call => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt,modu ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "call_return"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[call,{tracer,tracer_test,{#{call => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{fil ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-call_return/1-fun-2-',341},{tracer_SUITE,test,650},{tracer_SUITE,call_return,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -136,69 +368,30 @@ regression.
 """
 
 [[suite.divergence]]
-case = "end_per_group"
-otp = "ok"
+case = "call_return #2"
+otp = "failed"
 dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[call,{tracer,tracer_test,{#{call => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt,modu ...
 """
-
-[[suite.divergence]]
-case = "end_per_suite"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
 """
 
 [[suite.divergence]]
 case = "exit"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[procs,{tracer,tracer_test,{#{exit => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{fi ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-exit/1-fun-2-',382},{tracer_SUITE,test,650},{tracer_SUITE,exit,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -215,12 +408,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "exit #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[procs,{tracer,tracer_test,{#{exit => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt,mod ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "gc_end"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[garbage_collection,{tracer,tracer_test,{#{gc_major_end => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-gc_end/1-fun-2-',604},{tracer_SUITE,test,650},{tracer_SUITE,gc_end,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -237,12 +451,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "gc_end #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[garbage_collection,{tracer,tracer_test,{#{gc_major_end => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info, ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "gc_start"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[garbage_collection,{tracer,tracer_test,{#{gc_major_start => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-gc_start/1-fun-2-',584},{tracer_SUITE,test,650},{tracer_SUITE,gc_start,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -259,12 +494,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "gc_start #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[garbage_collection,{tracer,tracer_test,{#{gc_major_start => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_inf ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "getting_linked"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[procs,{tracer,tracer_test,{#{getting_linked => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>> ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-getting_linked/1-fun-3-',449},{tracer_SUITE,test,650},{tracer_SUITE,getting_linked,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -281,12 +537,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "getting_linked #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[procs,{tracer,tracer_test,{#{getting_linked => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause =>  ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "getting_unlinked"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[procs,{tracer,tracer_test,{#{getting_unlinked => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-getting_unlinked/1-fun-3-',473},{tracer_SUITE,test,650},{tracer_SUITE,getting_unlinked,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -303,12 +580,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "getting_unlinked #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[procs,{tracer,tracer_test,{#{getting_unlinked => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause = ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "in"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[running,{tracer,tracer_test,{#{in => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{fi ...
+"""
+dream_reason = """
+failed:{{badmatch,false},[{tracer_SUITE,'-in/1-fun-3-',3,[{file,"tracer_SUITE.erl"},{line,545}]},{tracer_SUITE,test,6,[{file,"tracer_SUITE.erl"},{line,650}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tracer_SUITE,'-in/1-fun-3-', ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -328,47 +626,30 @@ regression.
 """
 
 [[suite.divergence]]
-case = "init_per_group"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
+case = "in #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[running,{tracer,tracer_test,{#{in => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt,mod ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
 """
 
 [[suite.divergence]]
 case = "invalid_tracers"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,[{tracer,lists,[]},call]},[{tracer_SUITE,invalid_tracers,261},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -388,9 +669,30 @@ the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
+case = "invalid_tracers #2"
+otp = "ok"
+dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "link"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[procs,{tracer,tracer_test,{#{link => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{fi ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-link/1-fun-3-',403},{tracer_SUITE,test,650},{tracer_SUITE,link,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -410,31 +712,45 @@ regression.
 """
 
 [[suite.divergence]]
-case = "load"
+case = "link #2"
 otp = "failed"
 dream = "skipped"
-classification = "VERIFY"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[procs,{tracer,tracer_test,{#{link => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt,mod ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
-records `failed` for this case under the corpus harness while DREAM records
-`skipped`, and the skip is the group-level one every case in this suite has:
-`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
-answers 0 here.
+"""
 
-So two independent things would have to change before this row says anything:
-the harness would have to run the case successfully on C BEAM, and DREAM's
-`trace:send/3` would have to report what it set.
+[[suite.divergence]]
+case = "load #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{undef,[{tracer_test,enabled,[trace_status,<pid>,[]],[]},{erlang,trace,3,[]},{tracer_SUITE,load,1,[{file,"tracer_SUITE.erl"},{line,158}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tracer_test,enabled},{erlang,trace,0},{tr ...
+"""
+dream_reason = """
+failed: "Unexpected trace messages",[{tracer_SUITE,load}]
+"""
+classification = "UNCLASSIFIED"
+note = """
 
-VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
-regression.
 """
 
 [[suite.divergence]]
 case = "out"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[running,{tracer,tracer_test,{#{out => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{f ...
+"""
+dream_reason = """
+failed:{{badmatch,false},[{tracer_SUITE,'-out/1-fun-3-',3,[{file,"tracer_SUITE.erl"},{line,569}]},{tracer_SUITE,test,6,[{file,"tracer_SUITE.erl"},{line,650}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tracer_SUITE,'-out/1-fun-3- ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -451,12 +767,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "out #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[running,{tracer,tracer_test,{#{out => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt,mo ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "recv"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,['receive',{tracer,tracer_test,{#{'receive' => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>} ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-recv/1-fun-1-',302},{tracer_SUITE,test,650},{tracer_SUITE,recv,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -473,12 +810,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "recv #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,['receive',{tracer,tracer_test,{#{'receive' => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => b ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "register"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[procs,{tracer,tracer_test,{#{register => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]], ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-register/1-fun-2-',495},{tracer_SUITE,test,650},{tracer_SUITE,register,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -498,31 +856,45 @@ regression.
 """
 
 [[suite.divergence]]
-case = "reload"
+case = "register #2"
 otp = "failed"
 dream = "skipped"
-classification = "VERIFY"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[procs,{tracer,tracer_test,{#{register => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
-records `failed` for this case under the corpus harness while DREAM records
-`skipped`, and the skip is the group-level one every case in this suite has:
-`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
-answers 0 here.
+"""
 
-So two independent things would have to change before this row says anything:
-the harness would have to run the case successfully on C BEAM, and DREAM's
-`trace:send/3` would have to report what it set.
+[[suite.divergence]]
+case = "reload #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{undef,[{tracer_test,enabled,[trace_status,<pid>,{#{call => trace},<pid>,[#Ref<>]}],[]},{erlang,trace,3,[]},{tracer_SUITE,<path>,3,[{file,"tracer_SUITE.erl"},{line,220}]},{tracer_SUITE,reload,1,[{file,"tracer_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_c ...
+"""
+dream_reason = """
+failed:{{badmatch,{error,on_load_failure}},[{tracer_SUITE,<path>,3,[{file,"tracer_SUITE.erl"},{line,224}]},{tracer_SUITE,reload,1,[{file,"tracer_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{tracer_SUITE,<pa ...
+"""
+classification = "UNCLASSIFIED"
+note = """
 
-VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
-regression.
 """
 
 [[suite.divergence]]
 case = "send"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[send,{tracer,tracer_test,{#{send => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{fil ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-send/1-fun-2-',286},{tracer_SUITE,test,650},{tracer_SUITE,send,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -542,31 +914,45 @@ regression.
 """
 
 [[suite.divergence]]
-case = "seq_trace"
+case = "send #2"
 otp = "failed"
 dream = "skipped"
-classification = "VERIFY"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[send,{tracer,tracer_test,{#{send => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt,modu ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
-records `failed` for this case under the corpus harness while DREAM records
-`skipped`, and the skip is the group-level one every case in this suite has:
-`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
-answers 0 here.
+"""
 
-So two independent things would have to change before this row says anything:
-the harness would have to run the case successfully on C BEAM, and DREAM's
-`trace:send/3` would have to report what it set.
+[[suite.divergence]]
+case = "seq_trace #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,system_flag,[sequential_tracer,{tracer_test,{#{seq_trace => trace},<pid>,[]}}],[{error_info,#{module => erl_erts_errors}}]},{seq_trace,set_system_tracer,1,[{file,"seq_trace.erl"},{line,580}]},{tracer_SUITE,seq_trace,1,[{file,"tracer_SUITE.erl"},{line,616}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.er ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
 
-VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
-regression.
 """
 
 [[suite.divergence]]
 case = "spawn"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[procs,{tracer,tracer_test,{#{spawn => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{f ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-spawn/1-fun-2-',365},{tracer_SUITE,test,650},{tracer_SUITE,spawn,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -583,12 +969,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "spawn #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[procs,{tracer,tracer_test,{#{spawn => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt,mo ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "unlink"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[procs,{tracer,tracer_test,{#{unlink => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{ ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-unlink/1-fun-3-',427},{tracer_SUITE,test,650},{tracer_SUITE,unlink,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -605,12 +1012,33 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "unlink #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[procs,{tracer,tracer_test,{#{unlink => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => badopt,m ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "unload"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[{tracer,tracer_test,{#{call => trace},<pid>,[]}},call]],[{file,"trace.erl"},{line,1510},{error_info,#{cause => badopt,module => erl_kernel_errors}}]},{tracer_SUITE,unload,1,[{file,"tracer_SUITE.erl"},{line,186}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_serve ...
+"""
+dream_reason = """
+failed:{test_case_failed,timeout},[{tracer_SUITE,unload,192},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -630,9 +1058,30 @@ regression.
 """
 
 [[suite.divergence]]
+case = "unload #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[{tracer,tracer_test,{#{call => trace},<pid>,[]}},call]],[{error_info,#{cause => badopt,module => erl_erts_errors}}]},{tracer_SUITE,unload,1,[{file,"tracer_SUITE.erl"},{line,186}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file, ...
+"""
+dream_reason = """
+failed:{test_case_failed,timeout},[{tracer_SUITE,unload,192},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "unregister"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{badarg,[{trace,process,[{#Ref<>,{dynamic_session,2}},<pid>,true,[procs,{tracer,tracer_test,{#{unregister => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}] ...
+"""
+dream_reason = """
+failed: timeout,[{tracer_SUITE,'-unregister/1-fun-2-',516},{tracer_SUITE,test,650},{tracer_SUITE,unregister,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -649,4 +1098,19 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+"""
+
+[[suite.divergence]]
+case = "unregister #2"
+otp = "failed"
+dream = "skipped"
+otp_reason = """
+failed:{badarg,[{erlang,trace,[<pid>,true,[procs,{tracer,tracer_test,{#{unregister => trace},<pid>,{#Fun<>,<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0>>}}}]],[{error_info,#{cause => bado ...
+"""
+dream_reason = """
+auto_skipped:{failed,{tracer_SUITE,init_per_testcase,{badarg,[{erlang,register,[killer_process,<pid>],[{error_info,#{cause => none,module => erl_erts_errors}}]},{tracer_SUITE,common_init_per_testcase,1,[{file,"tracer_SUITE.erl"},{line,98}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_se ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """

@@ -45,7 +45,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 8108
+budget_secs = 279
 
 # Classify the ABORT itself: ADDRESS / DEFERRED / OUT-OF-DOMAIN. A suite
 # DREAM cannot finish is data about the suite, so it is recorded with a
@@ -58,59 +58,33 @@ note = """
 
 [[incomplete.abort]]
 engine = "dream"
-reason = "timeout"
+reason = "exit"
 recovered_cases = 5
 detail = """
-{file,"test_server.erl"},{line,1308}]},
-              {test_server,run_test_case_eval,9,
-                           [{file,"test_server.erl"},{line,1240}]}]}},
-    [{init_SUITE,loop_restart,321},
-     {init_SUITE,many_restarts,313},
-     {test_server,ts_tc,1799},
-     {test_server,run_test_case_eval1,1308},
-     {test_server,run_test_case_eval,1240}],
-    []}
-
-=CRASH REPORT==== 11-Aug-2026::00:18:34.277396 ===
-  crasher:
-    initial call: peer:init/1
-    pid: <0.168.0>
-    registered_name: []
-    exception exit: {#Ref<0.0.0.1965>,150926,
-                     {'EXIT',
-                         {{badmatch,{badrpc,nodedown}},
-                          [{init_SUITE,loop_restart,4,
-                               [{file,"init_SUITE.erl"},{line,321}]},
-                           {init_SUITE,many_restarts,1,
-                               [{file,"init_SUITE.erl"},{line,313}]},
-                           {test_server,ts_tc,3,
-                               [{file,"test_server.erl"},{line,1799}]},
-                           {test_server,run_test_case_eval1,6,
-                               [{file,"test_server.erl"},{line,1308}]},
-                           {test_server,run_test_case_eval,9,
-                               [{file,"test_server.erl"},{line,1240}]}]}},
-                     [{init_SUITE,loop_restart,321},
-                      {init_SUITE,many_restarts,313},
-                      {test_server,ts_tc,1799},
-                      {test_server,run_test_case_eval1,1308},
-                      {test_server,run_test_case_eval,1240}],
-                     []}
-      in function  gen_server:decode_msg/6 (gen_server.erl:2379)
-    ancestors: [<0.166.0>]
-    message_queue_len: 1
-    messages: [{'EXIT',#Port<0.4>,normal}]
-    links: []
-    dictionary: []
-    trap_exit: true
-    status: running
-    heap_size: 17731
-    stack_size: 22
-    reductions: 26417
-  neighbours:
-
-Testing corpus-run.otp-lib-kernel-test-init-SUITE-erl-dream.init_SUITE: *** FAILED test case 4 of 20 ***
-
-stderr:
+callers=proc_lib:init_p_do_apply/3
+  pid=80 name=ct_config_server kind=task status=Waiting module=ct_config:loop/1 ip=228 mbox=0
+  pid=81 name=ct_default_gl kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=82 name=ct_logs kind=task status=Waiting module=ct_logs:logger_loop/1 ip=1550 mbox=0
+  pid=83 name=test_server_io kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=86 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=87 name=cth_log_redirect kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=89 name=test_server_ctrl kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=90 name=test_server_sup kind=task status=Waiting module=test_server_sup:util_loop/1 ip=2299 mbox=0
+  pid=91 kind=task status=Waiting module=test_server:run_test_case_msgloop/1 ip=917 mbox=0
+      callers=test_server:run_test_case_apply/1 <- test_server_ctrl:run_test_case1/9 <- test_server_ctrl:run_test_cases_loop/5 <- test_server_ctrl:run_test_cases/3 <- test_server_ctrl:ts_tc/3 <- test_server_ctrl:init_tester/10
+  pid=92 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=93 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=94 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=95 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=180 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=181 kind=task status=TrapWaiting module=init_SUITE:restart_with_mode/1 ip=848 mbox=0
+      callers=test_server:ts_tc/3 <- test_server:run_test_case_eval1/6 <- test_server:run_test_case_eval/9
+  pid=182 kind=task status=Waiting module=test_server_sup:timetrap/4 ip=42 mbox=0
 """
 
 [[suite]]
@@ -149,8 +123,51 @@ name = "init_SUITE.erl"
 "init_per_suite" = "ok"
 "many_restarts" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"boot_var" = """
+failed:{test_case_failed,{boot_var,"Should not start without TEST_VAR"}},[{init_SUITE,boot_var,255},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"many_restarts" = """
+failed:{{badmatch,{badrpc,nodedown}},[{init_SUITE,loop_restart,4,[{file,"init_SUITE.erl"},{line,321}]},{init_SUITE,many_restarts,1,[{file,"init_SUITE.erl"},{line,313}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{init_SUITE,loop_restart,321},{init_SUITE,many_restarts,313},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 # This run did not finish, so these are not a review queue: see
 # `[incomplete]` above.
 
@@ -158,6 +175,9 @@ name = "init_SUITE.erl"
 case = "boot1"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -167,6 +187,9 @@ note = """
 case = "boot2"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -176,6 +199,12 @@ note = """
 case = "boot_var"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{boot_var,"Should not start without TEST_VAR"}},[{init_SUITE,boot_var,255},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -185,6 +214,9 @@ note = """
 case = "dash_S"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -194,6 +226,9 @@ note = """
 case = "dash_extra"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -203,6 +238,9 @@ note = """
 case = "dash_run"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -212,6 +250,9 @@ note = """
 case = "dash_s"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -221,6 +262,9 @@ note = """
 case = "dot_erlang"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -230,6 +274,9 @@ note = """
 case = "end_per_group"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -239,6 +286,9 @@ note = """
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -248,6 +298,9 @@ note = """
 case = "get_plain_arguments"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -257,6 +310,9 @@ note = """
 case = "get_status"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -266,6 +322,9 @@ note = """
 case = "init_group_history_deadlock"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -275,6 +334,9 @@ note = """
 case = "init_per_group"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -284,6 +346,12 @@ note = """
 case = "many_restarts"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{badrpc,nodedown}},[{init_SUITE,loop_restart,4,[{file,"init_SUITE.erl"},{line,321}]},{init_SUITE,many_restarts,1,[{file,"init_SUITE.erl"},{line,313}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{init_SUITE,loop_r ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -293,6 +361,9 @@ note = """
 case = "restart"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -302,6 +373,9 @@ note = """
 case = "restart_with_mode"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -311,6 +385,9 @@ note = """
 case = "script_id"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -320,6 +397,9 @@ note = """
 case = "stop_flush"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -329,6 +409,9 @@ note = """
 case = "stop_status"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -338,6 +421,9 @@ note = """
 case = "unknown_module"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 

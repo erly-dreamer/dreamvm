@@ -20,22 +20,22 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6217 cases. **5393 actually compared**, of which 3996 agree with C BEAM. 76 suites are fully compared and fully agreeing.
+268 suites, 6828 cases. **5865 actually compared**, of which 4297 agree with C BEAM. 73 suites are fully compared and fully agreeing.
 
-**824 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**963 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**31 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
+**24 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
 | `a_SUITE.erl` | `erts/emulator/test/a_SUITE.erl` | 6 | 6 | 0 | 6 | 0 |
-| `after_SUITE.erl` | `erts/emulator/test/after_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
-| `alloc_SUITE.erl` | `erts/emulator/test/alloc_SUITE.erl` | 15 | 15 | 14 | 1 | 0 |
-| `async_ports_SUITE.erl` | `erts/emulator/test/async_ports_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `after_SUITE.erl` | `erts/emulator/test/after_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
+| `alloc_SUITE.erl` | `erts/emulator/test/alloc_SUITE.erl` | 15 | 15 | 4 | 11 | 0 |
+| `async_ports_SUITE.erl` | `erts/emulator/test/async_ports_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `atomics_SUITE.erl` | `erts/emulator/test/atomics_SUITE.erl` | 8 | 8 | 4 | 4 | 0 |
 | `beam_SUITE.erl` (did not finish) | `erts/emulator/test/beam_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
 | `beam_literals_SUITE.erl` | `erts/emulator/test/beam_literals_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
-| `bif_SUITE.erl` (did not finish) | `erts/emulator/test/bif_SUITE.erl` | 9 | 0 | 0 | 0 | 9 |
+| `bif_SUITE.erl` | `erts/emulator/test/bif_SUITE.erl` | 36 | 36 | 17 | 19 | 0 |
 | `big_SUITE.erl` | `erts/emulator/test/big_SUITE.erl` | 25 | 25 | 23 | 2 | 0 |
 | `binary_SUITE.erl` (did not finish) | `erts/emulator/test/binary_SUITE.erl` | 25 | 0 | 0 | 0 | 25 |
 | `bs_bincomp_SUITE.erl` | `erts/emulator/test/bs_bincomp_SUITE.erl` | 8 | 8 | 8 | 0 | 0 |
@@ -47,136 +47,136 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `bs_match_tail_SUITE.erl` | `erts/emulator/test/bs_match_tail_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `bs_utf_SUITE.erl` | `erts/emulator/test/bs_utf_SUITE.erl` | 10 | 10 | 9 | 1 | 0 |
 | `busy_port_SUITE.erl` | `erts/emulator/test/busy_port_SUITE.erl` | 16 | 16 | 2 | 14 | 0 |
-| `call_trace_SUITE.erl` | `erts/emulator/test/call_trace_SUITE.erl` | 18 | 18 | 1 | 17 | 0 |
+| `call_trace_SUITE.erl` | `erts/emulator/test/call_trace_SUITE.erl` | 32 | 32 | 11 | 21 | 0 |
 | `code_SUITE.erl` (did not finish) | `erts/emulator/test/code_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
 | `code_parallel_load_SUITE.erl` | `erts/emulator/test/code_parallel_load_SUITE.erl` | 4 | 4 | 2 | 2 | 0 |
 | `counters_SUITE.erl` | `erts/emulator/test/counters_SUITE.erl` | 8 | 8 | 5 | 3 | 0 |
-| `crypto_SUITE.erl` | `erts/emulator/test/crypto_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
+| `crypto_SUITE.erl` | `erts/emulator/test/crypto_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
 | `ddll_SUITE.erl` | `erts/emulator/test/ddll_SUITE.erl` | 28 | 28 | 4 | 24 | 0 |
 | `decode_packet_SUITE.erl` | `erts/emulator/test/decode_packet_SUITE.erl` | 12 | 12 | 7 | 5 | 0 |
-| `dirty_bif_SUITE.erl` (did not finish) | `erts/emulator/test/dirty_bif_SUITE.erl` | 12 | 0 | 0 | 0 | 12 |
+| `dirty_bif_SUITE.erl` | `erts/emulator/test/dirty_bif_SUITE.erl` | 15 | 15 | 2 | 13 | 0 |
 | `dirty_nif_SUITE.erl` | `erts/emulator/test/dirty_nif_SUITE.erl` | 37 | 1 | 0 | 1 | 36 |
 | `distribution_SUITE.erl` (did not finish) | `erts/emulator/test/distribution_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
 | `driver_SUITE.erl` | `erts/emulator/test/driver_SUITE.erl` | 74 | 74 | 4 | 70 | 0 |
-| `dump_SUITE.erl` (did not finish) | `erts/emulator/test/dump_SUITE.erl` | 2 | 0 | 0 | 0 | 2 |
-| `efile_SUITE.erl` | `erts/emulator/test/efile_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
+| `dump_SUITE.erl` | `erts/emulator/test/dump_SUITE.erl` | 7 | 7 | 3 | 4 | 0 |
+| `efile_SUITE.erl` (did not finish) | `erts/emulator/test/efile_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
 | `erl_debugger_SUITE.erl` | `erts/emulator/test/erl_debugger_SUITE.erl` | 32 | 31 | 2 | 29 | 1 |
-| `erl_drv_thread_SUITE.erl` | `erts/emulator/test/erl_drv_thread_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
+| `erl_drv_thread_SUITE.erl` | `erts/emulator/test/erl_drv_thread_SUITE.erl` | 5 | 5 | 2 | 3 | 0 |
 | `erl_link_SUITE.erl` | `erts/emulator/test/erl_link_SUITE.erl` | 18 | 18 | 9 | 9 | 0 |
 | `erts_debug_SUITE.erl` | `erts/emulator/test/erts_debug_SUITE.erl` | 10 | 10 | 5 | 5 | 0 |
-| `estone_SUITE.erl` | `erts/emulator/test/estone_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `estone_SUITE.erl` | `erts/emulator/test/estone_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `evil_SUITE.erl` | `erts/emulator/test/evil_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
 | `exception_SUITE.erl` | `erts/emulator/test/exception_SUITE.erl` | 18 | 18 | 15 | 3 | 0 |
-| `float_SUITE.erl` | `erts/emulator/test/float_SUITE.erl` | 19 | 19 | 18 | 1 | 0 |
-| `fun_SUITE.erl` | `erts/emulator/test/fun_SUITE.erl` | 20 | 20 | 16 | 4 | 0 |
+| `float_SUITE.erl` | `erts/emulator/test/float_SUITE.erl` | 19 | 19 | 16 | 3 | 0 |
+| `fun_SUITE.erl` | `erts/emulator/test/fun_SUITE.erl` | 20 | 20 | 18 | 2 | 0 |
 | `gc_SUITE.erl` | `erts/emulator/test/gc_SUITE.erl` | 12 | 12 | 8 | 4 | 0 |
 | `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
-| `hash_SUITE.erl` | `erts/emulator/test/hash_SUITE.erl` | 32 | 32 | 27 | 5 | 0 |
+| `hash_SUITE.erl` | `erts/emulator/test/hash_SUITE.erl` | 46 | 32 | 27 | 5 | 14 |
 | `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 7 | 6 | 6 | 0 | 1 |
 | `hello_SUITE.erl` | `erts/emulator/test/hello_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `hibernate_SUITE.erl` | `erts/emulator/test/hibernate_SUITE.erl` | 12 | 12 | 6 | 6 | 0 |
 | `iovec_SUITE.erl` | `erts/emulator/test/iovec_SUITE.erl` | 15 | 15 | 15 | 0 | 0 |
 | `jit_SUITE.erl` | `erts/emulator/test/jit_SUITE.erl` | 8 | 8 | 0 | 8 | 0 |
 | `lcnt_SUITE.erl` | `erts/emulator/test/lcnt_SUITE.erl` | 7 | 0 | 0 | 0 | 7 |
-| `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
+| `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 11 | 9 | 2 | 0 |
 | `lttng_SUITE.erl` | `erts/emulator/test/lttng_SUITE.erl` | 11 | 0 | 0 | 0 | 11 |
 | `map_SUITE.erl` | `erts/emulator/test/map_SUITE.erl` | 68 | 68 | 60 | 8 | 0 |
-| `match_spec_SUITE.erl` | `erts/emulator/test/match_spec_SUITE.erl` | 33 | 33 | 10 | 23 | 0 |
+| `match_spec_SUITE.erl` | `erts/emulator/test/match_spec_SUITE.erl` | 50 | 50 | 18 | 32 | 0 |
 | `message_queue_data_SUITE.erl` | `erts/emulator/test/message_queue_data_SUITE.erl` | 7 | 7 | 5 | 2 | 0 |
 | `module_info_SUITE.erl` | `erts/emulator/test/module_info_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
-| `monitor_SUITE.erl` (did not finish) | `erts/emulator/test/monitor_SUITE.erl` | 22 | 0 | 0 | 0 | 22 |
+| `monitor_SUITE.erl` | `erts/emulator/test/monitor_SUITE.erl` | 29 | 29 | 22 | 7 | 0 |
 | `mtx_SUITE.erl` | `erts/emulator/test/mtx_SUITE.erl` | 24 | 1 | 0 | 1 | 23 |
 | `multi_load_SUITE.erl` | `erts/emulator/test/multi_load_SUITE.erl` | 5 | 5 | 3 | 2 | 0 |
 | `native_record_SUITE.erl` | `erts/emulator/test/native_record_SUITE.erl` | 11 | 11 | 7 | 4 | 0 |
 | `nested_SUITE.erl` | `erts/emulator/test/nested_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
-| `nif_SUITE.erl` | `erts/emulator/test/nif_SUITE.erl` | 84 | 84 | 84 | 0 | 0 |
-| `node_container_SUITE.erl` (did not finish) | `erts/emulator/test/node_container_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
-| `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 7 | 3 | 4 | 0 |
+| `nif_SUITE.erl` | `erts/emulator/test/nif_SUITE.erl` | 90 | 90 | 88 | 2 | 0 |
+| `node_container_SUITE.erl` | `erts/emulator/test/node_container_SUITE.erl` | 22 | 22 | 4 | 18 | 0 |
+| `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 7 | 4 | 3 | 0 |
 | `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 14 | 14 | 0 | 0 |
 | `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
-| `os_signal_SUITE.erl` | `erts/emulator/test/os_signal_SUITE.erl` | 12 | 1 | 1 | 0 | 11 |
-| `persistent_term_SUITE.erl` | `erts/emulator/test/persistent_term_SUITE.erl` | 24 | 24 | 7 | 17 | 0 |
+| `os_signal_SUITE.erl` | `erts/emulator/test/os_signal_SUITE.erl` | 12 | 1 | 0 | 1 | 11 |
+| `persistent_term_SUITE.erl` | `erts/emulator/test/persistent_term_SUITE.erl` | 24 | 24 | 6 | 18 | 0 |
 | `port_SUITE.erl` (did not finish) | `erts/emulator/test/port_SUITE.erl` | 4 | 0 | 0 | 0 | 4 |
-| `port_bif_SUITE.erl` | `erts/emulator/test/port_bif_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
+| `port_bif_SUITE.erl` | `erts/emulator/test/port_bif_SUITE.erl` | 13 | 13 | 7 | 6 | 0 |
 | `port_trace_SUITE.erl` | `erts/emulator/test/port_trace_SUITE.erl` | 46 | 4 | 4 | 0 | 42 |
 | `prim_eval_SUITE.erl` | `erts/emulator/test/prim_eval_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
-| `process_SUITE.erl` (did not finish) | `erts/emulator/test/process_SUITE.erl` | 16 | 0 | 0 | 0 | 16 |
+| `process_SUITE.erl` (did not finish) | `erts/emulator/test/process_SUITE.erl` | 28 | 0 | 0 | 0 | 28 |
 | `process_max_heap_size_SUITE.erl` | `erts/emulator/test/process_max_heap_size_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `pseudoknot_SUITE.erl` | `erts/emulator/test/pseudoknot_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
-| `receive_SUITE.erl` (did not finish) | `erts/emulator/test/receive_SUITE.erl` | 17 | 0 | 0 | 0 | 17 |
+| `receive_SUITE.erl` (did not finish) | `erts/emulator/test/receive_SUITE.erl` | 10 | 0 | 0 | 0 | 10 |
 | `ref_SUITE.erl` | `erts/emulator/test/ref_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
 | `register_SUITE.erl` | `erts/emulator/test/register_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `save_calls_SUITE.erl` | `erts/emulator/test/save_calls_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
 | `scheduler_SUITE.erl` (did not finish) | `erts/emulator/test/scheduler_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
-| `send_term_SUITE.erl` | `erts/emulator/test/send_term_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `send_term_SUITE.erl` | `erts/emulator/test/send_term_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `sensitive_SUITE.erl` | `erts/emulator/test/sensitive_SUITE.erl` | 14 | 14 | 6 | 8 | 0 |
-| `signal_SUITE.erl` | `erts/emulator/test/signal_SUITE.erl` | 42 | 42 | 15 | 27 | 0 |
-| `small_SUITE.erl` | `erts/emulator/test/small_SUITE.erl` | 17 | 17 | 16 | 1 | 0 |
-| `smoke_test_SUITE.erl` | `erts/emulator/test/smoke_test_SUITE.erl` | 5 | 5 | 4 | 1 | 0 |
-| `statistics_SUITE.erl` | `erts/emulator/test/statistics_SUITE.erl` | 22 | 22 | 16 | 6 | 0 |
-| `system_info_SUITE.erl` | `erts/emulator/test/system_info_SUITE.erl` | 14 | 14 | 11 | 3 | 0 |
-| `system_profile_SUITE.erl` | `erts/emulator/test/system_profile_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
+| `signal_SUITE.erl` | `erts/emulator/test/signal_SUITE.erl` | 42 | 42 | 11 | 31 | 0 |
+| `small_SUITE.erl` | `erts/emulator/test/small_SUITE.erl` | 17 | 17 | 9 | 8 | 0 |
+| `smoke_test_SUITE.erl` | `erts/emulator/test/smoke_test_SUITE.erl` | 5 | 5 | 3 | 2 | 0 |
+| `statistics_SUITE.erl` | `erts/emulator/test/statistics_SUITE.erl` | 22 | 22 | 17 | 5 | 0 |
+| `system_info_SUITE.erl` | `erts/emulator/test/system_info_SUITE.erl` | 14 | 14 | 12 | 2 | 0 |
+| `system_profile_SUITE.erl` | `erts/emulator/test/system_profile_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
 | `time_SUITE.erl` | `erts/emulator/test/time_SUITE.erl` | 22 | 22 | 19 | 3 | 0 |
-| `timer_bif_SUITE.erl` | `erts/emulator/test/timer_bif_SUITE.erl` | 25 | 25 | 13 | 12 | 0 |
-| `trace_SUITE.erl` | `erts/emulator/test/trace_SUITE.erl` | 43 | 42 | 1 | 41 | 1 |
-| `trace_bif_SUITE.erl` | `erts/emulator/test/trace_bif_SUITE.erl` | 11 | 11 | 1 | 10 | 0 |
-| `trace_call_count_SUITE.erl` | `erts/emulator/test/trace_call_count_SUITE.erl` | 9 | 9 | 7 | 2 | 0 |
-| `trace_call_memory_SUITE.erl` | `erts/emulator/test/trace_call_memory_SUITE.erl` | 16 | 16 | 1 | 15 | 0 |
-| `trace_call_time_SUITE.erl` | `erts/emulator/test/trace_call_time_SUITE.erl` | 21 | 21 | 1 | 20 | 0 |
-| `trace_local_SUITE.erl` | `erts/emulator/test/trace_local_SUITE.erl` | 29 | 29 | 1 | 28 | 0 |
-| `trace_meta_SUITE.erl` | `erts/emulator/test/trace_meta_SUITE.erl` | 12 | 12 | 1 | 11 | 0 |
-| `trace_nif_SUITE.erl` | `erts/emulator/test/trace_nif_SUITE.erl` | 10 | 10 | 1 | 9 | 0 |
-| `trace_port_SUITE.erl` | `erts/emulator/test/trace_port_SUITE.erl` | 14 | 14 | 1 | 13 | 0 |
+| `timer_bif_SUITE.erl` | `erts/emulator/test/timer_bif_SUITE.erl` | 25 | 25 | 14 | 11 | 0 |
+| `trace_SUITE.erl` | `erts/emulator/test/trace_SUITE.erl` | 82 | 80 | 44 | 36 | 2 |
+| `trace_bif_SUITE.erl` | `erts/emulator/test/trace_bif_SUITE.erl` | 18 | 18 | 8 | 10 | 0 |
+| `trace_call_count_SUITE.erl` | `erts/emulator/test/trace_call_count_SUITE.erl` | 14 | 14 | 12 | 2 | 0 |
+| `trace_call_memory_SUITE.erl` | `erts/emulator/test/trace_call_memory_SUITE.erl` | 28 | 28 | 10 | 18 | 0 |
+| `trace_call_time_SUITE.erl` | `erts/emulator/test/trace_call_time_SUITE.erl` | 38 | 38 | 26 | 12 | 0 |
+| `trace_local_SUITE.erl` | `erts/emulator/test/trace_local_SUITE.erl` | 54 | 54 | 12 | 42 | 0 |
+| `trace_meta_SUITE.erl` | `erts/emulator/test/trace_meta_SUITE.erl` | 20 | 20 | 4 | 16 | 0 |
+| `trace_nif_SUITE.erl` | `erts/emulator/test/trace_nif_SUITE.erl` | 16 | 16 | 4 | 12 | 0 |
+| `trace_port_SUITE.erl` | `erts/emulator/test/trace_port_SUITE.erl` | 24 | 24 | 4 | 20 | 0 |
 | `trace_session_SUITE.erl` | `erts/emulator/test/trace_session_SUITE.erl` | 22 | 22 | 4 | 18 | 0 |
-| `tracer_SUITE.erl` | `erts/emulator/test/tracer_SUITE.erl` | 25 | 25 | 1 | 24 | 0 |
+| `tracer_SUITE.erl` | `erts/emulator/test/tracer_SUITE.erl` | 46 | 46 | 7 | 39 | 0 |
 | `tuple_SUITE.erl` (did not finish) | `erts/emulator/test/tuple_SUITE.erl` | 19 | 0 | 0 | 0 | 19 |
-| `unique_SUITE.erl` | `erts/emulator/test/unique_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
-| `z_SUITE.erl` | `erts/emulator/test/z_SUITE.erl` | 11 | 11 | 8 | 3 | 0 |
+| `unique_SUITE.erl` | `erts/emulator/test/unique_SUITE.erl` | 4 | 4 | 2 | 2 | 0 |
+| `z_SUITE.erl` | `erts/emulator/test/z_SUITE.erl` | 11 | 11 | 7 | 4 | 0 |
 | `erl_print_SUITE.erl` | `erts/test/erl_print_SUITE.erl` | 9 | 9 | 8 | 1 | 0 |
-| `erlc_SUITE.erl` | `erts/test/erlc_SUITE.erl` | 24 | 24 | 7 | 17 | 0 |
+| `erlc_SUITE.erl` | `erts/test/erlc_SUITE.erl` | 44 | 44 | 32 | 12 | 0 |
 | `erlexec_SUITE.erl` | `erts/test/erlexec_SUITE.erl` | 14 | 14 | 5 | 9 | 0 |
 | `ethread_SUITE.erl` | `erts/test/ethread_SUITE.erl` | 17 | 17 | 17 | 0 | 0 |
 | `install_SUITE.erl` | `erts/test/install_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `nt_SUITE.erl` | `erts/test/nt_SUITE.erl` | 3 | 2 | 2 | 0 | 1 |
-| `otp_SUITE.erl` | `erts/test/otp_SUITE.erl` | 14 | 14 | 8 | 6 | 0 |
+| `otp_SUITE.erl` | `erts/test/otp_SUITE.erl` | 14 | 14 | 6 | 8 | 0 |
 | `parallel_messages_SUITE.erl` (did not finish) | `erts/test/parallel_messages_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
-| `run_erl_SUITE.erl` (did not finish) | `erts/test/run_erl_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
+| `run_erl_SUITE.erl` | `erts/test/run_erl_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
 | `upgrade_SUITE.erl` | `erts/test/upgrade_SUITE.erl` | 5 | 3 | 0 | 3 | 2 |
 | `z_SUITE.erl` | `erts/test/z_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `application_SUITE.erl` | `lib/kernel/test/application_SUITE.erl` | 50 | 50 | 49 | 1 | 0 |
-| `bif_SUITE.erl` | `lib/kernel/test/bif_SUITE.erl` | 18 | 18 | 10 | 8 | 0 |
-| `code_SUITE.erl` (did not finish) | `lib/kernel/test/code_SUITE.erl` | 15 | 0 | 0 | 0 | 15 |
+| `bif_SUITE.erl` | `lib/kernel/test/bif_SUITE.erl` | 18 | 18 | 17 | 1 | 0 |
+| `code_SUITE.erl` | `lib/kernel/test/code_SUITE.erl` | 61 | 61 | 36 | 25 | 0 |
 | `code_coverage_SUITE.erl` | `lib/kernel/test/code_coverage_SUITE.erl` | 5 | 5 | 0 | 5 | 0 |
 | `disk_log_SUITE.erl` | `lib/kernel/test/disk_log_SUITE.erl` | 70 | 70 | 70 | 0 | 0 |
 | `erl_boot_server_SUITE.erl` | `lib/kernel/test/erl_boot_server_SUITE.erl` | 8 | 4 | 3 | 1 | 4 |
-| `erl_distribution_SUITE.erl` (did not finish) | `lib/kernel/test/erl_distribution_SUITE.erl` | 9 | 0 | 0 | 0 | 9 |
+| `erl_distribution_SUITE.erl` (did not finish) | `lib/kernel/test/erl_distribution_SUITE.erl` | 30 | 0 | 0 | 0 | 30 |
 | `erl_distribution_wb_SUITE.erl` | `lib/kernel/test/erl_distribution_wb_SUITE.erl` | 6 | 6 | 3 | 3 | 0 |
-| `erl_prim_loader_SUITE.erl` | `lib/kernel/test/erl_prim_loader_SUITE.erl` | 16 | 16 | 6 | 10 | 0 |
-| `erpc_SUITE.erl` | `lib/kernel/test/erpc_SUITE.erl` | 26 | 24 | 11 | 13 | 2 |
+| `erl_prim_loader_SUITE.erl` | `lib/kernel/test/erl_prim_loader_SUITE.erl` | 16 | 16 | 5 | 11 | 0 |
+| `erpc_SUITE.erl` | `lib/kernel/test/erpc_SUITE.erl` | 26 | 24 | 5 | 19 | 2 |
 | `error_handler_SUITE.erl` | `lib/kernel/test/error_handler_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `error_logger_SUITE.erl` | `lib/kernel/test/error_logger_SUITE.erl` | 15 | 15 | 14 | 1 | 0 |
-| `error_logger_warn_SUITE.erl` | `lib/kernel/test/error_logger_warn_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
-| `file_SUITE.erl` (did not finish) | `lib/kernel/test/file_SUITE.erl` | 8 | 0 | 0 | 0 | 8 |
+| `error_logger_warn_SUITE.erl` | `lib/kernel/test/error_logger_warn_SUITE.erl` | 11 | 11 | 2 | 9 | 0 |
+| `file_SUITE.erl` | `lib/kernel/test/file_SUITE.erl` | 95 | 92 | 83 | 9 | 3 |
 | `file_name_SUITE.erl` | `lib/kernel/test/file_name_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
-| `gen_sctp_SUITE.erl` | `lib/kernel/test/gen_sctp_SUITE.erl` | 39 | 38 | 13 | 25 | 1 |
-| `gen_tcp_api_SUITE.erl` | `lib/kernel/test/gen_tcp_api_SUITE.erl` | 34 | 31 | 15 | 16 | 3 |
-| `gen_tcp_echo_SUITE.erl` | `lib/kernel/test/gen_tcp_echo_SUITE.erl` | 13 | 13 | 6 | 7 | 0 |
+| `gen_sctp_SUITE.erl` | `lib/kernel/test/gen_sctp_SUITE.erl` | 39 | 2 | 0 | 2 | 37 |
+| `gen_tcp_api_SUITE.erl` | `lib/kernel/test/gen_tcp_api_SUITE.erl` | 34 | 29 | 15 | 14 | 5 |
+| `gen_tcp_echo_SUITE.erl` | `lib/kernel/test/gen_tcp_echo_SUITE.erl` | 40 | 40 | 12 | 28 | 0 |
 | `gen_tcp_misc_SUITE.erl` (did not finish) | `lib/kernel/test/gen_tcp_misc_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
-| `gen_tcp_socket_SUITE.erl` | `lib/kernel/test/gen_tcp_socket_SUITE.erl` | 15 | 15 | 4 | 11 | 0 |
-| `gen_udp_SUITE.erl` | `lib/kernel/test/gen_udp_SUITE.erl` | 51 | 49 | 23 | 26 | 2 |
+| `gen_tcp_socket_SUITE.erl` | `lib/kernel/test/gen_tcp_socket_SUITE.erl` | 40 | 40 | 4 | 36 | 0 |
+| `gen_udp_SUITE.erl` | `lib/kernel/test/gen_udp_SUITE.erl` | 51 | 45 | 22 | 23 | 6 |
 | `global_SUITE.erl` (did not finish) | `lib/kernel/test/global_SUITE.erl` | 15 | 0 | 0 | 0 | 15 |
-| `global_group_SUITE.erl` | `lib/kernel/test/global_group_SUITE.erl` | 12 | 12 | 2 | 10 | 0 |
+| `global_group_SUITE.erl` | `lib/kernel/test/global_group_SUITE.erl` | 12 | 12 | 6 | 6 | 0 |
 | `group_SUITE.erl` | `lib/kernel/test/group_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
-| `heart_SUITE.erl` | `lib/kernel/test/heart_SUITE.erl` | 14 | 14 | 6 | 8 | 0 |
+| `heart_SUITE.erl` | `lib/kernel/test/heart_SUITE.erl` | 14 | 14 | 8 | 6 | 0 |
 | `inet_SUITE.erl` | `lib/kernel/test/inet_SUITE.erl` | 40 | 27 | 20 | 7 | 13 |
 | `inet_res_SUITE.erl` | `lib/kernel/test/inet_res_SUITE.erl` | 28 | 17 | 17 | 0 | 11 |
-| `inet_sockopt_SUITE.erl` | `lib/kernel/test/inet_sockopt_SUITE.erl` | 22 | 21 | 17 | 4 | 1 |
+| `inet_sockopt_SUITE.erl` | `lib/kernel/test/inet_sockopt_SUITE.erl` | 22 | 20 | 16 | 4 | 2 |
 | `init_SUITE.erl` (did not finish) | `lib/kernel/test/init_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
-| `interactive_shell_SUITE.erl` | `lib/kernel/test/interactive_shell_SUITE.erl` | 115 | 71 | 11 | 60 | 44 |
+| `interactive_shell_SUITE.erl` | `lib/kernel/test/interactive_shell_SUITE.erl` | 115 | 71 | 7 | 64 | 44 |
 | `kernel_SUITE.erl` | `lib/kernel/test/kernel_SUITE.erl` | 5 | 4 | 3 | 1 | 1 |
 | `kernel_config_SUITE.erl` | `lib/kernel/test/kernel_config_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
-| `logger_SUITE.erl` | `lib/kernel/test/logger_SUITE.erl` | 32 | 32 | 27 | 5 | 0 |
-| `logger_disk_log_h_SUITE.erl` | `lib/kernel/test/logger_disk_log_h_SUITE.erl` | 31 | 29 | 24 | 5 | 2 |
+| `logger_SUITE.erl` | `lib/kernel/test/logger_SUITE.erl` | 32 | 32 | 28 | 4 | 0 |
+| `logger_disk_log_h_SUITE.erl` | `lib/kernel/test/logger_disk_log_h_SUITE.erl` | 31 | 29 | 27 | 2 | 2 |
 | `logger_env_var_SUITE.erl` | `lib/kernel/test/logger_env_var_SUITE.erl` | 38 | 38 | 33 | 5 | 0 |
 | `logger_filters_SUITE.erl` | `lib/kernel/test/logger_filters_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `logger_formatter_SUITE.erl` | `lib/kernel/test/logger_formatter_SUITE.erl` | 20 | 20 | 20 | 0 | 0 |
@@ -184,23 +184,23 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `logger_olp_SUITE.erl` | `lib/kernel/test/logger_olp_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `logger_proxy_SUITE.erl` | `lib/kernel/test/logger_proxy_SUITE.erl` | 10 | 10 | 8 | 2 | 0 |
 | `logger_simple_h_SUITE.erl` | `lib/kernel/test/logger_simple_h_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
-| `logger_std_h_SUITE.erl` | `lib/kernel/test/logger_std_h_SUITE.erl` | 48 | 44 | 42 | 2 | 4 |
+| `logger_std_h_SUITE.erl` | `lib/kernel/test/logger_std_h_SUITE.erl` | 48 | 44 | 43 | 1 | 4 |
 | `logger_stress_SUITE.erl` | `lib/kernel/test/logger_stress_SUITE.erl` | 15 | 1 | 1 | 0 | 14 |
 | `multi_load_SUITE.erl` | `lib/kernel/test/multi_load_SUITE.erl` | 7 | 7 | 4 | 3 | 0 |
 | `net_SUITE.erl` | `lib/kernel/test/net_SUITE.erl` | 13 | 9 | 0 | 9 | 4 |
-| `os_SUITE.erl` (did not finish) | `lib/kernel/test/os_SUITE.erl` | 15 | 0 | 0 | 0 | 15 |
+| `os_SUITE.erl` | `lib/kernel/test/os_SUITE.erl` | 23 | 23 | 21 | 2 | 0 |
 | `pdict_SUITE.erl` | `lib/kernel/test/pdict_SUITE.erl` | 10 | 10 | 7 | 3 | 0 |
 | `pg_SUITE.erl` | `lib/kernel/test/pg_SUITE.erl` | 39 | 30 | 25 | 5 | 9 |
-| `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 45 | 42 | 3 | 0 |
+| `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 45 | 43 | 2 | 0 |
 | `prim_net_SUITE.erl` | `lib/kernel/test/prim_net_SUITE.erl` | 10 | 6 | 4 | 2 | 4 |
 | `ram_file_SUITE.erl` | `lib/kernel/test/ram_file_SUITE.erl` | 11 | 10 | 10 | 0 | 1 |
 | `rpc_SUITE.erl` | `lib/kernel/test/rpc_SUITE.erl` | 22 | 18 | 13 | 5 | 4 |
 | `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 16 | 10 | 6 | 0 |
-| `seq_trace_SUITE.erl` | `lib/kernel/test/seq_trace_SUITE.erl` | 22 | 22 | 9 | 13 | 0 |
-| `socket_SUITE.erl` | `lib/kernel/test/socket_SUITE.erl` | 101 | 97 | 71 | 26 | 4 |
+| `seq_trace_SUITE.erl` | `lib/kernel/test/seq_trace_SUITE.erl` | 22 | 22 | 10 | 12 | 0 |
+| `socket_SUITE.erl` (did not finish) | `lib/kernel/test/socket_SUITE.erl` | 76 | 0 | 0 | 0 | 76 |
 | `socket_api_SUITE.erl` | `lib/kernel/test/socket_api_SUITE.erl` | 154 | 88 | 52 | 36 | 66 |
 | `socket_sctp_SUITE.erl` | `lib/kernel/test/socket_sctp_SUITE.erl` | 34 | 2 | 0 | 2 | 32 |
-| `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 6 | 3 | 3 | 0 | 3 |
+| `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 6 | 2 | 0 | 2 | 4 |
 | `socket_traffic_SUITE.erl` | `lib/kernel/test/socket_traffic_SUITE.erl` | 73 | 73 | 26 | 47 | 0 |
 | `socket_ttest_SUITE.erl` | `lib/kernel/test/socket_ttest_SUITE.erl` | 232 | 232 | 4 | 228 | 0 |
 | `standard_error_SUITE.erl` | `lib/kernel/test/standard_error_SUITE.erl` | 6 | 6 | 4 | 2 | 0 |
@@ -217,7 +217,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `c_SUITE.erl` | `lib/stdlib/test/c_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 19 | 19 | 0 | 0 |
 | `calendar_prop_SUITE.erl` | `lib/stdlib/test/calendar_prop_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
-| `dets_SUITE.erl` (did not finish) | `lib/stdlib/test/dets_SUITE.erl` | 33 | 0 | 0 | 0 | 33 |
+| `dets_SUITE.erl` | `lib/stdlib/test/dets_SUITE.erl` | 53 | 53 | 51 | 2 | 0 |
 | `dict_SUITE.erl` | `lib/stdlib/test/dict_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
 | `digraph_SUITE.erl` | `lib/stdlib/test/digraph_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `digraph_utils_SUITE.erl` | `lib/stdlib/test/digraph_utils_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
@@ -229,9 +229,9 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `erl_expand_records_SUITE.erl` | `lib/stdlib/test/erl_expand_records_SUITE.erl` | 19 | 19 | 19 | 0 | 0 |
 | `erl_internal_SUITE.erl` | `lib/stdlib/test/erl_internal_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `erl_lint_SUITE.erl` | `lib/stdlib/test/erl_lint_SUITE.erl` | 95 | 95 | 95 | 0 | 0 |
-| `erl_pp_SUITE.erl` | `lib/stdlib/test/erl_pp_SUITE.erl` | 51 | 51 | 50 | 1 | 0 |
+| `erl_pp_SUITE.erl` | `lib/stdlib/test/erl_pp_SUITE.erl` | 51 | 51 | 51 | 0 | 0 |
 | `erl_scan_SUITE.erl` | `lib/stdlib/test/erl_scan_SUITE.erl` | 16 | 16 | 15 | 1 | 0 |
-| `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 6 | 3 | 3 | 0 |
+| `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `escript_SUITE.erl` | `lib/stdlib/test/escript_SUITE.erl` | 19 | 19 | 12 | 7 | 0 |
 | `ets_SUITE.erl` (did not finish) | `lib/stdlib/test/ets_SUITE.erl` | 136 | 0 | 0 | 0 | 136 |
 | `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
@@ -242,14 +242,14 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `fixtable_SUITE.erl` | `lib/stdlib/test/fixtable_SUITE.erl` | 9 | 9 | 9 | 0 | 0 |
 | `format_SUITE.erl` | `lib/stdlib/test/format_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `gb_sets_property_test_SUITE.erl` | `lib/stdlib/test/gb_sets_property_test_SUITE.erl` | 20 | 20 | 20 | 0 | 0 |
-| `gen_event_SUITE.erl` | `lib/stdlib/test/gen_event_SUITE.erl` | 35 | 35 | 32 | 3 | 0 |
+| `gen_event_SUITE.erl` | `lib/stdlib/test/gen_event_SUITE.erl` | 35 | 35 | 31 | 4 | 0 |
 | `gen_fsm_SUITE.erl` | `lib/stdlib/test/gen_fsm_SUITE.erl` | 41 | 41 | 40 | 1 | 0 |
-| `gen_server_SUITE.erl` | `lib/stdlib/test/gen_server_SUITE.erl` | 78 | 76 | 62 | 14 | 2 |
-| `gen_statem_SUITE.erl` | `lib/stdlib/test/gen_statem_SUITE.erl` | 66 | 66 | 55 | 11 | 0 |
+| `gen_server_SUITE.erl` | `lib/stdlib/test/gen_server_SUITE.erl` | 78 | 76 | 72 | 4 | 2 |
+| `gen_statem_SUITE.erl` | `lib/stdlib/test/gen_statem_SUITE.erl` | 96 | 96 | 88 | 8 | 0 |
 | `graph_SUITE.erl` | `lib/stdlib/test/graph_SUITE.erl` | 24 | 24 | 24 | 0 | 0 |
 | `id_transform_SUITE.erl` | `lib/stdlib/test/id_transform_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
-| `io_SUITE.erl` | `lib/stdlib/test/io_SUITE.erl` | 59 | 59 | 54 | 5 | 0 |
-| `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 8 | 0 | 8 | 0 |
+| `io_SUITE.erl` | `lib/stdlib/test/io_SUITE.erl` | 59 | 59 | 53 | 6 | 0 |
+| `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 8 | 2 | 6 | 0 |
 | `io_proto_SUITE.erl` (did not finish) | `lib/stdlib/test/io_proto_SUITE.erl` | 6 | 0 | 0 | 0 | 6 |
 | `json_SUITE.erl` | `lib/stdlib/test/json_SUITE.erl` | 32 | 32 | 32 | 0 | 0 |
 | `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 82 | 80 | 2 | 0 |
@@ -258,7 +258,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `maps_SUITE.erl` | `lib/stdlib/test/maps_SUITE.erl` | 34 | 34 | 30 | 4 | 0 |
 | `math_SUITE.erl` | `lib/stdlib/test/math_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `ms_transform_SUITE.erl` | `lib/stdlib/test/ms_transform_SUITE.erl` | 30 | 30 | 30 | 0 | 0 |
-| `peer_SUITE.erl` | `lib/stdlib/test/peer_SUITE.erl` | 35 | 30 | 14 | 16 | 5 |
+| `peer_SUITE.erl` | `lib/stdlib/test/peer_SUITE.erl` | 62 | 55 | 14 | 41 | 7 |
 | `pool_SUITE.erl` | `lib/stdlib/test/pool_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `proc_lib_SUITE.erl` (did not finish) | `lib/stdlib/test/proc_lib_SUITE.erl` | 13 | 0 | 0 | 0 | 13 |
 | `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
@@ -272,12 +272,12 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `select_SUITE.erl` | `lib/stdlib/test/select_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
 | `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
-| `shell_SUITE.erl` | `lib/stdlib/test/shell_SUITE.erl` | 41 | 41 | 33 | 8 | 0 |
-| `shell_docs_SUITE.erl` | `lib/stdlib/test/shell_docs_SUITE.erl` | 16 | 16 | 15 | 1 | 0 |
+| `shell_SUITE.erl` (did not finish) | `lib/stdlib/test/shell_SUITE.erl` | 30 | 0 | 0 | 0 | 30 |
+| `shell_docs_SUITE.erl` | `lib/stdlib/test/shell_docs_SUITE.erl` | 16 | 16 | 14 | 2 | 0 |
 | `shell_docs_markdown_SUITE.erl` | `lib/stdlib/test/shell_docs_markdown_SUITE.erl` | 103 | 103 | 103 | 0 | 0 |
 | `sigils_SUITE.erl` | `lib/stdlib/test/sigils_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
 | `slave_SUITE.erl` | `lib/stdlib/test/slave_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
-| `sofs_SUITE.erl` | `lib/stdlib/test/sofs_SUITE.erl` | 64 | 64 | 62 | 2 | 0 |
+| `sofs_SUITE.erl` | `lib/stdlib/test/sofs_SUITE.erl` | 64 | 64 | 63 | 1 | 0 |
 | `stdlib_SUITE.erl` | `lib/stdlib/test/stdlib_SUITE.erl` | 5 | 4 | 4 | 0 | 1 |
 | `stdlib_bench_SUITE.erl` | `lib/stdlib/test/stdlib_bench_SUITE.erl` | 178 | 178 | 178 | 0 | 0 |
 | `string_SUITE.erl` | `lib/stdlib/test/string_SUITE.erl` | 49 | 49 | 49 | 0 | 0 |
@@ -287,13 +287,13 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `tar_SUITE.erl` | `lib/stdlib/test/tar_SUITE.erl` | 30 | 30 | 29 | 1 | 0 |
 | `timer_SUITE.erl` | `lib/stdlib/test/timer_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `timer_simple_SUITE.erl` | `lib/stdlib/test/timer_simple_SUITE.erl` | 52 | 52 | 52 | 0 | 0 |
-| `unicode_SUITE.erl` | `lib/stdlib/test/unicode_SUITE.erl` | 23 | 23 | 15 | 8 | 0 |
+| `unicode_SUITE.erl` | `lib/stdlib/test/unicode_SUITE.erl` | 23 | 23 | 16 | 7 | 0 |
 | `unicode_util_SUITE.erl` | `lib/stdlib/test/unicode_util_SUITE.erl` | 19 | 19 | 19 | 0 | 0 |
 | `uri_string_SUITE.erl` | `lib/stdlib/test/uri_string_SUITE.erl` | 74 | 74 | 74 | 0 | 0 |
 | `uri_string_property_test_SUITE.erl` | `lib/stdlib/test/uri_string_property_test_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `win32reg_SUITE.erl` | `lib/stdlib/test/win32reg_SUITE.erl` | 8 | 0 | 0 | 0 | 8 |
 | `y2k_SUITE.erl` | `lib/stdlib/test/y2k_SUITE.erl` | 10 | 10 | 10 | 0 | 0 |
-| `zip_SUITE.erl` (did not finish) | `lib/stdlib/test/zip_SUITE.erl` | 17 | 0 | 0 | 0 | 17 |
+| `zip_SUITE.erl` (did not finish) | `lib/stdlib/test/zip_SUITE.erl` | 89 | 0 | 0 | 0 | 89 |
 | `zstd_SUITE.erl` | `lib/stdlib/test/zstd_SUITE.erl` | 14 | 14 | 11 | 3 | 0 |
 | `zzz_SUITE.erl` | `lib/stdlib/test/zzz_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 
@@ -310,13 +310,6 @@ register classification, exactly as a divergence does.
 `erts/emulator/test/beam_SUITE.erl`
 
 - `dream` stopped: **out-of-memory**, after 1 case(s).
-
-**UNCLASSIFIED.** 
-### `bif_SUITE.erl`
-
-`erts/emulator/test/bif_SUITE.erl`
-
-- `dream` stopped: **exit**, after 9 case(s).
 
 **UNCLASSIFIED.** 
 ### `binary_SUITE.erl`
@@ -354,13 +347,6 @@ register classification, exactly as a divergence does.
 - `dream` stopped: **exit**, after 1 case(s).
 
 **UNCLASSIFIED.** 
-### `dirty_bif_SUITE.erl`
-
-`erts/emulator/test/dirty_bif_SUITE.erl`
-
-- `dream` stopped: **exit**, after 12 case(s).
-
-**UNCLASSIFIED.** 
 ### `distribution_SUITE.erl`
 
 `erts/emulator/test/distribution_SUITE.erl`
@@ -368,63 +354,18 @@ register classification, exactly as a divergence does.
 - `dream` stopped: **exit**, after 1 case(s).
 
 **UNCLASSIFIED.** 
-### `dump_SUITE.erl`
+### `efile_SUITE.erl`
 
-`erts/emulator/test/dump_SUITE.erl`
+`erts/emulator/test/efile_SUITE.erl`
 
-- `dream` stopped: **exit**, after 2 case(s).
-
-**ADDRESS.** Common Test is waiting for a case that never answers, and the case is not in
-the process table. The recovered dump shows `test_server:run_test_case_msgloop/1`
-parked in its receive with an empty mailbox, its `test_server_sup:timetrap/4`
-alive alongside it, and every other process in the node correctly waiting; no
-process is running a test case body.
-
-That combination is what makes this a run-level abort rather than one failed
-case: with the case gone and no result sent, `run_test_case_msgloop/1` waits
-forever and the suite cannot advance.
-
-ADDRESS, and deliberately NOT diagnosed further here. An absence in a dump is
-evidence only against a known-healthy shape, and this one has a timetrap still
-alive, which a case killed with its process would normally have taken with it.
-What removed the case process, and why no exit reached `run_test_case_msgloop`,
-needs a re-run under observation rather than a reading of this snapshot.
-### `monitor_SUITE.erl`
-
-`erts/emulator/test/monitor_SUITE.erl`
-
-- `dream` stopped: **exit**, after 22 case(s).
+- `dream` stopped: **exit**, after 1 case(s).
 
 **UNCLASSIFIED.** 
-### `node_container_SUITE.erl`
-
-`erts/emulator/test/node_container_SUITE.erl`
-
-- `dream` stopped: **exit**, after 5 case(s).
-
-**ADDRESS.** DREAM reached `ref_eq`, five cases in, where it used to stop at the first case.
-The recorded abort then stopped in `erts_test_utils:check_node_dist/1`, which
-opens with
-
-    [erlang:garbage_collect(P) || P <- erlang:processes()],
-
-The first reported pid was DREAM's lifecycle-only runtime helper, not a process
-resident on a sibling scheduler. `request_system_task/3` queued the GC signal,
-but the in-slot signal wake drain only scheduled an interpreter task. The
-helper had no such task, so the wake was dropped while the signal stayed
-queued.
-
-The owner-local taskless drain now consumes that signal, with
-`Created/PendingSpawn` classified first so its work stays parked for
-activation. A pinned, bounded one-scheduler differential sweeps every visible
-process with both `garbage_collect/1` and `check_process_code/2` and completes
-like C BEAM. This stored abort is therefore diagnostic history rather than a
-current parity gap. The record stays ADDRESS and partial until the suite is
-rerecorded to discover any later incomplete case.
 ### `port_SUITE.erl`
 
 `erts/emulator/test/port_SUITE.erl`
 
+- `cbeam` stopped: **timeout**, after 33 case(s).
 - `dream` stopped: **exit**, after 4 case(s).
 
 **UNCLASSIFIED.** 
@@ -432,7 +373,7 @@ rerecorded to discover any later incomplete case.
 
 `erts/emulator/test/process_SUITE.erl`
 
-- `dream` stopped: **out-of-memory**, after 16 case(s).
+- `dream` stopped: **exit**, after 28 case(s).
 
 **ADDRESS.** The run is killed for memory before the suite ends, and the recovered output
 names the case boundary rather than a single allocation. Before the kill, the log repeats `{badarg,[{erlang,node,[1],...},{erlang,node,1,[]}]}` from a series of processes, which is `erlang:node/1` called on the INTEGER 1 and correctly refusing it, and `process_SUITE:bump_reductions` fails separately on `{test_case_failed,{small_diff,4}}`. Neither is the abort; both are cases doing their job while the run runs out of memory around them.
@@ -447,7 +388,7 @@ than a reading of this record.
 
 `erts/emulator/test/receive_SUITE.erl`
 
-- `dream` stopped: **exit**, after 17 case(s).
+- `dream` stopped: **exit**, after 10 case(s).
 
 **UNCLASSIFIED.** 
 ### `scheduler_SUITE.erl`
@@ -532,25 +473,11 @@ posture once the timetrap has already fired.
 ADDRESS, and the next step is the cheap one that separates the two: re-run it
 and read thread state from `/proc/<pid>/task/*/stat`. Threads in `R` at 100% CPU
 mean throughput, and cannot mean a missing wakeup.
-### `run_erl_SUITE.erl`
-
-`erts/test/run_erl_SUITE.erl`
-
-- `dream` stopped: **timeout**, after 5 case(s).
-
-**UNCLASSIFIED.** 
-### `code_SUITE.erl`
-
-`lib/kernel/test/code_SUITE.erl`
-
-- `dream` stopped: **exit**, after 15 case(s).
-
-**UNCLASSIFIED.** 
 ### `erl_distribution_SUITE.erl`
 
 `lib/kernel/test/erl_distribution_SUITE.erl`
 
-- `dream` stopped: **exit**, after 9 case(s).
+- `dream` stopped: **out-of-memory**, after 30 case(s).
 
 **ADDRESS.** DREAM reaches nine cases here rather than one, and agrees with the pinned OTP
 on all nine. What ends the run is a different defect and it is DREAM's, not the
@@ -585,13 +512,6 @@ its own, so a `slave` child authenticates with the home cookie against a master
 using the corpus cookie and is rejected. Both engines therefore spend `slave`'s
 32-second timeout and record `{error, timeout}` for the cases that start nodes
 that way. The agreement is real; those cases are not exercised.
-### `file_SUITE.erl`
-
-`lib/kernel/test/file_SUITE.erl`
-
-- `dream` stopped: **exit**, after 8 case(s).
-
-**UNCLASSIFIED.** 
 ### `gen_tcp_misc_SUITE.erl`
 
 `lib/kernel/test/gen_tcp_misc_SUITE.erl`
@@ -610,29 +530,14 @@ that way. The agreement is real; those cases are not exercised.
 
 `lib/kernel/test/init_SUITE.erl`
 
-- `dream` stopped: **timeout**, after 5 case(s).
+- `dream` stopped: **exit**, after 5 case(s).
 
 **UNCLASSIFIED.** 
-### `os_SUITE.erl`
+### `socket_SUITE.erl`
 
-`lib/kernel/test/os_SUITE.erl`
+`lib/kernel/test/socket_SUITE.erl`
 
-- `dream` stopped: **out-of-memory**, after 15 case(s).
-
-**ADDRESS.** The run is killed for memory before the suite ends, and the recovered output
-names the case boundary rather than a single allocation. Three cases fail on the way: `os:cmd/1` raises `badarg`, `background_command` exceeds a 5 s timetrap, and `close_stdin` matches against a `/bin/sh: line 1:` diagnostic it did not expect. The `os:cmd/1` badarg is worth re-checking first rather than assuming: the deep-list refusal that used to fail this family has since been fixed, so a badarg surviving that fix is either a different argument shape or a stale recording.
-
-ADDRESS. The 15 to 16 cases recovered above are real measurements and are kept;
-the abort is not attributed to any one of them, because the harness records
-out-of-memory against the RUN. What is not yet established is whether one case
-allocates without bound or the node's footprint grows across cases, and those
-need different fixes, so the next step is a re-run watching RSS per case rather
-than a reading of this record.
-### `dets_SUITE.erl`
-
-`lib/stdlib/test/dets_SUITE.erl`
-
-- `dream` stopped: **exit**, after 33 case(s).
+- `dream` stopped: **timeout**, after 76 case(s).
 
 **UNCLASSIFIED.** 
 ### `ets_SUITE.erl`
@@ -720,11 +625,18 @@ so the call never gets its reply and the suite cannot advance past it.
 Same family as the `hibernate/3` gap that keeps `ets_SUITE` unrecorded. The
 13 cases recovered above are real and are kept, but they are not agreement:
 the run measured nothing end to end.
+### `shell_SUITE.erl`
+
+`lib/stdlib/test/shell_SUITE.erl`
+
+- `dream` stopped: **exit**, after 30 case(s).
+
+**UNCLASSIFIED.** 
 ### `zip_SUITE.erl`
 
 `lib/stdlib/test/zip_SUITE.erl`
 
-- `dream` stopped: **exit**, after 17 case(s).
+- `dream` stopped: **exit**, after 89 case(s).
 
 **ADDRESS.** Three processes are `Runnable` with NO TASK while the boot driver reports the
 run queue DRAINED, and those two statements cannot both be true. The recovered
@@ -769,17 +681,27 @@ still needs proof either way.
 - **`pollset_size`** — UNCLASSIFIED. 
 - **`used_thread_specific_events`** — UNCLASSIFIED. 
 
-### `after_SUITE.erl`
-
-`erts/emulator/test/after_SUITE.erl`
-
-- **`receive_after_errors`** — UNCLASSIFIED. 
-
 ### `alloc_SUITE.erl`
 
 `erts/emulator/test/alloc_SUITE.erl`
 
+- **`basic`** — UNCLASSIFIED. 
+- **`bucket_index`** — UNCLASSIFIED. 
+- **`bucket_mask`** — UNCLASSIFIED. 
+- **`coalesce`** — UNCLASSIFIED. 
+- **`cpool`** — UNCLASSIFIED. 
 - **`cpool_opt`** — UNCLASSIFIED. 
+- **`migration`** — UNCLASSIFIED. 
+- **`mseg_clear_cache`** — UNCLASSIFIED. 
+- **`rbtree`** — UNCLASSIFIED. 
+- **`realloc_copy`** — UNCLASSIFIED. 
+- **`threads`** — UNCLASSIFIED. 
+
+### `async_ports_SUITE.erl`
+
+`erts/emulator/test/async_ports_SUITE.erl`
+
+- **`permanent_busy_test`** — UNCLASSIFIED. 
 
 ### `atomics_SUITE.erl`
 
@@ -789,6 +711,30 @@ still needs proof either way.
 - **`error_info`** — UNCLASSIFIED. 
 - **`signed`** — UNCLASSIFIED. 
 - **`unsigned`** — UNCLASSIFIED. 
+
+### `bif_SUITE.erl`
+
+`erts/emulator/test/bif_SUITE.erl`
+
+- **`display_string`** — UNCLASSIFIED. 
+- **`doctests`** — UNCLASSIFIED. 
+- **`erl_crash_dump_bytes`** — UNCLASSIFIED. 
+- **`erlang_halt`** — UNCLASSIFIED. 
+- **`error_stacktrace`** — UNCLASSIFIED. 
+- **`error_stacktrace_during_call_trace`** — UNCLASSIFIED. 
+- **`external_fun_apply3`** — UNCLASSIFIED. 
+- **`fixed_apply_badarg`** — UNCLASSIFIED. 
+- **`group_leader_prio`** — UNCLASSIFIED. 
+- **`group_leader_prio_dirty`** — UNCLASSIFIED. 
+- **`halt_flush_timeout`** — UNCLASSIFIED. 
+- **`is_builtin`** — UNCLASSIFIED. 
+- **`is_integer_3_test`** — UNCLASSIFIED. 
+- **`is_process_alive_signal_from`** — UNCLASSIFIED. 
+- **`min_max`** — UNCLASSIFIED. 
+- **`node_1`** — UNCLASSIFIED. 
+- **`shadow_comments`** — UNCLASSIFIED. 
+- **`t_binary_to_atom`** — UNCLASSIFIED. 
+- **`test_length`** — UNCLASSIFIED. 
 
 ### `big_SUITE.erl`
 
@@ -886,23 +832,27 @@ too-general claim.
 
 `erts/emulator/test/call_trace_SUITE.erl`
 
-- **`basic`** — UNCLASSIFIED. 
 - **`bit_syntax`** — UNCLASSIFIED. 
+- **`bit_syntax #2`** — UNCLASSIFIED. 
 - **`change_pam`** — UNCLASSIFIED. 
+- **`change_pam #2`** — UNCLASSIFIED. 
 - **`deep_exception`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`errors`** — UNCLASSIFIED. 
+- **`deep_exception #2`** — UNCLASSIFIED. 
+- **`errors #2`** — UNCLASSIFIED. 
 - **`exception_nocatch`** — UNCLASSIFIED. 
+- **`exception_nocatch #2`** — UNCLASSIFIED. 
 - **`exception_trace`** — UNCLASSIFIED. 
+- **`exception_trace #2`** — UNCLASSIFIED. 
 - **`flags`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
+- **`flags #2`** — UNCLASSIFIED. 
 - **`on_load`** — UNCLASSIFIED. 
-- **`pam`** — UNCLASSIFIED. 
-- **`pam_prefix`** — UNCLASSIFIED. 
+- **`on_load #2`** — UNCLASSIFIED. 
 - **`process_specs`** — UNCLASSIFIED. 
+- **`process_specs #2`** — UNCLASSIFIED. 
 - **`return_trace`** — UNCLASSIFIED. 
+- **`return_trace #2`** — UNCLASSIFIED. 
 - **`upgrade`** — UNCLASSIFIED. 
+- **`upgrade #2`** — UNCLASSIFIED. 
 
 ### `code_parallel_load_SUITE.erl`
 
@@ -924,7 +874,6 @@ too-general claim.
 `erts/emulator/test/crypto_SUITE.erl`
 
 - **`misc_errors`** — UNCLASSIFIED. 
-- **`random_lists`** — UNCLASSIFIED. 
 
 ### `ddll_SUITE.erl`
 
@@ -964,6 +913,24 @@ too-general claim.
 - **`ipv6`** — UNCLASSIFIED. 
 - **`packet_size`** — UNCLASSIFIED. 
 - **`ssl`** — UNCLASSIFIED. 
+
+### `dirty_bif_SUITE.erl`
+
+`erts/emulator/test/dirty_bif_SUITE.erl`
+
+- **`code_purge`** — UNCLASSIFIED. 
+- **`dirty_bif`** — UNCLASSIFIED. 
+- **`dirty_bif_exception`** — UNCLASSIFIED. 
+- **`dirty_bif_multischedule`** — UNCLASSIFIED. 
+- **`dirty_bif_multischedule_exception`** — UNCLASSIFIED. 
+- **`dirty_call_while_terminated`** — UNCLASSIFIED. 
+- **`dirty_heap_access`** — UNCLASSIFIED. 
+- **`dirty_process_info`** — UNCLASSIFIED. 
+- **`dirty_process_register`** — UNCLASSIFIED. 
+- **`dirty_process_trace`** — UNCLASSIFIED. 
+- **`dirty_scheduler_exit`** — UNCLASSIFIED. 
+- **`otp_15688`** — UNCLASSIFIED. 
+- **`suspend_process`** — UNCLASSIFIED. 
 
 ### `dirty_nif_SUITE.erl`
 
@@ -1046,11 +1013,14 @@ too-general claim.
 - **`z_test #4`** — UNCLASSIFIED. 
 - **`zero_extended_marker_garb_drv`** — UNCLASSIFIED. 
 
-### `efile_SUITE.erl`
+### `dump_SUITE.erl`
 
-`erts/emulator/test/efile_SUITE.erl`
+`erts/emulator/test/dump_SUITE.erl`
 
-- **`iter_max_files`** — UNCLASSIFIED. 
+- **`exiting_dump`** — UNCLASSIFIED. 
+- **`free_dump`** — UNCLASSIFIED. 
+- **`heart_dump`** — UNCLASSIFIED. 
+- **`signal_abort`** — UNCLASSIFIED. 
 
 ### `erl_debugger_SUITE.erl`
 
@@ -1112,6 +1082,7 @@ ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
 question this suite raises is not whether individual entry points behave, but
 whether DREAM should be claiming support at all until they do: answering
 `supported` and then failing the group hook is the worst of both.
+- **`test_bps_work_with_inlined_functions`** — UNCLASSIFIED. 
 - **`test_bps_work_with_large_number_of_live_xregs`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
 raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
 this file records cases Common Test never started.
@@ -1463,6 +1434,14 @@ question this suite raises is not whether individual entry points behave, but
 whether DREAM should be claiming support at all until they do: answering
 `supported` and then failing the group hook is the worst of both.
 
+### `erl_drv_thread_SUITE.erl`
+
+`erts/emulator/test/erl_drv_thread_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`rwlock`** — UNCLASSIFIED. 
+- **`tsd`** — UNCLASSIFIED. 
+
 ### `erl_link_SUITE.erl`
 
 `erts/emulator/test/erl_link_SUITE.erl`
@@ -1613,6 +1592,12 @@ rather than a new divergence.
 - **`term_type`** — ADDRESS. erts_debug:term_type/1 reports DREAM's own term classification where the suite expects C BEAM's. Some answers are reproducible from DREAM's representation and some name C BEAM layouts that do not exist here; needs a per-answer comparison before it is split between ADDRESS and OUT-OF-DOMAIN.
 - **`test_size`** — DEFERRED. erts_debug:size/1 counts C BEAM Eterm words. DREAM's representation does not match that layout, which the crate's own scope doc already records as a documented approximation: the BEAM-compatible contract is a finite non-negative word count, not an exact match.
 
+### `estone_SUITE.erl`
+
+`erts/emulator/test/estone_SUITE.erl`
+
+- **`estone`** — UNCLASSIFIED. 
+
 ### `exception_SUITE.erl`
 
 `erts/emulator/test/exception_SUITE.erl`
@@ -1626,6 +1611,8 @@ rather than a new divergence.
 `erts/emulator/test/float_SUITE.erl`
 
 - **`arith`** — UNCLASSIFIED. 
+- **`fp_drv`** — UNCLASSIFIED. 
+- **`fp_drv_thread`** — UNCLASSIFIED. 
 
 ### `fun_SUITE.erl`
 
@@ -1633,8 +1620,6 @@ rather than a new divergence.
 
 - **`fun_to_port`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
 - **`ordering`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
-- **`spurious_badfun`** — ADDRESS. A fun that OTP calls raises {badfun, _} on DREAM. Not yet isolated.
-- **`t_arity`** — ADDRESS. Not yet isolated.
 
 ### `gc_SUITE.erl`
 
@@ -1867,6 +1852,7 @@ it are two different decisions, and only the first is settled.
 
 `erts/emulator/test/list_bif_SUITE.erl`
 
+- **`t_list_to_ext_pidportref`** — UNCLASSIFIED. 
 - **`t_list_to_port`** — ADDRESS. Timed out inside io_lib:chars_length while rendering a port. DREAM has no boot-time port (see the guard_SUITE and fun_SUITE entries), so the case is working with a port list OTP does not produce — check whether the timeout is a consequence of that before treating it as an io_lib throughput problem.
 
 ### `map_SUITE.erl`
@@ -1886,29 +1872,38 @@ it are two different decisions, and only the first is settled.
 
 `erts/emulator/test/match_spec_SUITE.erl`
 
+- **`bad_match_spec_bin`** — UNCLASSIFIED. 
 - **`caller_and_return_to`** — UNCLASSIFIED. 
+- **`caller_and_return_to #2`** — UNCLASSIFIED. 
 - **`destructive_in_test_bif`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
 - **`faulty_seq_trace`** — UNCLASSIFIED. 
 - **`guard_bifs`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
 - **`ms_trace2`** — UNCLASSIFIED. 
+- **`ms_trace2 #2`** — UNCLASSIFIED. 
 - **`ms_trace3`** — UNCLASSIFIED. 
+- **`ms_trace3 #2`** — UNCLASSIFIED. 
 - **`ms_trace_dead`** — UNCLASSIFIED. 
-- **`otp_9422`** — UNCLASSIFIED. 
+- **`ms_trace_dead #2`** — UNCLASSIFIED. 
 - **`silent`** — UNCLASSIFIED. 
+- **`silent #2`** — UNCLASSIFIED. 
 - **`silent_no_ms`** — UNCLASSIFIED. 
-- **`silent_test`** — UNCLASSIFIED. 
+- **`silent_no_ms #2`** — UNCLASSIFIED. 
 - **`test_1`** — UNCLASSIFIED. 
-- **`test_2`** — UNCLASSIFIED. 
+- **`test_1 #2`** — UNCLASSIFIED. 
 - **`test_3`** — UNCLASSIFIED. 
+- **`test_3 #2`** — UNCLASSIFIED. 
 - **`test_4a`** — UNCLASSIFIED. 
+- **`test_4a #2`** — UNCLASSIFIED. 
 - **`test_4b`** — UNCLASSIFIED. 
+- **`test_4b #2`** — UNCLASSIFIED. 
 - **`test_5a`** — UNCLASSIFIED. 
+- **`test_5a #2`** — UNCLASSIFIED. 
 - **`test_5b`** — UNCLASSIFIED. 
+- **`test_5b #2`** — UNCLASSIFIED. 
 - **`test_6`** — UNCLASSIFIED. 
+- **`test_6 #2`** — UNCLASSIFIED. 
 - **`trace_control_word`** — UNCLASSIFIED. 
+- **`trace_control_word #2`** — UNCLASSIFIED. 
 
 ### `message_queue_data_SUITE.erl`
 
@@ -1923,6 +1918,18 @@ it are two different decisions, and only the first is settled.
 
 - **`native`** — UNCLASSIFIED. 
 - **`nifs`** — UNCLASSIFIED. 
+
+### `monitor_SUITE.erl`
+
+`erts/emulator/test/monitor_SUITE.erl`
+
+- **`demon_2`** — UNCLASSIFIED. 
+- **`demon_e_1`** — UNCLASSIFIED. 
+- **`down_on_alias_gh5310`** — UNCLASSIFIED. 
+- **`mixer`** — UNCLASSIFIED. 
+- **`mon_2`** — UNCLASSIFIED. 
+- **`monitor_3_noproc_gh6185`** — UNCLASSIFIED. 
+- **`monitor_time_offset`** — UNCLASSIFIED. 
 
 ### `mtx_SUITE.erl`
 
@@ -1946,6 +1953,36 @@ it are two different decisions, and only the first is settled.
 - **`external_term_format`** — UNCLASSIFIED. 
 - **`records_module`** — UNCLASSIFIED. 
 
+### `nif_SUITE.erl`
+
+`erts/emulator/test/nif_SUITE.erl`
+
+- **`t_call_nif_early`** — UNCLASSIFIED. 
+- **`t_load_race`** — UNCLASSIFIED. 
+
+### `node_container_SUITE.erl`
+
+`erts/emulator/test/node_container_SUITE.erl`
+
+- **`cmp`** — UNCLASSIFIED. 
+- **`dist_entry_gc`** — UNCLASSIFIED. 
+- **`dist_link_refc`** — UNCLASSIFIED. 
+- **`dist_monitor_refc`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`ets_refc`** — UNCLASSIFIED. 
+- **`iter_max_procs`** — UNCLASSIFIED. 
+- **`magic_ref`** — UNCLASSIFIED. 
+- **`match_spec_refc`** — UNCLASSIFIED. 
+- **`node_controller_refc`** — UNCLASSIFIED. 
+- **`node_table_gc`** — UNCLASSIFIED. 
+- **`persistent_term`** — UNCLASSIFIED. 
+- **`pid_wrap`** — UNCLASSIFIED. 
+- **`port_wrap`** — UNCLASSIFIED. 
+- **`ref_eq`** — UNCLASSIFIED. 
+- **`round_trip_eq`** — UNCLASSIFIED. 
+- **`term_to_binary_to_term_eq`** — UNCLASSIFIED. 
+- **`timer_refc`** — UNCLASSIFIED. 
+
 ### `nofrag_SUITE.erl`
 
 `erts/emulator/test/nofrag_SUITE.erl`
@@ -1953,7 +1990,6 @@ it are two different decisions, and only the first is settled.
 - **`debug_breakpoint`** — ADDRESS. Not yet isolated.
 - **`end_per_suite`** — ADDRESS. Fails as a consequence of the cases before it in this suite, not on its own; re-check once they are closed.
 - **`error_handler_apply`** — ADDRESS. A custom process_flag(error_handler, Mod) handler reached through apply/3. DREAM consults a custom handler only on the non-tail CallExt path, so a tail call or a dynamic apply never reaches it — the same gap noted when '$handle_undefined_function'/2 landed. Installing a handler frame on a tail call has to reconcile with the discarded CP.
-- **`error_handler_fun`** — ADDRESS. As error_handler_apply, reached through a fun call rather than apply/3.
 
 ### `op_SUITE.erl`
 
@@ -1961,12 +1997,19 @@ it are two different decisions, and only the first is settled.
 
 - **`complex_relop`** — DEFERRED. Timed out inside compile:do_compile, not on an operator result: the case compiles and runs a generated module per operator pair, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. A throughput matter owned by the performance and runtime-architecture programs, not an operator-semantics divergence.
 
+### `os_signal_SUITE.erl`
+
+`erts/emulator/test/os_signal_SUITE.erl`
+
+- **`init_per_suite`** — UNCLASSIFIED. 
+
 ### `persistent_term_SUITE.erl`
 
 `erts/emulator/test/persistent_term_SUITE.erl`
 
 - **`basic`** — UNCLASSIFIED. 
 - **`collisions`** — UNCLASSIFIED. 
+- **`destruction`** — UNCLASSIFIED. 
 - **`get_all_race`** — UNCLASSIFIED. 
 - **`get_put_colliding_bucket`** — UNCLASSIFIED. 
 - **`get_trapping`** — UNCLASSIFIED. 
@@ -1987,7 +2030,12 @@ it are two different decisions, and only the first is settled.
 
 `erts/emulator/test/port_bif_SUITE.erl`
 
-- **`port_info_race`** — UNCLASSIFIED. 
+- **`command`** — UNCLASSIFIED. 
+- **`connect`** — UNCLASSIFIED. 
+- **`control`** — UNCLASSIFIED. 
+- **`echo_to_busy`** — UNCLASSIFIED. 
+- **`port_info1`** — UNCLASSIFIED. 
+- **`port_info2`** — UNCLASSIFIED. 
 
 ### `port_trace_SUITE.erl`
 
@@ -2054,6 +2102,12 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 `erts/emulator/test/save_calls_SUITE.erl`
 
 - **`save_calls_1`** — UNCLASSIFIED. 
+
+### `send_term_SUITE.erl`
+
+`erts/emulator/test/send_term_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
 
 ### `sensitive_SUITE.erl`
 
@@ -2240,6 +2294,12 @@ disclosure rather than a cosmetic difference.
 
 `erts/emulator/test/signal_SUITE.erl`
 
+- **`busy_dist_demonitor_signal`** — UNCLASSIFIED. 
+- **`busy_dist_down_signal`** — UNCLASSIFIED. 
+- **`busy_dist_exit_signal`** — UNCLASSIFIED. 
+- **`busy_dist_spawn_reply_signal`** — UNCLASSIFIED. 
+- **`busy_dist_unlink_ack_signal`** — UNCLASSIFIED. 
+- **`contended_signal_handling`** — UNCLASSIFIED. 
 - **`copy_literal_area_signal_basic`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
 each family trips rather than lumped, because they are separate fixes.
 
@@ -2366,6 +2426,8 @@ ADDRESS. The `priority_messages` family is the one to read first, because it is
 not a divergence in signal ORDER at all: the suite asks whether the feature is
 on and is told no, so those four cases have never tested ordering in either
 direction.
+- **`dirty_signal_handling_race`** — UNCLASSIFIED. 
+- **`dirty_signal_handling_race_dirty_access`** — UNCLASSIFIED. 
 - **`monitor_named_order_local`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
 each family trips rather than lumped, because they are separate fixes.
 
@@ -2403,78 +2465,6 @@ not a divergence in signal ORDER at all: the suite asks whether the feature is
 on and is told no, so those four cases have never tested ordering in either
 direction.
 - **`monitor_nodes_order`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
-each family trips rather than lumped, because they are separate fixes.
-
-Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
-`simultaneous_signals_*` families, so a signal count comes back 3 where the
-case expects another number. Four `move_msgs_off_heap_signal_*` cases match
-`{badmatch, true}`. Four `priority_messages_*` cases get
-`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
-as OFF rather than a wrong result: priority messages are not enabled here.
-Three `busy_dist_*_signal` cases raise `badarg` outright. Three
-`contended_signal_handling` and `dirty_signal_handling_race*` cases match
-`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
-raise `badarg` inside the suite's own helper.
-
-ADDRESS. The `priority_messages` family is the one to read first, because it is
-not a divergence in signal ORDER at all: the suite asks whether the feature is
-on and is told no, so those four cases have never tested ordering in either
-direction.
-- **`move_msgs_off_heap_signal_basic`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
-each family trips rather than lumped, because they are separate fixes.
-
-Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
-`simultaneous_signals_*` families, so a signal count comes back 3 where the
-case expects another number. Four `move_msgs_off_heap_signal_*` cases match
-`{badmatch, true}`. Four `priority_messages_*` cases get
-`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
-as OFF rather than a wrong result: priority messages are not enabled here.
-Three `busy_dist_*_signal` cases raise `badarg` outright. Three
-`contended_signal_handling` and `dirty_signal_handling_race*` cases match
-`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
-raise `badarg` inside the suite's own helper.
-
-ADDRESS. The `priority_messages` family is the one to read first, because it is
-not a divergence in signal ORDER at all: the suite asks whether the feature is
-on and is told no, so those four cases have never tested ordering in either
-direction.
-- **`move_msgs_off_heap_signal_exit`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
-each family trips rather than lumped, because they are separate fixes.
-
-Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
-`simultaneous_signals_*` families, so a signal count comes back 3 where the
-case expects another number. Four `move_msgs_off_heap_signal_*` cases match
-`{badmatch, true}`. Four `priority_messages_*` cases get
-`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
-as OFF rather than a wrong result: priority messages are not enabled here.
-Three `busy_dist_*_signal` cases raise `badarg` outright. Three
-`contended_signal_handling` and `dirty_signal_handling_race*` cases match
-`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
-raise `badarg` inside the suite's own helper.
-
-ADDRESS. The `priority_messages` family is the one to read first, because it is
-not a divergence in signal ORDER at all: the suite asks whether the feature is
-on and is told no, so those four cases have never tested ordering in either
-direction.
-- **`move_msgs_off_heap_signal_recv`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
-each family trips rather than lumped, because they are separate fixes.
-
-Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
-`simultaneous_signals_*` families, so a signal count comes back 3 where the
-case expects another number. Four `move_msgs_off_heap_signal_*` cases match
-`{badmatch, true}`. Four `priority_messages_*` cases get
-`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
-as OFF rather than a wrong result: priority messages are not enabled here.
-Three `busy_dist_*_signal` cases raise `badarg` outright. Three
-`contended_signal_handling` and `dirty_signal_handling_race*` cases match
-`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
-raise `badarg` inside the suite's own helper.
-
-ADDRESS. The `priority_messages` family is the one to read first, because it is
-not a divergence in signal ORDER at all: the suite asks whether the feature is
-on and is told no, so those four cases have never tested ordering in either
-direction.
-- **`move_msgs_off_heap_signal_recv_exit`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
 each family trips rather than lumped, because they are separate fixes.
 
 Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
@@ -2731,12 +2721,20 @@ direction.
 
 `erts/emulator/test/small_SUITE.erl`
 
+- **`addition`** — UNCLASSIFIED. 
+- **`division`** — UNCLASSIFIED. 
+- **`mul_add`** — UNCLASSIFIED. 
+- **`multiplication`** — UNCLASSIFIED. 
+- **`subtraction`** — UNCLASSIFIED. 
+- **`test_bitwise`** — UNCLASSIFIED. 
+- **`test_bsl`** — UNCLASSIFIED. 
 - **`test_bsr`** — DEFERRED. Timed out inside compile:do_compile, not on a small-integer result: the case builds and loads a module per shift amount through merl, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. Same shape as op_SUITE:complex_relop. A throughput matter owned by the performance and runtime-architecture programs.
 
 ### `smoke_test_SUITE.erl`
 
 `erts/emulator/test/smoke_test_SUITE.erl`
 
+- **`boot_combo`** — UNCLASSIFIED. 
 - **`native_atomics`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 
 ### `statistics_SUITE.erl`
@@ -2745,7 +2743,6 @@ direction.
 
 - **`msb_scheduler_wall_time`** — UNCLASSIFIED. 
 - **`run_queues_lengths_active_tasks`** — UNCLASSIFIED. 
-- **`runtime_update`** — UNCLASSIFIED. 
 - **`scheduler_wall_time`** — UNCLASSIFIED. 
 - **`scheduler_wall_time_all`** — UNCLASSIFIED. 
 - **`wall_clock_sanity`** — UNCLASSIFIED. 
@@ -2756,12 +2753,12 @@ direction.
 
 - **`ets_limit`** — UNCLASSIFIED. 
 - **`memory`** — UNCLASSIFIED. 
-- **`process_count`** — UNCLASSIFIED. 
 
 ### `system_profile_SUITE.erl`
 
 `erts/emulator/test/system_profile_SUITE.erl`
 
+- **`runnable_ports`** — UNCLASSIFIED. 
 - **`runnable_procs`** — UNCLASSIFIED. 
 
 ### `time_SUITE.erl`
@@ -2799,17 +2796,6 @@ itself refusing an argument OTP accepts, and they are the ones to isolate
 first, because the six helper-frame rows are likely downstream of the same
 refusal.
 - **`cleanup`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
-own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
-`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
-`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
-`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
-matches `true` against something else.
-
-ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
-itself refusing an argument OTP accepts, and they are the ones to isolate
-first, because the six helper-frame rows are likely downstream of the same
-refusal.
-- **`huge_timeout`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
 own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
 `same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
 `erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
@@ -2913,34 +2899,6 @@ refusal.
 
 `erts/emulator/test/trace_SUITE.erl`
 
-- **`bad_flag`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`cpu_timestamp`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
 - **`dist_procs_trace`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -2955,64 +2913,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`end_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_suite`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
-- **`erl_704`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`dist_procs_trace #2`** — UNCLASSIFIED. 
 - **`existing_clear`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3027,36 +2928,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`init_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`existing_clear #2`** — UNCLASSIFIED. 
 - **`link_receive_call_correlation`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3071,34 +2943,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`more_system_monitor_args`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`ms_excessive_nesting`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`link_receive_call_correlation #2`** — UNCLASSIFIED. 
 - **`new_clear`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3113,6 +2958,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`new_clear #2`** — UNCLASSIFIED. 
 - **`procs_trace`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3127,6 +2973,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`procs_trace #2`** — UNCLASSIFIED. 
 - **`receive_trace`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3141,6 +2988,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`receive_trace #2`** — UNCLASSIFIED. 
 - **`receive_trace_non_fetching_receiver`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3155,6 +3003,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`receive_trace_non_fetching_receiver #2`** — UNCLASSIFIED. 
 - **`receive_trace_priority_messages`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3169,20 +3018,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`self_send`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`receive_trace_priority_messages #2`** — UNCLASSIFIED. 
 - **`send_trace`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3197,90 +3033,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`set_on_first_link`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`set_on_first_spawn`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`set_on_link`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`set_on_spawn`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`suspend`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`suspend_exit`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`send_trace #2`** — UNCLASSIFIED. 
 - **`suspend_opts`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3295,34 +3048,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`suspend_waiting`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`suspender_exit`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`suspend_opts #2`** — UNCLASSIFIED. 
 - **`system_monitor_args`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3337,20 +3063,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`system_monitor_badargs`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`system_monitor_args #2`** — UNCLASSIFIED. 
 - **`system_monitor_large_heap_1`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3365,6 +3078,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`system_monitor_large_heap_1 #2`** — UNCLASSIFIED. 
 - **`system_monitor_large_heap_2`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3379,6 +3093,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`system_monitor_large_heap_2 #2`** — UNCLASSIFIED. 
 - **`system_monitor_long_gc_1`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3393,6 +3108,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`system_monitor_long_gc_1 #2`** — UNCLASSIFIED. 
 - **`system_monitor_long_gc_2`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3407,34 +3123,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`system_monitor_long_message_queue`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`system_monitor_long_message_queue_ignore`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`system_monitor_long_gc_2 #2`** — UNCLASSIFIED. 
 - **`system_monitor_long_schedule`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -3449,6 +3138,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`system_monitor_long_schedule #2`** — UNCLASSIFIED. 
 - **`timeout_trace`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3463,6 +3153,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`timeout_trace #2`** — UNCLASSIFIED. 
 - **`trace_delivered`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3477,127 +3168,12 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`trace_info_badarg`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`tracer_die`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`trap_exit_self_receive`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`trace_delivered #2`** — UNCLASSIFIED. 
 
 ### `trace_bif_SUITE.erl`
 
 `erts/emulator/test/trace_bif_SUITE.erl`
 
-- **`end_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_suite`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
-- **`init_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
 - **`trace_bif`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3612,6 +3188,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`trace_bif #2`** — UNCLASSIFIED. 
 - **`trace_bif_local`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3626,6 +3203,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`trace_bif_local #2`** — UNCLASSIFIED. 
 - **`trace_bif_return`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3640,6 +3218,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`trace_bif_return #2`** — UNCLASSIFIED. 
 - **`trace_bif_timestamp`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3654,6 +3233,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`trace_bif_timestamp #2`** — UNCLASSIFIED. 
 - **`trace_bif_timestamp_local`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3668,34 +3248,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`trace_info_old_code`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`trace_on_and_off`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`trace_bif_timestamp_local #2`** — UNCLASSIFIED. 
 
 ### `trace_call_count_SUITE.erl`
 
@@ -3715,43 +3268,12 @@ read back is `false`.
 ADDRESS, and the same item as the meta breakpoint limit already recorded in
 `docs/design/observability/beam-observability-surface.md`. This suite is now
 the case that pins it.
-- **`on_and_off`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-The case now runs. `trace:send/3` answers 1, so `trace_sessions:init_group/2`
-completes and this is a real measurement rather than a skip.
-
-It fails at line 192, `{call_count,false} = erlang:trace_info({?MODULE,seq,3},
-call_count)`, where DREAM answers `{call_count,0}`. The preceding lines arm the
-global wildcard `{'_','_','_'}` with `[call_count]` and then clear the narrower
-`{?MODULE,seq,'_'}`. OTP installs a breakpoint per FUNCTION, so clearing the
-narrow pattern removes `seq/3`'s breakpoint outright and the read back is
-`false`. DREAM stores patterns as KEYS and resolves a read by probing exact,
-then arity wildcard, then function wildcard, then catch all, so the surviving
-`{'_','_','_'}` key still covers `seq/3` and answers with its zeroed counter.
-
-ADDRESS. The observable is exactly this pair: `false` means no breakpoint,
-`0` means a breakpoint that has not counted yet, and the two are not
-interchangeable. Closing it means a narrower clear masking a broader pattern
-for the functions it names, rather than the key table alone deciding coverage.
+- **`combo #2`** — UNCLASSIFIED. 
 
 ### `trace_call_memory_SUITE.erl`
 
 `erts/emulator/test/trace_call_memory_SUITE.erl`
 
-- **`basic`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
 - **`big_words`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3766,20 +3288,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`conflict_traces`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`big_words #2`** — UNCLASSIFIED. 
 - **`delayed_gc`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3794,80 +3303,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`end_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_suite`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
-- **`init_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`delayed_gc #2`** — UNCLASSIFIED. 
 - **`late_trace`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3882,6 +3318,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`late_trace #2`** — UNCLASSIFIED. 
 - **`message`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3896,6 +3333,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`message #2`** — UNCLASSIFIED. 
 - **`on_load`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3910,6 +3348,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`on_load #2`** — UNCLASSIFIED. 
 - **`parallel_map`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3924,6 +3363,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`parallel_map #2`** — UNCLASSIFIED. 
 - **`skip`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3938,6 +3378,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`skip #2`** — UNCLASSIFIED. 
 - **`spawn_memory`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3952,6 +3393,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`spawn_memory #2`** — UNCLASSIFIED. 
 - **`spawn_memory_lambda`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -3966,95 +3408,12 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`trace_all`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`spawn_memory_lambda #2`** — UNCLASSIFIED. 
 
 ### `trace_call_time_SUITE.erl`
 
 `erts/emulator/test/trace_call_time_SUITE.erl`
 
-- **`apply_bif_bug`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`basic`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`bif`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`called_function`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`catch_crash`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
 - **`combo`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4069,6 +3428,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`combo #2`** — UNCLASSIFIED. 
 - **`dead_tracer`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4083,108 +3443,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`disable_ongoing`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_suite`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
-- **`info`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`init_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`dead_tracer #2`** — UNCLASSIFIED. 
 - **`nif`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -4199,34 +3458,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
-- **`on_and_off`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`pause_and_restart`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`nif #2`** — UNCLASSIFIED. 
 - **`reset`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4241,20 +3473,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`return_stop`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`reset #2`** — UNCLASSIFIED. 
 - **`scheduling`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4269,6 +3488,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`scheduling #2`** — UNCLASSIFIED. 
 - **`trace_info_killed`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4283,20 +3503,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`trace_info_noblock`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+- **`trace_info_killed #2`** — UNCLASSIFIED. 
 
 ### `trace_local_SUITE.erl`
 
@@ -4316,92 +3523,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`bit_syntax`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`concurrency`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`delete`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_suite`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`basic #2`** — UNCLASSIFIED. 
 - **`exception`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4416,6 +3538,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception #2`** — UNCLASSIFIED. 
 - **`exception_apply`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4430,6 +3553,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_apply #2`** — UNCLASSIFIED. 
 - **`exception_apply_function`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4444,6 +3568,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_apply_function #2`** — UNCLASSIFIED. 
 - **`exception_function`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4458,6 +3583,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_function #2`** — UNCLASSIFIED. 
 - **`exception_meta`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4472,6 +3598,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_meta #2`** — UNCLASSIFIED. 
 - **`exception_meta_apply`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4486,6 +3613,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_meta_apply #2`** — UNCLASSIFIED. 
 - **`exception_meta_apply_function`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4500,6 +3628,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_meta_apply_function #2`** — UNCLASSIFIED. 
 - **`exception_meta_function`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4514,6 +3643,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_meta_function #2`** — UNCLASSIFIED. 
 - **`exception_meta_nocatch`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4528,6 +3658,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_meta_nocatch #2`** — UNCLASSIFIED. 
 - **`exception_meta_nocatch_apply`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4542,6 +3673,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_meta_nocatch_apply #2`** — UNCLASSIFIED. 
 - **`exception_meta_nocatch_apply_function`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4556,6 +3688,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_meta_nocatch_apply_function #2`** — UNCLASSIFIED. 
 - **`exception_meta_nocatch_function`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4570,6 +3703,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_meta_nocatch_function #2`** — UNCLASSIFIED. 
 - **`exception_nocatch`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4584,6 +3718,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_nocatch #2`** — UNCLASSIFIED. 
 - **`exception_nocatch_apply`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4598,6 +3733,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_nocatch_apply #2`** — UNCLASSIFIED. 
 - **`exception_nocatch_apply_function`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4612,6 +3748,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`exception_nocatch_apply_function #2`** — UNCLASSIFIED. 
 - **`exception_nocatch_function`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4626,50 +3763,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`info`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`init_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`exception_nocatch_function #2`** — UNCLASSIFIED. 
 - **`on_and_off`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4684,6 +3778,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`on_and_off #2`** — UNCLASSIFIED. 
 - **`return`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4698,6 +3793,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`return #2`** — UNCLASSIFIED. 
 - **`stack_grow`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4712,6 +3808,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`stack_grow #2`** — UNCLASSIFIED. 
 - **`systematic_on_off`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4726,6 +3823,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`systematic_on_off #2`** — UNCLASSIFIED. 
 
 ### `trace_meta_SUITE.erl`
 
@@ -4745,6 +3843,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`basic #2`** — UNCLASSIFIED. 
 - **`combo`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4759,50 +3858,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`end_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_suite`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`combo #2`** — UNCLASSIFIED. 
 - **`info`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4817,36 +3873,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
-- **`init_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`info #2`** — UNCLASSIFIED. 
 - **`nosilent`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4861,6 +3888,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`nosilent #2`** — UNCLASSIFIED. 
 - **`on_and_off`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4875,6 +3903,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`on_and_off #2`** — UNCLASSIFIED. 
 - **`return`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4889,6 +3918,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`return #2`** — UNCLASSIFIED. 
 - **`stack_grow`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4903,6 +3933,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`stack_grow #2`** — UNCLASSIFIED. 
 - **`tracer`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -4917,85 +3948,12 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`tracer #2`** — UNCLASSIFIED. 
 
 ### `trace_nif_SUITE.erl`
 
 `erts/emulator/test/trace_nif_SUITE.erl`
 
-- **`end_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_suite`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
-- **`init_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
 - **`trace_nif`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5010,6 +3968,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`trace_nif #2`** — UNCLASSIFIED. 
 - **`trace_nif_local`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5024,6 +3983,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`trace_nif_local #2`** — UNCLASSIFIED. 
 - **`trace_nif_meta`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5038,6 +3998,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`trace_nif_meta #2`** — UNCLASSIFIED. 
 - **`trace_nif_return`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5052,6 +4013,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`trace_nif_return #2`** — UNCLASSIFIED. 
 - **`trace_nif_timestamp`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5066,6 +4028,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`trace_nif_timestamp #2`** — UNCLASSIFIED. 
 - **`trace_nif_timestamp_local`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5080,6 +4043,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`trace_nif_timestamp_local #2`** — UNCLASSIFIED. 
 
 ### `trace_port_SUITE.erl`
 
@@ -5099,6 +4063,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`call_trace #2`** — UNCLASSIFIED. 
 - **`default_tracer`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5113,50 +4078,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
-- **`end_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_suite`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`default_tracer #2`** — UNCLASSIFIED. 
 - **`gc`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5171,36 +4093,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
-- **`init_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`gc #2`** — UNCLASSIFIED. 
 - **`process_events`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5215,6 +4108,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`process_events #2`** — UNCLASSIFIED. 
 - **`receive_trace`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5229,6 +4123,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`receive_trace #2`** — UNCLASSIFIED. 
 - **`receive_trace_non_scheduler`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5243,6 +4138,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`receive_trace_non_scheduler #2`** — UNCLASSIFIED. 
 - **`return_trace`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5257,6 +4153,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`return_trace #2`** — UNCLASSIFIED. 
 - **`schedule`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5271,6 +4168,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`schedule #2`** — UNCLASSIFIED. 
 - **`send`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5285,6 +4183,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`send #2`** — UNCLASSIFIED. 
 - **`tracer_port_crash`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5299,6 +4198,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`tracer_port_crash #2`** — UNCLASSIFIED. 
 
 ### `trace_session_SUITE.erl`
 
@@ -5595,6 +4495,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`call #2`** — UNCLASSIFIED. 
 - **`call_return`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5609,50 +4510,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
-- **`end_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-- **`end_per_suite`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`call_return #2`** — UNCLASSIFIED. 
 - **`exit`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5667,6 +4525,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`exit #2`** — UNCLASSIFIED. 
 - **`gc_end`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5681,6 +4540,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`gc_end #2`** — UNCLASSIFIED. 
 - **`gc_start`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5695,6 +4555,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`gc_start #2`** — UNCLASSIFIED. 
 - **`getting_linked`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5709,6 +4570,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`getting_linked #2`** — UNCLASSIFIED. 
 - **`getting_unlinked`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5723,6 +4585,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`getting_unlinked #2`** — UNCLASSIFIED. 
 - **`in`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5737,36 +4600,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
-- **`init_per_group`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+- **`in #2`** — UNCLASSIFIED. 
 - **`invalid_tracers`** — ADDRESS. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
@@ -5781,6 +4615,7 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+- **`invalid_tracers #2`** — UNCLASSIFIED. 
 - **`link`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5795,20 +4630,8 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
-- **`load`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
-records `failed` for this case under the corpus harness while DREAM records
-`skipped`, and the skip is the group-level one every case in this suite has:
-`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
-answers 0 here.
-
-So two independent things would have to change before this row says anything:
-the harness would have to run the case successfully on C BEAM, and DREAM's
-`trace:send/3` would have to report what it set.
-
-VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
-regression.
+- **`link #2`** — UNCLASSIFIED. 
+- **`load #2`** — UNCLASSIFIED. 
 - **`out`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5823,6 +4646,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`out #2`** — UNCLASSIFIED. 
 - **`recv`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5837,6 +4661,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`recv #2`** — UNCLASSIFIED. 
 - **`register`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5851,20 +4676,8 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
-- **`reload`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
-records `failed` for this case under the corpus harness while DREAM records
-`skipped`, and the skip is the group-level one every case in this suite has:
-`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
-answers 0 here.
-
-So two independent things would have to change before this row says anything:
-the harness would have to run the case successfully on C BEAM, and DREAM's
-`trace:send/3` would have to report what it set.
-
-VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
-regression.
+- **`register #2`** — UNCLASSIFIED. 
+- **`reload #2`** — UNCLASSIFIED. 
 - **`send`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5879,20 +4692,8 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
-- **`seq_trace`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
-records `failed` for this case under the corpus harness while DREAM records
-`skipped`, and the skip is the group-level one every case in this suite has:
-`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
-answers 0 here.
-
-So two independent things would have to change before this row says anything:
-the harness would have to run the case successfully on C BEAM, and DREAM's
-`trace:send/3` would have to report what it set.
-
-VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
-regression.
+- **`send #2`** — UNCLASSIFIED. 
+- **`seq_trace #2`** — UNCLASSIFIED. 
 - **`spawn`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5907,6 +4708,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`spawn #2`** — UNCLASSIFIED. 
 - **`unlink`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5921,6 +4723,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`unlink #2`** — UNCLASSIFIED. 
 - **`unload`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5935,6 +4738,7 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`unload #2`** — UNCLASSIFIED. 
 - **`unregister`** — VERIFY. STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
 Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
@@ -5949,17 +4753,20 @@ the harness would have to run the case successfully on C BEAM, and DREAM's
 
 VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
 regression.
+- **`unregister #2`** — UNCLASSIFIED. 
 
 ### `unique_SUITE.erl`
 
 `erts/emulator/test/unique_SUITE.erl`
 
 - **`unique_integer_white_box`** — OUT-OF-DOMAIN. Asserts the INTERNAL structure of erlang:unique_integer/1 values — how the counter is composed from scheduler id and a per-scheduler sequence. OTP documents the value as opaque and only guarantees uniqueness and, with the monotonic modifier, ordering. DREAM satisfies the documented contract; reproducing C BEAM's internal composition is C-BEAM internal observability under ADR 0016.
+- **`unique_monotonic_integer_white_box`** — UNCLASSIFIED. 
 
 ### `z_SUITE.erl`
 
 `erts/emulator/test/z_SUITE.erl`
 
+- **`check_io_debug`** — UNCLASSIFIED. 
 - **`lc_graph`** — UNCLASSIFIED. 
 - **`literal_area_collector`** — UNCLASSIFIED. 
 - **`schedulers_alive`** — UNCLASSIFIED. 
@@ -5974,72 +4781,6 @@ regression.
 
 `erts/test/erlc_SUITE.erl`
 
-- **`arg_overflow`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-- **`compile_erl`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-- **`compile_mib`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-- **`compile_script`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-- **`compile_yecc`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-- **`features`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
 - **`features_all`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
 `{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
 compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
@@ -6051,28 +4792,7 @@ results, which puts them with the `error_info` rows the parity register already
 carries: the class and the reason are right and the rendered message differs.
 The `features_*` rows belong with the node-start rows elsewhere in this batch
 and say nothing about feature flags.
-- **`features_atom_warnings`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-- **`features_directives`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
+- **`features_all #2`** — UNCLASSIFIED. 
 - **`features_disable`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
 `{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
 compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
@@ -6084,28 +4804,7 @@ results, which puts them with the `error_info` rows the parity register already
 carries: the class and the reason are right and the rendered message differs.
 The `features_*` rows belong with the node-start rows elsewhere in this batch
 and say nothing about feature flags.
-- **`features_erlc_describe`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-- **`features_erlc_unknown`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
+- **`features_disable #2`** — UNCLASSIFIED. 
 - **`features_include`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
 `{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
 compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
@@ -6117,6 +4816,7 @@ results, which puts them with the `error_info` rows the parity register already
 carries: the class and the reason are right and the rendered message differs.
 The `features_*` rows belong with the node-start rows elsewhere in this batch
 and say nothing about feature flags.
+- **`features_include #2`** — UNCLASSIFIED. 
 - **`features_load`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
 `{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
 compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
@@ -6128,6 +4828,7 @@ results, which puts them with the `error_info` rows the parity register already
 carries: the class and the reason are right and the rendered message differs.
 The `features_*` rows belong with the node-start rows elsewhere in this batch
 and say nothing about feature flags.
+- **`features_load #2`** — UNCLASSIFIED. 
 - **`features_macros`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
 `{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
 compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
@@ -6139,6 +4840,7 @@ results, which puts them with the `error_info` rows the parity register already
 carries: the class and the reason are right and the rendered message differs.
 The `features_*` rows belong with the node-start rows elsewhere in this batch
 and say nothing about feature flags.
+- **`features_macros #2`** — UNCLASSIFIED. 
 - **`features_runtime`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
 `{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
 compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
@@ -6150,17 +4852,7 @@ results, which puts them with the `error_info` rows the parity register already
 carries: the class and the reason are right and the rendered message differs.
 The `features_*` rows belong with the node-start rows elsewhere in this batch
 and say nothing about feature flags.
-- **`make_dep_options`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
+- **`features_runtime #2`** — UNCLASSIFIED. 
 
 ### `erlexec_SUITE.erl`
 
@@ -6280,18 +4972,28 @@ tests exactly that surface, so closing it closes the others as a side effect.
 `erts/test/otp_SUITE.erl`
 
 - **`call_to_deprecated`** — UNCLASSIFIED. 
+- **`call_to_now_0`** — UNCLASSIFIED. 
+- **`call_to_size_1`** — UNCLASSIFIED. 
 - **`deprecated_not_in_obsolete`** — UNCLASSIFIED. 
 - **`obsolete_but_not_deprecated`** — UNCLASSIFIED. 
 - **`runtime_dependencies_functions`** — UNCLASSIFIED. 
 - **`strong_components`** — UNCLASSIFIED. 
 - **`undefined_functions`** — UNCLASSIFIED. 
 
+### `run_erl_SUITE.erl`
+
+`erts/test/run_erl_SUITE.erl`
+
+- **`defunct`** — UNCLASSIFIED. 
+
 ### `upgrade_SUITE.erl`
 
 `erts/test/upgrade_SUITE.erl`
 
+- **`ancient_major`** — UNCLASSIFIED. 
 - **`end_per_suite`** — UNCLASSIFIED. 
 - **`init_per_suite`** — UNCLASSIFIED. 
+- **`major`** — UNCLASSIFIED. 
 - **`minor`** — UNCLASSIFIED. 
 
 ### `application_SUITE.erl`
@@ -6326,14 +5028,37 @@ named INSIDE the descriptor's config list rather than `-configfd` itself.
 
 `lib/kernel/test/bif_SUITE.erl`
 
-- **`spawn2`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
-- **`spawn4`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
-- **`spawn_failures`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
-- **`spawn_link2`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
-- **`spawn_link4`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
-- **`spawn_opt3`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
-- **`spawn_opt5`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 - **`wilderness`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
+
+### `code_SUITE.erl`
+
+`lib/kernel/test/code_SUITE.erl`
+
+- **`all_available`** — UNCLASSIFIED. 
+- **`all_loaded`** — UNCLASSIFIED. 
+- **`big_boot_embedded`** — UNCLASSIFIED. 
+- **`clash`** — UNCLASSIFIED. 
+- **`code_archive`** — UNCLASSIFIED. 
+- **`code_archive2`** — UNCLASSIFIED. 
+- **`code_path_cache`** — UNCLASSIFIED. 
+- **`del_path`** — UNCLASSIFIED. 
+- **`ensure_loaded_many`** — UNCLASSIFIED. 
+- **`ensure_loaded_many_kill`** — UNCLASSIFIED. 
+- **`ext_mod_dep`** — UNCLASSIFIED. 
+- **`is_loaded`** — UNCLASSIFIED. 
+- **`module_status`** — UNCLASSIFIED. 
+- **`mult_embedded_flags`** — UNCLASSIFIED. 
+- **`mult_lib_roots`** — UNCLASSIFIED. 
+- **`on_load_deleted`** — UNCLASSIFIED. 
+- **`on_load_embedded`** — UNCLASSIFIED. 
+- **`on_load_errors`** — UNCLASSIFIED. 
+- **`on_load_purge`** — UNCLASSIFIED. 
+- **`on_load_trace_on_load`** — UNCLASSIFIED. 
+- **`pa_pz_option`** — UNCLASSIFIED. 
+- **`purge`** — UNCLASSIFIED. 
+- **`replace_path`** — UNCLASSIFIED. 
+- **`soft_purge`** — UNCLASSIFIED. 
+- **`upgrade`** — UNCLASSIFIED. 
 
 ### `code_coverage_SUITE.erl`
 
@@ -6429,6 +5154,7 @@ node-start shape recorded across this batch.
 ADDRESS. The archive rows are the ones with a user-visible consequence:
 `erl_prim_loader` is how a boot script reads code out of an archive, so a
 `badarg` there is a packaging path rather than a test detail.
+- **`multiple_slaves`** — UNCLASSIFIED. 
 - **`primary_archive`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
 `file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
 `set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
@@ -6479,24 +5205,58 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 `lib/kernel/test/erpc_SUITE.erl`
 
 - **`call`** — UNCLASSIFIED. 
+- **`call_against_ei_node`** — UNCLASSIFIED. 
 - **`call_reqtmo`** — UNCLASSIFIED. 
+- **`cast`** — UNCLASSIFIED. 
+- **`multicall`** — UNCLASSIFIED. 
 - **`multicall_recv_opt`** — UNCLASSIFIED. 
 - **`multicall_recv_opt2`** — UNCLASSIFIED. 
 - **`multicall_recv_opt3`** — UNCLASSIFIED. 
 - **`multicall_reqtmo`** — UNCLASSIFIED. 
+- **`multicast`** — UNCLASSIFIED. 
+- **`send_request`** — UNCLASSIFIED. 
+- **`send_request_against_ei_node`** — UNCLASSIFIED. 
 - **`send_request_check_reqid_collection`** — UNCLASSIFIED. 
 - **`send_request_check_reqtmo`** — UNCLASSIFIED. 
+- **`send_request_fun`** — UNCLASSIFIED. 
 - **`send_request_receive_reqid_collection`** — UNCLASSIFIED. 
 - **`send_request_receive_reqtmo`** — UNCLASSIFIED. 
 - **`send_request_wait_reqid_collection`** — UNCLASSIFIED. 
 - **`send_request_wait_reqtmo`** — UNCLASSIFIED. 
-- **`timeout_limit`** — UNCLASSIFIED. 
 
 ### `error_logger_SUITE.erl`
 
 `lib/kernel/test/error_logger_SUITE.erl`
 
 - **`via_logger_process`** — UNCLASSIFIED. 
+
+### `error_logger_warn_SUITE.erl`
+
+`lib/kernel/test/error_logger_warn_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`file_utc`** — UNCLASSIFIED. 
+- **`rb_basic`** — UNCLASSIFIED. 
+- **`rb_trunc`** — UNCLASSIFIED. 
+- **`rb_utc`** — UNCLASSIFIED. 
+- **`rb_warnings_errors`** — UNCLASSIFIED. 
+- **`rb_warnings_info`** — UNCLASSIFIED. 
+- **`warnings_errors`** — UNCLASSIFIED. 
+- **`warnings_info`** — UNCLASSIFIED. 
+
+### `file_SUITE.erl`
+
+`lib/kernel/test/file_SUITE.erl`
+
+- **`catenated_gzips`** — UNCLASSIFIED. 
+- **`consult1`** — UNCLASSIFIED. 
+- **`file_handle_info_basic_directory`** — UNCLASSIFIED. 
+- **`file_handle_info_basic_file`** — UNCLASSIFIED. 
+- **`file_handle_info_times`** — UNCLASSIFIED. 
+- **`large_file`** — UNCLASSIFIED. 
+- **`otp_10852`** — UNCLASSIFIED. 
+- **`otp_5814`** — UNCLASSIFIED. 
+- **`read_ahead`** — UNCLASSIFIED. 
 
 ### `file_name_SUITE.erl`
 
@@ -6556,6 +5316,11 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+- **`api_open_close`** — UNCLASSIFIED. 
+- **`api_opts`** — UNCLASSIFIED. 
+- **`basic`** — UNCLASSIFIED. 
+- **`basic_stream`** — UNCLASSIFIED. 
+- **`buffers`** — UNCLASSIFIED. 
 - **`def_sndrcvinfo`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
 in four ways. Four cases raise `badarg` inside the suite's own helpers
 (`active_n`, `api_connect_init`, `api_listen`); four report
@@ -6568,6 +5333,9 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+- **`default_options`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
 - **`implicit_inet6`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
 in four ways. Four cases raise `badarg` inside the suite's own helpers
 (`active_n`, `api_connect_init`, `api_listen`); four report
@@ -6580,6 +5348,8 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
 - **`names_multihoming_ipv4`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
 in four ways. Four cases raise `badarg` inside the suite's own helpers
 (`active_n`, `api_connect_init`, `api_listen`); four report
@@ -6676,6 +5446,7 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+- **`open_unihoming_ipv6_socket`** — UNCLASSIFIED. 
 - **`peeloff_active_n`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
 in four ways. Four cases raise `badarg` inside the suite's own helpers
 (`active_n`, `api_connect_init`, `api_listen`); four report
@@ -6736,6 +5507,7 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+- **`send_block`** — UNCLASSIFIED. 
 - **`t_simple_link_local_sockaddr_in6_send_recv`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
 in four ways. Four cases raise `badarg` inside the suite's own helpers
 (`active_n`, `api_connect_init`, `api_listen`); four report
@@ -6748,6 +5520,7 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+- **`t_simple_link_local_sockaddr_in_send_recv`** — UNCLASSIFIED. 
 - **`t_simple_local_sockaddr_in6_send_recv`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
 in four ways. Four cases raise `badarg` inside the suite's own helpers
 (`active_n`, `api_connect_init`, `api_listen`); four report
@@ -6784,6 +5557,7 @@ ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
 option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
+- **`xfer_active`** — UNCLASSIFIED. 
 - **`xfer_min`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
 in four ways. Four cases raise `badarg` inside the suite's own helpers
 (`active_n`, `api_connect_init`, `api_listen`); four report
@@ -6826,6 +5600,7 @@ ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
 are both the address family, and they line up with the `prim_inet:open/3,4`
 DEFERRED row the register already carries; `t_connect_src_port` does not, and
 is the one silent wrong answer here.
+- **`t_connect_timeout`** — UNCLASSIFIED. 
 - **`t_fdopen`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
 not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
 `t_local_fdopen`, `t_local_fdopen_listen`), three with
@@ -6982,32 +5757,6 @@ ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
 are both the address family, and they line up with the `prim_inet:open/3,4`
 DEFERRED row the register already carries; `t_connect_src_port` does not, and
 is the one silent wrong answer here.
-- **`t_simple_link_local_sockaddr_in6_send_recv`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
-not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
-`t_local_fdopen`, `t_local_fdopen_listen`), three with
-`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
-`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
-`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
-the case wants the source port it asked for, so a bound source port is being
-ignored rather than refused.
-
-ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
-are both the address family, and they line up with the `prim_inet:open/3,4`
-DEFERRED row the register already carries; `t_connect_src_port` does not, and
-is the one silent wrong answer here.
-- **`t_simple_local_sockaddr_in6_send_recv`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
-not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
-`t_local_fdopen`, `t_local_fdopen_listen`), three with
-`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
-`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
-`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
-the case wants the source port it asked for, so a bound source port is being
-ignored rather than refused.
-
-ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
-are both the address family, and they line up with the `prim_inet:open/3,4`
-DEFERRED row the register already carries; `t_connect_src_port` does not, and
-is the one silent wrong answer here.
 - **`t_simple_local_sockaddr_in_send_recv`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
 not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
 `t_local_fdopen`, `t_local_fdopen_listen`), three with
@@ -7038,6 +5787,9 @@ surplus message is loud, while wrong bytes on an echo are the kind of result a
 program acts on. All three run on top of ordinary `gen_tcp`, which most of the
 corpus exercises successfully, so the trigger is likely the size or timing this
 suite uses rather than the API.
+- **`active_echo #2`** — UNCLASSIFIED. 
+- **`active_echo #3`** — UNCLASSIFIED. 
+- **`active_echo #4`** — UNCLASSIFIED. 
 - **`active_once_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
 Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
 gone when the case still expects it; eight report
@@ -7050,6 +5802,9 @@ surplus message is loud, while wrong bytes on an echo are the kind of result a
 program acts on. All three run on top of ordinary `gen_tcp`, which most of the
 corpus exercises successfully, so the trigger is likely the size or timing this
 suite uses rather than the API.
+- **`active_once_echo #2`** — UNCLASSIFIED. 
+- **`active_once_echo #3`** — UNCLASSIFIED. 
+- **`active_once_echo #4`** — UNCLASSIFIED. 
 - **`large_limit_active_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
 Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
 gone when the case still expects it; eight report
@@ -7062,6 +5817,9 @@ surplus message is loud, while wrong bytes on an echo are the kind of result a
 program acts on. All three run on top of ordinary `gen_tcp`, which most of the
 corpus exercises successfully, so the trigger is likely the size or timing this
 suite uses rather than the API.
+- **`large_limit_active_echo #2`** — UNCLASSIFIED. 
+- **`large_limit_active_echo #3`** — UNCLASSIFIED. 
+- **`large_limit_active_echo #4`** — UNCLASSIFIED. 
 - **`limit_active_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
 Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
 gone when the case still expects it; eight report
@@ -7074,6 +5832,9 @@ surplus message is loud, while wrong bytes on an echo are the kind of result a
 program acts on. All three run on top of ordinary `gen_tcp`, which most of the
 corpus exercises successfully, so the trigger is likely the size or timing this
 suite uses rather than the API.
+- **`limit_active_echo #2`** — UNCLASSIFIED. 
+- **`limit_active_echo #3`** — UNCLASSIFIED. 
+- **`limit_active_echo #4`** — UNCLASSIFIED. 
 - **`passive_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
 Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
 gone when the case still expects it; eight report
@@ -7086,6 +5847,9 @@ surplus message is loud, while wrong bytes on an echo are the kind of result a
 program acts on. All three run on top of ordinary `gen_tcp`, which most of the
 corpus exercises successfully, so the trigger is likely the size or timing this
 suite uses rather than the API.
+- **`passive_echo #2`** — UNCLASSIFIED. 
+- **`passive_echo #3`** — UNCLASSIFIED. 
+- **`passive_echo #4`** — UNCLASSIFIED. 
 - **`slow_active_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
 Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
 gone when the case still expects it; eight report
@@ -7098,6 +5862,9 @@ surplus message is loud, while wrong bytes on an echo are the kind of result a
 program acts on. All three run on top of ordinary `gen_tcp`, which most of the
 corpus exercises successfully, so the trigger is likely the size or timing this
 suite uses rather than the API.
+- **`slow_active_echo #2`** — UNCLASSIFIED. 
+- **`slow_active_echo #3`** — UNCLASSIFIED. 
+- **`slow_active_echo #4`** — UNCLASSIFIED. 
 - **`slow_passive_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
 Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
 gone when the case still expects it; eight report
@@ -7110,6 +5877,9 @@ surplus message is loud, while wrong bytes on an echo are the kind of result a
 program acts on. All three run on top of ordinary `gen_tcp`, which most of the
 corpus exercises successfully, so the trigger is likely the size or timing this
 suite uses rather than the API.
+- **`slow_passive_echo #2`** — UNCLASSIFIED. 
+- **`slow_passive_echo #3`** — UNCLASSIFIED. 
+- **`slow_passive_echo #4`** — UNCLASSIFIED. 
 
 ### `gen_tcp_socket_SUITE.erl`
 
@@ -7124,6 +5894,9 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`active_1 #2`** — UNCLASSIFIED. 
+- **`active_1 #3`** — UNCLASSIFIED. 
+- **`active_1 #4`** — UNCLASSIFIED. 
 - **`active_20`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7133,6 +5906,9 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`active_20 #2`** — UNCLASSIFIED. 
+- **`active_20 #3`** — UNCLASSIFIED. 
+- **`active_20 #4`** — UNCLASSIFIED. 
 - **`active_5`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7142,6 +5918,9 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`active_5 #2`** — UNCLASSIFIED. 
+- **`active_5 #3`** — UNCLASSIFIED. 
+- **`active_5 #4`** — UNCLASSIFIED. 
 - **`active_false`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7151,6 +5930,9 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`active_false #2`** — UNCLASSIFIED. 
+- **`active_false #3`** — UNCLASSIFIED. 
+- **`active_false #4`** — UNCLASSIFIED. 
 - **`active_once`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7160,6 +5942,9 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`active_once #2`** — UNCLASSIFIED. 
+- **`active_once #3`** — UNCLASSIFIED. 
+- **`active_once #4`** — UNCLASSIFIED. 
 - **`active_raw`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7169,6 +5954,9 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`active_raw #2`** — UNCLASSIFIED. 
+- **`active_raw #3`** — UNCLASSIFIED. 
+- **`active_raw #4`** — UNCLASSIFIED. 
 - **`active_true`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7178,6 +5966,9 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`active_true #2`** — UNCLASSIFIED. 
+- **`active_true #3`** — UNCLASSIFIED. 
+- **`active_true #4`** — UNCLASSIFIED. 
 - **`socket_packet`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7187,6 +5978,7 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`socket_packet #2`** — UNCLASSIFIED. 
 - **`socket_packet_buf`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7196,6 +5988,7 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`socket_packet_buf #2`** — UNCLASSIFIED. 
 - **`socket_packet_cheat`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7205,6 +5998,7 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`socket_packet_cheat #2`** — UNCLASSIFIED. 
 - **`socket_raw`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
 variant. The suite's sender process raises `badarg` and dies, so no case in the
 family gets as far as comparing data.
@@ -7214,6 +6008,7 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
+- **`socket_raw #2`** — UNCLASSIFIED. 
 
 ### `gen_udp_SUITE.erl`
 
@@ -7242,8 +6037,6 @@ semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 - **`sendttl`** — UNCLASSIFIED. 
 - **`t_kernel_options`** — UNCLASSIFIED. 
 - **`t_module_open`** — UNCLASSIFIED. 
-- **`t_simple_link_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
-- **`t_simple_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
 - **`t_simple_local_sockaddr_in_send_recv`** — UNCLASSIFIED. 
 
 ### `global_group_SUITE.erl`
@@ -7294,41 +6087,7 @@ ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
 main, so the feature is moving; what is left is the namespace boundary itself
 plus the peer connectivity these cases share with the other peer rows in this
 batch.
-- **`no_gg_proc`** — ADDRESS. Global groups do not partition the global namespace on DREAM. The clearest of
-the five is `start_gg_proc`: three peers are started with a
-`kernel:global_groups` config and each is asked for its own group's names, and
-DREAM answers `[test_server]` where OTP answers `[]`
-(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
-registered name, so the peer is seeing across a boundary the configuration was
-supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
-they expect to find a name inside their own group, which is the same boundary
-seen from the other side.
-
-The remaining two are connectivity rather than grouping: `global_disconnect`
-gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
-minute timetrap.
-
-ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
-main, so the feature is moving; what is left is the namespace boundary itself
-plus the peer connectivity these cases share with the other peer rows in this
-batch.
 - **`no_gg_proc_sync`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`one_grp`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`one_grp_x`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports it as `recorded failed, observed ok`, so the
 recorded verdict predates fixes that have since landed and the row is waiting
 for a re-record rather than for a fix.
@@ -7354,14 +6113,6 @@ ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
 main, so the feature is moving; what is left is the namespace boundary itself
 plus the peer connectivity these cases share with the other peer rows in this
 batch.
-- **`test_exit`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 - **`two_grp`** — ADDRESS. Global groups do not partition the global namespace on DREAM. The clearest of
 the five is `start_gg_proc`: three peers are started with a
 `kernel:global_groups` config and each is asked for its own group's names, and
@@ -7399,38 +6150,9 @@ on today's main, including `get_cmd`, `set_cmd`, `options_api`, `kill_pid` and
 
 ADDRESS. `heart` exists to restart a node that has stopped responding, so a
 `heart` that never kills is a silent loss of the property, not a missing API.
-- **`get_cmd`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`heart_no_kill`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`kill_pid`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`options_api`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
+- **`node_start_immediately_after_crash`** — UNCLASSIFIED. 
+- **`node_start_soon_after_crash`** — UNCLASSIFIED. 
+- **`reboot`** — UNCLASSIFIED. 
 - **`restart`** — ADDRESS. `heart` does not restart or kill the node it is watching. `restart` and
 `callback_api` fail with `{test_case_failed, heart_not_started}` and
 `{test_case_failed, node_not_killed}`, and `start` fails on
@@ -7445,14 +6167,6 @@ on today's main, including `get_cmd`, `set_cmd`, `options_api`, `kill_pid` and
 
 ADDRESS. `heart` exists to restart a node that has stopped responding, so a
 `heart` that never kills is a silent loss of the property, not a missing API.
-- **`set_cmd`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 - **`start`** — ADDRESS. `heart` does not restart or kill the node it is watching. `restart` and
 `callback_api` fail with `{test_case_failed, heart_not_started}` and
 `{test_case_failed, node_not_killed}`, and `start` fails on
@@ -7562,6 +6276,7 @@ intentional deviation rather than a gap.
 
 `lib/kernel/test/inet_sockopt_SUITE.erl`
 
+- **`ipv6_v6only_sctp`** — UNCLASSIFIED. 
 - **`ipv6_v6only_udp`** — ADDRESS. Socket option round-tripping disagrees, in three different ways.
 
 `ipv6_v6only_udp` reads back `{ok,[{ipv6_v6only,false}]}` where the case
@@ -7778,6 +6493,8 @@ seen from the group gate instead of from a case body.
 ADDRESS, and it should be re-measured rather than re-classified once the pty
 shell answers: whether DREAM passes remsh and shell history is currently
 unknown in both directions, because no case in these groups has ever run.
+- **`remsh_expand_compatibility_25`** — UNCLASSIFIED. 
+- **`remsh_expand_compatibility_later_version`** — UNCLASSIFIED. 
 - **`remsh_longnames`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
 `rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
 `is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
@@ -8065,6 +6782,8 @@ come from. One mechanism, two visible shapes.
 ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
 node without error, so this is not a boot failure, and the three non-pty cases
 in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
+- **`shell_invalid_unicode`** — UNCLASSIFIED. 
+- **`shell_multiline_navigation`** — UNCLASSIFIED. 
 - **`shell_multiline_navigation #3`** — UNCLASSIFIED. 
 - **`shell_multiline_prompt`** — UNCLASSIFIED. 
 - **`shell_multiline_prompt_ssh`** — UNCLASSIFIED. 
@@ -8130,6 +6849,8 @@ DREAM in either direction. A re-record of this suite is what turns them into
 evidence.
 - **`shell_transpose`** — UNCLASSIFIED. 
 - **`shell_transpose #3`** — UNCLASSIFIED. 
+- **`shell_update_window`** — UNCLASSIFIED. 
+- **`shell_update_window #3`** — UNCLASSIFIED. 
 - **`shell_xnfix`** — UNCLASSIFIED. 
 - **`shell_xnfix #3`** — UNCLASSIFIED. 
 - **`test_invalid_keymap`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
@@ -8266,14 +6987,6 @@ authentication failed at challenge_reply stage (bad cookie)` even though both
 sides report the same `erlang:get_cookie/0`. That probe was not run in the
 harness's own configuration, which starts the origin with a boot-time node
 name and cookie, so it may be describing a different path.
-- **`other_node`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 - **`via_logger_process`** — ADDRESS. A log event routed through the `logger` process itself never reaches the
 handler: `{test_case_failed,{timeout,no_log,{messages,[]}}}`, with an empty
 mailbox rather than a wrong message. The synchronous path in the same suite
@@ -8285,51 +6998,6 @@ ADDRESS.
 
 `lib/kernel/test/logger_disk_log_h_SUITE.erl`
 
-- **`disk_log_events`** — ADDRESS. The handler's traced `handle_info/3` calls do not reach the tracer. Each case
-installs a plain `dbg:tracer/2` plus `dbg:p(whereis(h_proc_name()), [c])` and
-`dbg:tp(logger_disk_log_h, handle_info, 3, [])`, then counts what arrives:
-`disk_log_events` sends the handler seven `disk_log` events and receives
-`0` traces, `disk_log_full` receives `[]`, and `disk_log_wrap` receives
-`[{trace,{wrap,0}},{trace,{wrap,0}}]` where the case wants one per wrap file.
-`dbg:tp/4` itself succeeds, so the pattern is installed and matched.
-
-ADDRESS. Three cheap hypotheses were tested on both engines and are NOT the
-cause: tracing a foreign pid by `erlang:trace/3` with `{tracer, Pid}` delivers
-correctly, `global` and `local` patterns both fire (including through
-`apply/3` and a variable module), and installing a pattern on an
-already-hot function still traces it. So this is narrower than "dbg does not
-work", and the next step is whether the handler process runs
-`logger_disk_log_h:handle_info/3` at all under DREAM.
-- **`disk_log_full`** — ADDRESS. The handler's traced `handle_info/3` calls do not reach the tracer. Each case
-installs a plain `dbg:tracer/2` plus `dbg:p(whereis(h_proc_name()), [c])` and
-`dbg:tp(logger_disk_log_h, handle_info, 3, [])`, then counts what arrives:
-`disk_log_events` sends the handler seven `disk_log` events and receives
-`0` traces, `disk_log_full` receives `[]`, and `disk_log_wrap` receives
-`[{trace,{wrap,0}},{trace,{wrap,0}}]` where the case wants one per wrap file.
-`dbg:tp/4` itself succeeds, so the pattern is installed and matched.
-
-ADDRESS. Three cheap hypotheses were tested on both engines and are NOT the
-cause: tracing a foreign pid by `erlang:trace/3` with `{tracer, Pid}` delivers
-correctly, `global` and `local` patterns both fire (including through
-`apply/3` and a variable module), and installing a pattern on an
-already-hot function still traces it. So this is narrower than "dbg does not
-work", and the next step is whether the handler process runs
-`logger_disk_log_h:handle_info/3` at all under DREAM.
-- **`disk_log_wrap`** — ADDRESS. The handler's traced `handle_info/3` calls do not reach the tracer. Each case
-installs a plain `dbg:tracer/2` plus `dbg:p(whereis(h_proc_name()), [c])` and
-`dbg:tp(logger_disk_log_h, handle_info, 3, [])`, then counts what arrives:
-`disk_log_events` sends the handler seven `disk_log` events and receives
-`0` traces, `disk_log_full` receives `[]`, and `disk_log_wrap` receives
-`[{trace,{wrap,0}},{trace,{wrap,0}}]` where the case wants one per wrap file.
-`dbg:tp/4` itself succeeds, so the pattern is installed and matched.
-
-ADDRESS. Three cheap hypotheses were tested on both engines and are NOT the
-cause: tracing a foreign pid by `erlang:trace/3` with `{tracer, Pid}` delivers
-correctly, `global` and `local` patterns both fire (including through
-`apply/3` and a variable module), and installing a pattern on an
-already-hot function still traces it. So this is narrower than "dbg does not
-work", and the next step is whether the handler process runs
-`logger_disk_log_h:handle_info/3` at all under DREAM.
 - **`op_switch_to_flush`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports `op_switch_to_flush: recorded failed,
 observed ok`, so the recorded `failed` predates the cross-scheduler wake fix
@@ -8384,15 +7052,6 @@ filesync) never gets to run.
 
 `lib/kernel/test/logger_std_h_SUITE.erl`
 
-- **`op_switch_to_flush_tty`** — ADDRESS. A 100000-message burst does not drain inside the case's own five minute
-timetrap: `logger_std_h_SUITE:'-send_n_burst/4-fun-1-'` exceeds
-`{timetrap_timeout,300000}` (`logger_std_h_SUITE.erl:1958`). Nothing about the
-flush-mode switch under test is contradicted, the burst simply does not finish.
-
-ADDRESS, and it belongs with the interpreter-throughput row the parity register
-already carries rather than with the logger: the sibling `op_switch_to_sync`
-and `op_switch_to_drop` cases in this suite pass, and they burst fewer
-messages.
 - **`sync`** — ADDRESS. The repeated filesync timer does not drive the handler at the configured rate.
 The case sets `filesync_repeat_interval => 1000`, waits 4500 ms, and expects
 four traced `logger_h_common:handle_info(_, {timeout,_,repeated_filesync})`
@@ -8581,6 +7240,10 @@ as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
 serves `net:info/0`. Closing it makes every entry here a real verdict rather
 than a skip, which is the only way to learn what this suite actually says
 about DREAM.
+- **`api_m_getaddrinfo_v4`** — UNCLASSIFIED. 
+- **`api_m_getaddrinfo_v6`** — UNCLASSIFIED. 
+- **`api_m_getnameinfo_v4`** — UNCLASSIFIED. 
+- **`api_m_getnameinfo_v6`** — UNCLASSIFIED. 
 - **`api_m_getservbyname_overflow`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
 `net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
 unless it answers `#{load_nif_result := ok}`. DREAM answers
@@ -8687,6 +7350,13 @@ serves `net:info/0`. Closing it makes every entry here a real verdict rather
 than a skip, which is the only way to learn what this suite actually says
 about DREAM.
 
+### `os_SUITE.erl`
+
+`lib/kernel/test/os_SUITE.erl`
+
+- **`error_info`** — UNCLASSIFIED. 
+- **`os_cmd_shell_peer`** — UNCLASSIFIED. 
+
 ### `pdict_SUITE.erl`
 
 `lib/kernel/test/pdict_SUITE.erl`
@@ -8778,15 +7448,6 @@ fixed: some of these five may be that rather than `pg`.
 
 `lib/kernel/test/prim_file_SUITE.erl`
 
-- **`large_write`** — ADDRESS. `os:cmd/1` refuses a deep iolist. The case builds its command as
-`["df -k '", Path, "'"]` and DREAM raises `badarg` from `os:cmd/1`, where OTP
-flattens it and runs the command.
-
-ADDRESS. `os:cmd/1`'s documented argument type is `os:os_command()`, which is
-`atom() | io_lib:chars()`, so a nested character list is the ordinary way to
-build one and refusing it is an over-strict argument check rather than a
-missing capability. The case never reaches what it is testing (a write larger
-than 2 GB), so closing this only turns the entry into a real verdict.
 - **`make_del_dir`** — ADDRESS. `prim_file` accepts an ATOM where OTP rejects it, on two entry points.
 
 `make_del_dir` asserts `{error, badarg} = prim_file:make_dir('mk-dir')`
@@ -9076,28 +7737,6 @@ expect, and `match_set_seq_token` gets `{error, []}` from the match-spec path.
 
 ADDRESS, and deliberately kept separate from the eleven tracer-timeout rows in
 this suite: those never reach an assertion, these disagree about a value.
-- **`distributed_send`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
-replacement. `print` is the first to fail, in `stop_tracer/2` returning
-`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
-once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
-never replies. The tracer process then stays alive holding the name
-`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
-`distributed_send` all die on
-`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
-testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
-`dist_spawn_error` show the same `{error, timeout}` reaching
-`lists:keysort/2`, and `distributed_exit` matches it directly.
-
-So this is ONE failure with eleven faces, and the register errors are its
-wreckage rather than a name-registration gap: a direct two-engine probe that
-re-registers a name immediately after the previous holder exits succeeds 20
-times out of 20 on both engines.
-
-ADDRESS. The plain path works: with the system tracer set to the calling
-process, both engines deliver the same two `{seq_trace,...}` messages for a
-`print` plus a token-carrying send. With the tracer in a SEPARATE process,
-DREAM's tracer stays alive but stops answering ordinary messages, which is the
-shape the suite hits and the next thing to isolate.
 - **`inherit_on_dist_spawn`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
 replacement. `print` is the first to fail, in `stop_tracer/2` returning
 `{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
@@ -9149,28 +7788,7 @@ expect, and `match_set_seq_token` gets `{error, []}` from the match-spec path.
 
 ADDRESS, and deliberately kept separate from the eleven tracer-timeout rows in
 this suite: those never reach an assertion, these disagree about a value.
-- **`print`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
-replacement. `print` is the first to fail, in `stop_tracer/2` returning
-`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
-once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
-never replies. The tracer process then stays alive holding the name
-`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
-`distributed_send` all die on
-`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
-testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
-`dist_spawn_error` show the same `{error, timeout}` reaching
-`lists:keysort/2`, and `distributed_exit` matches it directly.
-
-So this is ONE failure with eleven faces, and the register errors are its
-wreckage rather than a name-registration gap: a direct two-engine probe that
-re-registers a name immediately after the previous holder exits succeeds 20
-times out of 20 on both engines.
-
-ADDRESS. The plain path works: with the system tracer set to the calling
-process, both engines deliver the same two `{seq_trace,...}` messages for a
-`print` plus a token-carrying send. With the tracer in a SEPARATE process,
-DREAM's tracer stays alive but stops answering ordinary messages, which is the
-shape the suite hits and the next thing to isolate.
+- **`port`** — UNCLASSIFIED. 
 - **`recv`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
 replacement. `print` is the first to fail, in `stop_tracer/2` returning
 `{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
@@ -9215,28 +7833,6 @@ process, both engines deliver the same two `{seq_trace,...}` messages for a
 `print` plus a token-carrying send. With the tracer in a SEPARATE process,
 DREAM's tracer stays alive but stops answering ordinary messages, which is the
 shape the suite hits and the next thing to isolate.
-- **`send_literal`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
-replacement. `print` is the first to fail, in `stop_tracer/2` returning
-`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
-once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
-never replies. The tracer process then stays alive holding the name
-`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
-`distributed_send` all die on
-`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
-testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
-`dist_spawn_error` show the same `{error, timeout}` reaching
-`lists:keysort/2`, and `distributed_exit` matches it directly.
-
-So this is ONE failure with eleven faces, and the register errors are its
-wreckage rather than a name-registration gap: a direct two-engine probe that
-re-registers a name immediately after the previous holder exits succeeds 20
-times out of 20 on both engines.
-
-ADDRESS. The plain path works: with the system tracer set to the calling
-process, both engines deliver the same two `{seq_trace,...}` messages for a
-`print` plus a token-carrying send. With the tracer in a SEPARATE process,
-DREAM's tracer stays alive but stops answering ordinary messages, which is the
-shape the suite hits and the next thing to isolate.
 - **`trace_exit`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
 replacement. `print` is the first to fail, in `stop_tracer/2` returning
 `{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
@@ -9259,37 +7855,7 @@ process, both engines deliver the same two `{seq_trace,...}` messages for a
 `print` plus a token-carrying send. With the tracer in a SEPARATE process,
 DREAM's tracer stays alive but stops answering ordinary messages, which is the
 shape the suite hits and the next thing to isolate.
-
-### `socket_SUITE.erl`
-
-`lib/kernel/test/socket_SUITE.erl`
-
-- **`otp18240_accept_mon_leak_tcp4`** — UNCLASSIFIED. 
-- **`otp18240_accept_mon_leak_tcp6`** — UNCLASSIFIED. 
-- **`otp18635`** — UNCLASSIFIED. 
-- **`otp19482_async_simple_single_mixed`** — UNCLASSIFIED. 
-- **`otp19482_simple_multi_medium`** — UNCLASSIFIED. 
-- **`otp19482_simple_multi_small`** — UNCLASSIFIED. 
-- **`otp19482_simple_single_mixed`** — UNCLASSIFIED. 
-- **`otp19482_simple_single_mixed_long`** — UNCLASSIFIED. 
-- **`sc_cpe_socket_cleanup_tcp4`** — UNCLASSIFIED. 
-- **`sc_cpe_socket_cleanup_tcp6`** — UNCLASSIFIED. 
-- **`sc_cpe_socket_cleanup_tcpL`** — UNCLASSIFIED. 
-- **`sc_cpe_socket_cleanup_udp4`** — UNCLASSIFIED. 
-- **`sc_cpe_socket_cleanup_udp6`** — UNCLASSIFIED. 
-- **`sc_cpe_socket_cleanup_udpL`** — UNCLASSIFIED. 
-- **`sc_rc_recv_response_tcp6`** — UNCLASSIFIED. 
-- **`sc_rc_recv_response_tcpL`** — UNCLASSIFIED. 
-- **`sc_rc_recvmsg_response_tcp4`** — UNCLASSIFIED. 
-- **`sc_rc_recvmsg_response_tcp6`** — UNCLASSIFIED. 
-- **`sc_rc_recvmsg_response_tcpL`** — UNCLASSIFIED. 
-- **`sc_rs_recv_send_shutdown_receive_tcp4`** — UNCLASSIFIED. 
-- **`sc_rs_recv_send_shutdown_receive_tcp6`** — UNCLASSIFIED. 
-- **`sc_rs_recv_send_shutdown_receive_tcpL`** — UNCLASSIFIED. 
-- **`sc_rs_recvmsg_send_shutdown_receive_tcp4`** — UNCLASSIFIED. 
-- **`sc_rs_recvmsg_send_shutdown_receive_tcp6`** — UNCLASSIFIED. 
-- **`sc_rs_recvmsg_send_shutdown_receive_tcpL`** — UNCLASSIFIED. 
-- **`sendmmsg_invalid_msg_format`** — UNCLASSIFIED. 
+- **`tracer_set_get`** — UNCLASSIFIED. 
 
 ### `socket_api_SUITE.erl`
 
@@ -9945,6 +8511,7 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`b_open_and_close_ipv6`** — UNCLASSIFIED. 
 - **`b_open_and_info_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
 were recorded as `skipped` by a run whose `socket:info()` gate declined; that
 gate is fixed, and today's run gets past it and produces REAL verdicts for the
@@ -9963,6 +8530,7 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`b_open_and_info_ipv6`** — UNCLASSIFIED. 
 - **`b_open_bind_and_close_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
 were recorded as `skipped` by a run whose `socket:info()` gate declined; that
 gate is fixed, and today's run gets past it and produces REAL verdicts for the
@@ -9981,6 +8549,7 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`b_open_bind_and_close_ipv6`** — UNCLASSIFIED. 
 - **`b_open_connect_and_close_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
 were recorded as `skipped` by a run whose `socket:info()` gate declined; that
 gate is fixed, and today's run gets past it and produces REAL verdicts for the
@@ -9999,6 +8568,7 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`b_open_connect_and_close_ipv6`** — UNCLASSIFIED. 
 - **`b_open_listen_and_close_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
 were recorded as `skipped` by a run whose `socket:info()` gate declined; that
 gate is fixed, and today's run gets past it and produces REAL verdicts for the
@@ -10017,6 +8587,7 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`b_open_listen_and_close_ipv6`** — UNCLASSIFIED. 
 - **`b_simple_open_and_close_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
 were recorded as `skipped` by a run whose `socket:info()` gate declined; that
 gate is fixed, and today's run gets past it and produces REAL verdicts for the
@@ -10035,6 +8606,7 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`b_simple_open_and_close_ipv6`** — UNCLASSIFIED. 
 - **`b_stream`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
 were recorded as `skipped` by a run whose `socket:info()` gate declined; that
 gate is fixed, and today's run gets past it and produces REAL verdicts for the
@@ -10161,6 +8733,12 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`m_min_data_exchange_ipv6`** — UNCLASSIFIED. 
+- **`m_multihoming_ipv4`** — UNCLASSIFIED. 
+- **`m_multihoming_ipv4_and_ipv6`** — UNCLASSIFIED. 
+- **`m_multihoming_ipv6`** — UNCLASSIFIED. 
+- **`m_peeloff_ipv4`** — UNCLASSIFIED. 
+- **`m_peeloff_ipv6`** — UNCLASSIFIED. 
 - **`m_recv_close`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
 were recorded as `skipped` by a run whose `socket:info()` gate declined; that
 gate is fixed, and today's run gets past it and produces REAL verdicts for the
@@ -10197,6 +8775,8 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`m_stream_min_data_exchange_ipv6`** — UNCLASSIFIED. 
+- **`m_unihoming_ipv6`** — UNCLASSIFIED. 
 - **`o_default_sri_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
 were recorded as `skipped` by a run whose `socket:info()` gate declined; that
 gate is fixed, and today's run gets past it and produces REAL verdicts for the
@@ -10215,6 +8795,8 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`t_exchange_mt_ipv4`** — UNCLASSIFIED. 
+- **`t_exchange_mt_ipv6`** — UNCLASSIFIED. 
 - **`t_exchange_st_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
 were recorded as `skipped` by a run whose `socket:info()` gate declined; that
 gate is fixed, and today's run gets past it and produces REAL verdicts for the
@@ -10233,6 +8815,18 @@ to complete.
 The rest waits on the same boot-driver defect that truncates
 `socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
 classify once a run finishes.
+- **`t_exchange_st_ipv6`** — UNCLASSIFIED. 
+
+### `socket_sctp_example_SUITE.erl`
+
+`lib/kernel/test/socket_sctp_example_SUITE.erl`
+
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+- **`simple_ipv4`** — UNCLASSIFIED. 
+- **`simple_ipv6`** — UNCLASSIFIED. 
 
 ### `socket_traffic_SUITE.erl`
 
@@ -11409,6 +10003,13 @@ Nothing new about the gap; what is new is that the property suite reproduces
 it independently and will keep failing until the register row closes, which
 makes this case that row's standing regression test.
 
+### `dets_SUITE.erl`
+
+`lib/stdlib/test/dets_SUITE.erl`
+
+- **`receive_optimisation`** — UNCLASSIFIED. 
+- **`select`** — UNCLASSIFIED. 
+
 ### `digraph_utils_SUITE.erl`
 
 `lib/stdlib/test/digraph_utils_SUITE.erl`
@@ -11770,20 +10371,6 @@ can read rather than only how a message prints. The two cases cover the two
 producers, an interpreted fun and a local function call under
 `erl_eval:local_func/8`, so they are one shape rather than two.
 
-### `erl_pp_SUITE.erl`
-
-`lib/stdlib/test/erl_pp_SUITE.erl`
-
-- **`otp_10820`** — ADDRESS. `erl_pp` pretty-prints a form that then fails to recompile. The case
-round-trips generated forms through `erl_pp` and back through the compiler,
-and DREAM's run gets `{error, [{File, _}]}` where OTP gets a clean compile.
-
-ADDRESS, not yet isolated: the case generates many forms and reports only the
-first failure, so isolating it means bisecting the generated set. The two
-candidate layers are `erl_pp`'s output and the compiler's acceptance of it,
-and they are separable by printing the offending form and compiling it by
-hand, which the case's own log already carries.
-
 ### `erl_scan_SUITE.erl`
 
 `lib/stdlib/test/erl_scan_SUITE.erl`
@@ -11801,65 +10388,6 @@ servers), and `erl_anno` compaction is what keeps a token's annotation small
 when the text can be recovered from the location. A token that does not
 compact is observable through `erl_anno:text/1` and `erl_scan:tokens/3`
 output, not only internally.
-
-### `error_logger_h_SUITE.erl`
-
-`lib/stdlib/test/error_logger_h_SUITE.erl`
-
-- **`logfile`** — ADDRESS. An emulator-generated log event does not render the way `error_logger`'s own
-handler renders it. All four cases route the same emulator error through the
-tty and logfile handlers and then run `match_emulator_error/1` over the written
-text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
-
-This note previously attributed the divergence to the event TERM: the emulator's
-own log event reaching the handler tagged as an `error_logger` report rather
-than as an emulator event. **That half is now fixed** (the emulator builds and
-enqueues its own `{log, error, Format, Args, Meta}` instead of routing through a
-helper running `error_logger:error_msg/2`), and closing it turned the fourth
-case of this group, `tty_truncated`, green.
-
-These three did not follow, which is the useful part: the event term is now
-right and the RENDERED TEXT still diverges. So the remaining work is in
-formatting, downstream of delivery, not in how the event is tagged. That is a
-narrowed problem rather than the original unbounded one. Isolate by comparing
-what `match_emulator_error/1` expects against DREAM's written bytes for the same
-event, now that both engines agree on the event itself.
-- **`logfile_truncated`** — ADDRESS. An emulator-generated log event does not render the way `error_logger`'s own
-handler renders it. All four cases route the same emulator error through the
-tty and logfile handlers and then run `match_emulator_error/1` over the written
-text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
-
-This note previously attributed the divergence to the event TERM: the emulator's
-own log event reaching the handler tagged as an `error_logger` report rather
-than as an emulator event. **That half is now fixed** (the emulator builds and
-enqueues its own `{log, error, Format, Args, Meta}` instead of routing through a
-helper running `error_logger:error_msg/2`), and closing it turned the fourth
-case of this group, `tty_truncated`, green.
-
-These three did not follow, which is the useful part: the event term is now
-right and the RENDERED TEXT still diverges. So the remaining work is in
-formatting, downstream of delivery, not in how the event is tagged. That is a
-narrowed problem rather than the original unbounded one. Isolate by comparing
-what `match_emulator_error/1` expects against DREAM's written bytes for the same
-event, now that both engines agree on the event itself.
-- **`tty`** — ADDRESS. An emulator-generated log event does not render the way `error_logger`'s own
-handler renders it. All four cases route the same emulator error through the
-tty and logfile handlers and then run `match_emulator_error/1` over the written
-text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
-
-This note previously attributed the divergence to the event TERM: the emulator's
-own log event reaching the handler tagged as an `error_logger` report rather
-than as an emulator event. **That half is now fixed** (the emulator builds and
-enqueues its own `{log, error, Format, Args, Meta}` instead of routing through a
-helper running `error_logger:error_msg/2`), and closing it turned the fourth
-case of this group, `tty_truncated`, green.
-
-These three did not follow, which is the useful part: the event term is now
-right and the RENDERED TEXT still diverges. So the remaining work is in
-formatting, downstream of delivery, not in how the event is tagged. That is a
-narrowed problem rather than the original unbounded one. Isolate by comparing
-what `match_emulator_error/1` expects against DREAM's written bytes for the same
-event, now that both engines agree on the event itself.
 
 ### `escript_SUITE.erl`
 
@@ -12096,6 +10624,7 @@ own helper name, `send_request_receive_reqid_collection_error/3`, says the
 error path is the subject, so the comparison to make is the exact term OTP
 delivers for a killed manager against DREAM's, on a collection with more than
 one outstanding request.
+- **`send_request_wait_reqid_collection`** — UNCLASSIFIED. 
 - **`start_opt`** — DEFERRED. `{min_heap_size, N}` passed through `gen_event`'s `spawn_opt` does not reach
 the process. The case starts a manager with
 `{spawn_opt, [{min_heap_size, MinHeapSz}]}` and then asserts
@@ -12128,120 +10657,6 @@ suspended BIF reporting the caller's MFA rather than its own.
 
 `lib/stdlib/test/gen_server_SUITE.erl`
 
-- **`call_remote1`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
-skips them. Nothing about `gen_server:call/3` to a remote node is measured in
-either direction; the suite never gets that far.
-
-ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
-look. With a NON-distributed origin and `peer:start_link/1` over the
-`standard_io` control channel, OTP 29.0.5 answers
-`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
-registered names on the peer; DREAM returns from `start_link/1` successfully
-and then times out that same first call after 5000 ms. So a DREAM peer
-completes its startup handshake and then does not serve the control channel.
-
-A second probe is suggestive but NOT conclusive and should be repeated before
-it is believed: with an origin distributed at run time by `net_kernel:start/1`
-rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
-authentication failed at challenge_reply stage (bad cookie)` even though both
-sides report the same `erlang:get_cookie/0`. That probe was not run in the
-harness's own configuration, which starts the origin with a boot-time node
-name and cookie, so it may be describing a different path.
-- **`call_remote2`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
-skips them. Nothing about `gen_server:call/3` to a remote node is measured in
-either direction; the suite never gets that far.
-
-ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
-look. With a NON-distributed origin and `peer:start_link/1` over the
-`standard_io` control channel, OTP 29.0.5 answers
-`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
-registered names on the peer; DREAM returns from `start_link/1` successfully
-and then times out that same first call after 5000 ms. So a DREAM peer
-completes its startup handshake and then does not serve the control channel.
-
-A second probe is suggestive but NOT conclusive and should be repeated before
-it is believed: with an origin distributed at run time by `net_kernel:start/1`
-rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
-authentication failed at challenge_reply stage (bad cookie)` even though both
-sides report the same `erlang:get_cookie/0`. That probe was not run in the
-harness's own configuration, which starts the origin with a boot-time node
-name and cookie, so it may be describing a different path.
-- **`call_remote3`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
-skips them. Nothing about `gen_server:call/3` to a remote node is measured in
-either direction; the suite never gets that far.
-
-ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
-look. With a NON-distributed origin and `peer:start_link/1` over the
-`standard_io` control channel, OTP 29.0.5 answers
-`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
-registered names on the peer; DREAM returns from `start_link/1` successfully
-and then times out that same first call after 5000 ms. So a DREAM peer
-completes its startup handshake and then does not serve the control channel.
-
-A second probe is suggestive but NOT conclusive and should be repeated before
-it is believed: with an origin distributed at run time by `net_kernel:start/1`
-rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
-authentication failed at challenge_reply stage (bad cookie)` even though both
-sides report the same `erlang:get_cookie/0`. That probe was not run in the
-harness's own configuration, which starts the origin with a boot-time node
-name and cookie, so it may be describing a different path.
-- **`call_remote_n1`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
-skips them. Nothing about `gen_server:call/3` to a remote node is measured in
-either direction; the suite never gets that far.
-
-ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
-look. With a NON-distributed origin and `peer:start_link/1` over the
-`standard_io` control channel, OTP 29.0.5 answers
-`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
-registered names on the peer; DREAM returns from `start_link/1` successfully
-and then times out that same first call after 5000 ms. So a DREAM peer
-completes its startup handshake and then does not serve the control channel.
-
-A second probe is suggestive but NOT conclusive and should be repeated before
-it is believed: with an origin distributed at run time by `net_kernel:start/1`
-rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
-authentication failed at challenge_reply stage (bad cookie)` even though both
-sides report the same `erlang:get_cookie/0`. That probe was not run in the
-harness's own configuration, which starts the origin with a boot-time node
-name and cookie, so it may be describing a different path.
-- **`call_remote_n2`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
-skips them. Nothing about `gen_server:call/3` to a remote node is measured in
-either direction; the suite never gets that far.
-
-ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
-look. With a NON-distributed origin and `peer:start_link/1` over the
-`standard_io` control channel, OTP 29.0.5 answers
-`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
-registered names on the peer; DREAM returns from `start_link/1` successfully
-and then times out that same first call after 5000 ms. So a DREAM peer
-completes its startup handshake and then does not serve the control channel.
-
-A second probe is suggestive but NOT conclusive and should be repeated before
-it is believed: with an origin distributed at run time by `net_kernel:start/1`
-rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
-authentication failed at challenge_reply stage (bad cookie)` even though both
-sides report the same `erlang:get_cookie/0`. That probe was not run in the
-harness's own configuration, which starts the origin with a boot-time node
-name and cookie, so it may be describing a different path.
-- **`call_remote_n3`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
-skips them. Nothing about `gen_server:call/3` to a remote node is measured in
-either direction; the suite never gets that far.
-
-ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
-look. With a NON-distributed origin and `peer:start_link/1` over the
-`standard_io` control channel, OTP 29.0.5 answers
-`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
-registered names on the peer; DREAM returns from `start_link/1` successfully
-and then times out that same first call after 5000 ms. So a DREAM peer
-completes its startup handshake and then does not serve the control channel.
-
-A second probe is suggestive but NOT conclusive and should be repeated before
-it is believed: with an origin distributed at run time by `net_kernel:start/1`
-rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
-authentication failed at challenge_reply stage (bad cookie)` even though both
-sides report the same `erlang:get_cookie/0`. That probe was not run in the
-harness's own configuration, which starts the origin with a boot-time node
-name and cookie, so it may be describing a different path.
 - **`call_with_huge_message_queue`** — ADDRESS. A `gen_server:call/2` against a server holding a very large message queue does
 not finish inside the case's timetrap. The case measures that a selective
 receive on a reference does not scan the whole queue, so a timeout here is the
@@ -12252,19 +10667,6 @@ ADDRESS, and it belongs with the interpreter and mailbox throughput rows the
 parity register already carries. `io_SUITE:io_with_huge_message_queue` is the
 same measurement through a different API and times out here too, which is the
 useful corroboration.
-- **`cast_fast`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
-timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
-`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
-(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
-
-`multicall_remote` is the one that answers instead of hanging, and it is worth
-reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
-where the case expects them among the good replies, with two other peers in the
-bad list.
-
-ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
-local `gen_server` surface passes 62 of 78 cases, and every divergence here
-involves a second node.
 - **`multicall_recv_opt_noconnection`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
 timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
 `multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
@@ -12292,51 +10694,6 @@ ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
 local `gen_server` surface passes 62 of 78 cases, and every divergence here
 involves a second node.
 - **`multicall_recv_opt_timeout`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
-timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
-`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
-(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
-
-`multicall_remote` is the one that answers instead of hanging, and it is worth
-reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
-where the case expects them among the good replies, with two other peers in the
-bad list.
-
-ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
-local `gen_server` surface passes 62 of 78 cases, and every divergence here
-involves a second node.
-- **`multicall_remote`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
-timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
-`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
-(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
-
-`multicall_remote` is the one that answers instead of hanging, and it is worth
-reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
-where the case expects them among the good replies, with two other peers in the
-bad list.
-
-ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
-local `gen_server` surface passes 62 of 78 cases, and every divergence here
-involves a second node.
-- **`send_request`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
-skips them. Nothing about `gen_server:call/3` to a remote node is measured in
-either direction; the suite never gets that far.
-
-ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
-look. With a NON-distributed origin and `peer:start_link/1` over the
-`standard_io` control channel, OTP 29.0.5 answers
-`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
-registered names on the peer; DREAM returns from `start_link/1` successfully
-and then times out that same first call after 5000 ms. So a DREAM peer
-completes its startup handshake and then does not serve the control channel.
-
-A second probe is suggestive but NOT conclusive and should be repeated before
-it is believed: with an origin distributed at run time by `net_kernel:start/1`
-rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
-authentication failed at challenge_reply stage (bad cookie)` even though both
-sides report the same `erlang:get_cookie/0`. That probe was not run in the
-harness's own configuration, which starts the origin with a boot-time node
-name and cookie, so it may be describing a different path.
-- **`stop10`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
 timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
 `multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
 (`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
@@ -12410,30 +10767,6 @@ is about the request rather than about the three waiting styles.
 
 ADDRESS. `killed` means the server process was taken down rather than that the
 request timed out or was lost, which is the useful part of the diagnosis.
-- **`stop10`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`stop8`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`stop9`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 - **`terminate_crash_format`** — ADDRESS. `sys:get_status/1` on a `gen_statem` cannot reach the callback's
 `format_status/1`: all four cases match `{ok, _}` and get `{error, undef}`.
 That is `undef` for the status call itself, not a formatting difference, so
@@ -12456,6 +10789,7 @@ so a typo in `+pc` silently leaves the printable range at its default.
 ADDRESS. Same family as the launcher rows behind `escript_SUITE` and
 `peer_SUITE`: DREAM's flag handling is stricter than OTP's in one place
 (`-App Key Value`), and looser in another (this one).
+- **`chars_limit`** — UNCLASSIFIED. 
 - **`error_info`** — ADDRESS. `error_info_lib:eval_bif_error/5` exceeds its 60 s timetrap
 (`error_info_lib.erl:96`), so this case produces no comparison at all. It is
 the shared `error_info` probe that eighteen upstream suites run, and the parity
@@ -12496,11 +10830,9 @@ formatting: the case has no verdict about `io_lib:write` at all.
 
 - **`doctests`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 - **`enabled`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
-- **`end_per_suite`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 - **`format_color_option`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 - **`format_no_color_env`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 - **`fwrite`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
-- **`init_per_suite`** — ADDRESS. DREAM's `os:cmd/1` rejects a deep character list. `shell_test_lib:tmux/1` calls `os:cmd(["tmux ", "-V"])`, a two element list of strings, and DREAM raises `badarg` with "argument 1: not a list of characters" where the pinned OTP runs the command. `os:command()` is `atom() | io_lib:chars()`, and `io_lib:chars()` is a deep list, so flattening is the contract and DREAM only accepts an already flat list. `init_per_suite` dies at `shell_test_lib:start_tmux/1` (shell_test_lib.erl:217), which skips the whole suite.
 - **`scan`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 
 ### `lists_SUITE.erl`
@@ -12573,6 +10905,8 @@ and it is blocked on the same two open defects.
 
 `lib/stdlib/test/peer_SUITE.erl`
 
+- **`attached #2`** — UNCLASSIFIED. 
+- **`attached_cntrl_channel_handler_crash #2`** — UNCLASSIFIED. 
 - **`basic`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12588,6 +10922,7 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`basic #2`** — UNCLASSIFIED. 
 - **`cast`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12603,6 +10938,9 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`cast #2`** — UNCLASSIFIED. 
+- **`cntrl_channel_handler_crash #2`** — UNCLASSIFIED. 
+- **`cntrl_channel_handler_crash #3`** — UNCLASSIFIED. 
 - **`detached`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12618,6 +10956,8 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`detached #2`** — UNCLASSIFIED. 
+- **`dist_up_down`** — UNCLASSIFIED. 
 - **`duplicate_name`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12633,6 +10973,7 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`duplicate_name #2`** — UNCLASSIFIED. 
 - **`dyn_peer`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12648,6 +10989,7 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`dyn_peer #2`** — UNCLASSIFIED. 
 - **`init_debug`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12678,6 +11020,7 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`io_redirect #2`** — UNCLASSIFIED. 
 - **`multi_node`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12693,6 +11036,7 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`multi_node #2`** — UNCLASSIFIED. 
 - **`peer_down_boot`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12708,6 +11052,7 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`peer_down_crash_tcp`** — UNCLASSIFIED. 
 - **`peer_states`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12723,6 +11068,7 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`peer_states #2`** — UNCLASSIFIED. 
 - **`shutdown_close`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12738,6 +11084,8 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_close #2`** — UNCLASSIFIED. 
+- **`shutdown_close #3`** — UNCLASSIFIED. 
 - **`shutdown_halt`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12753,6 +11101,8 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_halt #2`** — UNCLASSIFIED. 
+- **`shutdown_halt #3`** — UNCLASSIFIED. 
 - **`shutdown_halt_timeout`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12768,6 +11118,8 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_halt_timeout #2`** — UNCLASSIFIED. 
+- **`shutdown_halt_timeout #3`** — UNCLASSIFIED. 
 - **`shutdown_stop`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12783,6 +11135,8 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_stop #2`** — UNCLASSIFIED. 
+- **`shutdown_stop #3`** — UNCLASSIFIED. 
 - **`shutdown_stop_timeout`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12798,6 +11152,8 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_stop_timeout #2`** — UNCLASSIFIED. 
+- **`shutdown_stop_timeout #3`** — UNCLASSIFIED. 
 - **`stop_peer`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
 flag. `peer_SUITE:init_per_suite/1` sets
 `os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
@@ -12813,6 +11169,7 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
+- **`stop_peer #2`** — UNCLASSIFIED. 
 
 ### `rand_SUITE.erl`
 
@@ -13582,107 +11939,11 @@ value beside it, which makes these unusually cheap to isolate. Not yet reduced
 to individual calls; `ct_doctest` prints each failing example in the case's own
 log, so the next step is reading them rather than instrumenting anything.
 
-### `shell_SUITE.erl`
-
-`lib/stdlib/test/shell_SUITE.erl`
-
-- **`bs_match_bin_SUITE`** — ADDRESS. The shell's scanner rejects a line OTP parses:
-`{error,{1,erl_parse,["syntax error before: ","Command"]}}` from
-`shell_SUITE:scan/1` (`shell_SUITE.erl:3460`). The case feeds the shell the
-text of a whole test suite's binary-matching expressions, so the input is
-large and varied; what disagrees is which of it `erl_parse` accepts.
-
-ADDRESS. Distinct from the two `function_clause` rows in this suite: those
-parse and then fail evaluating, this one never parses.
-- **`forget`** — ADDRESS. The shell reports an exception where OTP evaluates the expression. Both cases
-read the shell's printed output and match on it, and DREAM prints
-`"exception error: {function_clause,[{shell,f,1}]}"` (`forget`) and
-`"exception error: {function_clause,"` (`otp_6554`) instead of a result. The
-first names the culprit exactly: `shell:f/1`, the shell's own "forget a
-binding" command, has no matching clause for the call the suite makes.
-
-ADDRESS. Failing inside `shell` itself rather than in the evaluated expression
-is the useful distinction here: this is the shell's command surface, not
-`erl_eval`.
-- **`otp_10302`** — ADDRESS. The suite's own shell driver does not come back. `shell_SUITE:t0/2`
-(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
-waits; these cases exceed a ten minute timetrap there.
-
-A re-run on today's main does not settle them: it ends with
-`erl shim flag: boot script: driver wedged after the run queue drained`, and
-DREAM's own process dump shows `start_restricted_on_command_line` still parked
-in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
-recorded verdicts remain the last complete measurement, and the wedge is a
-second observation about the same area rather than a separate suite problem.
-
-ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
-mailbox at the dump argues stopped), and whether the wedge and the timeouts are
-the same fault.
-- **`otp_14285`** — ADDRESS. The suite's own shell driver does not come back. `shell_SUITE:t0/2`
-(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
-waits; these cases exceed a ten minute timetrap there.
-
-A re-run on today's main does not settle them: it ends with
-`erl shim flag: boot script: driver wedged after the run queue drained`, and
-DREAM's own process dump shows `start_restricted_on_command_line` still parked
-in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
-recorded verdicts remain the last complete measurement, and the wedge is a
-second observation about the same area rather than a separate suite problem.
-
-ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
-mailbox at the dump argues stopped), and whether the wedge and the timeouts are
-the same fault.
-- **`otp_6554`** — ADDRESS. The shell reports an exception where OTP evaluates the expression. Both cases
-read the shell's printed output and match on it, and DREAM prints
-`"exception error: {function_clause,[{shell,f,1}]}"` (`forget`) and
-`"exception error: {function_clause,"` (`otp_6554`) instead of a result. The
-first names the culprit exactly: `shell:f/1`, the shell's own "forget a
-binding" command, has no matching clause for the call the suite makes.
-
-ADDRESS. Failing inside `shell` itself rather than in the evaluated expression
-is the useful distinction here: this is the shell's command surface, not
-`erl_eval`.
-- **`records`** — ADDRESS. The suite's own shell driver does not come back. `shell_SUITE:t0/2`
-(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
-waits; these cases exceed a ten minute timetrap there.
-
-A re-run on today's main does not settle them: it ends with
-`erl shim flag: boot script: driver wedged after the run queue drained`, and
-DREAM's own process dump shows `start_restricted_on_command_line` still parked
-in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
-recorded verdicts remain the last complete measurement, and the wedge is a
-second observation about the same area rather than a separate suite problem.
-
-ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
-mailbox at the dump argues stopped), and whether the wedge and the timeouts are
-the same fault.
-- **`start_restricted_from_shell`** — ADDRESS. Starting a restricted shell from inside a shell reports
-`"exception exit: {{restricted_shell_bad_return,non_conforming_reply},"`.
-The restricted-shell callback is being called and its return value is being
-rejected, so the mechanism is in what DREAM passes to, or accepts back from,
-the `shell:start_restricted/1` callback module rather than in whether the
-feature exists.
-
-ADDRESS.
-- **`start_restricted_on_command_line`** — ADDRESS. The suite's own shell driver does not come back. `shell_SUITE:t0/2`
-(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
-waits; these cases exceed a ten minute timetrap there.
-
-A re-run on today's main does not settle them: it ends with
-`erl shim flag: boot script: driver wedged after the run queue drained`, and
-DREAM's own process dump shows `start_restricted_on_command_line` still parked
-in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
-recorded verdicts remain the last complete measurement, and the wedge is a
-second observation about the same area rather than a separate suite problem.
-
-ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
-mailbox at the dump argues stopped), and whether the wedge and the timeouts are
-the same fault.
-
 ### `shell_docs_SUITE.erl`
 
 `lib/stdlib/test/shell_docs_SUITE.erl`
 
+- **`render`** — UNCLASSIFIED. 
 - **`render_prop`** — ADDRESS. DREAM hands Common Test a RELATIVE `data_dir`, so the property group cannot
 find its sources. `ct_property_test:init_per_suite/1` derives the property
 directory from `data_dir`'s parent; CT has already changed cwd to the log
@@ -13715,7 +11976,6 @@ visible.
 `lib/stdlib/test/sofs_SUITE.erl`
 
 - **`doctests`** — ADDRESS. One documentation example in sofs fails to reproduce OTP's result. This case only became visible once re:run honoured dupnames — before that every doc block was skipped as unrunnable, so the failure was hidden rather than absent. Not yet isolated to a call.
-- **`misc`** — ADDRESS. sofs:projection(fun external:foo/1, set([a,b,c])) must raise error:undef with a stacktrace; the suite asserts the {error, undef, [...]} shape at sofs_SUITE.erl:1740. DREAM raises a different exception for a call through an external fun whose module is absent. Related to but distinct from the error_handler hook: this is the external-fun dispatch path, not the module-present-function-missing path.
 
 ### `supervisor_SUITE.erl`
 
@@ -13765,7 +12025,6 @@ rather than as an encoding problem.
 `lib/stdlib/test/unicode_SUITE.erl`
 
 - **`binaries_errors_limit`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit: erts_debug:set_internal_state(unicode_loop_limit, _). See that entry.
-- **`error_info`** — ADDRESS. One of the BIF error_info map mismatches already carried as an ADDRESS row in the parity register. error_info_lib compares each BIF's error_info map against OTP's; this suite covers the unicode module's share.
 - **`exceptions`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit.
 - **`latin1`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit.
 - **`random_lists`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit.

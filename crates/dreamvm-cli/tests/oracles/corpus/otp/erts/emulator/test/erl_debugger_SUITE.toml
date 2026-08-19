@@ -102,13 +102,146 @@ name = "erl_debugger_SUITE.erl"
 "test_supported_returns_true" = "skipped"
 "test_toggle_instrumentations_validates_input" = "skipped"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"end_per_group" = """
+auto_skipped: init_per_group failed
+"""
+"init_per_group" = """
+failed:{badarg,[{erl_debugger_SUITE,init_per_group,2,[{file,"erl_debugger_SUITE.erl"},{line,146}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1396}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_debugger_SUITE,init_per_group,146},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1396},{test_server,run_test_case_eval,1240}]
+"""
+"test_all_functions_fail_with_undef" = """
+failed:{{assertException,[{module,erl_debugger_SUITE},{line,281},{comment,"Didn't fail erl_debugger:toggle_instrumentations/1"},{expression,"erl_debugger : M([dummy||_ <- lists : seq(1,A)])"},{pattern,"{error,undef,[...]}"},{unexpected_exception,{error,badarg,[{erl_debugger,toggle_instrumentations,[[dummy]],[]},{erl_debugger_SUITE,<path>,1,[{file,"erl_debugger_SUITE.erl"},{line,282}]},{erl_debugger_SUITE,test_all_functions_fail_with_undef,1,[{file,"erl_debugger_SUITE.erl"},{line,285}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}]},[{erl_debugger_SUITE,<path>,1,[{file,"erl_debugger_SUITE.erl"},{line,281}]},{erl_debugger_SUITE,test_all_functions_fail_with_undef,1,[{file,"erl_debugger_SUITE.erl"},{line,285}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_debugger_SUITE,<path>,281},{erl_debugger_SUITE,test_all_functions_fail_with_undef,285},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_bps_work_with_a_huge_stack_depth_which_should_require_gc" = """
+auto_skipped: init_per_group failed
+"""
+"test_bps_work_with_inlined_functions" = """
+auto_skipped: init_per_group failed
+"""
+"test_bps_work_with_large_number_of_live_xregs" = """
+auto_skipped: init_per_group failed
+"""
+"test_breakpoints_1_works" = """
+auto_skipped: init_per_group failed
+"""
+"test_breakpoints_3_agrees_with_breakpoints_1" = """
+auto_skipped: init_per_group failed
+"""
+"test_can_toggle_instrumentations" = """
+auto_skipped: init_per_group failed
+"""
+"test_debugger_unregistered_when_dead" = """
+auto_skipped: init_per_group failed
+"""
+"test_hitting_bp_avoids_blocking_debugger" = """
+auto_skipped: init_per_group failed
+"""
+"test_hitting_bp_stops_and_notifies_debugger_process" = """
+auto_skipped: init_per_group failed
+"""
+"test_peek_stack_frame_slot_works" = """
+auto_skipped: init_per_group failed
+"""
+"test_peek_xreg_works" = """
+auto_skipped: init_per_group failed
+"""
+"test_register_and_unregister_debugger" = """
+auto_skipped: init_per_group failed
+"""
+"test_setting_bp_fails_on_module_loaded_without_line_bp_instrumentation" = """
+auto_skipped: init_per_group failed
+"""
+"test_setting_bp_fails_on_module_not_found" = """
+auto_skipped: init_per_group failed
+"""
+"test_setting_bp_fails_on_non_existent_line" = """
+auto_skipped: init_per_group failed
+"""
+"test_setting_bp_fails_on_nonexecutable_line" = """
+auto_skipped: init_per_group failed
+"""
+"test_setting_bp_fails_on_recently_deleted_module" = """
+auto_skipped: init_per_group failed
+"""
+"test_setting_bp_fails_on_unsupported_lines" = """
+auto_skipped: init_per_group failed
+"""
+"test_stack_frames_returns_breakpoint_frame" = """
+auto_skipped: init_per_group failed
+"""
+"test_stack_frames_returns_catch" = """
+auto_skipped: init_per_group failed
+"""
+"test_stack_frames_returns_frames" = """
+auto_skipped: init_per_group failed
+"""
+"test_stack_frames_returns_running_if_not_suspended" = """
+auto_skipped: init_per_group failed
+"""
+"test_stack_frames_returns_y_regs_controlled_by_size" = """
+auto_skipped: init_per_group failed
+"""
+"test_stack_frames_works_with_hibernate" = """
+auto_skipped: init_per_group failed
+"""
+"test_supported_returns_false" = """
+failed:{{badmatch,true},[{erl_debugger_SUITE,test_supported_returns_false,1,[{file,"erl_debugger_SUITE.erl"},{line,270}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_debugger_SUITE,test_supported_returns_false,270},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_supported_returns_true" = """
+auto_skipped: init_per_group failed
+"""
+"test_toggle_instrumentations_validates_input" = """
+auto_skipped: init_per_group failed
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "end_per_group"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -131,6 +264,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "init_per_group"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erl_debugger_SUITE,init_per_group,2,[{file,"erl_debugger_SUITE.erl"},{line,146}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1396}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_debugger_SUITE,init_per_group,146},{test_server,ts_tc,1799},{test_server,run_test_c ...
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -153,6 +292,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_all_functions_fail_with_undef"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{assertException,[{module,erl_debugger_SUITE},{line,281},{comment,"Didn't fail erl_debugger:toggle_instrumentations/1"},{expression,"erl_debugger : M([dummy||_ <- lists : seq(1,A)])"},{pattern,"{error,undef,[...]}"},{unexpected_exception,{error,badarg,[{erl_debugger,toggle_instrumentations,[[dummy]],[]},{erl_debugger_SUITE,<path>,1,[{file,"erl_debugger_SUITE.erl"},{line,282}]},{erl_debugge ...
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -175,6 +320,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_bps_work_with_a_huge_stack_depth_which_should_require_gc"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -194,9 +345,30 @@ whether DREAM should be claiming support at all until they do: answering
 """
 
 [[suite.divergence]]
+case = "test_bps_work_with_inlined_functions"
+otp = "skipped"
+dream = "skipped"
+otp_reason = """
+skipped: "+beam_debug_info is currently blocking inline annotations"
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "test_bps_work_with_large_number_of_live_xregs"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -219,6 +391,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_breakpoints_1_works"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -241,6 +419,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_breakpoints_3_agrees_with_breakpoints_1"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -263,6 +447,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_can_toggle_instrumentations"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -285,6 +475,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_debugger_unregistered_when_dead"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -307,6 +503,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_hitting_bp_avoids_blocking_debugger"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -329,6 +531,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_hitting_bp_stops_and_notifies_debugger_process"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -351,6 +559,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_peek_stack_frame_slot_works"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -373,6 +587,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_peek_xreg_works"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -395,6 +615,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_register_and_unregister_debugger"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -417,6 +643,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_setting_bp_fails_on_module_loaded_without_line_bp_instrumentation"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -439,6 +671,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_setting_bp_fails_on_module_not_found"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -461,6 +699,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_setting_bp_fails_on_non_existent_line"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -483,6 +727,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_setting_bp_fails_on_nonexecutable_line"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -505,6 +755,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_setting_bp_fails_on_recently_deleted_module"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -527,6 +783,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_setting_bp_fails_on_unsupported_lines"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -549,6 +811,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_stack_frames_returns_breakpoint_frame"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -571,6 +839,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_stack_frames_returns_catch"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -593,6 +867,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_stack_frames_returns_frames"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -615,6 +895,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_stack_frames_returns_running_if_not_suspended"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -637,6 +923,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_stack_frames_returns_y_regs_controlled_by_size"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -659,6 +951,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_stack_frames_works_with_hibernate"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -681,6 +979,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_supported_returns_false"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,true},[{erl_debugger_SUITE,test_supported_returns_false,1,[{file,"erl_debugger_SUITE.erl"},{line,270}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_debugger_SUITE,test_supported_returns_false,270},{test_serve ...
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -703,6 +1007,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_supported_returns_true"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries
@@ -725,6 +1035,12 @@ whether DREAM should be claiming support at all until they do: answering
 case = "test_toggle_instrumentations_validates_input"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped: init_per_group failed
+"""
 classification = "ADDRESS"
 note = """
 The whole suite is gated: five of its six recorded `init_per_group` entries

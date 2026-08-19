@@ -63,3 +63,53 @@ name = "wrap_log_reader_SUITE.erl"
 "two_filled" = "failed"
 "wrap_filled" = "failed"
 "wrapping" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"error" = """
+failed:{undef,[{wrap_log_test,stop,[],[]},{wrap_log_reader_SUITE,start,0,[{file,"wrap_log_reader_SUITE.erl"},{line,424}]},{wrap_log_reader_SUITE,error,1,[{file,"wrap_log_reader_SUITE.erl"},{line,363}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{wrap_log_test,stop},{wrap_log_reader_SUITE,start,424},{wrap_log_reader_SUITE,error,363},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"external" = """
+failed:{undef,[{wrap_log_test,stop,[],[]},{wrap_log_reader_SUITE,start,0,[{file,"wrap_log_reader_SUITE.erl"},{line,424}]},{wrap_log_reader_SUITE,external,1,[{file,"wrap_log_reader_SUITE.erl"},{line,344}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{wrap_log_test,stop},{wrap_log_reader_SUITE,start,424},{wrap_log_reader_SUITE,external,344},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"four_filled" = """
+failed:{undef,[{wrap_log_test,stop,[],[]},{wrap_log_reader_SUITE,start,0,[{file,"wrap_log_reader_SUITE.erl"},{line,424}]},{wrap_log_reader_SUITE,four_filled,1,[{file,"wrap_log_reader_SUITE.erl"},{line,206}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{wrap_log_test,stop},{wrap_log_reader_SUITE,start,424},{wrap_log_reader_SUITE,four_filled,206},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"no_file" = """
+failed:{undef,[{wrap_log_test,stop,[],[]},{wrap_log_reader_SUITE,start,0,[{file,"wrap_log_reader_SUITE.erl"},{line,424}]},{wrap_log_reader_SUITE,no_file,1,[{file,"wrap_log_reader_SUITE.erl"},{line,89}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{wrap_log_test,stop},{wrap_log_reader_SUITE,start,424},{wrap_log_reader_SUITE,no_file,89},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"one_empty" = """
+failed:{undef,[{wrap_log_test,stop,[],[]},{wrap_log_reader_SUITE,start,0,[{file,"wrap_log_reader_SUITE.erl"},{line,424}]},{wrap_log_reader_SUITE,one_empty,1,[{file,"wrap_log_reader_SUITE.erl"},{line,108}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{wrap_log_test,stop},{wrap_log_reader_SUITE,start,424},{wrap_log_reader_SUITE,one_empty,108},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"one_filled" = """
+failed:{undef,[{wrap_log_test,stop,[],[]},{wrap_log_reader_SUITE,start,0,[{file,"wrap_log_reader_SUITE.erl"},{line,424}]},{wrap_log_reader_SUITE,one_filled,1,[{file,"wrap_log_reader_SUITE.erl"},{line,133}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{wrap_log_test,stop},{wrap_log_reader_SUITE,start,424},{wrap_log_reader_SUITE,one_filled,133},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"two_filled" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{wrap_log_reader_SUITE,two_filled,1,[{file,"wrap_log_reader_SUITE.erl"},{line,165}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{wrap_log_reader_SUITE,two_filled,165},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"wrap_filled" = """
+failed:{undef,[{wrap_log_test,stop,[],[]},{wrap_log_reader_SUITE,start,0,[{file,"wrap_log_reader_SUITE.erl"},{line,424}]},{wrap_log_reader_SUITE,wrap_filled,1,[{file,"wrap_log_reader_SUITE.erl"},{line,248}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{wrap_log_test,stop},{wrap_log_reader_SUITE,start,424},{wrap_log_reader_SUITE,wrap_filled,248},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"wrapping" = """
+failed:{undef,[{wrap_log_test,stop,[],[]},{wrap_log_reader_SUITE,start,0,[{file,"wrap_log_reader_SUITE.erl"},{line,424}]},{wrap_log_reader_SUITE,wrapping,1,[{file,"wrap_log_reader_SUITE.erl"},{line,290}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{wrap_log_test,stop},{wrap_log_reader_SUITE,start,424},{wrap_log_reader_SUITE,wrapping,290},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""

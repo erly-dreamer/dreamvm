@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 1658
+budget_secs = 538
 
 [[suite]]
 name = "gen_udp_SUITE.erl"
@@ -42,7 +42,7 @@ name = "gen_udp_SUITE.erl"
 "connect" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
-"implicit_inet6" = "ok"
+"implicit_inet6" = "skipped"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "local_abstract" = "ok"
@@ -57,7 +57,7 @@ name = "gen_udp_SUITE.erl"
 "otp_18323_open" = "ok"
 "otp_18323_opts_processing" = "ok"
 "otp_19332" = "skipped"
-"otp_19357_open_with_ipv6_option" = "ok"
+"otp_19357_open_with_ipv6_option" = "skipped"
 "otp_20102" = "ok"
 "read_packets" = "ok"
 "reconnect" = "ok"
@@ -82,9 +82,9 @@ name = "gen_udp_SUITE.erl"
 "socket_monitor2_manys" = "ok"
 "t_kernel_options" = "ok"
 "t_module_open" = "ok"
-"t_simple_link_local_sockaddr_in6_send_recv" = "ok"
+"t_simple_link_local_sockaddr_in6_send_recv" = "skipped"
 "t_simple_link_local_sockaddr_in_send_recv" = "skipped"
-"t_simple_local_sockaddr_in6_send_recv" = "ok"
+"t_simple_local_sockaddr_in6_send_recv" = "skipped"
 "t_simple_local_sockaddr_in_send_recv" = "ok"
 
 [suite.dream]
@@ -110,7 +110,7 @@ name = "gen_udp_SUITE.erl"
 "otp_18323_open" = "ok"
 "otp_18323_opts_processing" = "ok"
 "otp_19332" = "skipped"
-"otp_19357_open_with_ipv6_option" = "ok"
+"otp_19357_open_with_ipv6_option" = "skipped"
 "otp_20102" = "ok"
 "read_packets" = "failed"
 "reconnect" = "failed"
@@ -135,18 +135,148 @@ name = "gen_udp_SUITE.erl"
 "socket_monitor2_manys" = "ok"
 "t_kernel_options" = "failed"
 "t_module_open" = "failed"
-"t_simple_link_local_sockaddr_in6_send_recv" = "failed"
+"t_simple_link_local_sockaddr_in6_send_recv" = "skipped"
 "t_simple_link_local_sockaddr_in_send_recv" = "skipped"
-"t_simple_local_sockaddr_in6_send_recv" = "failed"
+"t_simple_local_sockaddr_in6_send_recv" = "skipped"
 "t_simple_local_sockaddr_in_send_recv" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"buffer_size" = """
+failed:{test_case_failed,{reply_mismatch,3,correct,[truncated,emsgsize,timeout],9472,{ok,[{sndbuf,19456},{recbuf,18432}]}}},[{gen_udp_SUITE,buffer_size_client,670},{gen_udp_SUITE,do_buffer_size,606},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"implicit_inet6" = """
+skipped: "Can not look up IPv6 address: nxdomain"
+"""
+"local_abstract" = """
+failed:{{badmatch,{error,einval}},[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2134}]},{gen_udp_SUITE,do_local_abstract,1,[{file,"gen_udp_SUITE.erl"},{line,2119}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_handshake,2134},{gen_udp_SUITE,do_local_abstract,2119},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"local_basic" = """
+failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_handshake,2137},{gen_udp_SUITE,do_local_basic,1991},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"local_basic_binary" = """
+failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_handshake,2137},{gen_udp_SUITE,do_local_basic,1991},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"local_fdopen" = """
+failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen,1,[{file,"gen_udp_SUITE.erl"},{line,2040}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_socket,getopts,644},{gen_udp_SUITE,do_local_fdopen,2040},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"local_fdopen_unbound" = """
+failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2085}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_socket,getopts,644},{gen_udp_SUITE,do_local_fdopen_unbound,2085},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"local_unbound" = """
+failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,local_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2010}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_handshake,2137},{gen_udp_SUITE,local_unbound,2010},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"max_buffer_size" = """
+failed:{test_case_failed,{unexpected_buffer_size,1048576}},[{gen_udp_SUITE,do_max_buffer_size,854},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"open_fd" = """
+failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_open_fd,1,[{file,"gen_udp_SUITE.erl"},{line,1253}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_socket,getopts,644},{gen_udp_SUITE,do_open_fd,1253},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_17492" = """
+failed:{test_case_failed,{invalid_closed_info,#{states =>[closed]}}},[{gen_udp_SUITE,do_otp_17492,3024},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_19332" = """
+skipped: "Is not running in a Docker"
+"""
+"otp_19357_open_with_ipv6_option" = """
+skipped: "IPv6 Not Supported"
+"""
+"read_packets" = """
+failed: testcase_aborted_or_killed,unknown_location
+"""
+"reconnect" = """
+failed:{test_case_failed,{extern_reconnect,einval}},[{gen_udp_SUITE,do_reconnect,2325},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"recvtclass" = """
+failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"recvtos" = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"recvtosttl" = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"recvttl" = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sendtclass" = """
+failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sendtos" = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1817},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sendtosttl" = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1817},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sendttl" = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1817},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_kernel_options" = """
+failed:{unexpected_success,[{buffer,12345},{recbuf,54321}],[{buffer,9216},{recbuf,212992}]},[{gen_udp_SUITE,do_kernel_options,3495},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_module_open" = """
+failed:{notification_timeout,{open,2}},[{gen_udp_SUITE,do_t_module_await_notification,3867},{gen_udp_SUITE,do_t_module_open2,3843},{gen_udp_SUITE,do_t_module_open,3807},{gen_udp_SUITE,do_t_module_open,3783},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_simple_link_local_sockaddr_in6_send_recv" = """
+skipped: "IPv6 Not Supported"
+"""
+"t_simple_link_local_sockaddr_in_send_recv" = """
+skipped: "No link local address"
+"""
+"t_simple_local_sockaddr_in6_send_recv" = """
+skipped: "IPv6 Not Supported"
+"""
+"t_simple_local_sockaddr_in_send_recv" = """
+failed:{unexpected_server_failure,{open_failure,{error,badarg,[{gen_udp_SUITE,'-do_simple_sockaddr_send_recv/2-fun-0-',2,[{file,"gen_udp_SUITE.erl"},{line,3160}]}]}}},[{gen_udp_SUITE,do_simple_sockaddr_send_recv,3291},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "buffer_size"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{reply_mismatch,3,correct,[truncated,emsgsize,timeout],9472,{ok,[{sndbuf,19456},{recbuf,18432}]}}},[{gen_udp_SUITE,buffer_size_client,670},{gen_udp_SUITE,do_buffer_size,606},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -154,8 +284,14 @@ note = """
 
 [[suite.divergence]]
 case = "implicit_inet6"
-otp = "ok"
+otp = "skipped"
 dream = "skipped"
+otp_reason = """
+skipped: "Got link local IPv6 address: fe80::2065:2aff:fe06:fb78"
+"""
+dream_reason = """
+skipped: "Can not look up IPv6 address: nxdomain"
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -165,6 +301,12 @@ note = """
 case = "local_abstract"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,einval}},[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2134}]},{gen_udp_SUITE,do_local_abstract,1,[{file,"gen_udp_SUITE.erl"},{line,2119}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_s ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -174,6 +316,12 @@ note = """
 case = "local_basic"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_ev ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -183,6 +331,12 @@ note = """
 case = "local_basic_binary"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_ev ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -192,6 +346,12 @@ note = """
 case = "local_fdopen"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen,1,[{file,"gen_udp_SUITE.erl"},{line,2040}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,r ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -201,6 +361,12 @@ note = """
 case = "local_fdopen_unbound"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2085}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -210,6 +376,12 @@ note = """
 case = "local_unbound"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,local_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2010}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_ha ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -219,6 +391,12 @@ note = """
 case = "max_buffer_size"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_buffer_size,1048576}},[{gen_udp_SUITE,do_max_buffer_size,854},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -228,6 +406,12 @@ note = """
 case = "open_fd"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_open_fd,1,[{file,"gen_udp_SUITE.erl"},{line,1253}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_te ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -237,6 +421,12 @@ note = """
 case = "otp_17492"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{invalid_closed_info,#{states =>[closed]}}},[{gen_udp_SUITE,do_otp_17492,3024},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -246,6 +436,12 @@ note = """
 case = "read_packets"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: testcase_aborted_or_killed,unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -255,6 +451,12 @@ note = """
 case = "reconnect"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{extern_reconnect,einval}},[{gen_udp_SUITE,do_reconnect,2325},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -264,6 +466,12 @@ note = """
 case = "recvtclass"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -273,6 +481,12 @@ note = """
 case = "recvtos"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -282,6 +496,12 @@ note = """
 case = "recvtosttl"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -291,6 +511,12 @@ note = """
 case = "recvttl"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -300,6 +526,12 @@ note = """
 case = "sendtclass"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -309,6 +541,12 @@ note = """
 case = "sendtos"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_op ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -318,6 +556,12 @@ note = """
 case = "sendtosttl"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_op ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -327,6 +571,12 @@ note = """
 case = "sendttl"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_op ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -336,6 +586,12 @@ note = """
 case = "t_kernel_options"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{unexpected_success,[{buffer,12345},{recbuf,54321}],[{buffer,9216},{recbuf,212992}]},[{gen_udp_SUITE,do_kernel_options,3495},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -345,24 +601,12 @@ note = """
 case = "t_module_open"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "t_simple_link_local_sockaddr_in6_send_recv"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
+dream_reason = """
+failed:{notification_timeout,{open,2}},[{gen_udp_SUITE,do_t_module_await_notification,3867},{gen_udp_SUITE,do_t_module_open2,3843},{gen_udp_SUITE,do_t_module_open,3807},{gen_udp_SUITE,do_t_module_open,3783},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-
-[[suite.divergence]]
-case = "t_simple_local_sockaddr_in6_send_recv"
-otp = "ok"
-dream = "failed"
 classification = "UNCLASSIFIED"
 note = """
 
@@ -372,6 +616,12 @@ note = """
 case = "t_simple_local_sockaddr_in_send_recv"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{unexpected_server_failure,{open_failure,{error,badarg,[{gen_udp_SUITE,'-do_simple_sockaddr_send_recv/2-fun-0-',2,[{file,"gen_udp_SUITE.erl"},{line,3160}]}]}}},[{gen_udp_SUITE,do_simple_sockaddr_send_recv,3291},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 

@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 983
+budget_secs = 265
 
 [[suite]]
 name = "after_SUITE.erl"
@@ -55,19 +55,7 @@ name = "after_SUITE.erl"
 "receive_after_32bit" = "ok"
 "receive_after_big" = "ok"
 "receive_after_blast" = "ok"
-"receive_after_errors" = "failed"
+"receive_after_errors" = "ok"
 "receive_var_zero" = "ok"
 "receive_zero" = "ok"
 "t_after" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "receive_after_errors"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""

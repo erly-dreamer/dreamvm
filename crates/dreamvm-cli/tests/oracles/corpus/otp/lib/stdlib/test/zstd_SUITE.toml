@@ -66,13 +66,65 @@ name = "zstd_SUITE.erl"
 "parameters" = "ok"
 "pledge" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"cstream_with_dict" = """
+failed:{badarg,[{zstd,get_frame_header_nif,1,[{file,"zstd.erl"},{line,794}]},{zstd,get_frame_header,1,[{file,"zstd.erl"},{line,434}]},{zstd,get_dict_id,1,[{file,"zstd.erl"},{line,398}]},{zstd_SUITE,cstream_with_dict,1,[{file,"zstd_SUITE.erl"},{line,280}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{zstd,get_frame_header_nif,794},{zstd,get_frame_header,434},{zstd,get_dict_id,398},{zstd_SUITE,cstream_with_dict,280},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"doctests" = """
+failed:{{3,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ct_doctest,run_module_docs,505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"pledge" = """
+failed:{badarg,[{zstd,get_frame_header_nif,1,[{file,"zstd.erl"},{line,794}]},{zstd,get_frame_header,1,[{file,"zstd.erl"},{line,434}]},{zstd_SUITE,pledge,1,[{file,"zstd_SUITE.erl"},{line,246}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{zstd,get_frame_header_nif,794},{zstd,get_frame_header,434},{zstd_SUITE,pledge,246},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "cstream_with_dict"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{zstd,get_frame_header_nif,1,[{file,"zstd.erl"},{line,794}]},{zstd,get_frame_header,1,[{file,"zstd.erl"},{line,434}]},{zstd,get_dict_id,1,[{file,"zstd.erl"},{line,398}]},{zstd_SUITE,cstream_with_dict,1,[{file,"zstd_SUITE.erl"},{line,280}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_se ...
+"""
 classification = "ADDRESS"
 note = """
 `zstd:get_frame_header/1` is not implemented: `pledge` and `cstream_with_dict`
@@ -91,6 +143,12 @@ backend question.
 case = "doctests"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{3,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ct_doctest,run_module_docs,505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{t ...
+"""
 classification = "ADDRESS"
 note = """
 `ct_doctest` disagrees on documentation examples in this module: `{7, errors}`
@@ -108,6 +166,12 @@ log, so the next step is reading them rather than instrumenting anything.
 case = "pledge"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{zstd,get_frame_header_nif,1,[{file,"zstd.erl"},{line,794}]},{zstd,get_frame_header,1,[{file,"zstd.erl"},{line,434}]},{zstd_SUITE,pledge,1,[{file,"zstd_SUITE.erl"},{line,246}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240} ...
+"""
 classification = "ADDRESS"
 note = """
 `zstd:get_frame_header/1` is not implemented: `pledge` and `cstream_with_dict`

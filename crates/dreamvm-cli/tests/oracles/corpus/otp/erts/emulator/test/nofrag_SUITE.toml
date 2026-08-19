@@ -49,15 +49,68 @@ name = "nofrag_SUITE.erl"
 "error_handler" = "ok"
 "error_handler_apply" = "failed"
 "error_handler_fixed_apply" = "ok"
-"error_handler_fun" = "failed"
+"error_handler_fun" = "ok"
 "init_per_suite" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"debug_breakpoint" = """
+failed: dont_execute_me,[{nofrag_SUITE,foobar,185},{nofrag_SUITE,break_collect,177},{nofrag_SUITE,debug_breakpoint,167},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"end_per_suite" = """
+auto_skipped:{failed,{error,{suite0_failed,{exited,{noproc,{gen_server,call,[undefined,{get_meta,<pid>},infinity]}}}}}}
+"""
+"error_handler_apply" = """
+failed:{{badmatch,[[fooblurfbar,xyz,[{a,42},b,c,d,[e,f,g]],d,[e,f,g]]]},[{nofrag_SUITE,error_handler_apply,1,[{file,"nofrag_SUITE.erl"},{line,98}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{nofrag_SUITE,error_handler_apply,98},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "debug_breakpoint"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: dont_execute_me,[{nofrag_SUITE,foobar,185},{nofrag_SUITE,break_collect,177},{nofrag_SUITE,debug_breakpoint,167},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 Not yet isolated.
@@ -67,6 +120,12 @@ Not yet isolated.
 case = "end_per_suite"
 otp = "ok"
 dream = "skipped"
+otp_reason = """
+ok
+"""
+dream_reason = """
+auto_skipped:{failed,{error,{suite0_failed,{exited,{noproc,{gen_server,call,[undefined,{get_meta,<pid>},infinity]}}}}}}
+"""
 classification = "ADDRESS"
 note = """
 Fails as a consequence of the cases before it in this suite, not on its own; re-check once they are closed.
@@ -76,16 +135,13 @@ Fails as a consequence of the cases before it in this suite, not on its own; re-
 case = "error_handler_apply"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[[fooblurfbar,xyz,[{a,42},b,c,d,[e,f,g]],d,[e,f,g]]]},[{nofrag_SUITE,error_handler_apply,1,[{file,"nofrag_SUITE.erl"},{line,98}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{nofrag_SUITE,error_handler_apply,98},{ ...
+"""
 classification = "ADDRESS"
 note = """
 A custom process_flag(error_handler, Mod) handler reached through apply/3. DREAM consults a custom handler only on the non-tail CallExt path, so a tail call or a dynamic apply never reaches it -- the same gap noted when '$handle_undefined_function'/2 landed. Installing a handler frame on a tail call has to reconcile with the discarded CP.
-"""
-
-[[suite.divergence]]
-case = "error_handler_fun"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-As error_handler_apply, reached through a fun call rather than apply/3.
 """

@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 337
+budget_secs = 941
 
 [[suite]]
 name = "small_SUITE.erl"
@@ -54,30 +54,203 @@ name = "small_SUITE.erl"
 "test_bsr" = "ok"
 
 [suite.dream]
-"addition" = "ok"
+"addition" = "failed"
 "confused_squaring" = "ok"
-"division" = "ok"
+"division" = "failed"
 "edge_cases" = "ok"
 "element" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
-"mul_add" = "ok"
-"multiplication" = "ok"
+"mul_add" = "failed"
+"multiplication" = "failed"
 "negation" = "ok"
 "range_optimization" = "ok"
-"subtraction" = "ok"
-"test_bitwise" = "ok"
-"test_bsl" = "ok"
+"subtraction" = "failed"
+"test_bitwise" = "failed"
+"test_bsl" = "failed"
 "test_bsr" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"addition" = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,addition,146},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"division" = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,division,744},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"mul_add" = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,mul_add,526},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"multiplication" = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,multiplication,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"subtraction" = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,subtraction,255},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_bitwise" = """
+failed: timeout,[{small_SUITE,test_bitwise}]
+"""
+"test_bsl" = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,test_bsl,1215},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"test_bsr" = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,test_bsr,1287},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "addition"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,addition,146},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "division"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,division,744},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "mul_add"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,mul_add,526},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "multiplication"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,multiplication,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "subtraction"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,subtraction,255},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "test_bitwise"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{small_SUITE,test_bitwise}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "test_bsl"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,test_bsl,1215},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
 
 [[suite.divergence]]
 case = "test_bsr"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,test_bsr,1287},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "DEFERRED"
 note = """
 Timed out inside compile:do_compile, not on a small-integer result: the case builds and loads a module per shift amount through merl, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. Same shape as op_SUITE:complex_relop. A throughput matter owned by the performance and runtime-architecture programs.

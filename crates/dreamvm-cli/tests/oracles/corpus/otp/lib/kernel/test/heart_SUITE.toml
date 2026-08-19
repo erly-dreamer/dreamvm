@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 296
+budget_secs = 299
 
 [[suite]]
 name = "heart_SUITE.erl"
@@ -54,25 +54,89 @@ name = "heart_SUITE.erl"
 "callback_api" = "failed"
 "clear_cmd" = "failed"
 "end_per_suite" = "ok"
-"get_cmd" = "failed"
-"heart_no_kill" = "failed"
+"get_cmd" = "ok"
+"heart_no_kill" = "ok"
 "init_per_suite" = "ok"
-"kill_pid" = "failed"
+"kill_pid" = "ok"
 "node_start_immediately_after_crash" = "failed"
 "node_start_soon_after_crash" = "failed"
-"options_api" = "failed"
+"options_api" = "ok"
 "reboot" = "failed"
 "restart" = "failed"
-"set_cmd" = "failed"
+"set_cmd" = "ok"
 "start" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"callback_api" = """
+failed:{test_case_failed,node_not_killed},[{heart_SUITE,callback_api,339},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"clear_cmd" = """
+failed:{test_case_failed,node_not_rebooted},[{heart_SUITE,clear_cmd,272},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"node_start_immediately_after_crash" = """
+failed:{test_case_failed,heart_not_started},[{heart_SUITE,heart_monitor,92},{heart_SUITE,node_start_immediately_after_crash_test,172},{heart_SUITE,node_start_immediately_after_crash,164},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"node_start_soon_after_crash" = """
+failed:{test_case_failed,heart_not_started},[{heart_SUITE,heart_monitor,92},{heart_SUITE,node_start_soon_after_crash_test,211},{heart_SUITE,node_start_soon_after_crash,203},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"reboot" = """
+failed:{{badmatch,{badrpc,nodedown}},[{heart_SUITE,reboot,1,[{file,"heart_SUITE.erl"},{line,142}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{heart_SUITE,reboot,142},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"restart" = """
+failed:{test_case_failed,heart_not_started},[{heart_SUITE,heart_monitor,92},{heart_SUITE,restart,122},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"start" = """
+failed:{{badmatch,{badrpc,nodedown}},[{heart_SUITE,start,1,[{file,"heart_SUITE.erl"},{line,101}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{heart_SUITE,start,101},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "callback_api"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,node_not_killed},[{heart_SUITE,callback_api,339},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `heart` does not restart or kill the node it is watching. `restart` and
@@ -92,73 +156,60 @@ ADDRESS. `heart` exists to restart a node that has stopped responding, so a
 """
 
 [[suite.divergence]]
-case = "get_cmd"
-otp = "ok"
+case = "node_start_immediately_after_crash"
+otp = "failed"
 dream = "failed"
-classification = "VERIFY"
+otp_reason = """
+failed:{test_case_failed,node_not_rebooted},[{heart_SUITE,node_start_immediately_after_crash,164},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{test_case_failed,heart_not_started},[{heart_SUITE,heart_monitor,92},{heart_SUITE,node_start_immediately_after_crash_test,172},{heart_SUITE,node_start_immediately_after_crash,164},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
 note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
 
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
-case = "heart_no_kill"
-otp = "ok"
+case = "node_start_soon_after_crash"
+otp = "failed"
 dream = "failed"
-classification = "VERIFY"
+otp_reason = """
+failed:{test_case_failed,node_not_rebooted},[{heart_SUITE,node_start_soon_after_crash,203},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{test_case_failed,heart_not_started},[{heart_SUITE,heart_monitor,92},{heart_SUITE,node_start_soon_after_crash_test,211},{heart_SUITE,node_start_soon_after_crash,203},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
 note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
 
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
-case = "kill_pid"
-otp = "ok"
+case = "reboot"
+otp = "failed"
 dream = "failed"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
+otp_reason = """
+failed:{test_case_failed,node_not_rebooted},[{heart_SUITE,reboot,150},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-
-[[suite.divergence]]
-case = "options_api"
-otp = "ok"
-dream = "failed"
-classification = "VERIFY"
+dream_reason = """
+failed:{{badmatch,{badrpc,nodedown}},[{heart_SUITE,reboot,1,[{file,"heart_SUITE.erl"},{line,142}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{heart_SUITE,reboot,142},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308} ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
 
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "restart"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,heart_not_started},[{heart_SUITE,heart_monitor,92},{heart_SUITE,restart,122},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `heart` does not restart or kill the node it is watching. `restart` and
@@ -178,25 +229,15 @@ ADDRESS. `heart` exists to restart a node that has stopped responding, so a
 """
 
 [[suite.divergence]]
-case = "set_cmd"
-otp = "ok"
-dream = "failed"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-"""
-
-[[suite.divergence]]
 case = "start"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{badrpc,nodedown}},[{heart_SUITE,start,1,[{file,"heart_SUITE.erl"},{line,101}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{heart_SUITE,start,101},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{ ...
+"""
 classification = "ADDRESS"
 note = """
 `heart` does not restart or kill the node it is watching. `restart` and

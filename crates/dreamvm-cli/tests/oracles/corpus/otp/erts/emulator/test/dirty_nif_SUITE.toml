@@ -112,6 +112,140 @@ name = "dirty_nif_SUITE.erl"
 "sync_halt" = "skipped"
 "sync_halt #2" = "skipped"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"code_purge" = """
+auto_skipped: init_per_suite failed
+"""
+"delay_halt" = """
+auto_skipped: init_per_suite failed
+"""
+"delay_halt #2" = """
+auto_skipped: init_per_suite failed
+"""
+"delay_halt #3" = """
+auto_skipped: init_per_suite failed
+"""
+"delay_halt_old_and_new_code" = """
+auto_skipped: init_per_suite failed
+"""
+"delay_halt_old_and_new_code #2" = """
+auto_skipped: init_per_suite failed
+"""
+"delay_halt_old_and_new_code #3" = """
+auto_skipped: init_per_suite failed
+"""
+"delay_halt_old_code" = """
+auto_skipped: init_per_suite failed
+"""
+"delay_halt_old_code #2" = """
+auto_skipped: init_per_suite failed
+"""
+"delay_halt_old_code #3" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_call_while_terminated" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_heap_access" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_nif" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_nif_exception" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_nif_send" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_nif_send_traced" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_process_info" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_process_register" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_process_trace" = """
+auto_skipped: init_per_suite failed
+"""
+"dirty_scheduler_exit" = """
+auto_skipped: init_per_suite failed
+"""
+"end_per_suite" = """
+auto_skipped: init_per_suite failed
+"""
+"flush_false" = """
+auto_skipped: init_per_suite failed
+"""
+"flush_false #2" = """
+auto_skipped: init_per_suite failed
+"""
+"init_per_suite" = """
+failed:{{badmatch,{error,{load,not_supported}}},[{dirty_nif_SUITE,init_per_suite,1,[{file,"dirty_nif_SUITE.erl"},{line,122}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1396}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dirty_nif_SUITE,init_per_suite,122},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1396},{test_server,run_test_case_eval,1240}]
+"""
+"literal_area" = """
+auto_skipped: init_per_suite failed
+"""
+"many_delay_halt" = """
+auto_skipped: init_per_suite failed
+"""
+"many_on_halt" = """
+auto_skipped: init_per_suite failed
+"""
+"nif_whereis" = """
+auto_skipped: init_per_suite failed
+"""
+"nif_whereis_parallel" = """
+auto_skipped: init_per_suite failed
+"""
+"on_halt" = """
+auto_skipped: init_per_suite failed
+"""
+"on_halt_old_and_new_code" = """
+auto_skipped: init_per_suite failed
+"""
+"on_halt_old_code" = """
+auto_skipped: init_per_suite failed
+"""
+"set_halt_options_from_nif" = """
+auto_skipped: init_per_suite failed
+"""
+"set_halt_options_from_nif #2" = """
+auto_skipped: init_per_suite failed
+"""
+"set_halt_options_from_nif #3" = """
+auto_skipped: init_per_suite failed
+"""
+"sync_halt" = """
+auto_skipped: init_per_suite failed
+"""
+"sync_halt #2" = """
+auto_skipped: init_per_suite failed
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
 #

@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 196
+budget_secs = 207
 
 [[suite]]
 name = "map_SUITE.erl"
@@ -174,13 +174,80 @@ name = "map_SUITE.erl"
 "t_update_map_expressions" = "ok"
 "y_regs" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"t_bif_map_merge" = """
+failed:{{badmatch,false},[{map_SUITE,t_bif_map_merge,1,[{file,"map_SUITE.erl"},{line,2212}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_bif_map_merge,2212},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_bif_map_next" = """
+failed:{badarg,[{map_SUITE,internal_hash,1,[{file,"map_SUITE.erl"},{line,3767}]},{map_SUITE,colliding_keys,0,[{file,"map_SUITE.erl"},{line,3701}]},{map_SUITE,fatmap,1,[{file,"map_SUITE.erl"},{line,3565}]},{map_SUITE,t_bif_map_next,1,[{file,"map_SUITE.erl"},{line,2727}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,internal_hash,3767},{map_SUITE,colliding_keys,3701},{map_SUITE,fatmap,3565},{map_SUITE,t_bif_map_next,2727},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_gc_rare_map_overflow" = """
+failed:{'EXIT',noconnection},unknown_location
+"""
+"t_hashmap_balance" = """
+failed:{badarg,[{map_SUITE,t_hashmap_balance,1,[{file,"map_SUITE.erl"},{line,3000}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_hashmap_balance,3000},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_map_compare" = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erts_debug,copy_shared,2,[{file,"erts_debug.erl"},{line,109}]},{map_SUITE,atoms_plus_compare,0,[{file,"map_SUITE.erl"},{line,1787}]},{map_SUITE,repeat,3,[{file,"map_SUITE.erl"},{line,1819}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{erts_debug,copy_shared,109},{map_SUITE,atoms_plus_compare,1787},{map_SUITE,repeat,1819},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_update_assoc_sharing" = """
+failed:{{badmatch,false},[{map_SUITE,t_update_assoc_sharing,1,[{file,"map_SUITE.erl"},{line,1189}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_update_assoc_sharing,1189},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_update_exact" = """
+failed:{{badmatch,{'EXIT',{{badkey,42.0},[{map_SUITE,t_update_exact,1,[{file,"map_SUITE.erl"},{line,1240}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}},[{map_SUITE,t_update_exact,1,[{file,"map_SUITE.erl"},{line,1240}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_update_exact,1240},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t_update_exact_large" = """
+failed:{{badmatch,{'EXIT',{{badkey,42.0},[{map_SUITE,t_update_exact_large,1,[{file,"map_SUITE.erl"},{line,1322}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}},[{map_SUITE,t_update_exact_large,1,[{file,"map_SUITE.erl"},{line,1322}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_update_exact_large,1322},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "t_bif_map_merge"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,false},[{map_SUITE,t_bif_map_merge,1,[{file,"map_SUITE.erl"},{line,2212}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_bif_map_merge,2212},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -190,6 +257,12 @@ note = """
 case = "t_bif_map_next"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{map_SUITE,internal_hash,1,[{file,"map_SUITE.erl"},{line,3767}]},{map_SUITE,colliding_keys,0,[{file,"map_SUITE.erl"},{line,3701}]},{map_SUITE,fatmap,1,[{file,"map_SUITE.erl"},{line,3565}]},{map_SUITE,t_bif_map_next,1,[{file,"map_SUITE.erl"},{line,2727}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -199,6 +272,12 @@ note = """
 case = "t_gc_rare_map_overflow"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',noconnection},unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -208,6 +287,12 @@ note = """
 case = "t_hashmap_balance"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{map_SUITE,t_hashmap_balance,1,[{file,"map_SUITE.erl"},{line,3000}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_hashmap_balance,3000},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{te ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -217,6 +302,12 @@ note = """
 case = "t_map_compare"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erts_debug,copy_shared,2,[{file,"erts_debug.erl"},{line,109}]},{map_SUITE,atoms_plus_compare,0,[{file,"map_SUITE.erl"},{line,1787}]},{map_SUITE,repeat,3,[{file,"map_SUITE.erl"},{line,1819}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"}, ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -226,6 +317,12 @@ note = """
 case = "t_update_assoc_sharing"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,false},[{map_SUITE,t_update_assoc_sharing,1,[{file,"map_SUITE.erl"},{line,1189}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_update_assoc_sharing,1189},{test_server,ts_tc,1799},{test_server,run_test_ ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -235,6 +332,12 @@ note = """
 case = "t_update_exact"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{{badkey,42.0},[{map_SUITE,t_update_exact,1,[{file,"map_SUITE.erl"},{line,1240}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}},[{map_SUITE,t_update_exact,1,[{file,"map_SUITE.erl"},{line,1240}]},{test_serve ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -244,6 +347,12 @@ note = """
 case = "t_update_exact_large"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{'EXIT',{{badkey,42.0},[{map_SUITE,t_update_exact_large,1,[{file,"map_SUITE.erl"},{line,1322}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}},[{map_SUITE,t_update_exact_large,1,[{file,"map_SUITE.erl"},{line,1322}]} ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

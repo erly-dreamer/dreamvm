@@ -45,7 +45,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 1263
+budget_secs = 1354
 
 # Classify the ABORT itself: ADDRESS / DEFERRED / OUT-OF-DOMAIN. A suite
 # DREAM cannot finish is data about the suite, so it is recorded with a
@@ -82,35 +82,39 @@ attributed to them.
 [[incomplete.abort]]
 engine = "dream"
 reason = "exit"
-recovered_cases = 17
+recovered_cases = 89
 detail = """
-server_io kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+do_apply/3
+  pid=334 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=78 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
-  pid=81 name=test_server_ctrl kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+  pid=336 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=82 name=test_server_sup kind=task status=Waiting module=test_server_sup:util_loop/1 ip=2299 mbox=0
-  pid=85 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
-  pid=86 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
-  pid=87 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
-  pid=104 kind=task status=Waiting module=application_master:main_loop/2 ip=320 mbox=0
+  pid=338 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=105 kind=task status=Waiting module=application_master:loop_it/4 ip=916 mbox=0
-  pid=106 name=sasl_sup kind=task status=Waiting module=gen_server:loop_hibernate/4 ip=1566 mbox=0
+  pid=340 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=107 name=sasl_safe_sup kind=task status=Waiting module=gen_server:loop_hibernate/4 ip=1566 mbox=0
+  pid=342 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=109 name=release_handler kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+  pid=344 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=110 kind=task status=Waiting module=application_master:main_loop/2 ip=320 mbox=0
+  pid=370 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=111 kind=task status=Waiting module=application_master:loop_it/4 ip=916 mbox=0
-  pid=112 name=os_mon_sup kind=task status=Waiting module=gen_server:loop_hibernate/4 ip=1566 mbox=0
+  pid=372 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
       callers=proc_lib:init_p_do_apply/3
-  pid=113 name=disksup kind=task status=Runnable module=<no-task> ip=0 mbox=0
-  pid=114 name=memsup kind=task status=Runnable module=<no-task> ip=0 mbox=0
-  pid=115 name=cpu_sup kind=task status=Runnable module=<no-task> ip=0 mbox=0
-  pid=215 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=374 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=376 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=378 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=380 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
+  pid=450 kind=task status=Waiting module=file_io_server:server_loop/1 ip=332 mbox=0
+  pid=451 kind=task status=Waiting module=erpc:call/5 ip=157 mbox=0
+      callers=zip_SUITE:unzip/3 <- zip_SUITE:-unzip64_central_headers/1-F/1-0-/5 <- lists:map_1/2 <- lists:map/2 <- zip_SUITE:unzip64_central_headers/1 <- test_server:ts_tc/3 <- test_server:run_test_case_eval1/6 <- test_server:run_test_case_eval/9
+  pid=452 kind=task status=Waiting module=test_server_sup:timetrap/4 ip=42 mbox=0
+  pid=457 kind=task status=Waiting module=gen_server:loop/5 ip=1476 mbox=0
+      callers=proc_lib:init_p_do_apply/3
 """
 
 [[suite]]
@@ -120,33 +124,99 @@ name = "zip_SUITE.erl"
 "aliases" = "ok"
 "atomic" = "ok"
 "bad_zip" = "ok"
-"basic_timestamp" = "ok"
+"basic_timestamp" = "skipped"
+"basic_timestamp #2" = "skipped"
+"basic_timestamp #3" = "skipped"
+"basic_timestamp #4" = "skipped"
+"basic_timestamp #5" = "ok"
+"basic_timestamp #6" = "ok"
+"basic_timestamp #7" = "skipped"
+"basic_timestamp #8" = "ok"
+"basic_timestamp #9" = "ok"
 "borderline" = "ok"
-"capped_timestamp" = "ok"
+"capped_timestamp" = "skipped"
+"capped_timestamp #2" = "skipped"
+"capped_timestamp #3" = "skipped"
+"capped_timestamp #4" = "skipped"
+"capped_timestamp #5" = "ok"
+"capped_timestamp #6" = "ok"
+"capped_timestamp #7" = "skipped"
+"capped_timestamp #8" = "ok"
+"capped_timestamp #9" = "ok"
 "compress_control" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "explicit_file_info" = "ok"
-"extended_timestamp" = "ok"
+"extended_timestamp" = "skipped"
+"extended_timestamp #2" = "skipped"
+"extended_timestamp #3" = "skipped"
+"extended_timestamp #4" = "skipped"
+"extended_timestamp #5" = "ok"
+"extended_timestamp #6" = "ok"
+"extended_timestamp #7" = "skipped"
+"extended_timestamp #8" = "ok"
+"extended_timestamp #9" = "ok"
 "fd_leak" = "ok"
 "foldl" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "list_dir_options" = "ok"
-"mode" = "ok"
+"mode" = "skipped"
+"mode #2" = "skipped"
+"mode #3" = "skipped"
+"mode #4" = "skipped"
+"mode #5" = "ok"
+"mode #6" = "ok"
+"mode #7" = "skipped"
+"mode #8" = "ok"
+"mode #9" = "ok"
 "open_leak" = "ok"
-"sanitize_filenames" = "ok"
-"test_zip_dir" = "skipped"
-"uid_gid" = "ok"
+"sanitize_filenames" = "skipped"
+"sanitize_filenames #2" = "skipped"
+"sanitize_filenames #3" = "skipped"
+"sanitize_filenames #4" = "skipped"
+"sanitize_filenames #5" = "ok"
+"sanitize_filenames #6" = "ok"
+"sanitize_filenames #7" = "skipped"
+"sanitize_filenames #8" = "ok"
+"sanitize_filenames #9" = "ok"
+"test_zip_dir" = "ok"
+"uid_gid" = "skipped"
+"uid_gid #2" = "skipped"
+"uid_gid #3" = "skipped"
+"uid_gid #4" = "skipped"
+"uid_gid #5" = "ok"
+"uid_gid #6" = "ok"
+"uid_gid #7" = "skipped"
+"uid_gid #8" = "ok"
+"uid_gid #9" = "ok"
 "unicode" = "ok"
-"unzip64_central_headers" = "ok"
+"unzip64_central_headers" = "skipped"
+"unzip64_central_headers #2" = "skipped"
+"unzip64_central_headers #3" = "skipped"
+"unzip64_central_headers #4" = "skipped"
+"unzip64_central_headers #5" = "ok"
+"unzip64_central_headers #6" = "ok"
+"unzip64_central_headers #7" = "skipped"
+"unzip64_central_headers #8" = "ok"
+"unzip64_central_headers #9" = "ok"
 "unzip_from_binary" = "ok"
-"unzip_jar" = "failed"
+"unzip_jar" = "ok"
 "unzip_options" = "ok"
 "unzip_to_binary" = "ok"
 "unzip_traversal_exploit" = "ok"
-"zip64_central_directory" = "ok"
-"zip64_central_headers" = "ok"
+"zip64_central_directory" = "skipped"
+"zip64_central_directory #2" = "skipped"
+"zip64_central_directory #3" = "skipped"
+"zip64_central_directory #4" = "skipped"
+"zip64_central_directory #5" = "ok"
+"zip64_central_directory #6" = "ok"
+"zip64_central_directory #7" = "skipped"
+"zip64_central_directory #8" = "ok"
+"zip64_central_directory #9" = "ok"
+"zip64_central_headers" = "skipped"
+"zip64_central_headers #2" = "ok"
+"zip64_central_headers #3" = "ok"
 "zip_api" = "ok"
 "zip_options" = "ok"
 "zip_to_binary" = "ok"
@@ -155,165 +225,367 @@ name = "zip_SUITE.erl"
 "aliases" = "ok"
 "atomic" = "ok"
 "bad_zip" = "ok"
+"basic_timestamp" = "skipped"
+"basic_timestamp #2" = "skipped"
+"basic_timestamp #3" = "skipped"
+"basic_timestamp #4" = "skipped"
+"basic_timestamp #5" = "ok"
+"basic_timestamp #6" = "ok"
+"basic_timestamp #7" = "skipped"
+"basic_timestamp #8" = "ok"
+"basic_timestamp #9" = "ok"
 "borderline" = "ok"
+"capped_timestamp" = "skipped"
+"capped_timestamp #2" = "skipped"
+"capped_timestamp #3" = "skipped"
+"capped_timestamp #4" = "skipped"
+"capped_timestamp #5" = "ok"
+"capped_timestamp #6" = "ok"
+"capped_timestamp #7" = "skipped"
+"capped_timestamp #8" = "ok"
+"capped_timestamp #9" = "ok"
 "compress_control" = "ok"
+"end_per_group" = "ok"
+"explicit_file_info" = "ok"
+"extended_timestamp" = "skipped"
+"extended_timestamp #2" = "skipped"
+"extended_timestamp #3" = "skipped"
+"extended_timestamp #4" = "skipped"
+"extended_timestamp #5" = "ok"
+"extended_timestamp #6" = "ok"
+"extended_timestamp #7" = "skipped"
+"extended_timestamp #8" = "ok"
+"extended_timestamp #9" = "ok"
+"fd_leak" = "ok"
 "foldl" = "ok"
+"init_per_group" = "ok"
 "init_per_suite" = "ok"
 "list_dir_options" = "ok"
+"mode" = "skipped"
+"mode #2" = "skipped"
+"mode #3" = "skipped"
+"mode #4" = "skipped"
+"mode #5" = "ok"
+"mode #6" = "ok"
+"mode #7" = "skipped"
+"mode #8" = "ok"
+"mode #9" = "ok"
 "open_leak" = "ok"
+"sanitize_filenames" = "skipped"
+"sanitize_filenames #2" = "skipped"
+"sanitize_filenames #3" = "skipped"
+"sanitize_filenames #4" = "skipped"
+"sanitize_filenames #5" = "ok"
+"sanitize_filenames #6" = "ok"
+"sanitize_filenames #7" = "skipped"
+"sanitize_filenames #8" = "ok"
+"sanitize_filenames #9" = "ok"
+"test_zip_dir" = "ok"
+"uid_gid" = "skipped"
+"uid_gid #2" = "skipped"
+"uid_gid #3" = "skipped"
+"uid_gid #4" = "skipped"
+"uid_gid #5" = "ok"
+"uid_gid #6" = "ok"
+"uid_gid #7" = "skipped"
+"uid_gid #8" = "ok"
+"uid_gid #9" = "ok"
+"unicode" = "ok"
+"unzip64_central_headers" = "skipped"
+"unzip64_central_headers #2" = "skipped"
+"unzip64_central_headers #3" = "skipped"
+"unzip64_central_headers #4" = "skipped"
+"unzip64_central_headers #5" = "ok"
 "unzip_from_binary" = "ok"
-"unzip_jar" = "failed"
+"unzip_jar" = "ok"
 "unzip_options" = "ok"
 "unzip_to_binary" = "ok"
 "unzip_traversal_exploit" = "ok"
+"zip64_central_directory" = "skipped"
+"zip64_central_directory #2" = "skipped"
+"zip64_central_directory #3" = "skipped"
+"zip64_central_directory #4" = "skipped"
+"zip64_central_directory #5" = "ok"
+"zip64_central_headers" = "skipped"
+"zip64_central_headers #2" = "ok"
 "zip_api" = "ok"
 "zip_options" = "ok"
 "zip_to_binary" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"basic_timestamp" = """
+skipped: No zip program found
+"""
+"basic_timestamp #2" = """
+skipped: No zip program found
+"""
+"basic_timestamp #3" = """
+skipped: No zip program found
+"""
+"basic_timestamp #4" = """
+skipped: No zip program found
+"""
+"basic_timestamp #7" = """
+skipped: No zip program found
+"""
+"capped_timestamp" = """
+skipped: No zip program found
+"""
+"capped_timestamp #2" = """
+skipped: No zip program found
+"""
+"capped_timestamp #3" = """
+skipped: No zip program found
+"""
+"capped_timestamp #4" = """
+skipped: No zip program found
+"""
+"capped_timestamp #7" = """
+skipped: No zip program found
+"""
+"extended_timestamp" = """
+skipped: No zip program found
+"""
+"extended_timestamp #2" = """
+skipped: No zip program found
+"""
+"extended_timestamp #3" = """
+skipped: No zip program found
+"""
+"extended_timestamp #4" = """
+skipped: No zip program found
+"""
+"extended_timestamp #7" = """
+skipped: No zip program found
+"""
+"mode" = """
+skipped: No zip program found
+"""
+"mode #2" = """
+skipped: No zip program found
+"""
+"mode #3" = """
+skipped: No zip program found
+"""
+"mode #4" = """
+skipped: No zip program found
+"""
+"mode #7" = """
+skipped: No zip program found
+"""
+"sanitize_filenames" = """
+skipped: No zip program found
+"""
+"sanitize_filenames #2" = """
+skipped: No zip program found
+"""
+"sanitize_filenames #3" = """
+skipped: No zip program found
+"""
+"sanitize_filenames #4" = """
+skipped: No zip program found
+"""
+"sanitize_filenames #7" = """
+skipped: No zip program found
+"""
+"uid_gid" = """
+skipped: No zip program found
+"""
+"uid_gid #2" = """
+skipped: No zip program found
+"""
+"uid_gid #3" = """
+skipped: No zip program found
+"""
+"uid_gid #4" = """
+skipped: No zip program found
+"""
+"uid_gid #7" = """
+skipped: No zip program found
+"""
+"unzip64_central_headers" = """
+skipped: No zip program found
+"""
+"unzip64_central_headers #2" = """
+skipped: No zip program found
+"""
+"unzip64_central_headers #3" = """
+skipped: No zip program found
+"""
+"unzip64_central_headers #4" = """
+skipped: No zip program found
+"""
+"zip64_central_directory" = """
+skipped: No zip program found
+"""
+"zip64_central_directory #2" = """
+skipped: No zip program found
+"""
+"zip64_central_directory #3" = """
+skipped: No zip program found
+"""
+"zip64_central_directory #4" = """
+skipped: No zip program found
+"""
+"zip64_central_headers" = """
+skipped: No zip program found
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 # This run did not finish, so these are not a review queue: see
 # `[incomplete]` above.
-
-[[suite.divergence]]
-case = "basic_timestamp"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "capped_timestamp"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "end_per_group"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
 
 [[suite.divergence]]
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "explicit_file_info"
+case = "unzip64_central_headers #6"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "extended_timestamp"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "fd_leak"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "init_per_group"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "mode"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "sanitize_filenames"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test_zip_dir"
+case = "unzip64_central_headers #7"
 otp = "skipped"
 dream = "absent"
+otp_reason = """
+skipped: No zip program found
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "uid_gid"
+case = "unzip64_central_headers #8"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "unicode"
+case = "unzip64_central_headers #9"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "unzip64_central_headers"
+case = "zip64_central_directory #6"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "zip64_central_directory"
-otp = "ok"
+case = "zip64_central_directory #7"
+otp = "skipped"
 dream = "absent"
+otp_reason = """
+skipped: No zip program found
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "zip64_central_headers"
+case = "zip64_central_directory #8"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "zip64_central_directory #9"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "zip64_central_headers #3"
+otp = "ok"
+dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "UNCLASSIFIED"
 note = """
 

@@ -81,3 +81,86 @@ name = "file_sorter_SUITE.erl"
 "term_keysort" = "failed"
 "term_merge" = "failed"
 "term_sort" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"badarg" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,bins_to_files,4,[{file,"file_sorter_SUITE.erl"},{line,1202}]},{file_sorter_SUITE,badarg,1,[{file,"file_sorter_SUITE.erl"},{line,180}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,bins_to_files,1202},{file_sorter_SUITE,badarg,180},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"basic" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,basic,1,[{file,"file_sorter_SUITE.erl"},{line,90}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,basic,90},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_check" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,bins_to_files,4,[{file,"file_sorter_SUITE.erl"},{line,1202}]},{file_sorter_SUITE,check,2,[{file,"file_sorter_SUITE.erl"},{line,995}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,bins_to_files,1202},{file_sorter_SUITE,check,995},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_merge" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,merge,3,[{file,"file_sorter_SUITE.erl"},{line,780}]},{file_sorter_SUITE,binary_merge,1,[{file,"file_sorter_SUITE.erl"},{line,372}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,merge,780},{file_sorter_SUITE,binary_merge,372},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_sort" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,sort,3,[{file,"file_sorter_SUITE.erl"},{line,648}]},{file_sorter_SUITE,binary_sort,1,[{file,"file_sorter_SUITE.erl"},{line,333}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,sort,648},{file_sorter_SUITE,binary_sort,333},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_term_check" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,bins_to_files,4,[{file,"file_sorter_SUITE.erl"},{line,1202}]},{file_sorter_SUITE,check,2,[{file,"file_sorter_SUITE.erl"},{line,995}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,bins_to_files,1202},{file_sorter_SUITE,check,995},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_term_keycheck" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,bins_to_files,4,[{file,"file_sorter_SUITE.erl"},{line,1202}]},{file_sorter_SUITE,keycheck,2,[{file,"file_sorter_SUITE.erl"},{line,1056}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,bins_to_files,1202},{file_sorter_SUITE,keycheck,1056},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_term_keycheck #2" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,bins_to_files,4,[{file,"file_sorter_SUITE.erl"},{line,1202}]},{file_sorter_SUITE,keycheck,2,[{file,"file_sorter_SUITE.erl"},{line,1056}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,bins_to_files,1202},{file_sorter_SUITE,keycheck,1056},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_term_keymerge" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,keymerge,3,[{file,"file_sorter_SUITE.erl"},{line,817}]},{file_sorter_SUITE,binary_term_keymerge,1,[{file,"file_sorter_SUITE.erl"},{line,364}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,keymerge,817},{file_sorter_SUITE,binary_term_keymerge,364},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_term_keysort" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,keysort,3,[{file,"file_sorter_SUITE.erl"},{line,721}]},{file_sorter_SUITE,binary_term_keysort,1,[{file,"file_sorter_SUITE.erl"},{line,325}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,keysort,721},{file_sorter_SUITE,binary_term_keysort,325},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_term_merge" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,merge,3,[{file,"file_sorter_SUITE.erl"},{line,780}]},{file_sorter_SUITE,binary_term_merge,1,[{file,"file_sorter_SUITE.erl"},{line,357}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,merge,780},{file_sorter_SUITE,binary_term_merge,357},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"binary_term_sort" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,sort,3,[{file,"file_sorter_SUITE.erl"},{line,648}]},{file_sorter_SUITE,binary_term_sort,1,[{file,"file_sorter_SUITE.erl"},{line,315}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,sort,648},{file_sorter_SUITE,binary_term_sort,315},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"inout" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,inout,1,[{file,"file_sorter_SUITE.erl"},{line,405}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,inout,405},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"many" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,many,1,[{file,"file_sorter_SUITE.erl"},{line,469}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,many,469},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"misc" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,misc,1,[{file,"file_sorter_SUITE.erl"},{line,531}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,misc,531},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"term_check" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,terms_to_files,3,[{file,"file_sorter_SUITE.erl"},{line,1181}]},{file_sorter_SUITE,check,2,[{file,"file_sorter_SUITE.erl"},{line,995}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,terms_to_files,1181},{file_sorter_SUITE,check,995},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"term_keymerge" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,keymerge,3,[{file,"file_sorter_SUITE.erl"},{line,817}]},{file_sorter_SUITE,term_keymerge,1,[{file,"file_sorter_SUITE.erl"},{line,350}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,keymerge,817},{file_sorter_SUITE,term_keymerge,350},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"term_keysort" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,keysort,3,[{file,"file_sorter_SUITE.erl"},{line,721}]},{file_sorter_SUITE,term_keysort,1,[{file,"file_sorter_SUITE.erl"},{line,308}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,keysort,721},{file_sorter_SUITE,term_keysort,308},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"term_merge" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,merge,3,[{file,"file_sorter_SUITE.erl"},{line,780}]},{file_sorter_SUITE,term_merge,1,[{file,"file_sorter_SUITE.erl"},{line,343}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,merge,780},{file_sorter_SUITE,term_merge,343},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"term_sort" = """
+failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{file_sorter_SUITE,outfile,2,[{file,"file_sorter_SUITE.erl"},{line,1158}]},{file_sorter_SUITE,sort,3,[{file,"file_sorter_SUITE.erl"},{line,648}]},{file_sorter_SUITE,term_sort,1,[{file,"file_sorter_SUITE.erl"},{line,300}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,list_to_atom},{file_sorter_SUITE,outfile,1158},{file_sorter_SUITE,sort,648},{file_sorter_SUITE,term_sort,300},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""

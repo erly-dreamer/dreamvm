@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 463
+budget_secs = 673
 
 [[suite]]
 name = "io_SUITE.erl"
@@ -99,7 +99,7 @@ name = "io_SUITE.erl"
 "bad_printable_range" = "failed"
 "build_text_without_maps_order" = "ok"
 "calling_self" = "ok"
-"chars_limit" = "ok"
+"chars_limit" = "failed"
 "cover_fread" = "ok"
 "coverage" = "ok"
 "cr_whitespace_in_string" = "ok"
@@ -156,13 +156,74 @@ name = "io_SUITE.erl"
 "write_record_latin1_encoding" = "failed"
 "write_record_maps_order" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"bad_printable_range" = """
+failed:{{badmatch,{#Port<>,{data,{eol,"DREAM 0.8.0-dev -- BEAM-compatible VM(OTP-29.0.5 compatible)"}}}},[{io_SUITE,bad_printable_range,1,[{file,"io_SUITE.erl"},{line,2192}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{io_SUITE,bad_printable_range,2192},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"chars_limit" = """
+failed: timeout,[{io_SUITE,chars_limit}]
+"""
+"error_info" = """
+failed: timeout,[{error_info_lib,eval_bif_error,96},{io_SUITE,error_info,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"io_with_huge_message_queue" = """
+failed: timeout,[{io,execute_request,1668},{io_SUITE,writes,2411},{timer,tc,599},{io_SUITE,'-do_io_with_huge_message_queue/1-fun-1-',2374},{io_SUITE,do_io_with_huge_message_queue,2381},{io_SUITE,io_with_huge_message_queue,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"otp_7084" = """
+failed:{thrown,{{wrong_float,5.960464477539062e-8,"5.960464477539062e-8"},[{io_SUITE,g_t,2,[{file,"io_SUITE.erl"},{line,1381}]},{io_SUITE,g_t,1,[{file,"io_SUITE.erl"},{line,1367}]},{io_SUITE,ft,3,[{file,"io_SUITE.erl"},{line,1358}]},{io_SUITE,ft,1,[{file,"io_SUITE.erl"},{line,1353}]},{io_SUITE,<path>,3,[{file,"io_SUITE.erl"},{line,1135}]},{io_SUITE,g_normalized,0,[{file,"io_SUITE.erl"},{line,1135}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{io_SUITE,otp_7084,1,[{file,"io_SUITE.erl"},{line,1092}]}]}},[{io_SUITE,otp_7084}]
+"""
+"write_record_latin1_encoding" = """
+failed:{undefined,[{erlang,nif_error,[undefined],[{error_info,#{module => erl_erts_errors}}]},{records,create,4,[{file,"records.erl"},{line,227}]},{io_SUITE,write_record_latin1_encoding,1,[{file,"io_SUITE.erl"},{line,3444}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,nif_error},{records,create,227},{io_SUITE,write_record_latin1_encoding,3444},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "bad_printable_range"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{#Port<>,{data,{eol,"DREAM 0.8.0-dev -- BEAM-compatible VM(OTP-29.0.5 compatible)"}}}},[{io_SUITE,bad_printable_range,1,[{file,"io_SUITE.erl"},{line,2192}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{io_SUITE,ba ...
+"""
 classification = "ADDRESS"
 note = """
 An invalid `+pc` value is accepted instead of refused. The case runs
@@ -177,9 +238,30 @@ ADDRESS. Same family as the launcher rows behind `escript_SUITE` and
 """
 
 [[suite.divergence]]
+case = "chars_limit"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{io_SUITE,chars_limit}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "error_info"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{error_info_lib,eval_bif_error,96},{io_SUITE,error_info,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `error_info_lib:eval_bif_error/5` exceeds its 60 s timetrap
@@ -197,6 +279,12 @@ about which BIFs disagree.
 case = "io_with_huge_message_queue"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{io,execute_request,1668},{io_SUITE,writes,2411},{timer,tc,599},{io_SUITE,'-do_io_with_huge_message_queue/1-fun-1-',2374},{io_SUITE,do_io_with_huge_message_queue,2381},{io_SUITE,io_with_huge_message_queue,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 An `io` request against a process holding a very large message queue does not
@@ -213,6 +301,12 @@ measurement through a different API and times out here too.
 case = "otp_7084"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{thrown,{{wrong_float,5.960464477539062e-8,"5.960464477539062e-8"},[{io_SUITE,g_t,2,[{file,"io_SUITE.erl"},{line,1381}]},{io_SUITE,g_t,1,[{file,"io_SUITE.erl"},{line,1367}]},{io_SUITE,ft,3,[{file,"io_SUITE.erl"},{line,1358}]},{io_SUITE,ft,1,[{file,"io_SUITE.erl"},{line,1353}]},{io_SUITE,<path>,3,[{file,"io_SUITE.erl"},{line,1135}]},{io_SUITE,g_normalized,0,[{file,"io_SUITE.erl"},{line,1135} ...
+"""
 classification = "ADDRESS"
 note = """
 A float does not round-trip through `io_lib:format("~g")` at the smallest
@@ -230,6 +324,12 @@ ADDRESS, and it is the kind of divergence that is silent: every consumer of
 case = "write_record_latin1_encoding"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{undefined,[{erlang,nif_error,[undefined],[{error_info,#{module => erl_erts_errors}}]},{records,create,4,[{file,"records.erl"},{line,227}]},{io_SUITE,write_record_latin1_encoding,1,[{file,"io_SUITE.erl"},{line,3444}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{fil ...
+"""
 classification = "ADDRESS"
 note = """
 The suite's `records` helper cannot run: `records:create/4` reaches

@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 459
+budget_secs = 391
 
 [[suite]]
 name = "signal_SUITE.erl"
@@ -103,10 +103,10 @@ name = "signal_SUITE.erl"
 "monitor_named_order_remote" = "failed"
 "monitor_nodes_order" = "failed"
 "monitor_order" = "ok"
-"move_msgs_off_heap_signal_basic" = "failed"
-"move_msgs_off_heap_signal_exit" = "failed"
-"move_msgs_off_heap_signal_recv" = "failed"
-"move_msgs_off_heap_signal_recv_exit" = "failed"
+"move_msgs_off_heap_signal_basic" = "ok"
+"move_msgs_off_heap_signal_exit" = "ok"
+"move_msgs_off_heap_signal_recv" = "ok"
+"move_msgs_off_heap_signal_recv_exit" = "ok"
 "parallel_signal_enqueue_race_1" = "failed"
 "parallel_signal_enqueue_race_2" = "failed"
 "priority_messages_alias_enable_disable" = "failed"
@@ -122,13 +122,239 @@ name = "signal_SUITE.erl"
 "unlink_exit" = "ok"
 "xm_sig_order" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"busy_dist_demonitor_signal" = """
+failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"busy_dist_down_signal" = """
+failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"busy_dist_exit_signal" = """
+failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"busy_dist_spawn_reply_signal" = """
+failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+"busy_dist_unlink_ack_signal" = """
+failed:{'EXIT',badarg},unknown_location
+"""
+"contended_signal_handling" = """
+failed:{{badmatch,false},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,0,[{file,"signal_SUITE.erl"},{line,479}]},{signal_SUITE,contended_signal_handling,1,[{file,"signal_SUITE.erl"},{line,268}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,479},{signal_SUITE,contended_signal_handling,268},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"copy_literal_area_signal_basic" = """
+failed:{{badmatch,3},[{signal_SUITE,copy_literal_area_signal_test,2,[{file,"signal_SUITE.erl"},{line,1135}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_test,1135},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"copy_literal_area_signal_exit" = """
+failed:{{badmatch,3},[{signal_SUITE,copy_literal_area_signal_test,2,[{file,"signal_SUITE.erl"},{line,1135}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_test,1135},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"copy_literal_area_signal_recv" = """
+failed:{{badmatch,3},[{signal_SUITE,copy_literal_area_signal_test,2,[{file,"signal_SUITE.erl"},{line,1135}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_test,1135},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"copy_literal_area_signal_recv_exit" = """
+failed:{{badmatch,3},[{signal_SUITE,copy_literal_area_signal_test,2,[{file,"signal_SUITE.erl"},{line,1135}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_test,1135},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"copy_literal_area_signal_registers" = """
+failed:{{badmatch,5},[{signal_SUITE,copy_literal_area_signal_registers,1,[{file,"signal_SUITE.erl"},{line,1097}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_registers,1097},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dirty_schedule" = """
+failed:{'EXIT',undef},unknown_location
+"""
+"dirty_signal_handling" = """
+failed:{{badmatch,undefined},[{signal_SUITE,dirty_signal_handling,1,[{file,"signal_SUITE.erl"},{line,516}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,dirty_signal_handling,516},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dirty_signal_handling_race" = """
+failed:{{badmatch,false},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,0,[{file,"signal_SUITE.erl"},{line,479}]},{signal_SUITE,dirty_signal_handling_race,1,[{file,"signal_SUITE.erl"},{line,316}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,479},{signal_SUITE,dirty_signal_handling_race,316},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dirty_signal_handling_race_dirty_access" = """
+failed:{{badmatch,false},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,0,[{file,"signal_SUITE.erl"},{line,479}]},{signal_SUITE,dirty_signal_handling_race_dirty_access_test,1,[{file,"signal_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,479},{signal_SUITE,dirty_signal_handling_race_dirty_access_test,403},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_named_order_local" = """
+failed:{badarg,[{signal_SUITE,monitor_named_order_local,1,[{file,"signal_SUITE.erl"},{line,893}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,monitor_named_order_local,893},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_named_order_remote" = """
+failed:{badarg,[{signal_SUITE,monitor_named_order_remote,1,[{file,"signal_SUITE.erl"},{line,903}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,monitor_named_order_remote,903},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_order" = """
+failed:{badarg,[{signal_SUITE,monitor_nodes_order,1,[{file,"signal_SUITE.erl"},{line,958}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,monitor_nodes_order,958},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"parallel_signal_enqueue_race_1" = """
+failed:{'EXIT',badarg},unknown_location
+"""
+"parallel_signal_enqueue_race_2" = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{signal_SUITE,parallel_signal_enqueue_race_2_test,0,[{file,"signal_SUITE.erl"},{line,1421}]},{signal_SUITE,parallel_signal_enqueue_race_2,1,[{file,"signal_SUITE.erl"},{line,1396}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{signal_SUITE,parallel_signal_enqueue_race_2_test,1421},{signal_SUITE,parallel_signal_enqueue_race_2,1396},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"priority_messages_alias_enable_disable" = """
+failed:{{badmatch,{priority_messages,false}},[{signal_SUITE,priority_messages_alias_enable_disable_test,1,[{file,"signal_SUITE.erl"},{line,1739}]},{signal_SUITE,priority_messages_alias_enable_disable,1,[{file,"signal_SUITE.erl"},{line,1710}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,priority_messages_alias_enable_disable_test,1739},{signal_SUITE,priority_messages_alias_enable_disable,1710},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"priority_messages_hopefull_encoding" = """
+failed:{badarg,[{erts_debug,set_internal_state,[remove_dflags,137438953472],[]},{peer,'-do_call/4-fun-0-',5,[{file,"peer.erl"},{line,1560}]}]},[{erts_debug,set_internal_state},{peer,'-do_call/4-fun-0-',1560}]
+"""
+"priority_messages_link_enable_disable" = """
+failed:{{badmatch,{priority_messages,false}},[{signal_SUITE,priority_messages_link_enable_disable_test,1,[{file,"signal_SUITE.erl"},{line,1595}]},{signal_SUITE,priority_messages_link_enable_disable,1,[{file,"signal_SUITE.erl"},{line,1570}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,priority_messages_link_enable_disable_test,1595},{signal_SUITE,priority_messages_link_enable_disable,1570},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"priority_messages_monitor_enable_disable" = """
+failed:{{badmatch,{priority_messages,false}},[{signal_SUITE,priority_messages_monitor_enable_disable_test,1,[{file,"signal_SUITE.erl"},{line,1671}]},{signal_SUITE,priority_messages_monitor_enable_disable,1,[{file,"signal_SUITE.erl"},{line,1638}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,priority_messages_monitor_enable_disable_test,1671},{signal_SUITE,priority_messages_monitor_enable_disable,1638},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"priority_messages_old_nodes" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{signal_SUITE,priority_messages_old_nodes_test,2,[{file,"signal_SUITE.erl"},{line,2148}]},{signal_SUITE,priority_messages_old_nodes,1,[{file,"signal_SUITE.erl"},{line,2071}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{signal_SUITE,priority_messages_old_nodes_test,2148},{signal_SUITE,priority_messages_old_nodes,2071},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"priority_messages_order" = """
+failed:{{badmatch,{priority_messages,false}},[{signal_SUITE,priority_messages_order_test,1,[{file,"signal_SUITE.erl"},{line,1826}]},{signal_SUITE,priority_messages_order,1,[{file,"signal_SUITE.erl"},{line,1778}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,priority_messages_order_test,1826},{signal_SUITE,priority_messages_order,1778},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"simultaneous_signals_basic" = """
+failed:{{badmatch,3},[{signal_SUITE,simultaneous_signals_test,2,[{file,"signal_SUITE.erl"},{line,1221}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,simultaneous_signals_test,1221},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"simultaneous_signals_exit" = """
+failed:{{badmatch,3},[{signal_SUITE,simultaneous_signals_test,2,[{file,"signal_SUITE.erl"},{line,1221}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,simultaneous_signals_test,1221},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"simultaneous_signals_recv" = """
+failed:{{badmatch,3},[{signal_SUITE,simultaneous_signals_test,2,[{file,"signal_SUITE.erl"},{line,1221}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,simultaneous_signals_test,1221},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"simultaneous_signals_recv_exit" = """
+failed:{{badmatch,3},[{signal_SUITE,simultaneous_signals_test,2,[{file,"signal_SUITE.erl"},{line,1221}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,simultaneous_signals_test,1221},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"xm_sig_order" = """
+failed:[{{badmatch,bad_signal_order},[{signal_SUITE,xm_sig_order_test,1,[{file,"signal_SUITE.erl"},{line,174}]},{signal_SUITE,repeat,2,[{file,"signal_SUITE.erl"},{line,2424}]},{signal_SUITE,xm_sig_order,1,[{file,"signal_SUITE.erl"},{line,158}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leaked connections",[<node>]}}],[{signal_SUITE,xm_sig_order}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "busy_dist_demonitor_signal"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_demonitor_signal,573},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "busy_dist_down_signal"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_down_signal,624},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "busy_dist_exit_signal"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_exit_signal,528},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "busy_dist_spawn_reply_signal"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_spawn_reply_signal,669},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "busy_dist_unlink_ack_signal"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_unlink_ack_signal,712},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+dream_reason = """
+failed:{'EXIT',badarg},unknown_location
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "contended_signal_handling"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{signal_SUITE,contended_signal_handling,1,[{file,"signal_SUITE.erl"},{line,278}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,contended_signal_handling,278},{test_server,ts ...
+"""
+dream_reason = """
+failed:{{badmatch,false},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,0,[{file,"signal_SUITE.erl"},{line,479}]},{signal_SUITE,contended_signal_handling,1,[{file,"signal_SUITE.erl"},{line,268}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server. ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
 
 [[suite.divergence]]
 case = "copy_literal_area_signal_basic"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,3},[{signal_SUITE,copy_literal_area_signal_test,2,[{file,"signal_SUITE.erl"},{line,1135}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_test,1135},{test_server,ts_tc,1799},{te ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -155,6 +381,12 @@ direction.
 case = "copy_literal_area_signal_exit"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,3},[{signal_SUITE,copy_literal_area_signal_test,2,[{file,"signal_SUITE.erl"},{line,1135}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_test,1135},{test_server,ts_tc,1799},{te ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -181,6 +413,12 @@ direction.
 case = "copy_literal_area_signal_recv"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,3},[{signal_SUITE,copy_literal_area_signal_test,2,[{file,"signal_SUITE.erl"},{line,1135}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_test,1135},{test_server,ts_tc,1799},{te ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -207,6 +445,12 @@ direction.
 case = "copy_literal_area_signal_recv_exit"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,3},[{signal_SUITE,copy_literal_area_signal_test,2,[{file,"signal_SUITE.erl"},{line,1135}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_test,1135},{test_server,ts_tc,1799},{te ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -233,6 +477,12 @@ direction.
 case = "copy_literal_area_signal_registers"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,5},[{signal_SUITE,copy_literal_area_signal_registers,1,[{file,"signal_SUITE.erl"},{line,1097}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,copy_literal_area_signal_registers,1097},{test_server,ts_tc ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -259,6 +509,12 @@ direction.
 case = "dirty_schedule"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',undef},unknown_location
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -285,6 +541,12 @@ direction.
 case = "dirty_signal_handling"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,undefined},[{signal_SUITE,dirty_signal_handling,1,[{file,"signal_SUITE.erl"},{line,516}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,dirty_signal_handling,516},{test_server,ts_tc,1799},{test_server, ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -308,9 +570,45 @@ direction.
 """
 
 [[suite.divergence]]
+case = "dirty_signal_handling_race"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{signal_SUITE,dirty_signal_handling_race,1,[{file,"signal_SUITE.erl"},{line,326}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,dirty_signal_handling_race,326},{test_server, ...
+"""
+dream_reason = """
+failed:{{badmatch,false},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,0,[{file,"signal_SUITE.erl"},{line,479}]},{signal_SUITE,dirty_signal_handling_race,1,[{file,"signal_SUITE.erl"},{line,316}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "dirty_signal_handling_race_dirty_access"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,{open_error,-10}}},[{signal_SUITE,dirty_signal_handling_race_dirty_access_test,1,[{file,"signal_SUITE.erl"},{line,413}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,dirty_signal_handling_race_ ...
+"""
+dream_reason = """
+failed:{{badmatch,false},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,0,[{file,"signal_SUITE.erl"},{line,479}]},{signal_SUITE,dirty_signal_handling_race_dirty_access_test,1,[{file,"signal_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[ ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "monitor_named_order_local"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{signal_SUITE,monitor_named_order_local,1,[{file,"signal_SUITE.erl"},{line,893}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,monitor_named_order_local,893},{test_server,ts_tc,1799},{test_server,run_te ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -337,6 +635,12 @@ direction.
 case = "monitor_named_order_remote"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{signal_SUITE,monitor_named_order_remote,1,[{file,"signal_SUITE.erl"},{line,903}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,monitor_named_order_remote,903},{test_server,ts_tc,1799},{test_server,run_ ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -363,110 +667,12 @@ direction.
 case = "monitor_nodes_order"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
-each family trips rather than lumped, because they are separate fixes.
-
-Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
-`simultaneous_signals_*` families, so a signal count comes back 3 where the
-case expects another number. Four `move_msgs_off_heap_signal_*` cases match
-`{badmatch, true}`. Four `priority_messages_*` cases get
-`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
-as OFF rather than a wrong result: priority messages are not enabled here.
-Three `busy_dist_*_signal` cases raise `badarg` outright. Three
-`contended_signal_handling` and `dirty_signal_handling_race*` cases match
-`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
-raise `badarg` inside the suite's own helper.
-
-ADDRESS. The `priority_messages` family is the one to read first, because it is
-not a divergence in signal ORDER at all: the suite asks whether the feature is
-on and is told no, so those four cases have never tested ordering in either
-direction.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "move_msgs_off_heap_signal_basic"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
-each family trips rather than lumped, because they are separate fixes.
-
-Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
-`simultaneous_signals_*` families, so a signal count comes back 3 where the
-case expects another number. Four `move_msgs_off_heap_signal_*` cases match
-`{badmatch, true}`. Four `priority_messages_*` cases get
-`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
-as OFF rather than a wrong result: priority messages are not enabled here.
-Three `busy_dist_*_signal` cases raise `badarg` outright. Three
-`contended_signal_handling` and `dirty_signal_handling_race*` cases match
-`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
-raise `badarg` inside the suite's own helper.
-
-ADDRESS. The `priority_messages` family is the one to read first, because it is
-not a divergence in signal ORDER at all: the suite asks whether the feature is
-on and is told no, so those four cases have never tested ordering in either
-direction.
+dream_reason = """
+failed:{badarg,[{signal_SUITE,monitor_nodes_order,1,[{file,"signal_SUITE.erl"},{line,958}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,monitor_nodes_order,958},{test_server,ts_tc,1799},{test_server,run_test_case_eval ...
 """
-
-[[suite.divergence]]
-case = "move_msgs_off_heap_signal_exit"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
-each family trips rather than lumped, because they are separate fixes.
-
-Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
-`simultaneous_signals_*` families, so a signal count comes back 3 where the
-case expects another number. Four `move_msgs_off_heap_signal_*` cases match
-`{badmatch, true}`. Four `priority_messages_*` cases get
-`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
-as OFF rather than a wrong result: priority messages are not enabled here.
-Three `busy_dist_*_signal` cases raise `badarg` outright. Three
-`contended_signal_handling` and `dirty_signal_handling_race*` cases match
-`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
-raise `badarg` inside the suite's own helper.
-
-ADDRESS. The `priority_messages` family is the one to read first, because it is
-not a divergence in signal ORDER at all: the suite asks whether the feature is
-on and is told no, so those four cases have never tested ordering in either
-direction.
-"""
-
-[[suite.divergence]]
-case = "move_msgs_off_heap_signal_recv"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
-each family trips rather than lumped, because they are separate fixes.
-
-Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
-`simultaneous_signals_*` families, so a signal count comes back 3 where the
-case expects another number. Four `move_msgs_off_heap_signal_*` cases match
-`{badmatch, true}`. Four `priority_messages_*` cases get
-`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
-as OFF rather than a wrong result: priority messages are not enabled here.
-Three `busy_dist_*_signal` cases raise `badarg` outright. Three
-`contended_signal_handling` and `dirty_signal_handling_race*` cases match
-`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
-raise `badarg` inside the suite's own helper.
-
-ADDRESS. The `priority_messages` family is the one to read first, because it is
-not a divergence in signal ORDER at all: the suite asks whether the feature is
-on and is told no, so those four cases have never tested ordering in either
-direction.
-"""
-
-[[suite.divergence]]
-case = "move_msgs_off_heap_signal_recv_exit"
-otp = "ok"
-dream = "failed"
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -493,6 +699,12 @@ direction.
 case = "parallel_signal_enqueue_race_1"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',badarg},unknown_location
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -519,6 +731,12 @@ direction.
 case = "parallel_signal_enqueue_race_2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{signal_SUITE,parallel_signal_enqueue_race_2_test,0,[{file,"signal_SUITE.erl"},{line,1421}]},{signal_SUITE,parallel_signal_enqueue_race_2,1,[{file,"signal_SUITE.erl"},{line,1396}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{ ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -545,6 +763,12 @@ direction.
 case = "priority_messages_alias_enable_disable"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{priority_messages,false}},[{signal_SUITE,priority_messages_alias_enable_disable_test,1,[{file,"signal_SUITE.erl"},{line,1739}]},{signal_SUITE,priority_messages_alias_enable_disable,1,[{file,"signal_SUITE.erl"},{line,1710}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -571,6 +795,12 @@ direction.
 case = "priority_messages_hopefull_encoding"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erts_debug,set_internal_state,[remove_dflags,137438953472],[]},{peer,'-do_call/4-fun-0-',5,[{file,"peer.erl"},{line,1560}]}]},[{erts_debug,set_internal_state},{peer,'-do_call/4-fun-0-',1560}]
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -597,6 +827,12 @@ direction.
 case = "priority_messages_link_enable_disable"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{priority_messages,false}},[{signal_SUITE,priority_messages_link_enable_disable_test,1,[{file,"signal_SUITE.erl"},{line,1595}]},{signal_SUITE,priority_messages_link_enable_disable,1,[{file,"signal_SUITE.erl"},{line,1570}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_c ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -623,6 +859,12 @@ direction.
 case = "priority_messages_monitor_enable_disable"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{priority_messages,false}},[{signal_SUITE,priority_messages_monitor_enable_disable_test,1,[{file,"signal_SUITE.erl"},{line,1671}]},{signal_SUITE,priority_messages_monitor_enable_disable,1,[{file,"signal_SUITE.erl"},{line,1638}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_ ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -649,6 +891,12 @@ direction.
 case = "priority_messages_old_nodes"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Not able to start an OTP 28 node. Not able to start an OTP 27 node.
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{signal_SUITE,priority_messages_old_nodes_test,2,[{file,"signal_SUITE.erl"},{line,2148}]},{signal_SUITE,priority_messages_old_nodes,1,[{file,"signal_SUITE.erl"},{line,2071}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,r ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -675,6 +923,12 @@ direction.
 case = "priority_messages_order"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{priority_messages,false}},[{signal_SUITE,priority_messages_order_test,1,[{file,"signal_SUITE.erl"},{line,1826}]},{signal_SUITE,priority_messages_order,1,[{file,"signal_SUITE.erl"},{line,1778}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serv ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -701,6 +955,12 @@ direction.
 case = "simultaneous_signals_basic"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,3},[{signal_SUITE,simultaneous_signals_test,2,[{file,"signal_SUITE.erl"},{line,1221}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,simultaneous_signals_test,1221},{test_server,ts_tc,1799},{test_serve ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -727,6 +987,12 @@ direction.
 case = "simultaneous_signals_exit"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,3},[{signal_SUITE,simultaneous_signals_test,2,[{file,"signal_SUITE.erl"},{line,1221}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,simultaneous_signals_test,1221},{test_server,ts_tc,1799},{test_serve ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -753,6 +1019,12 @@ direction.
 case = "simultaneous_signals_recv"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,3},[{signal_SUITE,simultaneous_signals_test,2,[{file,"signal_SUITE.erl"},{line,1221}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,simultaneous_signals_test,1221},{test_server,ts_tc,1799},{test_serve ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -779,6 +1051,12 @@ direction.
 case = "simultaneous_signals_recv_exit"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,3},[{signal_SUITE,simultaneous_signals_test,2,[{file,"signal_SUITE.erl"},{line,1221}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{signal_SUITE,simultaneous_signals_test,1221},{test_server,ts_tc,1799},{test_serve ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
@@ -805,6 +1083,12 @@ direction.
 case = "xm_sig_order"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:[{{badmatch,bad_signal_order},[{signal_SUITE,xm_sig_order_test,1,[{file,"signal_SUITE.erl"},{line,174}]},{signal_SUITE,repeat,2,[{file,"signal_SUITE.erl"},{line,2424}]},{signal_SUITE,xm_sig_order,1,[{file,"signal_SUITE.erl"},{line,158}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_te ...
+"""
 classification = "ADDRESS"
 note = """
 `signal_SUITE` disagrees in six distinct places, grouped here by the assertion

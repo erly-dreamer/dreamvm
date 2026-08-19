@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 1398
+budget_secs = 566
 
 [[suite]]
 name = "logger_std_h_SUITE.erl"
@@ -114,7 +114,7 @@ name = "logger_std_h_SUITE.erl"
 "op_switch_to_drop_file" = "ok"
 "op_switch_to_drop_tty" = "ok"
 "op_switch_to_flush_file" = "ok"
-"op_switch_to_flush_tty" = "failed"
+"op_switch_to_flush_tty" = "ok"
 "op_switch_to_sync_file" = "ok"
 "op_switch_to_sync_tty" = "ok"
 "qlen_kill_new" = "ok"
@@ -134,30 +134,74 @@ name = "logger_std_h_SUITE.erl"
 "sync_failure" = "skipped"
 "write_failure" = "skipped"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"mem_kill_std" = """
+skipped: "Not done yet"
+"""
+"qlen_kill_std" = """
+skipped: "Not done yet"
+"""
+"rotate_on_start_compressed" = """
+failed:{undef,[{file_SUITE,disc_free,[<path>],[]},{logger_std_h_SUITE,rotate_on_start_compressed,1,[{file,"logger_std_h_SUITE.erl"},{line,1590}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{file_SUITE,disc_free},{logger_std_h_SUITE,rotate_on_start_compressed,1590},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sync" = """
+failed:{test_case_failed,{timeout,tracer}},[{logger_std_h_SUITE,sync,837},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"sync_failure" = """
+skipped: "Define the TEST_HOOKS macro to run this test"
+"""
+"write_failure" = """
+skipped: "Define the TEST_HOOKS macro to run this test"
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "op_switch_to_flush_tty"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-A 100000-message burst does not drain inside the case's own five minute
-timetrap: `logger_std_h_SUITE:'-send_n_burst/4-fun-1-'` exceeds
-`{timetrap_timeout,300000}` (`logger_std_h_SUITE.erl:1958`). Nothing about the
-flush-mode switch under test is contradicted, the burst simply does not finish.
-
-ADDRESS, and it belongs with the interpreter-throughput row the parity register
-already carries rather than with the logger: the sibling `op_switch_to_sync`
-and `op_switch_to_drop` cases in this suite pass, and they burst fewer
-messages.
-"""
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "sync"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{timeout,tracer}},[{logger_std_h_SUITE,sync,837},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 The repeated filesync timer does not drive the handler at the configured rate.

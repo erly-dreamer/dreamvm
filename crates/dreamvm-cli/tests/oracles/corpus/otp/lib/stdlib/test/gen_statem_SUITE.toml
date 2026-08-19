@@ -29,18 +29,24 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 509
+budget_secs = 514
 
 [[suite]]
 name = "gen_statem_SUITE.erl"
 
 [suite.otp]
 "abnormal1" = "ok"
+"abnormal1 #2" = "ok"
 "abnormal1clean" = "ok"
+"abnormal1clean #2" = "ok"
 "abnormal1dirty" = "ok"
+"abnormal1dirty #2" = "ok"
 "abnormal2" = "ok"
+"abnormal2 #2" = "ok"
 "abnormal3" = "ok"
+"abnormal3 #2" = "ok"
 "abnormal4" = "ok"
+"abnormal4 #2" = "ok"
 "auto_hibernate" = "ok"
 "call_format_status" = "ok"
 "code_change" = "ok"
@@ -61,6 +67,7 @@ name = "gen_statem_SUITE.erl"
 "init_per_suite" = "ok"
 "loop_start_fail" = "ok"
 "next_events" = "ok"
+"next_events #2" = "ok"
 "pop_too_many" = "ok"
 "replace_state" = "ok"
 "reply_by_alias_with_payload" = "ok"
@@ -69,30 +76,53 @@ name = "gen_statem_SUITE.erl"
 "send_request_wait_reqid_collection" = "ok"
 "shutdown" = "ok"
 "start1" = "ok"
+"start1 #2" = "ok"
 "start10" = "ok"
+"start10 #2" = "ok"
 "start11" = "ok"
+"start11 #2" = "ok"
 "start12" = "ok"
+"start12 #2" = "ok"
 "start2" = "ok"
+"start2 #2" = "ok"
 "start3" = "ok"
+"start3 #2" = "ok"
 "start4" = "ok"
+"start4 #2" = "ok"
 "start5a" = "ok"
+"start5a #2" = "ok"
 "start5b" = "ok"
+"start5b #2" = "ok"
 "start6" = "ok"
+"start6 #2" = "ok"
 "start7" = "ok"
+"start7 #2" = "ok"
 "start8" = "ok"
+"start8 #2" = "ok"
 "start9" = "ok"
+"start9 #2" = "ok"
 "state_enter" = "ok"
 "state_timeout" = "ok"
 "stop1" = "ok"
+"stop1 #2" = "ok"
 "stop10" = "ok"
+"stop10 #2" = "ok"
 "stop2" = "ok"
+"stop2 #2" = "ok"
 "stop3" = "ok"
+"stop3 #2" = "ok"
 "stop4" = "ok"
+"stop4 #2" = "ok"
 "stop5" = "ok"
+"stop5 #2" = "ok"
 "stop6" = "ok"
+"stop6 #2" = "ok"
 "stop7" = "ok"
+"stop7 #2" = "ok"
 "stop8" = "ok"
+"stop8 #2" = "ok"
 "stop9" = "ok"
+"stop9 #2" = "ok"
 "stop_and_reply" = "ok"
 "sys1" = "ok"
 "terminate_crash_format" = "ok"
@@ -104,11 +134,17 @@ name = "gen_statem_SUITE.erl"
 
 [suite.dream]
 "abnormal1" = "ok"
+"abnormal1 #2" = "ok"
 "abnormal1clean" = "ok"
+"abnormal1clean #2" = "ok"
 "abnormal1dirty" = "ok"
+"abnormal1dirty #2" = "ok"
 "abnormal2" = "ok"
+"abnormal2 #2" = "ok"
 "abnormal3" = "ok"
+"abnormal3 #2" = "ok"
 "abnormal4" = "ok"
+"abnormal4 #2" = "ok"
 "auto_hibernate" = "ok"
 "call_format_status" = "failed"
 "code_change" = "ok"
@@ -129,6 +165,7 @@ name = "gen_statem_SUITE.erl"
 "init_per_suite" = "ok"
 "loop_start_fail" = "ok"
 "next_events" = "ok"
+"next_events #2" = "ok"
 "pop_too_many" = "ok"
 "replace_state" = "ok"
 "reply_by_alias_with_payload" = "ok"
@@ -137,30 +174,53 @@ name = "gen_statem_SUITE.erl"
 "send_request_wait_reqid_collection" = "failed"
 "shutdown" = "ok"
 "start1" = "ok"
+"start1 #2" = "ok"
 "start10" = "ok"
+"start10 #2" = "ok"
 "start11" = "ok"
+"start11 #2" = "ok"
 "start12" = "ok"
+"start12 #2" = "ok"
 "start2" = "ok"
+"start2 #2" = "ok"
 "start3" = "ok"
+"start3 #2" = "ok"
 "start4" = "ok"
+"start4 #2" = "ok"
 "start5a" = "ok"
+"start5a #2" = "ok"
 "start5b" = "ok"
+"start5b #2" = "ok"
 "start6" = "ok"
+"start6 #2" = "ok"
 "start7" = "ok"
+"start7 #2" = "ok"
 "start8" = "ok"
+"start8 #2" = "ok"
 "start9" = "ok"
+"start9 #2" = "ok"
 "state_enter" = "ok"
 "state_timeout" = "ok"
 "stop1" = "ok"
-"stop10" = "failed"
+"stop1 #2" = "ok"
+"stop10" = "ok"
+"stop10 #2" = "ok"
 "stop2" = "ok"
+"stop2 #2" = "ok"
 "stop3" = "ok"
+"stop3 #2" = "ok"
 "stop4" = "ok"
+"stop4 #2" = "ok"
 "stop5" = "ok"
+"stop5 #2" = "ok"
 "stop6" = "ok"
+"stop6 #2" = "ok"
 "stop7" = "ok"
-"stop8" = "failed"
-"stop9" = "failed"
+"stop7 #2" = "ok"
+"stop8" = "ok"
+"stop8 #2" = "ok"
+"stop9" = "ok"
+"stop9 #2" = "ok"
 "stop_and_reply" = "ok"
 "sys1" = "ok"
 "terminate_crash_format" = "failed"
@@ -170,13 +230,80 @@ name = "gen_statem_SUITE.erl"
 "undef_terminate1" = "ok"
 "undef_terminate2" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"call_format_status" = """
+failed:{{badmatch,{error,undef}},[{gen_statem_SUITE,call_format_status,3,[{file,"gen_statem_SUITE.erl"},{line,1310}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_statem_SUITE,call_format_status,1310},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"error_format_status" = """
+failed:{{badmatch,{error,undef}},[{gen_statem_SUITE,error_format_status,3,[{file,"gen_statem_SUITE.erl"},{line,1376}]},{gen_statem_SUITE,error_format_status,1,[{file,"gen_statem_SUITE.erl"},{line,1368}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_statem_SUITE,error_format_status,1376},{gen_statem_SUITE,error_format_status,1368},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"format_all_status" = """
+failed:{{badmatch,{error,undef}},[{gen_statem_SUITE,format_all_status,1,[{file,"gen_statem_SUITE.erl"},{line,1474}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_statem_SUITE,format_all_status,1474},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"hibernate" = """
+failed:{test_case_failed,not_in_expected_current_function},[{gen_statem_SUITE,hibernate,1673},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_request_check_reqid_collection" = """
+failed:{{badmatch,{{error,{killed,<pid>}},req2,#{#Ref<> => req1,#Ref<> => req3}}},[{gen_statem_SUITE,send_request_check_reqid_collection_error,3,[{file,"gen_statem_SUITE.erl"},{line,2767}]},{gen_statem_SUITE,send_request_check_reqid_collection,1,[{file,"gen_statem_SUITE.erl"},{line,2696}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_statem_SUITE,send_request_check_reqid_collection_error,2767},{gen_statem_SUITE,send_request_check_reqid_collection,2696},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_request_receive_reqid_collection" = """
+failed:{{badmatch,{{error,{killed,<pid>}},req2,#{#Ref<> => req1,#Ref<> => req3}}},[{gen_statem_SUITE,send_request_receive_reqid_collection_error,3,[{file,"gen_statem_SUITE.erl"},{line,2572}]},{gen_statem_SUITE,send_request_receive_reqid_collection,1,[{file,"gen_statem_SUITE.erl"},{line,2482}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_statem_SUITE,send_request_receive_reqid_collection_error,2572},{gen_statem_SUITE,send_request_receive_reqid_collection,2482},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"send_request_wait_reqid_collection" = """
+failed:{{badmatch,{{error,{killed,<pid>}},req2,#{#Ref<> => req1,#Ref<> => req3}}},[{gen_statem_SUITE,send_request_wait_reqid_collection_error,3,[{file,"gen_statem_SUITE.erl"},{line,2680}]},{gen_statem_SUITE,send_request_wait_reqid_collection,1,[{file,"gen_statem_SUITE.erl"},{line,2589}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_statem_SUITE,send_request_wait_reqid_collection_error,2680},{gen_statem_SUITE,send_request_wait_reqid_collection,2589},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"terminate_crash_format" = """
+failed:{{badmatch,{error,undef}},[{gen_statem_SUITE,terminate_crash_format,4,[{file,"gen_statem_SUITE.erl"},{line,1426}]},{gen_statem_SUITE,terminate_crash_format,1,[{file,"gen_statem_SUITE.erl"},{line,1412}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_statem_SUITE,terminate_crash_format,1426},{gen_statem_SUITE,terminate_crash_format,1412},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "call_format_status"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,undef}},[{gen_statem_SUITE,call_format_status,3,[{file,"gen_statem_SUITE.erl"},{line,1310}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_statem_SUITE,call_format_status,1310},{test_server,ts_tc,1799},{ ...
+"""
 classification = "ADDRESS"
 note = """
 `sys:get_status/1` on a `gen_statem` cannot reach the callback's
@@ -193,6 +320,12 @@ is specific to the `gen_statem` status path rather than to `format_status/1`.
 case = "error_format_status"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,undef}},[{gen_statem_SUITE,error_format_status,3,[{file,"gen_statem_SUITE.erl"},{line,1376}]},{gen_statem_SUITE,error_format_status,1,[{file,"gen_statem_SUITE.erl"},{line,1368}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"}, ...
+"""
 classification = "ADDRESS"
 note = """
 `sys:get_status/1` on a `gen_statem` cannot reach the callback's
@@ -209,6 +342,12 @@ is specific to the `gen_statem` status path rather than to `format_status/1`.
 case = "format_all_status"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,undef}},[{gen_statem_SUITE,format_all_status,1,[{file,"gen_statem_SUITE.erl"},{line,1474}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_statem_SUITE,format_all_status,1474},{test_server,ts_tc,1799},{te ...
+"""
 classification = "ADDRESS"
 note = """
 `sys:get_status/1` on a `gen_statem` cannot reach the callback's
@@ -225,6 +364,12 @@ is specific to the `gen_statem` status path rather than to `format_status/1`.
 case = "hibernate"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,not_in_expected_current_function},[{gen_statem_SUITE,hibernate,1673},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 A hibernated `gen_statem` is not observed in the function the case expects:
@@ -241,6 +386,12 @@ does not work".
 case = "send_request_check_reqid_collection"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{{error,{killed,<pid>}},req2,#{#Ref<> => req1,#Ref<> => req3}}},[{gen_statem_SUITE,send_request_check_reqid_collection_error,3,[{file,"gen_statem_SUITE.erl"},{line,2767}]},{gen_statem_SUITE,send_request_check_reqid_collection,1,[{file,"gen_statem_SUITE.erl"},{line,2696}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_ ...
+"""
 classification = "ADDRESS"
 note = """
 A request in a `reqid_collection` comes back as `{error, {killed, Pid}}` where
@@ -257,6 +408,12 @@ request timed out or was lost, which is the useful part of the diagnosis.
 case = "send_request_receive_reqid_collection"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{{error,{killed,<pid>}},req2,#{#Ref<> => req1,#Ref<> => req3}}},[{gen_statem_SUITE,send_request_receive_reqid_collection_error,3,[{file,"gen_statem_SUITE.erl"},{line,2572}]},{gen_statem_SUITE,send_request_receive_reqid_collection,1,[{file,"gen_statem_SUITE.erl"},{line,2482}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"t ...
+"""
 classification = "ADDRESS"
 note = """
 A request in a `reqid_collection` comes back as `{error, {killed, Pid}}` where
@@ -273,6 +430,12 @@ request timed out or was lost, which is the useful part of the diagnosis.
 case = "send_request_wait_reqid_collection"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{{error,{killed,<pid>}},req2,#{#Ref<> => req1,#Ref<> => req3}}},[{gen_statem_SUITE,send_request_wait_reqid_collection_error,3,[{file,"gen_statem_SUITE.erl"},{line,2680}]},{gen_statem_SUITE,send_request_wait_reqid_collection,1,[{file,"gen_statem_SUITE.erl"},{line,2589}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_se ...
+"""
 classification = "ADDRESS"
 note = """
 A request in a `reqid_collection` comes back as `{error, {killed, Pid}}` where
@@ -286,57 +449,15 @@ request timed out or was lost, which is the useful part of the diagnosis.
 """
 
 [[suite.divergence]]
-case = "stop10"
-otp = "ok"
-dream = "failed"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-"""
-
-[[suite.divergence]]
-case = "stop8"
-otp = "ok"
-dream = "failed"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-"""
-
-[[suite.divergence]]
-case = "stop9"
-otp = "ok"
-dream = "failed"
-classification = "VERIFY"
-note = """
-Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-"""
-
-[[suite.divergence]]
 case = "terminate_crash_format"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,undef}},[{gen_statem_SUITE,terminate_crash_format,4,[{file,"gen_statem_SUITE.erl"},{line,1426}]},{gen_statem_SUITE,terminate_crash_format,1,[{file,"gen_statem_SUITE.erl"},{line,1412}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server. ...
+"""
 classification = "ADDRESS"
 note = """
 `sys:get_status/1` on a `gen_statem` cannot reach the callback's

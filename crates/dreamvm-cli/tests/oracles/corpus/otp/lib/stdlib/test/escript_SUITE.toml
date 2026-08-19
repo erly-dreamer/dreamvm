@@ -76,13 +76,77 @@ name = "escript_SUITE.erl"
 "two_lines" = "ok"
 "unicode" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"archive_script_file_access" = """
+failed:{test_case_failed,failed},[{escript_SUITE,archive_script_file_access,613},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"beam_script" = """
+failed:{test_case_failed,failed},[{escript_SUITE,beam_script,402},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"create_and_extract" = """
+failed:{test_case_failed,failed},[{escript_SUITE,verify_sections,817},{escript_SUITE,<path>,711},{escript_SUITE,create_and_extract,712},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"emulator_flags" = """
+failed:{test_case_failed,failed},[{escript_SUITE,emulator_flags,168},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"emulator_flags_no_shebang" = """
+failed:{test_case_failed,failed},[{escript_SUITE,emulator_flags_no_shebang,195},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"module_script" = """
+failed:{test_case_failed,failed},[{escript_SUITE,module_script,297},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"unicode" = """
+failed:{test_case_failed,failed},[{escript_SUITE,unicode,952},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "archive_script_file_access"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,failed},[{escript_SUITE,archive_script_file_access,613},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
@@ -109,6 +173,12 @@ a working configuration into a node that will not start.
 case = "beam_script"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,failed},[{escript_SUITE,beam_script,402},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
@@ -135,6 +205,12 @@ a working configuration into a node that will not start.
 case = "create_and_extract"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,failed},[{escript_SUITE,verify_sections,817},{escript_SUITE,<path>,711},{escript_SUITE,create_and_extract,712},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
@@ -161,6 +237,12 @@ a working configuration into a node that will not start.
 case = "emulator_flags"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,failed},[{escript_SUITE,emulator_flags,168},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
@@ -187,6 +269,12 @@ a working configuration into a node that will not start.
 case = "emulator_flags_no_shebang"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,failed},[{escript_SUITE,emulator_flags_no_shebang,195},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
@@ -213,6 +301,12 @@ a working configuration into a node that will not start.
 case = "module_script"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,failed},[{escript_SUITE,module_script,297},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
@@ -239,6 +333,12 @@ a working configuration into a node that will not start.
 case = "unicode"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,failed},[{escript_SUITE,unicode,952},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 An escript whose source is UTF-8 is read as latin-1. The case builds a script

@@ -29,67 +29,207 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 434
+budget_secs = 151
 
 [[suite]]
 name = "call_trace_SUITE.erl"
 
 [suite.otp]
 "basic" = "ok"
+"basic #2" = "ok"
 "bit_syntax" = "ok"
+"bit_syntax #2" = "ok"
 "change_pam" = "ok"
+"change_pam #2" = "ok"
 "deep_exception" = "ok"
+"deep_exception #2" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "errors" = "ok"
+"errors #2" = "ok"
 "exception_nocatch" = "ok"
+"exception_nocatch #2" = "ok"
 "exception_trace" = "ok"
+"exception_trace #2" = "ok"
 "flags" = "ok"
+"flags #2" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "on_load" = "ok"
+"on_load #2" = "ok"
 "pam" = "ok"
+"pam #2" = "ok"
 "pam_prefix" = "ok"
+"pam_prefix #2" = "ok"
 "process_specs" = "ok"
+"process_specs #2" = "ok"
 "return_trace" = "ok"
+"return_trace #2" = "ok"
 "upgrade" = "ok"
+"upgrade #2" = "ok"
 
 [suite.dream]
-"basic" = "skipped"
-"bit_syntax" = "skipped"
-"change_pam" = "skipped"
-"deep_exception" = "skipped"
-"end_per_group" = "skipped"
-"end_per_suite" = "failed"
-"errors" = "skipped"
-"exception_nocatch" = "skipped"
-"exception_trace" = "skipped"
-"flags" = "skipped"
-"init_per_group" = "failed"
+"basic" = "ok"
+"basic #2" = "ok"
+"bit_syntax" = "failed"
+"bit_syntax #2" = "failed"
+"change_pam" = "failed"
+"change_pam #2" = "failed"
+"deep_exception" = "failed"
+"deep_exception #2" = "failed"
+"end_per_group" = "ok"
+"end_per_suite" = "ok"
+"errors" = "ok"
+"errors #2" = "failed"
+"exception_nocatch" = "failed"
+"exception_nocatch #2" = "failed"
+"exception_trace" = "failed"
+"exception_trace #2" = "failed"
+"flags" = "failed"
+"flags #2" = "failed"
+"init_per_group" = "ok"
 "init_per_suite" = "ok"
-"on_load" = "skipped"
-"pam" = "skipped"
-"pam_prefix" = "skipped"
-"process_specs" = "skipped"
-"return_trace" = "skipped"
-"upgrade" = "skipped"
+"on_load" = "failed"
+"on_load #2" = "failed"
+"pam" = "ok"
+"pam #2" = "ok"
+"pam_prefix" = "ok"
+"pam_prefix #2" = "ok"
+"process_specs" = "failed"
+"process_specs #2" = "failed"
+"return_trace" = "failed"
+"return_trace #2" = "failed"
+"upgrade" = "failed"
+"upgrade #2" = "failed"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"bit_syntax" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<pid>>,3]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<>>,6]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[1,<<2,3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[3,<<3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[6,<<pid>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[10,<<>>]}}]}},[{call_trace_SUITE,bit_syntax,1284},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"bit_syntax #2" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<pid>>,3]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<>>,6]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[1,<<2,3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[3,<<3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[6,<<pid>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[10,<<>>]}}]}},[{call_trace_SUITE,bit_syntax,1284},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"change_pam" = """
+failed:{test_case_failed,no_trace_message},[{call_trace_SUITE,change_pam,690},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"change_pam #2" = """
+failed:{test_case_failed,no_trace_message},[{call_trace_SUITE,change_pam,690},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"deep_exception" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,exception_from,{call_trace_SUITE,deep_4,1},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_2,2},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_1,3},{exit,paprika}},{trace,<pid>,return_from,{call_trace_SUITE,deep,3},{exit,paprika}}]}},[{call_trace_SUITE,deep_expect_Extra,1167},{call_trace_SUITE,deep_expect_N,1161},{call_trace_SUITE,deep_expect,1144},{call_trace_SUITE,deep_exception,1140},{call_trace_SUITE,deep_exception,905},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"deep_exception #2" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,exception_from,{call_trace_SUITE,deep_4,1},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_2,2},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_1,3},{exit,paprika}},{trace,<pid>,return_from,{call_trace_SUITE,deep,3},{exit,paprika}}]}},[{call_trace_SUITE,deep_expect_Extra,1167},{call_trace_SUITE,deep_expect_N,1161},{call_trace_SUITE,deep_expect,1144},{call_trace_SUITE,deep_exception,1140},{call_trace_SUITE,deep_exception,905},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"errors #2" = """
+failed:{test_case_failed,{unexpected,0}},[{call_trace_SUITE,errors,501},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_nocatch" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,deep_1,[3,exit,[{#Ref<>,[{'_',[],[{exception_trace,'...'}]}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[2,exit,[{#Ref<>,[{'_',[],[{'...'}|'...']}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[1,exit,[{#Ref<>,[{'_',[],"...",'...'}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_2,[exit,[{#Ref<>,[{'_',[],"...",'...'}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_3,[exit,[{#Ref<>,[{'_',"...",'...'}]}]]}},{trace,<pid>,return_from,{call_trace_SUITE,deep_3,2},{exit,[{#Ref<>,[{'_',[],"...",'...'}]}]}},{trace,<pid>,call,{call_trace_SUITE,deep_4,[{exit,[{#Ref<>,"...",'...'}]}]}},{trace,<pid>,call,{call_trace_SUITE,id,[{exit,[{#Ref<>,'...'}]}]}},{trace,<pid>,return_from,{call_trace_SUITE,id,1},{exit,[{#Ref<>,[{'...'}|'...']}]}},{trace,<pid>,call,{erlang,exit,[{#Ref<>,"...",'...'}]}},{trace,<pid>,exit,{#Ref<>,[{'_',"...",'...'}]}}]}},[{call_trace_SUITE,deep_expect_N,1152},{call_trace_SUITE,exception_nocatch,1259},{call_trace_SUITE,exception_nocatch,1203},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_nocatch #2" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,deep_1,[3,exit,[{#Ref<>,[{'_',[],[{exception_trace,'...'}]}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[2,exit,[{#Ref<>,[{'_',[],[{'...'}|'...']}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[1,exit,[{#Ref<>,[{'_',[],"...",'...'}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_2,[exit,[{#Ref<>,[{'_',[],"...",'...'}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_3,[exit,[{#Ref<>,[{'_',"...",'...'}]}]]}},{trace,<pid>,return_from,{call_trace_SUITE,deep_3,2},{exit,[{#Ref<>,[{'_',[],"...",'...'}]}]}},{trace,<pid>,call,{call_trace_SUITE,deep_4,[{exit,[{#Ref<>,"...",'...'}]}]}},{trace,<pid>,call,{call_trace_SUITE,id,[{exit,[{#Ref<>,'...'}]}]}},{trace,<pid>,return_from,{call_trace_SUITE,id,1},{exit,[{#Ref<>,[{'...'}|'...']}]}},{trace,<pid>,call,{erlang,exit,[{#Ref<>,"...",'...'}]}},{trace,<pid>,exit,{#Ref<>,[{'_',"...",'...'}]}}]}},[{call_trace_SUITE,deep_expect_N,1152},{call_trace_SUITE,exception_nocatch,1259},{call_trace_SUITE,exception_nocatch,1203},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_trace" = """
+failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132083,242488}}]}},[{call_trace_SUITE,exception_trace,802},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"exception_trace #2" = """
+failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132105,696425}}]}},[{call_trace_SUITE,exception_trace,802},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"flags" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{filename,absname,["nisse",<path>]}},{trace,<pid>,call,{filename,pathtype,["nisse"]}},{trace,<pid>,call,{filename,unix_pathtype,["nisse"]}},{trace,<pid>,call,{filename,absname_join,[<path>,"nisse"]}},{trace,<pid>,call,{filename,flatten,["nisse"]}},{trace,<pid>,call,{filename,do_flatten,["nisse",[]]}},{trace,<pid>,call,{filename,do_flatten,["isse",[]]}},{trace,<pid>,call,{filename,do_flatten,["sse",[]]}},{trace,<pid>,call,{filename,do_flatten,["se",[]]}},{trace,<pid>,call,{filename,do_flatten,["e",[]]}},{trace,<pid>,call,{filename,do_flatten,[[],"..."|'...']}},{trace,<pid>,call,{filename,join,["..."|'...']}},{trace,<pid>,call,{filename,major_os_type,"...",'...'}},{trace,<pid>,call,{filename,pathtype,'...'}},{trace,<pid>,call,{filename,'...'}},{trace,<pid>,call,{'...'},'...'},{trace,<pid>,call,'...'},{trace,<pid>,'...'},{trace,'...'},{'...'}|'...']}},[{call_trace_SUITE,flags,427},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"flags #2" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{filename,absname,["nisse",<path>]}},{trace,<pid>,call,{filename,pathtype,["nisse"]}},{trace,<pid>,call,{filename,unix_pathtype,["nisse"]}},{trace,<pid>,call,{filename,absname_join,[<path>,"nisse"]}},{trace,<pid>,call,{filename,flatten,["nisse"]}},{trace,<pid>,call,{filename,do_flatten,["nisse",[]]}},{trace,<pid>,call,{filename,do_flatten,["isse",[]]}},{trace,<pid>,call,{filename,do_flatten,["sse",[]]}},{trace,<pid>,call,{filename,do_flatten,["se",[]]}},{trace,<pid>,call,{filename,do_flatten,["e",[]]}},{trace,<pid>,call,{filename,do_flatten,[[],"..."|'...']}},{trace,<pid>,call,{filename,join,["..."|'...']}},{trace,<pid>,call,{filename,major_os_type,"...",'...'}},{trace,<pid>,call,{filename,pathtype,'...'}},{trace,<pid>,call,{filename,'...'}},{trace,<pid>,call,{'...'},'...'},{trace,<pid>,call,'...'},{trace,<pid>,'...'},{trace,'...'},{'...'}|'...']}},[{call_trace_SUITE,flags,427},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"on_load" = """
+failed:{{badmatch,{traced,undefined}},[{call_trace_SUITE,on_load,1,[{file,"call_trace_SUITE.erl"},{line,857}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{call_trace_SUITE,on_load,857},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"on_load #2" = """
+failed:{{badmatch,{traced,undefined}},[{call_trace_SUITE,on_load,1,[{file,"call_trace_SUITE.erl"},{line,857}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{call_trace_SUITE,on_load,857},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"process_specs" = """
+failed:{{badmatch,{tracer,[]}},[{call_trace_SUITE,'-process_specs/1-fun-0-',2,[{file,"call_trace_SUITE.erl"},{line,120}]},{call_trace_SUITE,process_specs,1,[{file,"call_trace_SUITE.erl"},{line,133}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{call_trace_SUITE,'-process_specs/1-fun-0-',120},{call_trace_SUITE,process_specs,133},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"process_specs #2" = """
+failed: "Unexpected trace messages",[{call_trace_SUITE,process_specs}]
+"""
+"return_trace" = """
+failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132082,17321}}]}},[{call_trace_SUITE,return_trace,735},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"return_trace #2" = """
+failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132104,472796}}]}},[{call_trace_SUITE,return_trace,735},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"upgrade" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{my_upgrade_test,version,[]}},{trace,<pid>,call,{my_upgrade_test,do_real_local,[]}},{trace,<pid>,call,{my_upgrade_test,local_version,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_exp,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_local,[]}},{trace,<pid>,call,{my_upgrade_test,'-make_fun_exp/0-fun-0-',[]}},{trace,<pid>,call,{my_upgrade_test,version,[]}},{trace,<pid>,call,{my_upgrade_test,'-make_fun_local/0-fun-0-',[]}},{trace,<pid>,call,{my_upgrade_test,local_version,[]}}]}},[{call_trace_SUITE,upgrade_do,334},{call_trace_SUITE,upgrade,309},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"upgrade #2" = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{my_upgrade_test,version,[]}},{trace,<pid>,call,{my_upgrade_test,do_real_local,[]}},{trace,<pid>,call,{my_upgrade_test,local_version,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_exp,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_local,[]}},{trace,<pid>,call,{my_upgrade_test,'-make_fun_exp/0-fun-0-',[]}},{trace,<pid>,call,{my_upgrade_test,version,[]}},{trace,<pid>,call,{my_upgrade_test,'-make_fun_local/0-fun-0-',[]}},{trace,<pid>,call,{my_upgrade_test,local_version,[]}}]}},[{call_trace_SUITE,upgrade_do,334},{call_trace_SUITE,upgrade,309},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
-case = "basic"
+case = "bit_syntax"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<pid>>,3]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<>>,6]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[1,<<2,3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[3,<<3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[6,<<pid>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[10,<<>>]}}]}},[{call_t ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "bit_syntax"
+case = "bit_syntax #2"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<pid>>,3]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<>>,6]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[1,<<2,3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[3,<<3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[6,<<pid>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[10,<<>>]}}]}},[{call_t ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -98,7 +238,28 @@ note = """
 [[suite.divergence]]
 case = "change_pam"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,no_trace_message},[{call_trace_SUITE,change_pam,690},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "change_pam #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,no_trace_message},[{call_trace_SUITE,change_pam,690},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -107,34 +268,43 @@ note = """
 [[suite.divergence]]
 case = "deep_exception"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,exception_from,{call_trace_SUITE,deep_4,1},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_2,2},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_1,3},{exit,paprika}},{trace,<pid>,return_from,{call_trace_SUITE,deep,3},{exit,paprika}}]}},[{call_trace_SUITE,deep_expect_Extra,1167},{call_trace_SUITE,deep_expect_N,1 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "end_per_group"
-otp = "ok"
-dream = "skipped"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "end_per_suite"
+case = "deep_exception #2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,exception_from,{call_trace_SUITE,deep_4,1},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_2,2},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_1,3},{exit,paprika}},{trace,<pid>,return_from,{call_trace_SUITE,deep,3},{exit,paprika}}]}},[{call_trace_SUITE,deep_expect_Extra,1167},{call_trace_SUITE,deep_expect_N,1 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "errors"
+case = "errors #2"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,0}},[{call_trace_SUITE,errors,501},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -143,7 +313,28 @@ note = """
 [[suite.divergence]]
 case = "exception_nocatch"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,deep_1,[3,exit,[{#Ref<>,[{'_',[],[{exception_trace,'...'}]}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[2,exit,[{#Ref<>,[{'_',[],[{'...'}|'...']}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[1,exit,[{#Ref<>,[{'_',[],"...",'...'}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_2,[exit,[{#Ref<>,[{'_',[],"...",'...'}] ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "exception_nocatch #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,deep_1,[3,exit,[{#Ref<>,[{'_',[],[{exception_trace,'...'}]}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[2,exit,[{#Ref<>,[{'_',[],[{'...'}|'...']}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[1,exit,[{#Ref<>,[{'_',[],"...",'...'}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_2,[exit,[{#Ref<>,[{'_',[],"...",'...'}] ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -152,7 +343,28 @@ note = """
 [[suite.divergence]]
 case = "exception_trace"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132083,242488}}]}},[{call_trace_SUITE,exception_trace,802},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "exception_trace #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132105,696425}}]}},[{call_trace_SUITE,exception_trace,802},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -161,16 +373,28 @@ note = """
 [[suite.divergence]]
 case = "flags"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{filename,absname,["nisse",<path>]}},{trace,<pid>,call,{filename,pathtype,["nisse"]}},{trace,<pid>,call,{filename,unix_pathtype,["nisse"]}},{trace,<pid>,call,{filename,absname_join,[<path>,"nisse"]}},{trace,<pid>,call,{filename,flatten,["nisse"]}},{trace,<pid>,call,{filename,do_flatten,["nisse",[]]}},{trace,<pid>,call,{filename,do_flatten,["i ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "init_per_group"
+case = "flags #2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{filename,absname,["nisse",<path>]}},{trace,<pid>,call,{filename,pathtype,["nisse"]}},{trace,<pid>,call,{filename,unix_pathtype,["nisse"]}},{trace,<pid>,call,{filename,absname_join,[<path>,"nisse"]}},{trace,<pid>,call,{filename,flatten,["nisse"]}},{trace,<pid>,call,{filename,do_flatten,["nisse",[]]}},{trace,<pid>,call,{filename,do_flatten,["i ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -179,25 +403,28 @@ note = """
 [[suite.divergence]]
 case = "on_load"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{traced,undefined}},[{call_trace_SUITE,on_load,1,[{file,"call_trace_SUITE.erl"},{line,857}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{call_trace_SUITE,on_load,857},{test_server,ts_tc,1799},{test_server,run_tes ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
 """
 
 [[suite.divergence]]
-case = "pam"
+case = "on_load #2"
 otp = "ok"
-dream = "skipped"
-classification = "UNCLASSIFIED"
-note = """
-
+dream = "failed"
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "pam_prefix"
-otp = "ok"
-dream = "skipped"
+dream_reason = """
+failed:{{badmatch,{traced,undefined}},[{call_trace_SUITE,on_load,1,[{file,"call_trace_SUITE.erl"},{line,857}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{call_trace_SUITE,on_load,857},{test_server,ts_tc,1799},{test_server,run_tes ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -206,7 +433,28 @@ note = """
 [[suite.divergence]]
 case = "process_specs"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{tracer,[]}},[{call_trace_SUITE,'-process_specs/1-fun-0-',2,[{file,"call_trace_SUITE.erl"},{line,120}]},{call_trace_SUITE,process_specs,1,[{file,"call_trace_SUITE.erl"},{line,133}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{lin ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "process_specs #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: "Unexpected trace messages",[{call_trace_SUITE,process_specs}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -215,7 +463,28 @@ note = """
 [[suite.divergence]]
 case = "return_trace"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132082,17321}}]}},[{call_trace_SUITE,return_trace,735},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "return_trace #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132104,472796}}]}},[{call_trace_SUITE,return_trace,735},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -224,7 +493,28 @@ note = """
 [[suite.divergence]]
 case = "upgrade"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{my_upgrade_test,version,[]}},{trace,<pid>,call,{my_upgrade_test,do_real_local,[]}},{trace,<pid>,call,{my_upgrade_test,local_version,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_exp,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_local,[]}},{trace,<pid>,call,{my_upgrade_test,'-make_fun_exp/0-fun-0-',[]}},{trace,<pid>,call,{my_upgrade_tes ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "upgrade #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{my_upgrade_test,version,[]}},{trace,<pid>,call,{my_upgrade_test,do_real_local,[]}},{trace,<pid>,call,{my_upgrade_test,local_version,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_exp,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_local,[]}},{trace,<pid>,call,{my_upgrade_test,'-make_fun_exp/0-fun-0-',[]}},{trace,<pid>,call,{my_upgrade_tes ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

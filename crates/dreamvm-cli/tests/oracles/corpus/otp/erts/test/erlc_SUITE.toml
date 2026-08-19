@@ -29,184 +29,189 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 176
+budget_secs = 198
 
 [[suite]]
 name = "erlc_SUITE.erl"
 
 [suite.otp]
 "arg_overflow" = "ok"
+"arg_overflow #2" = "ok"
 "compile_erl" = "ok"
+"compile_erl #2" = "ok"
 "compile_mib" = "ok"
+"compile_mib #2" = "ok"
 "compile_script" = "ok"
+"compile_script #2" = "ok"
 "compile_yecc" = "ok"
+"compile_yecc #2" = "ok"
 "deep_cwd" = "ok"
+"deep_cwd #2" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "features" = "ok"
+"features #2" = "ok"
 "features_all" = "ok"
+"features_all #2" = "ok"
 "features_atom_warnings" = "ok"
+"features_atom_warnings #2" = "ok"
 "features_directives" = "ok"
+"features_directives #2" = "ok"
 "features_disable" = "ok"
+"features_disable #2" = "ok"
 "features_erlc_describe" = "ok"
+"features_erlc_describe #2" = "ok"
 "features_erlc_unknown" = "ok"
+"features_erlc_unknown #2" = "ok"
 "features_include" = "ok"
+"features_include #2" = "ok"
 "features_load" = "ok"
+"features_load #2" = "ok"
 "features_macros" = "ok"
+"features_macros #2" = "ok"
 "features_runtime" = "ok"
+"features_runtime #2" = "ok"
 "good_citizen" = "ok"
+"good_citizen #2" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "make_dep_options" = "ok"
+"make_dep_options #2" = "ok"
 "unicode_paths" = "ok"
+"unicode_paths #2" = "ok"
 
 [suite.dream]
-"arg_overflow" = "failed"
-"compile_erl" = "failed"
-"compile_mib" = "failed"
-"compile_script" = "failed"
-"compile_yecc" = "failed"
+"arg_overflow" = "ok"
+"arg_overflow #2" = "ok"
+"compile_erl" = "ok"
+"compile_erl #2" = "ok"
+"compile_mib" = "ok"
+"compile_mib #2" = "ok"
+"compile_script" = "ok"
+"compile_script #2" = "ok"
+"compile_yecc" = "ok"
+"compile_yecc #2" = "ok"
 "deep_cwd" = "ok"
+"deep_cwd #2" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
-"features" = "failed"
+"features" = "ok"
+"features #2" = "ok"
 "features_all" = "failed"
-"features_atom_warnings" = "failed"
-"features_directives" = "failed"
+"features_all #2" = "failed"
+"features_atom_warnings" = "ok"
+"features_atom_warnings #2" = "ok"
+"features_directives" = "ok"
+"features_directives #2" = "ok"
 "features_disable" = "failed"
-"features_erlc_describe" = "failed"
-"features_erlc_unknown" = "failed"
+"features_disable #2" = "failed"
+"features_erlc_describe" = "ok"
+"features_erlc_describe #2" = "ok"
+"features_erlc_unknown" = "ok"
+"features_erlc_unknown #2" = "ok"
 "features_include" = "failed"
+"features_include #2" = "failed"
 "features_load" = "failed"
+"features_load #2" = "failed"
 "features_macros" = "failed"
+"features_macros #2" = "failed"
 "features_runtime" = "failed"
+"features_runtime #2" = "failed"
 "good_citizen" = "ok"
+"good_citizen #2" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
-"make_dep_options" = "failed"
+"make_dep_options" = "ok"
+"make_dep_options #2" = "ok"
 "unicode_paths" = "ok"
+"unicode_paths #2" = "ok"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"features_all" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_all,1,[{file,"erlc_SUITE.erl"},{line,906}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_all,906},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_all #2" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_all,1,[{file,"erlc_SUITE.erl"},{line,906}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_all,906},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_disable" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_disable,1,[{file,"erlc_SUITE.erl"},{line,889}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_disable,889},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_disable #2" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_disable,1,[{file,"erlc_SUITE.erl"},{line,889}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_disable,889},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_include" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_include,1,[{file,"erlc_SUITE.erl"},{line,1036}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_include,1036},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_include #2" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_include,1,[{file,"erlc_SUITE.erl"},{line,1036}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_include,1036},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_load" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_load,1,[{file,"erlc_SUITE.erl"},{line,939}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_load,939},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_load #2" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_load,1,[{file,"erlc_SUITE.erl"},{line,939}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_load,939},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_macros" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_macros,1,[{file,"erlc_SUITE.erl"},{line,815}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_macros,815},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_macros #2" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_macros,1,[{file,"erlc_SUITE.erl"},{line,815}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_macros,815},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_runtime" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_runtime,1,[{file,"erlc_SUITE.erl"},{line,972}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_runtime,972},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"features_runtime #2" = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_runtime,1,[{file,"erlc_SUITE.erl"},{line,972}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_runtime,972},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "arg_overflow"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-"""
-
-[[suite.divergence]]
-case = "compile_erl"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-"""
-
-[[suite.divergence]]
-case = "compile_mib"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-"""
-
-[[suite.divergence]]
-case = "compile_script"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-"""
-
-[[suite.divergence]]
-case = "compile_yecc"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-"""
-
-[[suite.divergence]]
-case = "features"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
-"""
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "features_all"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_all,1,[{file,"erlc_SUITE.erl"},{line,906}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_all,906}, ...
+"""
 classification = "ADDRESS"
 note = """
 Two shapes cover all seventeen rows. Twenty-four case entries fail with
@@ -223,47 +228,30 @@ and say nothing about feature flags.
 """
 
 [[suite.divergence]]
-case = "features_atom_warnings"
+case = "features_all #2"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "features_directives"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_all,1,[{file,"erlc_SUITE.erl"},{line,906}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_all,906}, ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
 
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_disable"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_disable,1,[{file,"erlc_SUITE.erl"},{line,889}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_disab ...
+"""
 classification = "ADDRESS"
 note = """
 Two shapes cover all seventeen rows. Twenty-four case entries fail with
@@ -280,47 +268,30 @@ and say nothing about feature flags.
 """
 
 [[suite.divergence]]
-case = "features_erlc_describe"
+case = "features_disable #2"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
-
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "features_erlc_unknown"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_disable,1,[{file,"erlc_SUITE.erl"},{line,889}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_disab ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
 
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_include"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_include,1,[{file,"erlc_SUITE.erl"},{line,1036}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_incl ...
+"""
 classification = "ADDRESS"
 note = """
 Two shapes cover all seventeen rows. Twenty-four case entries fail with
@@ -334,12 +305,33 @@ results, which puts them with the `error_info` rows the parity register already
 carries: the class and the reason are right and the rendered message differs.
 The `features_*` rows belong with the node-start rows elsewhere in this batch
 and say nothing about feature flags.
+"""
+
+[[suite.divergence]]
+case = "features_include #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_include,1,[{file,"erlc_SUITE.erl"},{line,1036}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_incl ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "features_load"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_load,1,[{file,"erlc_SUITE.erl"},{line,939}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_load,939 ...
+"""
 classification = "ADDRESS"
 note = """
 Two shapes cover all seventeen rows. Twenty-four case entries fail with
@@ -353,12 +345,33 @@ results, which puts them with the `error_info` rows the parity register already
 carries: the class and the reason are right and the rendered message differs.
 The `features_*` rows belong with the node-start rows elsewhere in this batch
 and say nothing about feature flags.
+"""
+
+[[suite.divergence]]
+case = "features_load #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_load,1,[{file,"erlc_SUITE.erl"},{line,939}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_load,939 ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "features_macros"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_macros,1,[{file,"erlc_SUITE.erl"},{line,815}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_macros ...
+"""
 classification = "ADDRESS"
 note = """
 Two shapes cover all seventeen rows. Twenty-four case entries fail with
@@ -372,12 +385,33 @@ results, which puts them with the `error_info` rows the parity register already
 carries: the class and the reason are right and the rendered message differs.
 The `features_*` rows belong with the node-start rows elsewhere in this batch
 and say nothing about feature flags.
+"""
+
+[[suite.divergence]]
+case = "features_macros #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_macros,1,[{file,"erlc_SUITE.erl"},{line,815}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_macros ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "features_runtime"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_runtime,1,[{file,"erlc_SUITE.erl"},{line,972}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_runti ...
+"""
 classification = "ADDRESS"
 note = """
 Two shapes cover all seventeen rows. Twenty-four case entries fail with
@@ -394,20 +428,16 @@ and say nothing about feature flags.
 """
 
 [[suite.divergence]]
-case = "make_dep_options"
+case = "features_runtime #2"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_runtime,1,[{file,"erlc_SUITE.erl"},{line,972}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_runti ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-Two shapes cover all seventeen rows. Twenty-four case entries fail with
-`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
-compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
-fail with `{erpc, noconnection}` in the `features_*` family, where the case
-needs a second node and does not get one.
 
-ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
-results, which puts them with the `error_info` rows the parity register already
-carries: the class and the reason are right and the rendered message differs.
-The `features_*` rows belong with the node-start rows elsewhere in this batch
-and say nothing about feature flags.
 """

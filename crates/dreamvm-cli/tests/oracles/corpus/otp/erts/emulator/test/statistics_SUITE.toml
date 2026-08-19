@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 808
+budget_secs = 120
 
 [[suite]]
 name = "statistics_SUITE.erl"
@@ -74,7 +74,7 @@ name = "statistics_SUITE.erl"
 "run_queues_lengths_active_tasks" = "failed"
 "runtime_diff" = "ok"
 "runtime_sanity" = "ok"
-"runtime_update" = "failed"
+"runtime_update" = "ok"
 "runtime_zero_diff" = "ok"
 "scheduler_wall_time" = "failed"
 "scheduler_wall_time_all" = "failed"
@@ -82,13 +82,71 @@ name = "statistics_SUITE.erl"
 "wall_clock_update" = "ok"
 "wall_clock_zero_diff" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"msb_scheduler_wall_time" = """
+failed:{'EXIT',undef},unknown_location
+"""
+"run_queues_lengths_active_tasks" = """
+failed:{{badmatch,false},[{statistics_SUITE,run_queues_lengths_active_tasks,1,[{file,"statistics_SUITE.erl"},{line,624}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{statistics_SUITE,run_queues_lengths_active_tasks,624},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"scheduler_wall_time" = """
+failed:{'EXIT',{undef,{erts_debug,dirty_cpu,[alive_waitexitingonly,<pid>],[]}}},unknown_location
+"""
+"scheduler_wall_time_all" = """
+failed:{{badmatch,[{1,1541174,4585885},{2,0,4585885},{3,0,4585885},{4,0,4585885},{5,0,4585885},{6,0,4585885},{7,0,4585885},{8,0,4585885},{9,0,4585885},{10,0,4585885},{11,0,4585885},{12,0,4585885},{13,0,4585885},{14,0,4585885},{15,0,4585885},{16,0,4585885},{17,0,4585885},{18,0,4585885},{19,0,4585885},{20,0,4585885},{21,0,4585885},{22,0,4585885},{23,0,4585885},{24,0,4585885},{25,0,4585885},{26,0,4585885},{27,0,4585885},{28,0,4585885},{29,0,4585885},{30,0,4585885},{31,0,4585885},{32,0,4585885}]},[{statistics_SUITE,run_scheduler_wall_time_test,1,[{file,"statistics_SUITE.erl"},{line,348}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{statistics_SUITE,run_scheduler_wall_time_test,348},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"wall_clock_sanity" = """
+failed:{{badmatch,false},[{statistics_SUITE,wall_clock_sanity,1,[{file,"statistics_SUITE.erl"},{line,86}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{statistics_SUITE,wall_clock_sanity,86},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "msb_scheduler_wall_time"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',undef},unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -98,15 +156,12 @@ note = """
 case = "run_queues_lengths_active_tasks"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "runtime_update"
-otp = "ok"
-dream = "failed"
+dream_reason = """
+failed:{{badmatch,false},[{statistics_SUITE,run_queues_lengths_active_tasks,1,[{file,"statistics_SUITE.erl"},{line,624}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{statistics_SUITE,run_queues_lengths_active_tasks,624},{test_serv ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -116,6 +171,12 @@ note = """
 case = "scheduler_wall_time"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{undef,{erts_debug,dirty_cpu,[alive_waitexitingonly,<pid>],[]}}},unknown_location
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -125,6 +186,12 @@ note = """
 case = "scheduler_wall_time_all"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{1,1541174,4585885},{2,0,4585885},{3,0,4585885},{4,0,4585885},{5,0,4585885},{6,0,4585885},{7,0,4585885},{8,0,4585885},{9,0,4585885},{10,0,4585885},{11,0,4585885},{12,0,4585885},{13,0,4585885},{14,0,4585885},{15,0,4585885},{16,0,4585885},{17,0,4585885},{18,0,4585885},{19,0,4585885},{20,0,4585885},{21,0,4585885},{22,0,4585885},{23,0,4585885},{24,0,4585885},{25,0,4585885},{26,0,458 ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -134,6 +201,12 @@ note = """
 case = "wall_clock_sanity"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,false},[{statistics_SUITE,wall_clock_sanity,1,[{file,"statistics_SUITE.erl"},{line,86}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{statistics_SUITE,wall_clock_sanity,86},{test_server,ts_tc,1799},{test_server,ru ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 

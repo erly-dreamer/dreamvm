@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 442
+budget_secs = 1225
 
 [[suite]]
 name = "rand_SUITE.erl"
@@ -104,13 +104,104 @@ name = "rand_SUITE.erl"
 "stats_standard_normal_box_muller_2" = "ok"
 "uniform_real_conv" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"basic_stats_shuffle" = """
+failed:{function_clause,[{rand,shuffle_init_bitstream,[[66007397979147070|275114855803195558],#{bits => 58,type => exsss}],[{file,"rand.erl"},{line,2078}]},{rand,shuffle_s,2,[{file,"rand.erl"},{line,1938}]},{rand_SUITE,basic_shuffle,4,[{file,"rand_SUITE.erl"},{line,724}]},{rand_SUITE,basic_stats_shuffle,1,[{file,"rand_SUITE.erl"},{line,711}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rand,shuffle_init_bitstream,2078},{rand,shuffle_s,1938},{rand_SUITE,basic_shuffle,724},{rand_SUITE,basic_stats_shuffle,711},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"bytes_count" = """
+failed:{badarg,[{rand_SUITE,rand_crypto_seed,2,[{file,"rand_SUITE.erl"},{line,154}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,574}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]}]},[{rand_SUITE,rand_crypto_seed,154},{rand_SUITE,<path>,574},{rand_SUITE,<path>,577},{rand_SUITE,<path>,577},{rand_SUITE,<path>,577},{rand_SUITE,<path>,577},{rand_SUITE,<path>,577},{rand_SUITE,<path>,577}]
+"""
+"doctests" = """
+failed:{{3,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ct_doctest,run_module_docs,505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"initial_jump" = """
+failed:{badarg,[{rand_SUITE,'-initial_jump/1-fun-1-',1,[{file,"rand_SUITE.erl"},{line,2540}]},{rand_SUITE,lists_generate,3,[{file,"rand_SUITE.erl"},{line,2559}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2540}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2545}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2545}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2545}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2545}]},{rand_SUITE,initial_jump,1,[{file,"rand_SUITE.erl"},{line,2545}]}]},[{rand_SUITE,'-initial_jump/1-fun-1-',2540},{rand_SUITE,lists_generate,2559},{rand_SUITE,<path>,2540},{rand_SUITE,<path>,2545},{rand_SUITE,<path>,2545},{rand_SUITE,<path>,2545},{rand_SUITE,<path>,2545},{rand_SUITE,initial_jump,2545}]
+"""
+"interval_float" = """
+failed:{badarg,[{rand_SUITE,rand_crypto_seed,2,[{file,"rand_SUITE.erl"},{line,154}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,534}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]}]},[{rand_SUITE,rand_crypto_seed,154},{rand_SUITE,<path>,534},{rand_SUITE,<path>,537},{rand_SUITE,<path>,537},{rand_SUITE,<path>,537},{rand_SUITE,<path>,537},{rand_SUITE,<path>,537},{rand_SUITE,<path>,537}]
+"""
+"interval_int" = """
+failed:{badarg,[{rand_SUITE,rand_crypto_seed,2,[{file,"rand_SUITE.erl"},{line,154}]},{rand_SUITE,interval_int,4,[{file,"rand_SUITE.erl"},{line,505}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,464}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,468}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,468}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,468}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,468}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,468}]}]},[{rand_SUITE,rand_crypto_seed,154},{rand_SUITE,interval_int,505},{rand_SUITE,<path>,464},{rand_SUITE,<path>,468},{rand_SUITE,<path>,468},{rand_SUITE,<path>,468},{rand_SUITE,<path>,468},{rand_SUITE,<path>,468}]
+"""
+"measure" = """
+failed:{'EXIT',{badarg,{rand,uniform_s,[10000,{#{bits => 64,next => #Fun<>,type => crypto64,uniform => #Fun<>,uniform_n => #Fun<>},<<>>}],[]}}},unknown_location
+"""
+"measure_shuffle" = """
+failed:{'EXIT',{function_clause,{rand,shuffle_init_bitstream,[[96439744920287788|258276589416308357],#{bits => 58,type => exsss}],[{file,"rand.erl"},{line,2078}]}}},unknown_location
+"""
+"plugin" = """
+failed:{badarg,[{rand_SUITE,'-plugin/1-fun-0-',2,[{file,"rand_SUITE.erl"},{line,1457}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{rand_SUITE,plugin,1,[{file,"rand_SUITE.erl"},{line,1455}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rand_SUITE,'-plugin/1-fun-0-',1457},{lists,foldl,2465},{rand_SUITE,plugin,1455},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"reference_jump_procdict" = """
+failed:{badarg,[{rand_SUITE,gen_jump_p3,3,[{file,"rand_SUITE.erl"},{line,2469}]},{rand_SUITE,reference_jump_p1,1,[{file,"rand_SUITE.erl"},{line,2434}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2426}]},{rand_SUITE,reference_jump_procdict,1,[{file,"rand_SUITE.erl"},{line,2426}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rand_SUITE,gen_jump_p3,2469},{rand_SUITE,reference_jump_p1,2434},{rand_SUITE,<path>,2426},{rand_SUITE,reference_jump_procdict,2426},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"reference_jump_state" = """
+failed:{badarg,[{rand_SUITE,gen_jump_3,4,[{file,"rand_SUITE.erl"},{line,2415}]},{rand_SUITE,reference_jump_1,1,[{file,"rand_SUITE.erl"},{line,2376}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2368}]},{rand_SUITE,reference_jump_state,1,[{file,"rand_SUITE.erl"},{line,2368}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rand_SUITE,gen_jump_3,2415},{rand_SUITE,reference_jump_1,2376},{rand_SUITE,<path>,2368},{rand_SUITE,reference_jump_state,2368},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"seed" = """
+failed:{{badmatch,{exsss,[202985766929302607|5490715692247255]}},[{rand_SUITE,seed,1,[{file,"rand_SUITE.erl"},{line,198}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rand_SUITE,seed,198},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"short_jump" = """
+failed:{badarg,[{rand_SUITE,repeat,3,[{file,"rand_SUITE.erl"},{line,2514}]},{rand_SUITE,short_jump,2,[{file,"rand_SUITE.erl"},{line,2500}]},{rand_SUITE,short_jump,1,[{file,"rand_SUITE.erl"},{line,2488}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rand_SUITE,repeat,2514},{rand_SUITE,short_jump,2500},{rand_SUITE,short_jump,2488},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shuffle_elements" = """
+failed:{function_clause,[{rand,shuffle_init_bitstream,[[95897395046970607|213008935342091086],#{bits => 58,type => exsss}],[{file,"rand.erl"},{line,2078}]},{rand,shuffle_s,2,[{file,"rand.erl"},{line,1938}]},{rand_SUITE,shuffle_elements,1,[{file,"rand_SUITE.erl"},{line,619}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rand,shuffle_init_bitstream,2078},{rand,shuffle_s,1938},{rand_SUITE,shuffle_elements,619},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"shuffle_reference" = """
+failed:{function_clause,[{rand,shuffle_init_bitstream,[[117085240290607817|199386643319833935],#{bits => 58,type => exsss}],[{file,"rand.erl"},{line,2078}]},{rand,shuffle_s,2,[{file,"rand.erl"},{line,1938}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,648}]},{rand_SUITE,shuffle_reference,1,[{file,"rand_SUITE.erl"},{line,651}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rand,shuffle_init_bitstream,2078},{rand,shuffle_s,1938},{rand_SUITE,<path>,648},{rand_SUITE,shuffle_reference,651},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"uniform_real_conv" = """
+failed:{test_case_failed,{error,badarg,0.9999999999999999,[{rand_SUITE,uniform_real_gen,1,[{file,"rand_SUITE.erl"},{line,1435}]},{rand_SUITE,uniform_real_conv_check,3,[{file,"rand_SUITE.erl"},{line,1415}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,1324}]},{rand_SUITE,uniform_real_conv,1,[{file,"rand_SUITE.erl"},{line,1325}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}},[{rand_SUITE,<path>,1324},{rand_SUITE,uniform_real_conv,1325},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "basic_stats_shuffle"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{function_clause,[{rand,shuffle_init_bitstream,[[66007397979147070|275114855803195558],#{bits => 58,type => exsss}],[{file,"rand.erl"},{line,2078}]},{rand,shuffle_s,2,[{file,"rand.erl"},{line,1938}]},{rand_SUITE,basic_shuffle,4,[{file,"rand_SUITE.erl"},{line,724}]},{rand_SUITE,basic_stats_shuffle,1,[{file,"rand_SUITE.erl"},{line,711}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,17 ...
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -144,6 +235,12 @@ a decision recorded before the code, not a patch per case.
 case = "bytes_count"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{rand_SUITE,rand_crypto_seed,2,[{file,"rand_SUITE.erl"},{line,154}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,574}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,577}]},{rand_SUITE,<path>,2 ...
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -177,6 +274,12 @@ a decision recorded before the code, not a patch per case.
 case = "doctests"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{3,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ct_doctest,run_module_docs,505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{t ...
+"""
 classification = "ADDRESS"
 note = """
 `ct_doctest` reports `{5, errors}` over the `rand` module's own documentation
@@ -194,6 +297,12 @@ treating these as five separate findings.
 case = "initial_jump"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{rand_SUITE,'-initial_jump/1-fun-1-',1,[{file,"rand_SUITE.erl"},{line,2540}]},{rand_SUITE,lists_generate,3,[{file,"rand_SUITE.erl"},{line,2559}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2540}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2545}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2545}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2545}] ...
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -227,6 +336,12 @@ a decision recorded before the code, not a patch per case.
 case = "interval_float"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{rand_SUITE,rand_crypto_seed,2,[{file,"rand_SUITE.erl"},{line,154}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,534}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,537}]},{rand_SUITE,<path>,1 ...
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -260,6 +375,12 @@ a decision recorded before the code, not a patch per case.
 case = "interval_int"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{rand_SUITE,rand_crypto_seed,2,[{file,"rand_SUITE.erl"},{line,154}]},{rand_SUITE,interval_int,4,[{file,"rand_SUITE.erl"},{line,505}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,464}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,468}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,468}]},{rand_SUITE,<path>,3,[{file,"rand_SUITE.erl"},{line,468}]},{rand_SUITE,<p ...
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -301,6 +422,12 @@ The draws now agree with OTP value-for-value, and the case stops at
 case = "measure"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{badarg,{rand,uniform_s,[10000,{#{bits => 64,next => #Fun<>,type => crypto64,uniform => #Fun<>,uniform_n => #Fun<>},<<>>}],[]}}},unknown_location
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -334,6 +461,12 @@ a decision recorded before the code, not a patch per case.
 case = "measure_shuffle"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{function_clause,{rand,shuffle_init_bitstream,[[96439744920287788|258276589416308357],#{bits => 58,type => exsss}],[{file,"rand.erl"},{line,2078}]}}},unknown_location
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -367,6 +500,12 @@ a decision recorded before the code, not a patch per case.
 case = "plugin"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{rand_SUITE,'-plugin/1-fun-0-',2,[{file,"rand_SUITE.erl"},{line,1457}]},{lists,foldl,3,[{file,"lists.erl"},{line,2465}]},{rand_SUITE,plugin,1,[{file,"rand_SUITE.erl"},{line,1455}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1 ...
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -400,6 +539,12 @@ a decision recorded before the code, not a patch per case.
 case = "reference_jump_procdict"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{rand_SUITE,gen_jump_p3,3,[{file,"rand_SUITE.erl"},{line,2469}]},{rand_SUITE,reference_jump_p1,1,[{file,"rand_SUITE.erl"},{line,2434}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2426}]},{rand_SUITE,reference_jump_procdict,1,[{file,"rand_SUITE.erl"},{line,2426}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_se ...
+"""
 classification = "ADDRESS"
 note = """
 `rand:jump/0,1` is not implemented for the sixteen-word ring algorithms.
@@ -428,6 +573,12 @@ at all. The remaining work is transcribing the two jump polynomials from
 case = "reference_jump_state"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{rand_SUITE,gen_jump_3,4,[{file,"rand_SUITE.erl"},{line,2415}]},{rand_SUITE,reference_jump_1,1,[{file,"rand_SUITE.erl"},{line,2376}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,2368}]},{rand_SUITE,reference_jump_state,1,[{file,"rand_SUITE.erl"},{line,2368}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server. ...
+"""
 classification = "ADDRESS"
 note = """
 `rand:jump/0,1` is not implemented for the sixteen-word ring algorithms.
@@ -456,6 +607,12 @@ at all. The remaining work is transcribing the two jump polynomials from
 case = "seed"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{exsss,[202985766929302607|5490715692247255]}},[{rand_SUITE,seed,1,[{file,"rand_SUITE.erl"},{line,198}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rand_SUITE,seed,198},{test_server,ts_tc,1799},{test_server,run_ ...
+"""
 classification = "ADDRESS"
 note = """
 `rand:export_seed/0` does not notice `erase(rand_seed)`. Measured on both
@@ -487,6 +644,12 @@ well, so that `erase(rand_seed)` drops the cached state and
 case = "short_jump"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{rand_SUITE,repeat,3,[{file,"rand_SUITE.erl"},{line,2514}]},{rand_SUITE,short_jump,2,[{file,"rand_SUITE.erl"},{line,2500}]},{rand_SUITE,short_jump,1,[{file,"rand_SUITE.erl"},{line,2488}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"}, ...
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -520,6 +683,12 @@ a decision recorded before the code, not a patch per case.
 case = "shuffle_elements"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{function_clause,[{rand,shuffle_init_bitstream,[[95897395046970607|213008935342091086],#{bits => 58,type => exsss}],[{file,"rand.erl"},{line,2078}]},{rand,shuffle_s,2,[{file,"rand.erl"},{line,1938}]},{rand_SUITE,shuffle_elements,1,[{file,"rand_SUITE.erl"},{line,619}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{l ...
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -553,6 +722,12 @@ a decision recorded before the code, not a patch per case.
 case = "shuffle_reference"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{function_clause,[{rand,shuffle_init_bitstream,[[117085240290607817|199386643319833935],#{bits => 58,type => exsss}],[{file,"rand.erl"},{line,2078}]},{rand,shuffle_s,2,[{file,"rand.erl"},{line,1938}]},{rand_SUITE,<path>,2,[{file,"rand_SUITE.erl"},{line,648}]},{rand_SUITE,shuffle_reference,1,[{file,"rand_SUITE.erl"},{line,651}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{t ...
+"""
 classification = "ADDRESS"
 note = """
 `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
@@ -586,6 +761,12 @@ a decision recorded before the code, not a patch per case.
 case = "uniform_real_conv"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{error,badarg,0.9999999999999999,[{rand_SUITE,uniform_real_gen,1,[{file,"rand_SUITE.erl"},{line,1435}]},{rand_SUITE,uniform_real_conv_check,3,[{file,"rand_SUITE.erl"},{line,1415}]},{rand_SUITE,<path>,1,[{file,"rand_SUITE.erl"},{line,1324}]},{rand_SUITE,uniform_real_conv,1,[{file,"rand_SUITE.erl"},{line,1325}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{t ...
+"""
 classification = "ADDRESS"
 note = """
 `rand:uniform_real_s/1`'s float conversion disagrees at an edge value. The

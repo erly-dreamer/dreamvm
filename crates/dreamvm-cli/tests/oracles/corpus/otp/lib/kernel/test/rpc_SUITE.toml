@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 546
+budget_secs = 624
 
 [[suite]]
 name = "rpc_SUITE.erl"
@@ -82,13 +82,83 @@ name = "rpc_SUITE.erl"
 "off_heap" = "ok"
 "timeout_limit" = "ok"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"call" = """
+failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{rpc_SUITE,call,1,[{file,"rpc_SUITE.erl"},{line,112}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception,563},{rpc_SUITE,call,112},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"call_against_old_node" = """
+skipped: "No OTP 27 available"
+"""
+"call_benchmark" = """
+failed:{badarg,[{erlang,system_info,[modified_timing_level],[{error_info,#{module => erl_erts_errors}}]},{rpc_SUITE,call_benchmark,1,[{file,"rpc_SUITE.erl"},{line,496}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,system_info},{rpc_SUITE,call_benchmark,496},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"call_old_against_new" = """
+skipped: "No OTP 27 available"
+"""
+"call_reqtmo" = """
+failed:{{badmatch,#Ref<>},[{rpc_SUITE,'-call_reqtmo/1-fun-0-',3,[{file,"rpc_SUITE.erl"},{line,118}]},{rpc_SUITE,reqtmo_test,1,[{file,"rpc_SUITE.erl"},{line,146}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc_SUITE,'-call_reqtmo/1-fun-0-',118},{rpc_SUITE,reqtmo_test,146},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"call_reqtmo #2" = """
+failed:{{badmatch,#Ref<>},[{rpc_SUITE,'-call_reqtmo/1-fun-0-',3,[{file,"rpc_SUITE.erl"},{line,118}]},{rpc_SUITE,reqtmo_test,1,[{file,"rpc_SUITE.erl"},{line,146}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc_SUITE,'-call_reqtmo/1-fun-0-',118},{rpc_SUITE,reqtmo_test,146},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"cast_old_against_new" = """
+skipped: "No OTP 27 available"
+"""
+"multicall_mix" = """
+failed:{{badmatch,{[<node>],[<node>,<node>,<node>,<node>,<node>]}},[{rpc_SUITE,multicall_mix,1,[{file,"rpc_SUITE.erl"},{line,577}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc_SUITE,multicall_mix,577},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"multicall_old_against_new" = """
+skipped: "No OTP 27 available"
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "call"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{rpc_SUITE,call,1,[{file,"rpc_SUITE.erl"},{line,112}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception,563},{rpc_SUITE,call,112},{test_server, ...
+"""
 classification = "ADDRESS"
 note = """
 Three separate `rpc` gaps that share no cause beyond the module.
@@ -112,6 +182,12 @@ was started with `+T`, so answering `undefined` closes it.
 case = "call_benchmark"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: 25893 RPC calls/second
+"""
+dream_reason = """
+failed:{badarg,[{erlang,system_info,[modified_timing_level],[{error_info,#{module => erl_erts_errors}}]},{rpc_SUITE,call_benchmark,1,[{file,"rpc_SUITE.erl"},{line,496}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,system_in ...
+"""
 classification = "ADDRESS"
 note = """
 Three separate `rpc` gaps that share no cause beyond the module.
@@ -135,6 +211,12 @@ was started with `+T`, so answering `undefined` closes it.
 case = "call_reqtmo"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Timeout = 500 Actual = 501
+"""
+dream_reason = """
+failed:{{badmatch,#Ref<>},[{rpc_SUITE,'-call_reqtmo/1-fun-0-',3,[{file,"rpc_SUITE.erl"},{line,118}]},{rpc_SUITE,reqtmo_test,1,[{file,"rpc_SUITE.erl"},{line,146}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc_SUITE,'-call_reqtmo ...
+"""
 classification = "ADDRESS"
 note = """
 Three separate `rpc` gaps that share no cause beyond the module.
@@ -158,6 +240,12 @@ was started with `+T`, so answering `undefined` closes it.
 case = "call_reqtmo #2"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Timeout = 500 Actual = 501
+"""
+dream_reason = """
+failed:{{badmatch,#Ref<>},[{rpc_SUITE,'-call_reqtmo/1-fun-0-',3,[{file,"rpc_SUITE.erl"},{line,118}]},{rpc_SUITE,reqtmo_test,1,[{file,"rpc_SUITE.erl"},{line,146}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc_SUITE,'-call_reqtmo ...
+"""
 classification = "UNCLASSIFIED"
 note = """
 
@@ -167,6 +255,12 @@ note = """
 case = "multicall_mix"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok: Test without OTP 27
+"""
+dream_reason = """
+failed:{{badmatch,{[<node>],[<node>,<node>,<node>,<node>,<node>]}},[{rpc_SUITE,multicall_mix,1,[{file,"rpc_SUITE.erl"},{line,577}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc_SUITE,multicall_mix,577},{test_server,ts_tc,1799}, ...
+"""
 classification = "ADDRESS"
 note = """
 NOT a `{rex, Node}` call, despite an earlier classification lumping it in with

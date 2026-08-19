@@ -29,174 +29,177 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 210
+budget_secs = 5770
 
 [[suite]]
 name = "trace_call_time_SUITE.erl"
 
 [suite.otp]
 "apply_bif_bug" = "ok"
+"apply_bif_bug #2" = "ok"
 "basic" = "ok"
+"basic #2" = "ok"
 "bif" = "ok"
+"bif #2" = "ok"
 "called_function" = "ok"
+"called_function #2" = "ok"
 "catch_crash" = "ok"
+"catch_crash #2" = "ok"
 "combo" = "ok"
+"combo #2" = "ok"
 "dead_tracer" = "ok"
+"dead_tracer #2" = "ok"
 "disable_ongoing" = "ok"
+"disable_ongoing #2" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "info" = "ok"
+"info #2" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "nif" = "failed"
+"nif #2" = "failed"
 "on_and_off" = "ok"
+"on_and_off #2" = "ok"
 "pause_and_restart" = "ok"
+"pause_and_restart #2" = "ok"
 "reset" = "ok"
+"reset #2" = "ok"
 "return_stop" = "ok"
+"return_stop #2" = "ok"
 "scheduling" = "ok"
+"scheduling #2" = "ok"
 "trace_info_killed" = "ok"
+"trace_info_killed #2" = "ok"
 "trace_info_noblock" = "ok"
+"trace_info_noblock #2" = "ok"
 
 [suite.dream]
-"apply_bif_bug" = "skipped"
-"basic" = "skipped"
-"bif" = "skipped"
-"called_function" = "skipped"
-"catch_crash" = "skipped"
-"combo" = "skipped"
-"dead_tracer" = "skipped"
-"disable_ongoing" = "skipped"
-"end_per_group" = "skipped"
-"end_per_suite" = "failed"
-"info" = "skipped"
-"init_per_group" = "failed"
+"apply_bif_bug" = "ok"
+"apply_bif_bug #2" = "ok"
+"basic" = "ok"
+"basic #2" = "ok"
+"bif" = "ok"
+"bif #2" = "ok"
+"called_function" = "ok"
+"called_function #2" = "ok"
+"catch_crash" = "ok"
+"catch_crash #2" = "ok"
+"combo" = "failed"
+"combo #2" = "failed"
+"dead_tracer" = "failed"
+"dead_tracer #2" = "failed"
+"disable_ongoing" = "ok"
+"disable_ongoing #2" = "ok"
+"end_per_group" = "ok"
+"end_per_suite" = "ok"
+"info" = "ok"
+"info #2" = "ok"
+"init_per_group" = "ok"
 "init_per_suite" = "ok"
-"nif" = "skipped"
-"on_and_off" = "skipped"
-"pause_and_restart" = "skipped"
-"reset" = "skipped"
-"return_stop" = "skipped"
-"scheduling" = "skipped"
-"trace_info_killed" = "skipped"
-"trace_info_noblock" = "skipped"
+"nif" = "failed"
+"nif #2" = "failed"
+"on_and_off" = "ok"
+"on_and_off #2" = "ok"
+"pause_and_restart" = "ok"
+"pause_and_restart #2" = "ok"
+"reset" = "failed"
+"reset #2" = "failed"
+"return_stop" = "ok"
+"return_stop #2" = "ok"
+"scheduling" = "failed"
+"scheduling #2" = "failed"
+"trace_info_killed" = "failed"
+"trace_info_killed #2" = "failed"
+"trace_info_noblock" = "ok"
+"trace_info_noblock #2" = "ok"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"combo" = """
+failed:{{badmatch,{meta,false}},[{trace_call_time_SUITE,combo,1,[{file,"trace_call_time_SUITE.erl"},{line,357}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_time_SUITE,combo,357},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"combo #2" = """
+failed:{{badmatch,{meta,false}},[{trace_call_time_SUITE,combo,1,[{file,"trace_call_time_SUITE.erl"},{line,357}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_time_SUITE,combo,357},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dead_tracer" = """
+failed:{{badmatch,[{{trace_call_time_SUITE,erlang_trace_pattern,3},[{<pid>,718,0,15239}]},{{trace_call_time_SUITE,erlang_trace_info,2},[{<pid>,719,0,23160}]},{{trace_call_time_SUITE,other_than_self,1},[{<pid>,1,0,8}]},{{trace_call_time_SUITE,collect_all_info,1},[{<pid>,720,0,3071}]},{{trace_call_time_SUITE,seq,3},[{<pid>,3,0,13}]},{{trace_call_time_SUITE,<path>,1},[{<pid>,6,0,20}]},{{trace_call_time_SUITE,'-dead_tracer/1-fun-2-',1},[{<pid>,2,0,6}]}]},[{trace_call_time_SUITE,dead_tracer,1,[{file,"trace_call_time_SUITE.erl"},{line,569}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_time_SUITE,dead_tracer,569},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dead_tracer #2" = """
+failed:{{badmatch,[{{trace_call_time_SUITE,erlang_trace_pattern,3},[{<pid>,718,0,467344}]},{{trace_call_time_SUITE,erlang_trace_info,2},[{<pid>,719,0,21784}]},{{trace_call_time_SUITE,other_than_self,1},[{<pid>,1,0,7}]},{{trace_call_time_SUITE,collect_all_info,1},[{<pid>,720,0,3170}]},{{trace_call_time_SUITE,seq,3},[{<pid>,3,0,16}]},{{trace_call_time_SUITE,<path>,1},[{<pid>,6,0,25}]},{{trace_call_time_SUITE,'-dead_tracer/1-fun-2-',1},[{<pid>,2,0,8}]}]},[{trace_call_time_SUITE,dead_tracer,1,[{file,"trace_call_time_SUITE.erl"},{line,569}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_time_SUITE,dead_tracer,569},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"nif" = """
+failed:{{case_clause,{error,{load,not_supported}}},[{trace_call_time_SUITE,load_nif,1,[{file,"trace_call_time_SUITE.erl"},{line,792}]},{trace_call_time_SUITE,nif,1,[{file,"trace_call_time_SUITE.erl"},{line,491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_time_SUITE,load_nif,792},{trace_call_time_SUITE,nif,491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"nif #2" = """
+failed:{{case_clause,{error,{load,not_supported}}},[{trace_call_time_SUITE,load_nif,1,[{file,"trace_call_time_SUITE.erl"},{line,792}]},{trace_call_time_SUITE,nif,1,[{file,"trace_call_time_SUITE.erl"},{line,491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_time_SUITE,load_nif,792},{trace_call_time_SUITE,nif,491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"reset" = """
+failed:{function_clause,[{lists,zipwith3,[#Fun<>,[{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7}],[],[{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,51}]],[]},{trace_call_time_SUITE,reset_do,3,[{file,"trace_call_time_SUITE.erl"},{line,743}]},{trace_call_time_SUITE,reset,1,[{file,"trace_call_time_SUITE.erl"},{line,701}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{lists,zipwith3},{trace_call_time_SUITE,reset_do,743},{trace_call_time_SUITE,reset,701},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"reset #2" = """
+failed:{function_clause,[{lists,zipwith3,[#Fun<>,[{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7}],[],[{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,51},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,44},{<pid>,51}]],[]},{trace_call_time_SUITE,reset_do,3,[{file,"trace_call_time_SUITE.erl"},{line,743}]},{trace_call_time_SUITE,reset,1,[{file,"trace_call_time_SUITE.erl"},{line,701}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{lists,zipwith3},{trace_call_time_SUITE,reset_do,743},{trace_call_time_SUITE,reset,701},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"scheduling" = """
+failed: timeout,[{trace_call_time_SUITE,<path>,950},{trace_call_time_SUITE,execute,950},{trace_call_time_SUITE,scheduling,310},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"scheduling #2" = """
+failed: timeout,[{trace_call_time_SUITE,<path>,950},{trace_call_time_SUITE,execute,950},{trace_call_time_SUITE,scheduling,310},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"trace_info_killed" = """
+failed:{'EXIT',{badmatch,{'DOWN',#Ref<>,process,<pid>,normal}}},unknown_location
+"""
+"trace_info_killed #2" = """
+failed:{'EXIT',{badmatch,{'DOWN',#Ref<>,process,<pid>,normal}}},unknown_location
+"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "apply_bif_bug"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "basic"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "bif"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "called_function"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "catch_crash"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "combo"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{meta,false}},[{trace_call_time_SUITE,combo,1,[{file,"trace_call_time_SUITE.erl"},{line,357}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_time_SUITE,combo,357},{test_server,ts_tc,1799},{test_server,ru ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -213,12 +216,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "combo #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{meta,false}},[{trace_call_time_SUITE,combo,1,[{file,"trace_call_time_SUITE.erl"},{line,357}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_time_SUITE,combo,357},{test_server,ts_tc,1799},{test_server,ru ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "dead_tracer"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,[{{trace_call_time_SUITE,erlang_trace_pattern,3},[{<pid>,718,0,15239}]},{{trace_call_time_SUITE,erlang_trace_info,2},[{<pid>,719,0,23160}]},{{trace_call_time_SUITE,other_than_self,1},[{<pid>,1,0,8}]},{{trace_call_time_SUITE,collect_all_info,1},[{<pid>,720,0,3071}]},{{trace_call_time_SUITE,seq,3},[{<pid>,3,0,13}]},{{trace_call_time_SUITE,<path>,1},[{<pid>,6,0,20}]},{{trace_call_ti ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -238,151 +262,30 @@ the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
-case = "disable_ongoing"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "end_per_group"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
-"""
-
-[[suite.divergence]]
-case = "end_per_suite"
+case = "dead_tracer #2"
 otp = "ok"
 dream = "failed"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "info"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+dream_reason = """
+failed:{{badmatch,[{{trace_call_time_SUITE,erlang_trace_pattern,3},[{<pid>,718,0,467344}]},{{trace_call_time_SUITE,erlang_trace_info,2},[{<pid>,719,0,21784}]},{{trace_call_time_SUITE,other_than_self,1},[{<pid>,1,0,7}]},{{trace_call_time_SUITE,collect_all_info,1},[{<pid>,720,0,3170}]},{{trace_call_time_SUITE,seq,3},[{<pid>,3,0,16}]},{{trace_call_time_SUITE,<path>,1},[{<pid>,6,0,25}]},{{trace_call_t ...
 """
-
-[[suite.divergence]]
-case = "init_per_group"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
-eleven trace suites. Every one of them delegates its groups to the shared
-`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
-asserts:
-
-    1 = trace:send(S, false, [])
-
-Measured on both engines against a freshly created session:
-
-    trace:send(S, false, [])                    OTP 1     DREAM 0
-    trace:recv(S, false, [])                    OTP 1     DREAM 0
-    trace:process(S, all, true, [send])         OTP 44    DREAM 33
-    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
-
-`process` and `function` differ only by how many processes and functions exist
-in each VM, which is not a divergence. `send` and `recv` are the two that
-disagree on a value neither engine derives from inventory: OTP reports 1 for
-the session-wide switch it just set, DREAM reports 0.
-
-`end_per_suite` is the second row this produces in each suite. Because
-`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
-teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
-`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
-session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
-in a direct probe.
-
-ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
-divergences across eleven suites sit behind one return value.
 """
 
 [[suite.divergence]]
 case = "nif"
 otp = "failed"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+failed:{{case_clause,{error,{load_failed,"Failed to load NIF library: <path> cannot open shared object file: No such file or directory'"}}},[{trace_call_time_SUITE,load_nif,1,[{file,"trace_call_time_SUITE.erl"},{line,792}]},{trace_call_time_SUITE,nif,1,[{file,"trace_call_time_SUITE.erl"},{line,491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{ ...
+"""
+dream_reason = """
+failed:{{case_clause,{error,{load,not_supported}}},[{trace_call_time_SUITE,load_nif,1,[{file,"trace_call_time_SUITE.erl"},{line,792}]},{trace_call_time_SUITE,nif,1,[{file,"trace_call_time_SUITE.erl"},{line,491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serv ...
+"""
 classification = "VERIFY"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -402,53 +305,30 @@ regression.
 """
 
 [[suite.divergence]]
-case = "on_and_off"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
-
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
+case = "nif #2"
+otp = "failed"
+dream = "failed"
+otp_reason = """
+failed:{{case_clause,{error,{load_failed,"Failed to load NIF library: <path> cannot open shared object file: No such file or directory'"}}},[{trace_call_time_SUITE,load_nif,1,[{file,"trace_call_time_SUITE.erl"},{line,792}]},{trace_call_time_SUITE,nif,1,[{file,"trace_call_time_SUITE.erl"},{line,491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{ ...
 """
-
-[[suite.divergence]]
-case = "pause_and_restart"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
+dream_reason = """
+failed:{{case_clause,{error,{load,not_supported}}},[{trace_call_time_SUITE,load_nif,1,[{file,"trace_call_time_SUITE.erl"},{line,792}]},{trace_call_time_SUITE,nif,1,[{file,"trace_call_time_SUITE.erl"},{line,491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serv ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
 case = "reset"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{function_clause,[{lists,zipwith3,[#Fun<>,[{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7}],[],[{< ...
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -468,31 +348,30 @@ the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
-case = "return_stop"
+case = "reset #2"
 otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{function_clause,[{lists,zipwith3,[#Fun<>,[{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,15},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7},{<pid>,7}],[],[{< ...
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
 case = "scheduling"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{trace_call_time_SUITE,<path>,950},{trace_call_time_SUITE,execute,950},{trace_call_time_SUITE,scheduling,310},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -509,12 +388,33 @@ case that has never run in either direction.
 ADDRESS, recorded against the same mechanism rather than given a guess of its
 own. Nothing here says whether DREAM traces correctly: that becomes measurable
 the moment `trace:send/3` reports what it set.
+"""
+
+[[suite.divergence]]
+case = "scheduling #2"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed: timeout,[{trace_call_time_SUITE,<path>,950},{trace_call_time_SUITE,execute,950},{trace_call_time_SUITE,scheduling,310},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+classification = "UNCLASSIFIED"
+note = """
+
 """
 
 [[suite.divergence]]
 case = "trace_info_killed"
 otp = "ok"
-dream = "skipped"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{badmatch,{'DOWN',#Ref<>,process,<pid>,normal}}},unknown_location
+"""
 classification = "ADDRESS"
 note = """
 STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
@@ -534,23 +434,16 @@ the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
-case = "trace_info_noblock"
+case = "trace_info_killed #2"
 otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{'EXIT',{badmatch,{'DOWN',#Ref<>,process,<pid>,normal}}},unknown_location
+"""
+classification = "UNCLASSIFIED"
 note = """
-STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
-Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
-started the case because its group's `init_per_group` raised first.
-
-That hook is `trace_sessions:init_group/2`, and it raises on
-`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
-29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
-the teardown it wrecks; every other row in the file, including this one, is a
-case that has never run in either direction.
-
-ADDRESS, recorded against the same mechanism rather than given a guess of its
-own. Nothing here says whether DREAM traces correctly: that becomes measurable
-the moment `trace:send/3` reports what it set.
 """

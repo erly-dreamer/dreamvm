@@ -45,7 +45,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 4111
+budget_secs = 4187
 
 # Classify the ABORT itself: ADDRESS / DEFERRED / OUT-OF-DOMAIN. A suite
 # DREAM cannot finish is data about the suite, so it is recorded with a
@@ -90,27 +90,18 @@ that way. The agreement is real; those cases are not exercised.
 
 [[incomplete.abort]]
 engine = "dream"
-reason = "exit"
-recovered_cases = 9
+reason = "out-of-memory"
+recovered_cases = 30
 detail = """
-d at challenge_reply stage (bad cookie)
-error: cannot connect -master child tick_change-erl_distribution_SUITE-52@cidergum to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@cidergum: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@cidergum' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
+on transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
+error: cannot connect -master child dist_setuptime_test@mizu to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
+warning: inbound handshake failed: distribution transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
+error: cannot connect -master child inet_dist_options_1@mizu to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
 warning: inbound handshake failed: distribution transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
 warning: inbound handshake failed: distribution transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
+error: cannot connect -master child net_ticker_spawn_options_1@mizu to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
+error: cannot connect -master child node1-erl_distribution_SUITE-63@mizu to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
 warning: inbound handshake failed: distribution transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
-error: cannot connect -master child illegal_nodenames@cidergum to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@cidergum: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@cidergum' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
-warning: inbound handshake failed: distribution transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
-Logger - error: Logger - error: Logger - error: Kernel pid terminated (application_controller) ("{application_terminated,kernel,noconnection}")
-escript: exception error: terminated
-  in function  io:format/2
-     called as io:format("ct_result|~p~n",[noconnection])
-     *** the device has terminated
-  in call from run_escript__escript__1786__410400__287844__42:main/1 (/home/dhedlund/dream-slot-3-disk/corpus-run/otp-lib-kernel-test-erl-distribution-SUITE-erl-dream/run.escript:21)
-  in call from escript:run/2 (escript.erl:908)
-  in call from escript:start/1 (escript.erl:422)
-  in call from init:start_it/1 
-  in call from init:start_em/1 
-  in call from init:do_boot/3
 """
 
 [[suite]]
@@ -157,21 +148,160 @@ name = "erl_distribution_SUITE.erl"
 "tick" = "failed"
 "tick_change" = "failed"
 "tick_intensity" = "failed"
-"xdg_cookie" = "failed"
+"xdg_cookie" = "ok"
 
 [suite.dream]
+"blocking_dist_select" = "failed"
+"connect_node" = "ok"
 "dist_ctrl_proc_reject" = "failed"
 "dist_ctrl_proc_smoke" = "failed"
+"dyn_node_name" = "failed"
+"epmd_reconnect" = "failed"
+"hidden_node" = "failed"
 "hostnames" = "failed"
 "illegal_nodenames" = "failed"
+"inet_dist_options_options" = "failed"
+"init_per_group" = "ok"
 "init_per_suite" = "ok"
+"monitor_nodes_cleanup" = "failed"
+"monitor_nodes_combinations" = "failed"
+"monitor_nodes_complex_nodedown_reason" = "failed"
+"monitor_nodes_down_up" = "failed"
+"monitor_nodes_errors" = "failed"
+"monitor_nodes_many" = "failed"
+"monitor_nodes_misc" = "failed"
+"monitor_nodes_node_type" = "failed"
+"monitor_nodes_nodedown_reason" = "failed"
+"monitor_nodes_otp_6481" = "failed"
+"net_setuptime" = "failed"
+"net_ticker_spawn_options" = "failed"
 "nodenames" = "failed"
+"setopts" = "failed"
+"table_waste" = "failed"
 "tick" = "failed"
 "tick_change" = "failed"
 "tick_intensity" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"blocking_dist_select" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,blocking_dist_select,1,[{file,"erl_distribution_SUITE.erl"},{line,1288}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,blocking_dist_select,1288},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dist_ctrl_proc_reject" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,dist_ctrl_proc_test,2,[{file,"erl_distribution_SUITE.erl"},{line,2131}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,dist_ctrl_proc_test,2131},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dist_ctrl_proc_smoke" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,dist_ctrl_proc_test,2,[{file,"erl_distribution_SUITE.erl"},{line,2131}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,dist_ctrl_proc_test,2131},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"dyn_node_name" = """
+failed:{{badmatch,1},[{erl_distribution_SUITE,dyn_node_name,2,[{file,"erl_distribution_SUITE.erl"},{line,604}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,dyn_node_name,604},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"epmd_reconnect" = """
+failed:{{case_clause,{exit_status,1}},[{erl_distribution_SUITE,reap_ports,1,[{file,"erl_distribution_SUITE.erl"},{line,538}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,reap_ports,538},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"hidden_node" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,hidden_node,3,[{file,"erl_distribution_SUITE.erl"},{line,1078}]},{erl_distribution_SUITE,hidden_node,2,[{file,"erl_distribution_SUITE.erl"},{line,1071}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,hidden_node,1078},{erl_distribution_SUITE,hidden_node,1071},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"hostnames" = """
+failed:{test_case_failed,"no <node> node started"},[{erl_distribution_SUITE,hostnames,312},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"illegal_nodenames" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,illegal_nodenames,2,[{file,"erl_distribution_SUITE.erl"},{line,406}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,illegal_nodenames,406},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"inet_dist_options_options" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,do_inet_dist_options_options,1,[{file,"erl_distribution_SUITE.erl"},{line,1189}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,do_inet_dist_options_options,1189},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_cleanup" = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_cleanup,1,[{file,"erl_distribution_SUITE.erl"},{line,1972}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,monitor_node_state,3078},{erl_distribution_SUITE,monitor_nodes_cleanup,1972},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_combinations" = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_combinations,2,[{file,"erl_distribution_SUITE.erl"},{line,1854}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,monitor_node_state,3078},{erl_distribution_SUITE,monitor_nodes_combinations,1854},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_complex_nodedown_reason" = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_complex_nodedown_reason,2,[{file,"erl_distribution_SUITE.erl"},{line,1448}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,monitor_node_state,3078},{erl_distribution_SUITE,monitor_nodes_complex_nodedown_reason,1448},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_down_up" = """
+failed:{badarg,[{ets,lookup,[sys_dist,<node>],[{error_info,#{cause => id,module => erl_stdlib_errors}}]},{net_kernel,get_node_info,1,[{file,"net_kernel.erl"},{line,2746}]},{erl_distribution_SUITE,get_conn_owner,1,[{file,"erl_distribution_SUITE.erl"},{line,2094}]},{erl_distribution_SUITE,<path>,3,[{file,"erl_distribution_SUITE.erl"},{line,2059}]},{erl_distribution_SUITE,monitor_nodes_yoyo,1,[{file,"erl_distribution_SUITE.erl"},{line,2065}]},{erl_distribution_SUITE,monitor_nodes_down_up,1,[{file,"erl_distribution_SUITE.erl"},{line,2023}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]}]},[{ets,lookup},{net_kernel,get_node_info,2746},{erl_distribution_SUITE,get_conn_owner,2094},{erl_distribution_SUITE,<path>,2059},{erl_distribution_SUITE,monitor_nodes_yoyo,2065},{erl_distribution_SUITE,monitor_nodes_down_up,2023},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
+"""
+"monitor_nodes_errors" = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_errors,1,[{file,"erl_distribution_SUITE.erl"},{line,1810}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,monitor_node_state,3078},{erl_distribution_SUITE,monitor_nodes_errors,1810},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_many" = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_many,2,[{file,"erl_distribution_SUITE.erl"},{line,2003}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,monitor_node_state,3078},{erl_distribution_SUITE,monitor_nodes_many,2003},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_misc" = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_misc,2,[{file,"erl_distribution_SUITE.erl"},{line,1574}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,monitor_node_state,3078},{erl_distribution_SUITE,monitor_nodes_misc,1574},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_node_type" = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_node_type,2,[{file,"erl_distribution_SUITE.erl"},{line,1494}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,monitor_node_state,3078},{erl_distribution_SUITE,monitor_nodes_node_type,1494},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_nodedown_reason" = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_nodedown_reason,2,[{file,"erl_distribution_SUITE.erl"},{line,1392}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,monitor_node_state,3078},{erl_distribution_SUITE,monitor_nodes_nodedown_reason,1392},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"monitor_nodes_otp_6481" = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_otp_6481_test,3,[{file,"erl_distribution_SUITE.erl"},{line,1710}]},{erl_distribution_SUITE,monitor_nodes_otp_6481,2,[{file,"erl_distribution_SUITE.erl"},{line,1692}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,monitor_node_state,3078},{erl_distribution_SUITE,monitor_nodes_otp_6481_test,1710},{erl_distribution_SUITE,monitor_nodes_otp_6481,1692},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"net_setuptime" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,do_test_setuptime,2,[{file,"erl_distribution_SUITE.erl"},{line,446}]},{erl_distribution_SUITE,net_setuptime,2,[{file,"erl_distribution_SUITE.erl"},{line,437}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,do_test_setuptime,446},{erl_distribution_SUITE,net_setuptime,437},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"net_ticker_spawn_options" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,net_ticker_spawn_options,2,[{file,"erl_distribution_SUITE.erl"},{line,1236}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,net_ticker_spawn_options,1236},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"nodenames" = """
+failed:{test_case_failed,"no <node> node started"},[{erl_distribution_SUITE,nodenames,298},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"setopts" = """
+failed:{{badmatch,1},[{erl_distribution_SUITE,setopts,2,[{file,"erl_distribution_SUITE.erl"},{line,684}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,setopts,684},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"table_waste" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,table_waste,2,[{file,"erl_distribution_SUITE.erl"},{line,291}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,table_waste,291},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"tick" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,tick_test,3,[{file,"erl_distribution_SUITE.erl"},{line,198}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,tick_test,198},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"tick_change" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,tick_change,2,[{file,"erl_distribution_SUITE.erl"},{line,911}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,tick_change,911},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"tick_intensity" = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,tick_test,3,[{file,"erl_distribution_SUITE.erl"},{line,198}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,tick_test,198},{lists,map,2384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 # This run did not finish, so these are not a review queue: see
 # `[incomplete]` above.
 
@@ -179,51 +309,9 @@ name = "erl_distribution_SUITE.erl"
 case = "allowed"
 otp = "failed"
 dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
-started, and the recorded DREAM column for the whole file is a single
-`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
-place, 163 recorded divergences between them: `application_SUITE`,
-`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
-`error_logger_warn_SUITE`.
-
-The stopping point is the same in each: the FIRST case starts a second node
-through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
-and never comes back. `application_SUITE`'s log ends mid-case on
-
-    Attempt to start slave node "cp1_failover__43" with options
-    [{args," -pa ... -config .../sys"}]
-
-with no further line, and the run ends without a verdict for that case or any
-after it. A re-run on today's main reproduces it exactly and matches the
-recorded baseline, so these verdicts are current rather than stale.
-
-ADDRESS, and it is the second-largest single unlock in this batch. Note what
-this is NOT: `slave` is not `peer`, so this is a different path from the
-`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
-still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
-
-One hypothesis was tested and is a TRAP rather than the cause, recorded here so
-it is not re-run: a standalone `slave:start/3` under DREAM fails with
-`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
-That is an artifact of the probe's own environment. `slave` builds its child
-command from `init:get_argument(progname)`, which is `"dreamvm"` when
-`PROGNAME` is unset, so the child invokes the multi-command CLI with no
-subcommand and its parser rejects `-detached` as a short-flag cluster. The
-corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
-report `progname = "erl"`, so the suite does not take that path.
-
-What the suite's child command actually resolves to, and whether it reports
-back, is the open question and the next step: under the harness `erl` on PATH
-is the reference emulator, so a C BEAM child would be handshaking with a DREAM
-master, which is worth confirming before anything else is assumed.
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,allowed,1,[{file,"erl_distribution_SUITE.erl"},{line,2852}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,allowed,2852},{test_server,ts_tc,1799},{te ...
 """
-
-[[suite.divergence]]
-case = "blocking_dist_select"
-otp = "failed"
-dream = "absent"
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -269,51 +357,9 @@ master, which is worth confirming before anything else is assumed.
 case = "cmdline_setcookie_2"
 otp = "failed"
 dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
-started, and the recorded DREAM column for the whole file is a single
-`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
-place, 163 recorded divergences between them: `application_SUITE`,
-`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
-`error_logger_warn_SUITE`.
-
-The stopping point is the same in each: the FIRST case starts a second node
-through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
-and never comes back. `application_SUITE`'s log ends mid-case on
-
-    Attempt to start slave node "cp1_failover__43" with options
-    [{args," -pa ... -config .../sys"}]
-
-with no further line, and the run ends without a verdict for that case or any
-after it. A re-run on today's main reproduces it exactly and matches the
-recorded baseline, so these verdicts are current rather than stale.
-
-ADDRESS, and it is the second-largest single unlock in this batch. Note what
-this is NOT: `slave` is not `peer`, so this is a different path from the
-`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
-still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
-
-One hypothesis was tested and is a TRAP rather than the cause, recorded here so
-it is not re-run: a standalone `slave:start/3` under DREAM fails with
-`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
-That is an artifact of the probe's own environment. `slave` builds its child
-command from `init:get_argument(progname)`, which is `"dreamvm"` when
-`PROGNAME` is unset, so the child invokes the multi-command CLI with no
-subcommand and its parser rejects `-detached` as a short-flag cluster. The
-corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
-report `progname = "erl"`, so the suite does not take that path.
-
-What the suite's child command actually resolves to, and whether it reports
-back, is the open question and the next step: under the harness `erl` on PATH
-is the reference emulator, so a C BEAM child would be handshaking with a DREAM
-master, which is worth confirming before anything else is assumed.
+otp_reason = """
+failed:{{badmatch,'EVICYQZHBUGAHYOONNFM'},[{erl_distribution_SUITE,cmdline_setcookie_2,1,[{file,"erl_distribution_SUITE.erl"},{line,2612}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,cmdline_setcookie_2,261 ...
 """
-
-[[suite.divergence]]
-case = "connect_node"
-otp = "ok"
-dream = "absent"
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -359,6 +405,9 @@ master, which is worth confirming before anything else is assumed.
 case = "connection_cookie"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -404,6 +453,9 @@ master, which is worth confirming before anything else is assumed.
 case = "differing_cookies"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -449,6 +501,9 @@ master, which is worth confirming before anything else is assumed.
 case = "dyn_differing_cookies"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -493,7 +548,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "dyn_node_name"
 otp = "failed"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,1},[{erl_distribution_SUITE,dyn_node_name,2,[{file,"erl_distribution_SUITE.erl"},{line,604}]},{lists,map_1,2,[{file,"lists.erl"},{line,2389}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.er ...
+"""
+dream_reason = """
+failed:{{badmatch,1},[{erl_distribution_SUITE,dyn_node_name,2,[{file,"erl_distribution_SUITE.erl"},{line,604}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,dyn_ ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -539,6 +600,9 @@ master, which is worth confirming before anything else is assumed.
 case = "end_per_group"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -584,51 +648,9 @@ master, which is worth confirming before anything else is assumed.
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
-started, and the recorded DREAM column for the whole file is a single
-`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
-place, 163 recorded divergences between them: `application_SUITE`,
-`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
-`error_logger_warn_SUITE`.
-
-The stopping point is the same in each: the FIRST case starts a second node
-through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
-and never comes back. `application_SUITE`'s log ends mid-case on
-
-    Attempt to start slave node "cp1_failover__43" with options
-    [{args," -pa ... -config .../sys"}]
-
-with no further line, and the run ends without a verdict for that case or any
-after it. A re-run on today's main reproduces it exactly and matches the
-recorded baseline, so these verdicts are current rather than stale.
-
-ADDRESS, and it is the second-largest single unlock in this batch. Note what
-this is NOT: `slave` is not `peer`, so this is a different path from the
-`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
-still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
-
-One hypothesis was tested and is a TRAP rather than the cause, recorded here so
-it is not re-run: a standalone `slave:start/3` under DREAM fails with
-`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
-That is an artifact of the probe's own environment. `slave` builds its child
-command from `init:get_argument(progname)`, which is `"dreamvm"` when
-`PROGNAME` is unset, so the child invokes the multi-command CLI with no
-subcommand and its parser rejects `-detached` as a short-flag cluster. The
-corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
-report `progname = "erl"`, so the suite does not take that path.
-
-What the suite's child command actually resolves to, and whether it reports
-back, is the open question and the next step: under the harness `erl` on PATH
-is the reference emulator, so a C BEAM child would be handshaking with a DREAM
-master, which is worth confirming before anything else is assumed.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "epmd_reconnect"
-otp = "failed"
-dream = "absent"
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -674,6 +696,9 @@ master, which is worth confirming before anything else is assumed.
 case = "erl_1424"
 otp = "ok"
 dream = "absent"
+otp_reason = """
+ok: Reason: nxdomain
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -719,141 +744,9 @@ master, which is worth confirming before anything else is assumed.
 case = "erl_uds_dist_smoke_test"
 otp = "failed"
 dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
-started, and the recorded DREAM column for the whole file is a single
-`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
-place, 163 recorded divergences between them: `application_SUITE`,
-`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
-`error_logger_warn_SUITE`.
-
-The stopping point is the same in each: the FIRST case starts a second node
-through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
-and never comes back. `application_SUITE`'s log ends mid-case on
-
-    Attempt to start slave node "cp1_failover__43" with options
-    [{args," -pa ... -config .../sys"}]
-
-with no further line, and the run ends without a verdict for that case or any
-after it. A re-run on today's main reproduces it exactly and matches the
-recorded baseline, so these verdicts are current rather than stale.
-
-ADDRESS, and it is the second-largest single unlock in this batch. Note what
-this is NOT: `slave` is not `peer`, so this is a different path from the
-`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
-still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
-
-One hypothesis was tested and is a TRAP rather than the cause, recorded here so
-it is not re-run: a standalone `slave:start/3` under DREAM fails with
-`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
-That is an artifact of the probe's own environment. `slave` builds its child
-command from `init:get_argument(progname)`, which is `"dreamvm"` when
-`PROGNAME` is unset, so the child invokes the multi-command CLI with no
-subcommand and its parser rejects `-detached` as a short-flag cluster. The
-corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
-report `progname = "erl"`, so the suite does not take that path.
-
-What the suite's child command actually resolves to, and whether it reports
-back, is the open question and the next step: under the harness `erl` on PATH
-is the reference emulator, so a C BEAM child would be handshaking with a DREAM
-master, which is worth confirming before anything else is assumed.
+otp_reason = """
+failed: timeout,[{erl_distribution_SUITE,do_erl_uds_dist_smoke_test,2215},{erl_distribution_SUITE,erl_uds_dist_smoke_test,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-
-[[suite.divergence]]
-case = "hidden_node"
-otp = "failed"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
-started, and the recorded DREAM column for the whole file is a single
-`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
-place, 163 recorded divergences between them: `application_SUITE`,
-`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
-`error_logger_warn_SUITE`.
-
-The stopping point is the same in each: the FIRST case starts a second node
-through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
-and never comes back. `application_SUITE`'s log ends mid-case on
-
-    Attempt to start slave node "cp1_failover__43" with options
-    [{args," -pa ... -config .../sys"}]
-
-with no further line, and the run ends without a verdict for that case or any
-after it. A re-run on today's main reproduces it exactly and matches the
-recorded baseline, so these verdicts are current rather than stale.
-
-ADDRESS, and it is the second-largest single unlock in this batch. Note what
-this is NOT: `slave` is not `peer`, so this is a different path from the
-`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
-still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
-
-One hypothesis was tested and is a TRAP rather than the cause, recorded here so
-it is not re-run: a standalone `slave:start/3` under DREAM fails with
-`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
-That is an artifact of the probe's own environment. `slave` builds its child
-command from `init:get_argument(progname)`, which is `"dreamvm"` when
-`PROGNAME` is unset, so the child invokes the multi-command CLI with no
-subcommand and its parser rejects `-detached` as a short-flag cluster. The
-corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
-report `progname = "erl"`, so the suite does not take that path.
-
-What the suite's child command actually resolves to, and whether it reports
-back, is the open question and the next step: under the harness `erl` on PATH
-is the reference emulator, so a C BEAM child would be handshaking with a DREAM
-master, which is worth confirming before anything else is assumed.
-"""
-
-[[suite.divergence]]
-case = "inet_dist_options_options"
-otp = "failed"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
-started, and the recorded DREAM column for the whole file is a single
-`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
-place, 163 recorded divergences between them: `application_SUITE`,
-`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
-`error_logger_warn_SUITE`.
-
-The stopping point is the same in each: the FIRST case starts a second node
-through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
-and never comes back. `application_SUITE`'s log ends mid-case on
-
-    Attempt to start slave node "cp1_failover__43" with options
-    [{args," -pa ... -config .../sys"}]
-
-with no further line, and the run ends without a verdict for that case or any
-after it. A re-run on today's main reproduces it exactly and matches the
-recorded baseline, so these verdicts are current rather than stale.
-
-ADDRESS, and it is the second-largest single unlock in this batch. Note what
-this is NOT: `slave` is not `peer`, so this is a different path from the
-`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
-still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
-
-One hypothesis was tested and is a TRAP rather than the cause, recorded here so
-it is not re-run: a standalone `slave:start/3` under DREAM fails with
-`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
-That is an artifact of the probe's own environment. `slave` builds its child
-command from `init:get_argument(progname)`, which is `"dreamvm"` when
-`PROGNAME` is unset, so the child invokes the multi-command CLI with no
-subcommand and its parser rejects `-detached` as a short-flag cluster. The
-corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
-report `progname = "erl"`, so the suite does not take that path.
-
-What the suite's child command actually resolves to, and whether it reports
-back, is the open question and the next step: under the harness `erl` on PATH
-is the reference emulator, so a C BEAM child would be handshaking with a DREAM
-master, which is worth confirming before anything else is assumed.
-"""
-
-[[suite.divergence]]
-case = "init_per_group"
-otp = "ok"
-dream = "absent"
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -898,7 +791,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_cleanup"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_cleanup,1,[{file,"erl_distribution_SUITE.erl"},{line,1972}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -943,7 +842,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_combinations"
 otp = "failed"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,monitor_nodes_combinations,2,[{file,"erl_distribution_SUITE.erl"},{line,1858}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[ ...
+"""
+dream_reason = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_combinations,2,[{file,"erl_distribution_SUITE.erl"},{line,1854}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{ ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -988,7 +893,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_complex_nodedown_reason"
 otp = "failed"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,monitor_nodes_complex_nodedown_reason,2,[{file,"erl_distribution_SUITE.erl"},{line,1452}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line, ...
+"""
+dream_reason = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_complex_nodedown_reason,2,[{file,"erl_distribution_SUITE.erl"},{line,1448}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{lin ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1033,7 +944,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_down_up"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{ets,lookup,[sys_dist,<node>],[{error_info,#{cause => id,module => erl_stdlib_errors}}]},{net_kernel,get_node_info,1,[{file,"net_kernel.erl"},{line,2746}]},{erl_distribution_SUITE,get_conn_owner,1,[{file,"erl_distribution_SUITE.erl"},{line,2094}]},{erl_distribution_SUITE,<path>,3,[{file,"erl_distribution_SUITE.erl"},{line,2059}]},{erl_distribution_SUITE,monitor_nodes_yoyo,1,[{file, ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1078,7 +995,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_errors"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_errors,1,[{file,"erl_distribution_SUITE.erl"},{line,1810}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server. ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1123,7 +1046,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_many"
 otp = "failed"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,monitor_nodes_many,2,[{file,"erl_distribution_SUITE.erl"},{line,2010}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_dis ...
+"""
+dream_reason = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_many,2,[{file,"erl_distribution_SUITE.erl"},{line,2003}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_ser ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1168,7 +1097,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_misc"
 otp = "failed"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,monitor_nodes_misc,2,[{file,"erl_distribution_SUITE.erl"},{line,1583}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_dis ...
+"""
+dream_reason = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_misc,2,[{file,"erl_distribution_SUITE.erl"},{line,1574}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_ser ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1213,7 +1148,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_node_type"
 otp = "failed"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,monitor_nodes_node_type,2,[{file,"erl_distribution_SUITE.erl"},{line,1500}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{er ...
+"""
+dream_reason = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_node_type,2,[{file,"erl_distribution_SUITE.erl"},{line,1494}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{tes ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1258,7 +1199,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_nodedown_reason"
 otp = "failed"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,{error,timeout}},[{erl_distribution_SUITE,monitor_nodes_nodedown_reason,2,[{file,"erl_distribution_SUITE.erl"},{line,1399}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}] ...
+"""
+dream_reason = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_nodedown_reason,2,[{file,"erl_distribution_SUITE.erl"},{line,1392}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}] ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1303,7 +1250,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "monitor_nodes_otp_6481"
 otp = "ok"
-dream = "absent"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erl_distribution_SUITE,monitor_node_state,0,[{file,"erl_distribution_SUITE.erl"},{line,3078}]},{erl_distribution_SUITE,monitor_nodes_otp_6481_test,3,[{file,"erl_distribution_SUITE.erl"},{line,1710}]},{erl_distribution_SUITE,monitor_nodes_otp_6481,2,[{file,"erl_distribution_SUITE.erl"},{line,1692}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_se ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1349,96 +1302,9 @@ master, which is worth confirming before anything else is assumed.
 case = "net_kernel_start"
 otp = "ok"
 dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
-started, and the recorded DREAM column for the whole file is a single
-`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
-place, 163 recorded divergences between them: `application_SUITE`,
-`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
-`error_logger_warn_SUITE`.
-
-The stopping point is the same in each: the FIRST case starts a second node
-through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
-and never comes back. `application_SUITE`'s log ends mid-case on
-
-    Attempt to start slave node "cp1_failover__43" with options
-    [{args," -pa ... -config .../sys"}]
-
-with no further line, and the run ends without a verdict for that case or any
-after it. A re-run on today's main reproduces it exactly and matches the
-recorded baseline, so these verdicts are current rather than stale.
-
-ADDRESS, and it is the second-largest single unlock in this batch. Note what
-this is NOT: `slave` is not `peer`, so this is a different path from the
-`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
-still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
-
-One hypothesis was tested and is a TRAP rather than the cause, recorded here so
-it is not re-run: a standalone `slave:start/3` under DREAM fails with
-`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
-That is an artifact of the probe's own environment. `slave` builds its child
-command from `init:get_argument(progname)`, which is `"dreamvm"` when
-`PROGNAME` is unset, so the child invokes the multi-command CLI with no
-subcommand and its parser rejects `-detached` as a short-flag cluster. The
-corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
-report `progname = "erl"`, so the suite does not take that path.
-
-What the suite's child command actually resolves to, and whether it reports
-back, is the open question and the next step: under the harness `erl` on PATH
-is the reference emulator, so a C BEAM child would be handshaking with a DREAM
-master, which is worth confirming before anything else is assumed.
+otp_reason = """
+ok
 """
-
-[[suite.divergence]]
-case = "net_setuptime"
-otp = "failed"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
-started, and the recorded DREAM column for the whole file is a single
-`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
-place, 163 recorded divergences between them: `application_SUITE`,
-`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
-`error_logger_warn_SUITE`.
-
-The stopping point is the same in each: the FIRST case starts a second node
-through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
-and never comes back. `application_SUITE`'s log ends mid-case on
-
-    Attempt to start slave node "cp1_failover__43" with options
-    [{args," -pa ... -config .../sys"}]
-
-with no further line, and the run ends without a verdict for that case or any
-after it. A re-run on today's main reproduces it exactly and matches the
-recorded baseline, so these verdicts are current rather than stale.
-
-ADDRESS, and it is the second-largest single unlock in this batch. Note what
-this is NOT: `slave` is not `peer`, so this is a different path from the
-`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
-still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
-
-One hypothesis was tested and is a TRAP rather than the cause, recorded here so
-it is not re-run: a standalone `slave:start/3` under DREAM fails with
-`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
-That is an artifact of the probe's own environment. `slave` builds its child
-command from `init:get_argument(progname)`, which is `"dreamvm"` when
-`PROGNAME` is unset, so the child invokes the multi-command CLI with no
-subcommand and its parser rejects `-detached` as a short-flag cluster. The
-corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
-report `progname = "erl"`, so the suite does not take that path.
-
-What the suite's child command actually resolves to, and whether it reports
-back, is the open question and the next step: under the harness `erl` on PATH
-is the reference emulator, so a C BEAM child would be handshaking with a DREAM
-master, which is worth confirming before anything else is assumed.
-"""
-
-[[suite.divergence]]
-case = "net_ticker_spawn_options"
-otp = "failed"
-dream = "absent"
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1483,52 +1349,13 @@ master, which is worth confirming before anything else is assumed.
 [[suite.divergence]]
 case = "setopts"
 otp = "failed"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
-started, and the recorded DREAM column for the whole file is a single
-`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
-place, 163 recorded divergences between them: `application_SUITE`,
-`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
-`error_logger_warn_SUITE`.
-
-The stopping point is the same in each: the FIRST case starts a second node
-through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
-and never comes back. `application_SUITE`'s log ends mid-case on
-
-    Attempt to start slave node "cp1_failover__43" with options
-    [{args," -pa ... -config .../sys"}]
-
-with no further line, and the run ends without a verdict for that case or any
-after it. A re-run on today's main reproduces it exactly and matches the
-recorded baseline, so these verdicts are current rather than stale.
-
-ADDRESS, and it is the second-largest single unlock in this batch. Note what
-this is NOT: `slave` is not `peer`, so this is a different path from the
-`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
-still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
-
-One hypothesis was tested and is a TRAP rather than the cause, recorded here so
-it is not re-run: a standalone `slave:start/3` under DREAM fails with
-`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
-That is an artifact of the probe's own environment. `slave` builds its child
-command from `init:get_argument(progname)`, which is `"dreamvm"` when
-`PROGNAME` is unset, so the child invokes the multi-command CLI with no
-subcommand and its parser rejects `-detached` as a short-flag cluster. The
-corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
-report `progname = "erl"`, so the suite does not take that path.
-
-What the suite's child command actually resolves to, and whether it reports
-back, is the open question and the next step: under the harness `erl` on PATH
-is the reference emulator, so a C BEAM child would be handshaking with a DREAM
-master, which is worth confirming before anything else is assumed.
+dream = "failed"
+otp_reason = """
+failed:{{badmatch,1},[{erl_distribution_SUITE,setopts,2,[{file,"erl_distribution_SUITE.erl"},{line,684}]},{lists,map_1,2,[{file,"lists.erl"},{line,2389}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{l ...
 """
-
-[[suite.divergence]]
-case = "table_waste"
-otp = "failed"
-dream = "absent"
+dream_reason = """
+failed:{{badmatch,1},[{erl_distribution_SUITE,setopts,2,[{file,"erl_distribution_SUITE.erl"},{line,684}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_SUITE,setopts,68 ...
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
@@ -1572,8 +1399,11 @@ master, which is worth confirming before anything else is assumed.
 
 [[suite.divergence]]
 case = "xdg_cookie"
-otp = "failed"
+otp = "ok"
 dream = "absent"
+otp_reason = """
+ok
+"""
 classification = "ADDRESS"
 note = """
 DREAM runs NOTHING in this suite: `dream = "absent"` means the case never

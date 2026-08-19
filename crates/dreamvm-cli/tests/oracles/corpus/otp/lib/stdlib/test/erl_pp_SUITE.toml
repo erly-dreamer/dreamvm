@@ -115,7 +115,7 @@ name = "erl_pp_SUITE.erl"
 "neg_indent" = "ok"
 "ops" = "ok"
 "otp_10302" = "ok"
-"otp_10820" = "failed"
+"otp_10820" = "ok"
 "otp_11100" = "ok"
 "otp_11861" = "ok"
 "otp_13662" = "ok"
@@ -139,23 +139,3 @@ name = "erl_pp_SUITE.erl"
 "receive_after" = "ok"
 "recs" = "ok"
 "try_catch" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "otp_10820"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-`erl_pp` pretty-prints a form that then fails to recompile. The case
-round-trips generated forms through `erl_pp` and back through the compiler,
-and DREAM's run gets `{error, [{File, _}]}` where OTP gets a clean compile.
-
-ADDRESS, not yet isolated: the case generates many forms and reports only the
-first failure, so isolating it means bisecting the generated set. The two
-candidate layers are `erl_pp`'s output and the compiler's acceptance of it,
-and they are separable by printing the offending form and compiling it by
-hand, which the case's own log already carries.
-"""

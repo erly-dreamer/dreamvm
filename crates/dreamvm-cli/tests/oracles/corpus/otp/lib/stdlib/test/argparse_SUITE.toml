@@ -107,3 +107,29 @@ name = "argparse_SUITE.erl"
 "validator_exception" = "ok"
 "validator_exception_format" = "ok"
 "very_short" = "ok"
+
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"invalid_arguments" = """
+failed:{{assertEqual,[{module,argparse_SUITE},{line,376},{expression,"parse_opts(\\"K\\",[AtomChoices])"},{expected,{error,{["erl"],#{name => atom,type =>{atom,[one,two]}},"K",<<"is not one of the choices">>}}},{value,{error,{["erl"],#{name => atom,type =>{atom,[one,two]}},"K",<<"is not an existing atom">>}}}]},[{argparse_SUITE,invalid_arguments,1,[{file,"argparse_SUITE.erl"},{line,376}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{argparse_SUITE,invalid_arguments,376},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""

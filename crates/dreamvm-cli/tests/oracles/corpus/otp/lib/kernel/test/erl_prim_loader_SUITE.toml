@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 148
+budget_secs = 145
 
 [[suite]]
 name = "erl_prim_loader_SUITE.erl"
@@ -63,20 +63,96 @@ name = "erl_prim_loader_SUITE.erl"
 "inet_existing" = "ok"
 "init_per_suite" = "ok"
 "local_archive" = "failed"
-"multiple_slaves" = "ok"
+"multiple_slaves" = "failed"
 "normalize_and_backslash" = "ok"
 "primary_archive" = "failed"
 "remote_archive" = "failed"
 "set_path" = "failed"
 "virtual_dir_in_archive" = "failed"
 
+# What DREAM SAID about each case it did not pass, normalised.
+#
+# `corpus run` re-runs DREAM alone and compares this table as well as the
+# verdicts above, because a case that keeps failing for a NEW reason is a
+# behaviour change wearing an unchanged verdict. Without this the whole
+# symmetric-failure population -- every case both engines fail, which is
+# where DREAM's remaining gaps live -- was outside `run`'s reach.
+#
+# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
+# recording it for a passing case would be noise per passing case.
+#
+# Normalised exactly as the divergence reasons below are, so the key is
+# stable across re-records: pids, refs, ports, funs, paths and node names
+# are their class, everything else is the engine speaking. Recorded WHOLE
+# rather than excerpted, unlike the divergence rows: this text is compared
+# rather than read, so a cut would decide the comparison, and a Common
+# Test reason routinely runs past any excerpt worth reading.
+#
+# Absent for the ExUnit and package runners, which report no machine-
+# readable reason at all. An absent reason is never a difference.
+
+[suite.dream_reason]
+"file_requests" = """
+failed:{{badmatch,error},[{erl_prim_loader_SUITE,file_requests,1,[{file,"erl_prim_loader_SUITE.erl"},{line,352}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,file_requests,352},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"get_file" = """
+failed:{test_case_failed,get_valid_file},[{erl_prim_loader_SUITE,get_file,107},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"get_modules" = """
+failed:{badarg,[{erlang,send,[undefined,{<pid>,{get_modules,{[certainly_not_existing,code_server,gb_trees,gen_server,lists],#Fun<>,[<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,"."]}}}],[{error_info,#{module => erl_erts_errors}}]},{erl_prim_loader,request,1,[{file,"erl_prim_loader.erl"},{line,405}]},{erl_prim_loader_SUITE,get_modules_sorted,3,[{file,"erl_prim_loader_SUITE.erl"},{line,160}]},{erl_prim_loader_SUITE,do_get_modules,1,[{file,"erl_prim_loader_SUITE.erl"},{line,140}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,send},{erl_prim_loader,request,405},{erl_prim_loader_SUITE,get_modules_sorted,160},{erl_prim_loader_SUITE,do_get_modules,140},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"inet_coming_up" = """
+failed:{{badmatch,{badrpc,nodedown}},[{erl_prim_loader_SUITE,inet_coming_up,1,[{file,"erl_prim_loader_SUITE.erl"},{line,210}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,inet_coming_up,210},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"inet_disconnects" = """
+failed:{test_case_failed,{trace_msg_timeout,100}},[{erl_prim_loader_SUITE,inet_disconnects,250},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"local_archive" = """
+failed:{{badmatch,{error,{'EXIT',{badarg,[{erlang,convert_time_unit,[undefined,second,second],[{error_info,#{module => erl_erts_errors}}]},{calendar,system_time_to_universal_time,2,[{file,"calendar.erl"},{line,728}]},{calendar,system_time_to_local_time,2,[{file,"calendar.erl"},{line,718}]},{zip,local_file_header_from_info_method_name,6,[{file,"zip.erl"},{line,1685}]},{zip,put_z_files,6,[{file,"zip.erl"},{line,1319}]},{zip,do_zip,3,[{file,"zip.erl"},{line,662}]},{zip,zip,3,[{file,"zip.erl"},{line,650}]},{erl_prim_loader_SUITE,local_archive,1,[{file,"erl_prim_loader_SUITE.erl"},{line,380}]}]}}}},[{erl_prim_loader_SUITE,local_archive,1,[{file,"erl_prim_loader_SUITE.erl"},{line,380}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,local_archive,380},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"multiple_slaves" = """
+failed:{{badmatch,{badrpc,nodedown}},[{erl_prim_loader_SUITE,<path>,1,[{file,"erl_prim_loader_SUITE.erl"},{line,312}]},{erl_prim_loader_SUITE,multiple_slaves,1,[{file,"erl_prim_loader_SUITE.erl"},{line,314}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,<path>,312},{erl_prim_loader_SUITE,multiple_slaves,314},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"primary_archive" = """
+failed:{{badmatch,["primary_archive_dict-1.0/ebin","primary_archive_dummy/ebin"]},[{erl_prim_loader_SUITE,primary_archive,1,[{file,"erl_prim_loader_SUITE.erl"},{line,444}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,primary_archive,444},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"remote_archive" = """
+failed:{{badmatch,{error,{'EXIT',{badarg,[{erlang,convert_time_unit,[undefined,second,second],[{error_info,#{module => erl_erts_errors}}]},{calendar,system_time_to_universal_time,2,[{file,"calendar.erl"},{line,728}]},{calendar,system_time_to_local_time,2,[{file,"calendar.erl"},{line,718}]},{zip,local_file_header_from_info_method_name,6,[{file,"zip.erl"},{line,1685}]},{zip,put_z_files,6,[{file,"zip.erl"},{line,1319}]},{zip,do_zip,3,[{file,"zip.erl"},{line,662}]},{zip,zip,3,[{file,"zip.erl"},{line,650}]},{erl_prim_loader_SUITE,remote_archive,1,[{file,"erl_prim_loader_SUITE.erl"},{line,397}]}]}}}},[{erl_prim_loader_SUITE,remote_archive,1,[{file,"erl_prim_loader_SUITE.erl"},{line,397}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,remote_archive,397},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"set_path" = """
+failed:{badarg,[{erlang,send,[undefined,{<pid>,{set_path,[<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,"."]}}],[{error_info,#{module => erl_erts_errors}}]},{erl_prim_loader,request,1,[{file,"erl_prim_loader.erl"},{line,405}]},{erl_prim_loader_SUITE,set_path,1,[{file,"erl_prim_loader_SUITE.erl"},{line,89}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,send},{erl_prim_loader,request,405},{erl_prim_loader_SUITE,set_path,89},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"virtual_dir_in_archive" = """
+failed:{{badmatch,error},[{erl_prim_loader_SUITE,virtual_dir_in_archive,1,[{file,"erl_prim_loader_SUITE.erl"},{line,520}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,virtual_dir_in_archive,520},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "file_requests"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,error},[{erl_prim_loader_SUITE,file_requests,1,[{file,"erl_prim_loader_SUITE.erl"},{line,352}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,file_requests,352},{test_server,ts_tc,1799},{test_ ...
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
@@ -96,6 +172,12 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 case = "get_file"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,get_valid_file},[{erl_prim_loader_SUITE,get_file,107},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
@@ -115,6 +197,12 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 case = "get_modules"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,send,[undefined,{<pid>,{get_modules,{[certainly_not_existing,code_server,gb_trees,gen_server,lists],#Fun<>,[<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<p ...
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
@@ -134,6 +222,12 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 case = "inet_coming_up"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{badrpc,nodedown}},[{erl_prim_loader_SUITE,inet_coming_up,1,[{file,"erl_prim_loader_SUITE.erl"},{line,210}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,inet_coming_up,210},{test_server,ts_t ...
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
@@ -153,6 +247,12 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 case = "inet_disconnects"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{test_case_failed,{trace_msg_timeout,100}},[{erl_prim_loader_SUITE,inet_disconnects,250},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
@@ -172,6 +272,12 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 case = "local_archive"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,{'EXIT',{badarg,[{erlang,convert_time_unit,[undefined,second,second],[{error_info,#{module => erl_erts_errors}}]},{calendar,system_time_to_universal_time,2,[{file,"calendar.erl"},{line,728}]},{calendar,system_time_to_local_time,2,[{file,"calendar.erl"},{line,718}]},{zip,local_file_header_from_info_method_name,6,[{file,"zip.erl"},{line,1685}]},{zip,put_z_files,6,[{file,"zip ...
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
@@ -188,9 +294,30 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 """
 
 [[suite.divergence]]
+case = "multiple_slaves"
+otp = "ok"
+dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{badrpc,nodedown}},[{erl_prim_loader_SUITE,<path>,1,[{file,"erl_prim_loader_SUITE.erl"},{line,312}]},{erl_prim_loader_SUITE,multiple_slaves,1,[{file,"erl_prim_loader_SUITE.erl"},{line,314}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.e ...
+"""
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
 case = "primary_archive"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,["primary_archive_dict-1.0/ebin","primary_archive_dummy/ebin"]},[{erl_prim_loader_SUITE,primary_archive,1,[{file,"erl_prim_loader_SUITE.erl"},{line,444}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_load ...
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
@@ -210,6 +337,12 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 case = "remote_archive"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,{error,{'EXIT',{badarg,[{erlang,convert_time_unit,[undefined,second,second],[{error_info,#{module => erl_erts_errors}}]},{calendar,system_time_to_universal_time,2,[{file,"calendar.erl"},{line,728}]},{calendar,system_time_to_local_time,2,[{file,"calendar.erl"},{line,718}]},{zip,local_file_header_from_info_method_name,6,[{file,"zip.erl"},{line,1685}]},{zip,put_z_files,6,[{file,"zip ...
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
@@ -229,6 +362,12 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 case = "set_path"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,send,[undefined,{<pid>,{set_path,[<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,"."]}}],[{error_info,#{module => erl_erts ...
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
@@ -248,6 +387,12 @@ ADDRESS. The archive rows are the ones with a user-visible consequence:
 case = "virtual_dir_in_archive"
 otp = "ok"
 dream = "failed"
+otp_reason = """
+ok
+"""
+dream_reason = """
+failed:{{badmatch,error},[{erl_prim_loader_SUITE,virtual_dir_in_archive,1,[{file,"erl_prim_loader_SUITE.erl"},{line,520}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_prim_loader_SUITE,virtual_dir_in_archive,520},{test_server, ...
+"""
 classification = "ADDRESS"
 note = """
 `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
