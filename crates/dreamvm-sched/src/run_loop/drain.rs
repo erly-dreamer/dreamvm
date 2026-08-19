@@ -1797,7 +1797,7 @@ impl Scheduler {
                             self.kernel
                                 .state_mut().cancel_inbound_dist_name_monitor(&peer_node, &mref);
                         }
-                        self.kernel.table.pending_dist_relationship_noprocs.push(
+                        self.kernel.state_mut().pending_dist_relationship_noprocs.push(
                             PendingDistRelationshipNoproc::Monitor {
                                 local: target,
                                 watcher: from,
@@ -3343,7 +3343,7 @@ impl Scheduler {
                         monitor_setup: false,
                     },
                 };
-                self.kernel.table.pending_dist_spawn_req_replies.push(reply);
+                self.kernel.state_mut().pending_dist_spawn_req_replies.push(reply);
             }
 
             // Native file-device get_until VM-apply trampoline (KA-3): spawn a
@@ -4611,7 +4611,7 @@ impl Scheduler {
             }
             let target_node = NodeName::parse(to.node_atom().as_str())
                 .map_err(|_| ProcessEffectError::RemoteUnsupported)?;
-            self.kernel.table.pending_dist_exits.push(PendingDistExit {
+            self.kernel.state_mut().pending_dist_exits.push(PendingDistExit {
                 target_node,
                 from: from.clone(),
                 to: DistExitTarget::Pid(to.clone()),
@@ -5246,7 +5246,7 @@ impl Scheduler {
                         // incarnation retained as External) and retires the
                         // exact connection-owned link entry. Never project a
                         // stale pid to a resident-process key.
-                        self.kernel.table.pending_dist_relationship_noprocs.push(
+                        self.kernel.state_mut().pending_dist_relationship_noprocs.push(
                             PendingDistRelationshipNoproc::Link {
                                 local: to,
                                 remote: from,
@@ -5875,7 +5875,7 @@ impl Scheduler {
                         self.env.atom_table.intern(&module),
                         self.env.atom_table.intern(&function),
                     ) else {
-                        self.kernel.table.pending_dist_spawn_req_replies.push(
+                        self.kernel.state_mut().pending_dist_spawn_req_replies.push(
                             PendingDistSpawnReply {
                                 peer_node,
                                 to: from_inner,
@@ -5945,7 +5945,7 @@ impl Scheduler {
                             monitor_setup: false,
                         },
                     };
-                    self.kernel.table.pending_dist_spawn_req_replies.push(reply);
+                    self.kernel.state_mut().pending_dist_spawn_req_replies.push(reply);
                 }
 
                 // SpawnReply -- a remote spawn we requested completed.
@@ -5983,7 +5983,7 @@ impl Scheduler {
                                 self.kernel.state_mut().pending_dist_spawn_links.push(entry);
                             }
                             DistSpawnReplyAction::Monitor(entry) => {
-                                self.kernel.table.pending_dist_spawn_monitors.push(entry);
+                                self.kernel.state_mut().pending_dist_spawn_monitors.push(entry);
                             }
                         }
                     }
