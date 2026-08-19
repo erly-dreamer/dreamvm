@@ -282,3 +282,52 @@ filter = '''test(elixir_concurrency_battery_matches_otp)
 | test(elixir_metaprogramming_battery_matches_otp)
 | test(dream_mix_test_otp_zoo_matches_oracle)'''
 slow-timeout = { period = "60s", terminate-after = 7 }
+
+# Six PTY and remsh differentials bound their legs with coreutils `timeout(1)`
+# rather than with a `Duration`, and those bounds sum past the default cap.
+#
+# Each of these tests drives a Python PTY driver that self-caps on its own
+# `HARD_CAP` and PRINTS what it had reached when it did; the `timeout` around it
+# is a backstop for a driver that never got as far as its own loop, and
+# `dream_erl_jobcontrol_diff.rs` says so on the constant. So the ordering here
+# has three layers, not two: the driver's diagnostic, then the `timeout`
+# `SIGTERM`, then nextest's `SIGKILL`. With the sums below over 180s the SIGKILL
+# is what a wedge produces, and "test timed out" is what gets reported instead
+# of the driver's transcript.
+#
+#   sigwinch_resize_rewrap_matches_otp        2 legs x 150s backstop = 300s
+#   ctrl_g_job_control_matches_otp            2 legs x 150s          = 300s
+#   sigstop_sigcont_resume_matches_otp        2 legs x 150s          = 300s
+#   exit_paths_restore_cooked_tty             3 legs x 130s          = 390s
+#   dream_iex_remsh_matches_reference_iex...  2 legs x  90s + 20.4s  = 200.4s
+#   dream_remsh_client_matches_otp_against... 2 legs x  90s + 15.4s  = 195.4s
+#
+# Moving the cap rather than the backstops is deliberate. These tests cannot
+# hang unboundedly whatever the cap says -- the backstop guarantees termination,
+# which is not true of the `Duration`-bounded tests above -- so a larger cap
+# costs a wedged run nothing it was not already going to spend. Tightening an
+# external `timeout` is the move with the real risk: it is a `SIGTERM`, so a leg
+# that crosses it dies with NO output, and a bound sized at 1.4x measured debug
+# work is exactly how `dream_socket_sendfile_nowait_matches_otp` came to fail
+# with an empty left side that read as a broken engine.
+#
+# The reduction that is available and not taken here: `run_driver` in
+# `dream_erl_jobcontrol_diff.rs` is one constant shared by three tests whose
+# drivers self-cap at 50s, 50s and 120s, so two of them carry a backstop sized
+# for the third. A per-driver backstop would put both of those under the default
+# cap. That wants a measurement of the legs rather than an arithmetic argument,
+# and it is recorded in docs/process/backlog.md.
+[[profile.default.overrides]]
+filter = '''test(sigwinch_resize_rewrap_matches_otp)
+| test(ctrl_g_job_control_matches_otp)
+| test(sigstop_sigcont_resume_matches_otp)'''
+slow-timeout = { period = "60s", terminate-after = 6 }
+
+[[profile.default.overrides]]
+filter = 'test(exit_paths_restore_cooked_tty)'
+slow-timeout = { period = "60s", terminate-after = 7 }
+
+[[profile.default.overrides]]
+filter = '''test(dream_iex_remsh_matches_reference_iex_against_the_same_target)
+| test(dream_remsh_client_matches_otp_against_an_otp_target)'''
+slow-timeout = { period = "60s", terminate-after = 4 }

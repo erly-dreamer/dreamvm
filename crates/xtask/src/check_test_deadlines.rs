@@ -21,9 +21,9 @@
 //! ## What the check reads
 //!
 //! It sums what each `#[test]` body spends and compares that against the cap
-//! `.config/nextest.toml` gives that test. Three things count, and the second
-//! and third are there because summing literals alone reads a fixed test as
-//! fixed when it is not:
+//! `.config/nextest.toml` gives that test. Four things count, and every one
+//! after the first is there because summing literals alone reads a fixed test
+//! as fixed when it is not:
 //!
 //! 1. Bare `Duration::from_secs` / `from_millis` literals.
 //! 2. A NAMED budget, once per USE. `memsup_largest_process_spans_every_scheduler`
@@ -37,13 +37,44 @@
 //! 3. `scaled(..)` at its DEBUG value. `support::scaled` multiplies by ten under
 //!    `debug_assertions`, and every ordinary nextest sweep is a debug build, so
 //!    a leg written as `scaled(from_secs(8))` races the cap as 80 seconds.
+//! 4. The DURATION operand of a coreutils `timeout(1)` spawn, charged once per
+//!    call to the function or closure that spawns it. A `Duration` is not the
+//!    only way this workspace spells a wall-clock bound, and it is not the
+//!    worst one: `timeout` `SIGTERM`s the child, so a leg that crosses it dies
+//!    with no output and the test fails on an empty left side instead of on a
+//!    deadline. Seventeen spawns across eleven `crates/dreamvm-cli/tests`
+//!    files, and only ONE of them sits in a test body; the rest are one
+//!    function or one closure down, which is why this axis resolves calls
+//!    where the `Duration` axis does not need to.
 //!
 //! Still deliberately blunt about the rest: it does not evaluate the test, so a
 //! budget computed at run time is invisible to it, a `from_secs` that is not a
 //! deadline counts anyway, a name mentioned in a comment inside the body counts
-//! as a use, and a budget that lives entirely in a helper in another module is
-//! not seen. A false positive is one waiver line away; the sum is a lower bound,
+//! as a use, and a `Duration` budget that lives entirely in a helper is not
+//! seen. A false positive is one waiver line away; the sum is a lower bound,
 //! so a clean run is weaker evidence than a finding.
+//!
+//! One thing it deliberately does NOT check is how TIGHT a bound is. The
+//! sendfile differential that motivated the `timeout` axis was killed by a 25s
+//! bound against 18s of measured debug work -- a 1.4x margin, not an inversion,
+//! and 50s against a 180s cap. Sizing a bound to its work is measurement, and
+//! this check has none.
+//!
+//! Two other shapes bound a child and are knowingly left out, with the count
+//! that says why. `timeout(1)` is spawned 17 times; a bare-integer bound handed
+//! to some OTHER program is spawned 4 times -- `--timeout-ms` on `dreamvm
+//! cluster global-converge` (3, all forwarding a caller's `u64`) and
+//! `--max-time` on `curl` (1). Reading those needs a table of which flag means
+//! wall-clock for which program, one entry per program, where `timeout` is the
+//! program whose ENTIRE interface is the bound. None of the four inverts today:
+//! their tests budget 8s, 8s and 10s against a 180s cap.
+//!
+//! The third layer under a `timeout` is invisible for a better reason. These
+//! drivers are Python programs embedded in raw string literals, and each
+//! self-caps on its own `HARD_CAP` and PRINTS what it had reached -- which is
+//! the diagnostic the `SIGTERM` above it does not give. Reading it would mean
+//! parsing another language out of a string literal. The `timeout` operand
+//! bounds it from above, so charging the operand is a ceiling on both.
 //!
 //! `#[ignore]`d tests are EXEMPT, not merely skipped. They do not run in the
 //! default suite at all; the acceptance recipes run them through `cargo test
@@ -92,9 +123,12 @@ use std::time::Duration;
 /// the real hazard exactly as unbounded.
 ///
 /// Re-derive it against the CHECK, not only against the tree. What the check
-/// counts is not fixed: teaching it to charge a named budget once per use, and
-/// to read `scaled(..)` at its debug value, moves tests across the cap without
-/// a line of test source changing.
+/// counts is not fixed: teaching it to charge a named budget once per use, to
+/// read `scaled(..)` at its debug value, and to read a `timeout(1)` operand
+/// through the helper that spawns it each moved tests across the cap without a
+/// line of test source changing. The last of those found six, and their scoped
+/// caps are in `.config/nextest.toml` rather than here, because a cap that the
+/// measurement supports fixes the ordering where a waiver only records it.
 const WAIVED: &[&str] = &["session_cookie_round_trip_returns_200"];
 
 /// One `#[test]` and what it asks for.
@@ -212,6 +246,7 @@ pub(crate) fn test_budgets(source: &str, file: &Path) -> Vec<TestBudget> {
     // two tests in one file would have to be two different budgets under one
     // name, which is a source problem rather than a scanning one.
     let consts = declarations(source, "const", &BTreeMap::new()).values;
+    let spawners = spawner_budgets(source);
     let mut found = Vec::new();
     let bytes: Vec<&str> = source.lines().collect();
     let mut attributes: Vec<&str> = Vec::new();
@@ -248,7 +283,7 @@ pub(crate) fn test_budgets(source: &str, file: &Path) -> Vec<TestBudget> {
         let (Some(name), Some(body)) = (name, body_after(source, line_start)) else {
             continue;
         };
-        let budget = summed_budget(body, &consts);
+        let budget = summed_budget(body, &consts, &spawners);
         if budget > Duration::ZERO {
             found.push(TestBudget {
                 name,
@@ -266,6 +301,17 @@ pub(crate) fn test_budgets(source: &str, file: &Path) -> Vec<TestBudget> {
 /// prints `"{}"` would otherwise close itself early and hide every budget
 /// below it.
 fn body_after(source: &str, from: usize) -> Option<&str> {
+    let (start, end) = block_at(source, from)?;
+    Some(&source[start..end])
+}
+
+/// The same block as [`body_after`], as the byte range `(inner start, closing
+/// brace)` instead of the text.
+///
+/// A closure declaration has to be blanked out of its enclosing body once its
+/// budget has been charged, and blanking needs the offset of the brace that
+/// ends it, not the text between the braces.
+fn block_at(source: &str, from: usize) -> Option<(usize, usize)> {
     let mut chars = source[from..].char_indices();
     let mut depth = 0usize;
     let mut start = None;
@@ -317,9 +363,16 @@ fn body_after(source: &str, from: usize) -> Option<&str> {
                 depth += 1;
             }
             '}' => {
+                // A `}` before any `{` closes an enclosing block, not one that
+                // starts here: a bodyless `fn` declaration in a trait, say,
+                // whose scan runs on to the brace ending the trait. There is no
+                // block at `from`, and pretending otherwise used to underflow.
+                if depth == 0 {
+                    return None;
+                }
                 depth -= 1;
                 if depth == 0 {
-                    return Some(&source[from + start?..from + index]);
+                    return Some((from + start?, from + index));
                 }
             }
             _ => {}
@@ -498,11 +551,17 @@ fn duration_literal(text: &str) -> Option<u64> {
 
 /// Every budget `body` asks for, in the units the cap is expressed in.
 ///
-/// Three passes, in this order because each one blanks what it consumed:
-/// declarations (so a name is not charged for being declared), then `scaled`
-/// calls (so their base is not also counted bare), then the bare literals and
-/// the named uses that remain.
-fn summed_budget(body: &str, consts: &BTreeMap<String, Duration>) -> Duration {
+/// Two independent axes. The `Duration` axis runs three passes over the body,
+/// in this order because each one blanks what it consumed: declarations (so a
+/// name is not charged for being declared), then `scaled` calls (so their base
+/// is not also counted bare), then the bare literals and the named uses that
+/// remain. The `timeout`-command axis runs on its own copy, because the two
+/// blank different things and neither one's bookkeeping is the other's.
+fn summed_budget(
+    body: &str,
+    consts: &BTreeMap<String, Duration>,
+    spawners: &BTreeMap<String, u64>,
+) -> Duration {
     let locals = declarations(body, "let", consts);
     // A `const` declared inside the body is already in `consts`, which was read
     // from the whole file; this pass only removes the declaration so its
@@ -535,6 +594,7 @@ fn summed_budget(body: &str, consts: &BTreeMap<String, Duration>) -> Duration {
         total = total
             .saturating_add(duration_millis(*value).saturating_mul(mentions(&remaining, name)));
     }
+    total = total.saturating_add(call_resolved_timeout_millis(body, spawners));
     Duration::from_millis(total)
 }
 
@@ -552,6 +612,377 @@ fn summed_duration_literals(text: &str) -> u64 {
         }
     }
     total
+}
+
+/// Wall-clock-spending closures declared in one body, and that body with
+/// their declarations blanked out.
+struct ClosureBudgets {
+    values: BTreeMap<String, u64>,
+    remaining: String,
+}
+
+/// The spawn that starts an externally bounded leg.
+///
+/// A `Duration` is not the only way this workspace spells a wall-clock bound.
+/// Eleven `crates/dreamvm-cli/tests` files wrap a child in coreutils
+/// `timeout(1)` instead, and that bound is the harsher one: `timeout` sends the
+/// child a `SIGTERM`, so a leg that crosses it dies with NO output at all and
+/// the test fails on an empty left side rather than on a deadline naming which
+/// leg stopped.
+const TIMEOUT_SPAWN: &str = "Command::new(\"timeout\")";
+
+/// How many rounds the call-resolution fixpoint runs before giving up.
+///
+/// A helper's budget can depend on another helper's -- `assert_edits_match`
+/// spends nothing itself and calls `capture_edits` twice -- so one pass is not
+/// enough. Chains that deep are two rounds; the bound only matters for MUTUAL
+/// recursion, which this resolves to a floor rather than an answer. Direct
+/// recursion is excluded outright: a function never charges itself.
+const RESOLUTION_ROUNDS: usize = 8;
+
+/// Milliseconds spent on `timeout`-bounded children by one call to `body`.
+///
+/// Its own spawns, plus one charge per call it makes to a same-file function
+/// or a local closure that spawns one. That call resolution is the difference
+/// between seeing this axis and not seeing it: sixteen of the workspace's
+/// seventeen `timeout` spawns are inside a helper or a closure rather than in
+/// a test body, so a body-local scan for this shape finds nothing at all.
+///
+/// The `Duration` axis stays body-local because a `Duration` constant is
+/// written where it is spent. A `timeout` bound is written where the child is
+/// spawned, which is one function down from the test that pays for it.
+fn call_resolved_timeout_millis(body: &str, spawners: &BTreeMap<String, u64>) -> u64 {
+    // Nothing to charge from either source, which is the case for almost every
+    // body in the workspace. Worth short-circuiting rather than proving again:
+    // the resolution below copies each body once per closure pass, and paying
+    // that for the ~450 tests that spawn no `timeout` at all doubled the
+    // check's wall time.
+    if spawners.is_empty() && !body.contains(TIMEOUT_SPAWN) {
+        return 0;
+    }
+    let local = closure_budgets(body, spawners);
+    let mut total = timeout_spawn_millis(&local.remaining);
+    for (name, value) in &local.values {
+        total = total.saturating_add(value.saturating_mul(mentions(&local.remaining, name)));
+    }
+    for (name, value) in spawners {
+        if local.values.contains_key(name) {
+            // A closure shadowing a function name owns the calls in this body.
+            continue;
+        }
+        total = total.saturating_add(value.saturating_mul(mentions(&local.remaining, name)));
+    }
+    total
+}
+
+/// Every same-file function that spends wall clock through `timeout`, and the
+/// milliseconds one call to it spends.
+///
+/// Functions with a budget of zero are deliberately absent rather than present
+/// as zero: charging is by whole-word mention, so an entry for a short helper
+/// name that is also an ordinary variable would be a live mis-attribution
+/// waiting for the first helper that grows a budget. Only budget-bearing names
+/// participate.
+fn spawner_budgets(source: &str) -> BTreeMap<String, u64> {
+    // Budgets on this axis are file-local by construction: a function's only
+    // way to spend is a `timeout` spawn or a call to another function in the
+    // same file. A file without the spawn has no budget-bearing function in it.
+    if !source.contains(TIMEOUT_SPAWN) {
+        return BTreeMap::new();
+    }
+    let functions = functions(source);
+    let mut budgets: BTreeMap<String, u64> = BTreeMap::new();
+
+    for _ in 0..RESOLUTION_ROUNDS {
+        let mut next: BTreeMap<String, u64> = BTreeMap::new();
+        for (name, body) in &functions {
+            let mut visible = budgets.clone();
+            visible.remove(name);
+            let value = call_resolved_timeout_millis(body, &visible);
+            if value > 0 {
+                next.insert(name.clone(), value);
+            }
+        }
+        if next == budgets {
+            return budgets;
+        }
+        budgets = next;
+    }
+    budgets
+}
+
+/// Every `fn NAME(...) { ... }` in `source`, as `(name, body)`.
+///
+/// The `fn` keyword has to open its own line, modifiers aside. Raw string
+/// literals in this suite carry whole Python and Erlang driver programs, and a
+/// `fn` matched inside one would name a function that does not exist and claim
+/// a body that is not one.
+fn functions(source: &str) -> Vec<(String, &str)> {
+    let mut found = Vec::new();
+    let mut from = 0usize;
+
+    while let Some(offset) = source[from..].find("fn ") {
+        let at = from + offset;
+        from = at + "fn ".len();
+        let line_start = source[..at].rfind('\n').map_or(0, |index| index + 1);
+        if !source[line_start..at]
+            .split_whitespace()
+            .all(is_fn_modifier)
+        {
+            continue;
+        }
+        let name_start = skip_whitespace(source, from);
+        let Some((name, after_name)) = identifier_at(source, name_start) else {
+            continue;
+        };
+        let Some(body) = body_after(source, after_name) else {
+            continue;
+        };
+        found.push((name, body));
+    }
+    found
+}
+
+/// Whether `word` can legally precede `fn` on a function's own line.
+///
+/// `pub(crate)` and `pub(super)` are the ones worth naming: sixty helpers in
+/// `crates/*/tests/` are declared that way, and a bare `MODIFIERS.contains`
+/// rejects every one of them because the restriction is part of the token.
+fn is_fn_modifier(word: &str) -> bool {
+    matches!(
+        word.split_once('(').map_or(word, |(head, _)| head),
+        "pub" | "async" | "const" | "unsafe" | "extern"
+    )
+}
+
+/// Closures declared in `text` that spend wall clock, and `text` with their
+/// declarations blanked out.
+///
+/// Same rule as a named `Duration`: the declaration is not a use. Both remsh
+/// differentials define a `run_client` closure that wraps one PTY leg in
+/// `timeout 90` and then call it twice, so counting the literal where it is
+/// written reads 90 seconds where the test can spend 180.
+///
+/// Only block-bodied closures are read. An expression-bodied closure has no
+/// brace to delimit it, and guessing where its declaration ends is how a
+/// scanner starts blanking the statement after it.
+fn closure_budgets(text: &str, spawners: &BTreeMap<String, u64>) -> ClosureBudgets {
+    let mut values: BTreeMap<String, u64> = BTreeMap::new();
+    let mut remaining = text.to_owned();
+    let mut cursor = 0usize;
+
+    while let Some(offset) = remaining[cursor..].find("let ") {
+        let start = cursor + offset;
+        cursor = start + "let ".len();
+        if start > 0 && is_ident_byte(remaining.as_bytes()[start - 1]) {
+            continue;
+        }
+        let after = skip_whitespace(&remaining, cursor);
+        let Some((name, after_name)) = identifier_at(&remaining, after) else {
+            continue;
+        };
+        let Some(assigned) = assignment_at(&remaining, after_name) else {
+            continue;
+        };
+        let mut at = skip_whitespace(&remaining, assigned);
+        if remaining[at..].starts_with("move") {
+            at = skip_whitespace(&remaining, at + "move".len());
+        }
+        if remaining.as_bytes().get(at) != Some(&b'|') {
+            continue;
+        }
+        let Some(close_pipe) = remaining[at + 1..].find('|').map(|index| at + 1 + index) else {
+            continue;
+        };
+        let after_parameters = skip_whitespace(&remaining, close_pipe + 1);
+        if remaining.as_bytes().get(after_parameters) != Some(&b'{') {
+            continue;
+        }
+        let Some((body_start, brace)) = block_at(&remaining, after_parameters) else {
+            continue;
+        };
+        let value = call_resolved_timeout_millis(&remaining[body_start..brace], spawners);
+        cursor = brace + 1;
+        if value == 0 {
+            continue;
+        }
+        let semicolon = skip_whitespace(&remaining, brace + 1);
+        let end = if remaining.as_bytes().get(semicolon) == Some(&b';') {
+            semicolon + 1
+        } else {
+            brace + 1
+        };
+        values.insert(name, value);
+        remaining.replace_range(start..end, &" ".repeat(end - start));
+        cursor = end;
+    }
+
+    ClosureBudgets { values, remaining }
+}
+
+/// The milliseconds every `timeout` command spawned directly in `text` allows.
+fn timeout_spawn_millis(text: &str) -> u64 {
+    let mut total = 0u64;
+    let mut from = 0usize;
+    while let Some(offset) = text[from..].find(TIMEOUT_SPAWN) {
+        let after = from + offset + TIMEOUT_SPAWN.len();
+        from = after;
+        if let Some(millis) = timeout_duration_millis(&command_arguments(&text[after..])) {
+            total = total.saturating_add(millis);
+        }
+    }
+    total
+}
+
+/// The positional arguments of a `Command` builder chain, in order.
+///
+/// Walks the chain rather than scanning for string literals, because `.env(
+/// "PATH", reference_path)` and `.env("RUST_LOG", "off")` sit between the
+/// `.arg` calls in most of these tests and a literal scan would read `PATH` as
+/// the duration.
+fn command_arguments(chain: &str) -> Vec<&str> {
+    let mut arguments = Vec::new();
+    let mut at = 0usize;
+
+    loop {
+        at = skip_trivia(chain, at);
+        if chain.as_bytes().get(at) != Some(&b'.') {
+            return arguments;
+        }
+        let after_dot = skip_trivia(chain, at + 1);
+        let Some((method, after_name)) = identifier_at(chain, after_dot) else {
+            return arguments;
+        };
+        let open = skip_trivia(chain, after_name);
+        if chain.as_bytes().get(open) != Some(&b'(') {
+            return arguments;
+        }
+        let Some(close) = matching_paren(chain, open) else {
+            return arguments;
+        };
+        match method.as_str() {
+            "arg" => arguments.push(&chain[open + 1..close]),
+            "args" => arguments.extend(list_elements(&chain[open + 1..close])),
+            _ => {}
+        }
+        at = close + 1;
+    }
+}
+
+/// The top-level elements of an array or slice expression.
+fn list_elements(text: &str) -> Vec<&str> {
+    let inner = text
+        .trim()
+        .trim_start_matches('&')
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let bytes = inner.as_bytes();
+    let mut elements = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                elements.push(&inner[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    elements.push(&inner[start..]);
+    elements
+}
+
+/// The milliseconds a `timeout` invocation with these arguments allows.
+///
+/// `None` when the duration is not a literal this check can read, and that is
+/// the RIGHT answer rather than a blind spot: `run_driver` in
+/// `dream_socket_sendfile_diff.rs` passes `limit.as_secs().to_string()` from a
+/// `Duration` its caller states, so the `Duration` axis has already charged
+/// that caller and reading the argument again would bill the same bound twice.
+fn timeout_duration_millis(arguments: &[&str]) -> Option<u64> {
+    let mut index = 0usize;
+    while let Some(argument) = arguments.get(index) {
+        index += 1;
+        // A positional argument this check cannot read could be the duration,
+        // so there is nothing safe to skip past.
+        let literal = string_literal(argument)?;
+        if let Some(long) = literal.strip_prefix("--") {
+            if matches!(long, "kill-after" | "signal") {
+                index += 1;
+            }
+            continue;
+        }
+        if literal.len() > 1 && literal.starts_with('-') {
+            if matches!(literal, "-k" | "-s") {
+                index += 1;
+            }
+            continue;
+        }
+        return gnu_timeout_millis(literal);
+    }
+    None
+}
+
+/// The contents of `text` when `text` is a plain string literal.
+///
+/// Escapes disqualify it: nothing that spells a duration needs one, and
+/// decoding them here would only widen what this can be wrong about.
+fn string_literal(text: &str) -> Option<&str> {
+    let inner = text.trim().strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.contains(['"', '\\'])).then_some(inner)
+}
+
+/// The milliseconds a coreutils `timeout` DURATION operand means.
+///
+/// Whole units only, with `s`/`m`/`h`/`d` as coreutils defines them and bare
+/// digits meaning seconds. A fractional duration returns `None` and so counts
+/// for nothing, which is a floor rather than a guess -- and a bound small
+/// enough to be worth writing as a fraction cannot invert a 180-second cap.
+fn gnu_timeout_millis(text: &str) -> Option<u64> {
+    let split = text
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (digits, suffix) = text.split_at(split);
+    let multiplier = match suffix {
+        "" | "s" => 1_000u64,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .map(|value| value.saturating_mul(multiplier))
+}
+
+/// The offset of the next thing in `text` at or after `from` that is neither
+/// whitespace nor a comment.
+fn skip_trivia(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    loop {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if text[at..].starts_with("//") {
+            at = text[at..]
+                .find('\n')
+                .map_or(bytes.len(), |end| at + end + 1);
+            continue;
+        }
+        if text[at..].starts_with("/*") {
+            at = text[at..]
+                .find("*/")
+                .map_or(bytes.len(), |end| at + end + "*/".len());
+            continue;
+        }
+        return at;
+    }
 }
 
 /// How many times `name` appears in `text` as a whole word.
@@ -1139,6 +1570,178 @@ fn prints_a_brace() {
         let found = test_budgets(source, Path::new("probe.rs"));
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(300));
+    }
+
+    /// The shape that motivated this axis, verbatim from
+    /// `dream_socket_sendfile_diff.rs` as it stood before its legs were sized.
+    /// A `timeout 25` per leg, two legs per test, and a scan for `from_secs`
+    /// that reads the whole file as stating no budget at all.
+    ///
+    /// Note what the number is and is not evidence of. Fifty seconds is a real
+    /// bound and it is now visible, but it is under the 180s cap, so an
+    /// ORDERING check does not fail on it -- and the defect there was that 25s
+    /// sat 1.4x over 18s of measured debug work. Tightness is measurement; this
+    /// check has none.
+    #[test]
+    fn a_timeout_command_argument_is_a_budget() {
+        let source = r#"
+fn run_driver(bin: &Path, script: &Path) -> Vec<String> {
+    let out = Command::new("timeout")
+        .arg("25")
+        .arg(bin)
+        .arg(script)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn driver");
+    lines(&out.stdout)
+}
+
+#[test]
+fn dream_socket_sendfile_matches_otp() {
+    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &script);
+    let dream_lines = run_driver(&dream_bin(), &script);
+    assert_eq!(dream_lines, otp_lines);
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(50));
+    }
+
+    /// The same file after the fix: the bound is a `Duration` the CALLER
+    /// states and the helper only forwards. The `Duration` axis charges the
+    /// caller, so reading the forwarded argument as well would bill one bound
+    /// twice and make a sized test look inverted.
+    #[test]
+    fn a_forwarded_duration_bound_is_charged_once() {
+        let source = r#"
+const OTP_LEG: Duration = Duration::from_secs(30);
+const DREAM_LEG_BASE: Duration = Duration::from_secs(6);
+
+fn run_driver(bin: &Path, script: &Path, limit: Duration) -> Vec<String> {
+    let out = Command::new("timeout")
+        .arg(limit.as_secs().to_string())
+        .arg(bin)
+        .arg(script)
+        .output()
+        .expect("spawn driver");
+    lines(&out.stdout)
+}
+
+#[test]
+fn dream_socket_sendfile_matches_otp() {
+    let otp_lines = run_driver(&otp, &script, OTP_LEG);
+    let dream_lines = run_driver(&dream_bin(), &script, scaled(DREAM_LEG_BASE));
+    assert_eq!(dream_lines, otp_lines);
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(90));
+    }
+
+    /// A closure is a name like any other, and both remsh differentials define
+    /// one that wraps a PTY leg and then call it twice. Counting the literal
+    /// where it is written reads 90 seconds where the test can spend 180 -- and
+    /// 180 is a tie with the cap, which is an inversion.
+    #[test]
+    fn a_timeout_closure_is_charged_once_per_call() {
+        let source = r#"
+#[test]
+fn drives_two_clients() {
+    let run_client = |argv: &[&str]| {
+        let out = Command::new("timeout")
+            .arg("90")
+            .arg(&python)
+            .args(argv)
+            .env("PATH", &reference_path)
+            .output()
+            .expect("spawn client");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let oracle = run_client(&["--engine", "otp"]);
+    let dream = run_client(&["--engine", "dream"]);
+    assert_eq!(dream, oracle);
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(180));
+    }
+
+    /// Two helpers deep, which is `dream_erl_lineedit_diff.rs`:
+    /// `assert_edits_match` spends nothing itself and calls `capture_edits`
+    /// twice. One resolution pass reads zero for every test in that file.
+    #[test]
+    fn a_timeout_budget_resolves_through_a_helper_chain() {
+        let source = r#"
+fn capture_edits(target: &Path, scenario: &str) -> String {
+    let out = Command::new("timeout")
+        .arg("70")
+        .arg(py)
+        .arg(driver)
+        .arg(target)
+        .output()
+        .expect("spawn driver");
+    hex(&out.stdout)
+}
+
+fn assert_edits_match(scenario: &str) {
+    let otp = capture_edits(&otp_erl, scenario);
+    let dream = capture_edits(&dream_bin(), scenario);
+    assert_eq!(dream, otp);
+}
+
+#[test]
+fn history_recall_ctrl_p_matches_otp() {
+    assert_edits_match("history");
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(140));
+    }
+
+    /// `timeout`'s DURATION is positional, and most of these chains carry
+    /// `.env("PATH", ...)` and `.env("RUST_LOG", "off")` between the `.arg`
+    /// calls. A scan for the next string literal would read `PATH` as the
+    /// duration; option flags have to be stepped over rather than parsed.
+    #[test]
+    fn only_the_duration_operand_is_read_as_the_bound() {
+        let source = r#"
+#[test]
+fn kills_hard_after_a_grace_period() {
+    let out = Command::new("timeout")
+        .env("RUST_LOG", "off")
+        .arg("-k")
+        .arg("5")
+        .arg("--signal")
+        .arg("KILL")
+        // A comment in the middle of the chain, which these files also have.
+        .arg("45")
+        .arg(binary)
+        .env("PATH", reference_path)
+        .output()
+        .expect("spawn");
+    assert!(out.status.success());
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(45));
+    }
+
+    /// coreutils accepts a unit suffix, and reading `2m` as two seconds would
+    /// under-report by a factor of sixty.
+    #[test]
+    fn a_suffixed_timeout_duration_counts_in_its_unit() {
+        assert_eq!(gnu_timeout_millis("45"), Some(45_000));
+        assert_eq!(gnu_timeout_millis("45s"), Some(45_000));
+        assert_eq!(gnu_timeout_millis("2m"), Some(120_000));
+        assert_eq!(gnu_timeout_millis("1h"), Some(3_600_000));
+        // A fraction counts for nothing rather than being guessed at, and a
+        // bound worth writing as one cannot invert a 180-second cap.
+        assert_eq!(gnu_timeout_millis("0.5"), None);
     }
 
     /// A lifetime is not a char literal. Reading `'a` as one swallows the rest

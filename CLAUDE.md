@@ -399,9 +399,20 @@ tools.
 test whose own wall-clock budgets sum to at least the nextest cap that applies
 to it can never have its own deadline fire, so a wedge reports "test timed out"
 instead of which leg stopped and what the child printed. It is in the integrity
-tier (~0.5s). Nine known offenders are waived in the check with a pointer to
+tier (~0.5s). One known offender is waived in the check with a pointer to
 `docs/process/backlog.md`; `#[ignore]`d tests are exempt because the acceptance
 recipes run them through `cargo test -- --ignored`, under no cap at all.
+
+A `Duration` is not the only way this workspace spells a bound. Eleven
+`crates/dreamvm-cli/tests` files wrap a leg in coreutils `timeout(1)` instead,
+and that argument is a shell string rather than a `from_secs` literal, so those
+tests read as stating no budget at all until the check learned to resolve them.
+It charges the operand once per call to the function or closure that spawns it,
+because sixteen of the seventeen spawns are a helper or a closure below the test
+body. What the check still does NOT judge is how tight a bound is. A `timeout`
+that fires sends a `SIGTERM`, so the leg dies with no output and the assertion
+reads as a broken engine, and telling that apart from a real divergence needs a
+measurement rather than an ordering rule.
 
 An interrupted `cargo xtask` reaps its children rather than orphaning them:
 process groups for bounded children, a signal handler, a parent-death watchdog

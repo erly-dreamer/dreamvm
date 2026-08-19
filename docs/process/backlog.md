@@ -795,6 +795,29 @@ flake means the isolation is incomplete.
   with a scoped `.config/nextest.toml` override only where measurement says the
   work needs it.
 
+- **Three PTY differentials carry a `timeout` backstop sized for a driver that
+  is not theirs.** `run_driver` in
+  `crates/dreamvm-cli/tests/dream_erl_jobcontrol_diff.rs` wraps every leg in one
+  shared `timeout 150`, and its own comment says the 150 is there to clear the
+  SIGSTOP/SIGCONT driver's raised `HARD_CAP` of 120. The other two drivers that
+  helper runs self-cap at 50. So `sigwinch_resize_rewrap_matches_otp` and
+  `ctrl_g_job_control_matches_otp` each budget 300s for legs their own drivers
+  abandon after 50s, and both needed a scoped `.config/nextest.toml` cap that a
+  per-driver backstop would have made unnecessary. Passing the backstop in as a
+  parameter, sized per driver, is the same change `dream_socket_sendfile_diff.rs`
+  already made for the same reason.
+
+  What is missing before choosing the constants is a measurement of the legs
+  themselves. None is recorded: the 150 was derived from a `HARD_CAP`, not from a
+  run, and the sendfile incident is the standing warning against sizing an
+  external `timeout` by arithmetic. It is a `SIGTERM`, so a leg that crosses it
+  dies with no output and the failure reads as a broken engine rather than as a
+  deadline. Measure each driver on an idle host and on a saturated one, in a
+  debug build, before touching the constant. The same question applies to
+  `exit_paths_restore_cooked_tty` (three legs at 130s) and to the two remsh
+  differentials (two legs at 90s over drivers that self-cap at 55), which took
+  scoped caps for the same reason.
+
 - **`dream_plug_bandit_http_cycle_matches_oracle` builds the same `.beam` set
   twice.** It provisions and compiles the Plug/Bandit fixture with the pinned
   Elixir once for the oracle tree and again for the DREAM tree, and the test's
