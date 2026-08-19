@@ -116,20 +116,26 @@ fn native_host_driving_uses_only_semantic_resident_operations() {
     assert!(!take.contains("ProcessTable"));
     assert!(!take.contains("ResidentOps::bind"));
 
+    // Resident authority for a host drive belongs to the kernel, which owns the
+    // resident storage. The attachment store owns opaque payloads and their
+    // order, so it must not name or recover resident storage at all.
     let scheduler = read(workspace_root().join("crates/dreamvm-sched/src/process_kernel.rs"));
     let scheduler_drive = function_body(&scheduler, "pub(crate) fn drive_rust_hosts_with(");
-    assert!(scheduler_drive.contains("self.host_attachments.drive_with(&mut self.table, observe)"));
-    assert!(!scheduler_drive.contains("ResidentOps::bind"));
+    assert_eq!(
+        scheduler_drive.matches("ResidentOps::bind").count(),
+        1,
+        "the kernel must bind resident authority once per host drive"
+    );
+    assert!(scheduler_drive.contains("host.drive(&mut residents)"));
 
     let attachments = read(workspace_root().join("crates/dreamvm-sched/src/host_attachment.rs"));
     let drive = function_body(&attachments, "pub(crate) fn drive_with(");
-    assert_eq!(
-        drive.matches("ResidentOps::bind").count(),
-        1,
-        "the attachment owner must bind resident authority once per host drive"
+    assert!(
+        !drive.contains("ResidentOps") && !drive.contains("ProcessTable"),
+        "the attachment owner must not name or bind resident storage"
     );
-    assert!(drive.contains("host.drive(&mut residents)"));
-    assert!(!drive.contains("host.drive(table)"));
+    assert!(drive.contains("drive(&host_pid, host.as_mut())"));
+    assert!(!drive.contains("host.drive("));
 }
 
 fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {

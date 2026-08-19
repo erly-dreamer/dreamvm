@@ -2,8 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use dreamvm_process::{DirectoryGeneration, ExitReason, ProcessTable, ResidentOps};
-use dreamvm_rust_process::{DriveRustProcess, ExitDisposition};
+use dreamvm_process::{DirectoryGeneration, ExitReason};
+use dreamvm_rust_process::{DriveOutcome, DriveRustProcess, ExitDisposition};
 use dreamvm_term::{Pid, Term, VmIdentityDomain};
 
 use crate::spawn_child::ChildDriveGate;
@@ -623,11 +623,17 @@ impl HostAttachmentStore {
         self.entries.remove(index);
     }
 
-    /// Drive active hosts in insertion order through the current table-backed
-    /// ResidentOps adapter.
+    /// Drive active hosts in insertion order through one caller-supplied
+    /// resident scope.
+    ///
+    /// `drive` owns the resident authority: it decides whether the host may run
+    /// at all (`None` skips it without recording work) and supplies the
+    /// `ResidentOps` scope when it may. The attachment store keeps the exact
+    /// keyed payloads and the insertion order; it holds no resident storage of
+    /// its own and never recovers one.
     pub(crate) fn drive_with(
         &mut self,
-        table: &mut ProcessTable,
+        mut drive: impl FnMut(&Pid, &mut dyn DriveRustProcess) -> Option<DriveOutcome>,
         mut observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(Pid, ExitReason)>) {
         let mut progressed = false;
@@ -636,23 +642,14 @@ impl HostAttachmentStore {
             let HostAttachmentPhase::Active(host) = &mut entry.phase else {
                 continue;
             };
-            if table
-                .get(&entry.pid)
-                .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
-            {
-                continue;
-            }
-            let host_pid = table
-                .get(&entry.pid)
-                .map(|process| process.pid.clone())
-                .expect("installed Rust host must have a resident process");
+            let host_pid = entry.pid.clone();
             dreamvm_resources::async_bif::set_current_pid(host_pid.clone());
             let started = Instant::now();
-            let outcome = {
-                let mut residents = ResidentOps::bind(table, None);
-                host.drive(&mut residents)
-            };
+            let outcome = drive(&host_pid, host.as_mut());
             dreamvm_resources::async_bif::clear_current_pid();
+            let Some(outcome) = outcome else {
+                continue;
+            };
             progressed |= outcome.messages > 0;
             observe(host.type_name(), outcome.messages, started.elapsed());
             if let Some(reason) = outcome.fatal_exit {
@@ -674,6 +671,20 @@ mod tests {
     use dreamvm_rust_process::{DriveOutcome, ExitDisposition};
 
     use super::*;
+
+    /// Bind the fixture's table as the resident scope for one drive pass.
+    fn drive_through(
+        table: &mut dreamvm_process::ProcessTable,
+    ) -> impl FnMut(&Pid, &mut dyn DriveRustProcess) -> Option<DriveOutcome> {
+        move |pid, host| {
+            let process = table.get(pid)?;
+            if process.has_deferred_message_builders() {
+                return None;
+            }
+            let mut residents = dreamvm_process::ResidentOps::bind(table, None);
+            Some(host.drive(&mut residents))
+        }
+    }
 
     struct TestHost {
         pid: Pid,
@@ -700,7 +711,7 @@ mod tests {
             self.name
         }
 
-        fn drive(&mut self, _residents: &mut ResidentOps<'_>) -> DriveOutcome {
+        fn drive(&mut self, _residents: &mut dreamvm_process::ResidentOps<'_>) -> DriveOutcome {
             self.order.lock().expect("drive order lock").push(self.name);
             DriveOutcome {
                 messages: 1,
@@ -812,12 +823,24 @@ mod tests {
 
         assert!(store.pending_matches(&pid, directory, key, &gate));
         assert!(!store.release(&pid, directory, key, &gate));
-        assert!(!store.drive_with(&mut kernel.table, |_, _, _| {}).0);
+        assert!(
+            !store
+                .drive_with(drive_through(&mut kernel.table), |_, _, _| {})
+                .0
+        );
         store.mark_active_gated(&pid, key, &gate);
-        assert!(!store.drive_with(&mut kernel.table, |_, _, _| {}).0);
+        assert!(
+            !store
+                .drive_with(drive_through(&mut kernel.table), |_, _, _| {})
+                .0
+        );
         gate.release();
         assert!(store.release(&pid, directory, key, &gate));
-        assert!(store.drive_with(&mut kernel.table, |_, _, _| {}).0);
+        assert!(
+            store
+                .drive_with(drive_through(&mut kernel.table), |_, _, _| {})
+                .0
+        );
         assert_eq!(*order.lock().expect("drive order lock"), vec!["pending"]);
     }
 
@@ -843,7 +866,7 @@ mod tests {
             second_generation,
         );
 
-        let (progressed, fatal) = store.drive_with(&mut kernel.table, |_, _, _| {});
+        let (progressed, fatal) = store.drive_with(drive_through(&mut kernel.table), |_, _, _| {});
         assert!(progressed);
         assert!(fatal.is_empty());
         assert_eq!(

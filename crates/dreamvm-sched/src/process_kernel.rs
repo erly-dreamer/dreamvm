@@ -5622,7 +5622,20 @@ impl ProcessKernel {
         &mut self,
         observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(DreamPid, ExitReason)>) {
-        self.host_attachments.drive_with(&mut self.table, observe)
+        let table = &mut self.table;
+        self.host_attachments.drive_with(
+            |pid, host| {
+                let process = table
+                    .get(pid)
+                    .expect("installed Rust host must have a resident process");
+                if process.has_deferred_message_builders() {
+                    return None;
+                }
+                let mut residents = ResidentOps::bind(table, None);
+                Some(host.drive(&mut residents))
+            },
+            observe,
+        )
     }
 
     /// Drive the nonresident file-device service under its narrow operation
