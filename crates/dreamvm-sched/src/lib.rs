@@ -117,6 +117,12 @@ compile_error!("enable either the `native-processes` feature or the additive `be
 
 mod host_attachment;
 mod process_kernel;
+// The resident store is the scheduler's selected resident-ownership authority.
+// It is complete and unit-tested, but no production path reaches it yet: the
+// kernel still owns residents through `ProcessTable`. The cutover commit that
+// makes the store the production owner removes this allow with it.
+#[allow(dead_code)]
+mod resident_store;
 mod spawn_child;
 
 #[cfg(feature = "beam")]

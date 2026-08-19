@@ -98,8 +98,9 @@ priority, and scheduler bookkeeping. It deliberately does not contain a second
 live once, in `ProcessTable`.
 
 ADR 0043 selects the replacement ownership contract. The complete boxed
-resident is not implemented, but the typed pending-BEAM-spawn admission slice
-is in production: the process table publishes a `Created` process with its
+resident now exists in `resident_store.rs`, but no production path reaches it:
+the scheduler still owns residents through `ProcessTable`. The typed
+pending-BEAM-spawn admission slice is in production: the process table publishes a `Created` process with its
 detached intent already installed, and the scheduler consumes that intent to
 install a task before making the child runnable. Ordinary parentless direct
 admission also has a bounded production precursor. Checked arity and exact
@@ -123,7 +124,8 @@ representation, root, lifecycle, generation, and density packet. A
 non-cloneable, thread-bound `RunLease` is the only mutable resident authority.
 
 The [physical shape](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
-is now selected, but not implemented. This layer owns one
+is selected, and `resident_store.rs` implements it ahead of the switch that
+opens it to production. This layer owns one
 `HashMap<ResidentKey, SlotId>` plus a stable slot-id arena whose slots contain
 one `Option<Box<ResidentBody>>`, slot generation, intrusive queue links, and
 the exhaustive parked, queued, leased, closing, vacant, or `RecoveryPending`
@@ -143,10 +145,18 @@ resident store rather than one arena or map entry. Normal dispositions
 prevalidate while the body remains armed and end in an infallible consuming
 tail. Armed `Drop` restores the exact slot as `RecoveryPending` without queue
 publication. The owner must restore or close that state before another lease.
+One resident close is a two-phase `CloseTransaction`: the lease claims
+`Closing`, the body's fields are destroyed under per-field containment, the
+directory publishes `Dead`, and the `+P` seat is released exactly once. Peer
+withdrawal is same-owner body access under the current lease with exact queue
+restore. Neither is movement; residency is fixed.
+
 The production switch still must prove VM, PID, directory, route, lifecycle,
 resident, slot, and lease generations, attachment recovery, and final-thread
-terminalization. Arena reservation and shrink policy remain an integrated
-density gate because measured growth left spare geometric capacity.
+terminalization. The arena grows by checked geometric growth and recycles
+vacant slots through a free list, bounded by the `+P` limit the PID directory
+already enforces. Reservation and shrink policy remain an integrated density
+gate because measured growth left spare geometric capacity.
 
 The [ArrivalIngress physical choice](../perf/runs/arrival-ingress-choice-2026-08-11.md)
 also selects a route mutex plus one lazy ingress-state mutex. The latter owns
