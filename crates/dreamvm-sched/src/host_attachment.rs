@@ -57,6 +57,17 @@ impl HostAttachmentKey {
             attachment: HostAttachmentGeneration::INITIAL,
         })
     }
+
+    /// Whether this key still names the exact resident at `directory`.
+    #[allow(dead_code)]
+    pub(crate) fn matches(
+        self,
+        identity_domain: &VmIdentityDomain,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+    ) -> bool {
+        Self::validated(identity_domain, pid, directory) == Some(self)
+    }
 }
 
 enum HostAttachmentPhase {
@@ -99,11 +110,127 @@ pub(crate) struct PreparedHostAttachment {
     gate: ChildDriveGate,
 }
 
+/// One pending host attachment installed behind an admission rollback guard.
+///
+/// Dropping the guard removes the exact entry again and destroys the user
+/// payload contained, so a failed admission never leaves an ownerless host
+/// installed. [`Self::commit`] disarms it once the resident is published.
+#[allow(dead_code)]
+pub(crate) struct CommittedPendingHostAttachment<'store> {
+    store: Option<&'store mut HostAttachmentStore>,
+    key: HostAttachmentKey,
+    pid: Pid,
+}
+
+#[allow(dead_code)]
+impl CommittedPendingHostAttachment<'_> {
+    pub(crate) fn commit(mut self) -> HostAttachmentKey {
+        self.store = None;
+        self.key
+    }
+}
+
+impl Drop for CommittedPendingHostAttachment<'_> {
+    fn drop(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let index = store.entries.iter().position(|entry| {
+            HostAttachmentStore::entry_matches(entry, &self.pid, self.key)
+                && matches!(entry.phase, HostAttachmentPhase::Pending { .. })
+        });
+        let Some(index) = index else {
+            if std::thread::panicking() {
+                return;
+            }
+            panic!("an armed pending host attachment remains installed");
+        };
+        let entry = store.entries.remove(index);
+        let host = match entry.phase {
+            HostAttachmentPhase::Pending { host, .. } => host,
+            _ => unreachable!("the private pending attachment remains pending"),
+        };
+        drop_host_contained(host);
+    }
+}
+
+/// One installed active host that remains private until PID publication.
+///
+/// Drop removes the exact attachment before user payload destruction. The
+/// caller declares the PID publication before this guard and the resident
+/// guard after it, yielding resident, attachment, then `+P` rollback order.
+#[allow(dead_code)]
+pub(crate) struct CommittedActiveHostAttachment<'store> {
+    store: Option<&'store mut HostAttachmentStore>,
+    key: HostAttachmentKey,
+    pid: Pid,
+}
+
+#[allow(dead_code)]
+impl CommittedActiveHostAttachment<'_> {
+    pub(crate) const fn key(&self) -> HostAttachmentKey {
+        self.key
+    }
+
+    pub(crate) fn commit(mut self) -> HostAttachmentKey {
+        self.store = None;
+        self.key
+    }
+}
+
+impl Drop for CommittedActiveHostAttachment<'_> {
+    fn drop(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let index = store.entries.iter().position(|entry| {
+            HostAttachmentStore::entry_matches(entry, &self.pid, self.key)
+                && matches!(entry.phase, HostAttachmentPhase::Active(_))
+        });
+        let Some(index) = index else {
+            if std::thread::panicking() {
+                return;
+            }
+            panic!("an armed private host attachment remains installed");
+        };
+        let entry = store.entries.remove(index);
+        let host = match entry.phase {
+            HostAttachmentPhase::Active(host) => host,
+            _ => unreachable!("the private active attachment remains active"),
+        };
+        drop_host_contained(host);
+    }
+}
+
+/// Destroy one host payload without letting its panic escape a rollback.
+fn drop_host_contained(host: Box<dyn DriveRustProcess>) {
+    let already_panicking = std::thread::panicking();
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(host)));
+    if !already_panicking && let Err(payload) = dropped {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 /// Capacity-complete active host prepared before resident publication.
 pub(crate) struct PreparedActiveHostAttachment {
     key: HostAttachmentKey,
     pid: Pid,
-    host: Box<dyn DriveRustProcess>,
+    host: Option<Box<dyn DriveRustProcess>>,
+}
+
+#[allow(dead_code)]
+impl PreparedActiveHostAttachment {
+    pub(crate) const fn key(&self) -> HostAttachmentKey {
+        self.key
+    }
+}
+
+impl Drop for PreparedActiveHostAttachment {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            drop_host_contained(host);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -209,7 +336,11 @@ impl HostAttachmentStore {
         self.entries
             .try_reserve(1)
             .map_err(|_| HostAttachmentCapacityError)?;
-        Ok(PreparedActiveHostAttachment { key, pid, host })
+        Ok(PreparedActiveHostAttachment {
+            key,
+            pid,
+            host: Some(host),
+        })
     }
 
     #[cfg(test)]
@@ -241,7 +372,7 @@ impl HostAttachmentStore {
     /// control.
     pub(crate) fn install_prepared_active(
         &mut self,
-        prepared: PreparedActiveHostAttachment,
+        mut prepared: PreparedActiveHostAttachment,
     ) -> HostAttachmentKey {
         assert!(
             !self.has_resident(prepared.key.resident),
@@ -249,10 +380,47 @@ impl HostAttachmentStore {
         );
         self.entries.push(HostAttachmentEntry {
             key: prepared.key,
-            pid: prepared.pid,
-            phase: HostAttachmentPhase::Active(prepared.host),
+            pid: prepared.pid.clone(),
+            phase: HostAttachmentPhase::Active(
+                prepared
+                    .host
+                    .take()
+                    .expect("a prepared active host retains its payload"),
+            ),
         });
         prepared.key
+    }
+
+    /// Install one pending host behind an armed private rollback guard.
+    #[allow(dead_code)]
+    pub(crate) fn install_private_pending(
+        &mut self,
+        prepared: PreparedHostAttachment,
+    ) -> CommittedPendingHostAttachment<'_> {
+        let key = prepared.key;
+        let pid = prepared.pid.clone();
+        self.install_pending(prepared);
+        CommittedPendingHostAttachment {
+            store: Some(self),
+            key,
+            pid,
+        }
+    }
+
+    /// Install one active host behind an armed private rollback guard.
+    #[allow(dead_code)]
+    pub(crate) fn install_private_active(
+        &mut self,
+        prepared: PreparedActiveHostAttachment,
+    ) -> CommittedActiveHostAttachment<'_> {
+        let key = prepared.key;
+        let pid = prepared.pid.clone();
+        let _ = self.install_prepared_active(prepared);
+        CommittedActiveHostAttachment {
+            store: Some(self),
+            key,
+            pid,
+        }
     }
 
     /// Extract an exact active root attachment whose body never started.

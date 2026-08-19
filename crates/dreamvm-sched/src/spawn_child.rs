@@ -1669,7 +1669,7 @@ impl<'a> ChildAdmission<'a> {
             core: Some(ChildReceiptCore {
                 pid: Some(staged.pid.clone()),
                 generation: staged.generation,
-                unbound_cleanup: Some(ExactChildCleanup {
+                unbound_cleanup: Some(ChildCleanupRequest {
                     pid: staged.pid,
                     generation: staged.generation,
                     kind: staged.kind,
@@ -2014,7 +2014,7 @@ pub(crate) struct ResidentRuntimeSlot {
 
 struct ResidentRuntimeSlotState {
     phase: ResidentRuntimePhase,
-    cleanup: Option<ExactChildCleanup>,
+    cleanup: Option<ChildCleanupRequest>,
     terminal: StartupTerminalState,
 }
 
@@ -2036,6 +2036,16 @@ pub(crate) struct StartupCloseTicket {
     completed: std::sync::Mutex<bool>,
     changed: tokio::sync::Notify,
     blocked: std::sync::Condvar,
+    runtime_binding: std::sync::Mutex<StartupRuntimeBinding>,
+}
+
+/// The one runtime slot this ticket's startup terminal answers to.
+///
+/// `selected` records a close chosen by the resident owner before the receipt
+/// bound its slot, so the binding side can honour it without a second owner.
+struct StartupRuntimeBinding {
+    slot: Option<std::sync::Weak<ResidentRuntimeSlot>>,
+    selected: Option<ChildCloseReason>,
 }
 
 impl StartupCloseTicket {
@@ -2045,6 +2055,10 @@ impl StartupCloseTicket {
             completed: std::sync::Mutex::new(false),
             changed: tokio::sync::Notify::new(),
             blocked: std::sync::Condvar::new(),
+            runtime_binding: std::sync::Mutex::new(StartupRuntimeBinding {
+                slot: None,
+                selected: None,
+            }),
         }
     }
 
@@ -2069,8 +2083,42 @@ impl StartupCloseTicket {
         }
         *completed = true;
         drop(completed);
+        let runtime_slot = self
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slot
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(slot) = runtime_slot {
+            slot.complete_cleanup_ticket(self);
+        }
         self.changed.notify_one();
         self.blocked.notify_all();
+    }
+
+    /// Bind the one runtime slot that observes this ticket's terminal.
+    ///
+    /// Returns the close a resident owner already selected, if any, so the
+    /// binding side can finish that selection instead of arming a second one.
+    fn bind_runtime_slot(&self, slot: &Arc<ResidentRuntimeSlot>) -> Option<ChildCloseReason> {
+        let mut current = self
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            current.slot.is_none(),
+            "one startup ticket binds one runtime slot"
+        );
+        current.slot = Some(Arc::downgrade(slot));
+        current.selected.clone()
+    }
+
+    fn is_completed(&self) -> bool {
+        *self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn wait_completed(&self) {
@@ -2150,7 +2198,7 @@ enum ResidentRuntimePhase {
 enum RuntimeCloseSelection {
     AwaitingCleanup(Option<Arc<ResidentRuntime>>),
     Bound {
-        cleanup: ExactChildCleanup,
+        cleanup: ChildCleanupRequest,
         runtime: Option<Arc<ResidentRuntime>>,
     },
 }
@@ -2183,7 +2231,120 @@ impl ResidentRuntimeSlotState {
     }
 }
 
-struct ExactChildCleanup {
+/// Resident-owned startup terminal for one exact pending child.
+///
+/// The resident holds this half and is therefore the only terminal owner. The
+/// body-side receipt retains only the corresponding [`ChildCleanupRequest`],
+/// so a receipt can ask for cleanup but can never become a second owner.
+///
+/// The resident that owns it is the scheduler-local resident store, which is
+/// not yet the production owner; only tests construct this half today.
+#[allow(dead_code)]
+pub(crate) struct ExactChildCleanup {
+    pid: Pid,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+    ticket: Arc<StartupCloseTicket>,
+    runtime: Option<Arc<ResidentRuntime>>,
+}
+
+/// Which side won the one-shot race between startup completion and close.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartupTerminalSelection {
+    CloseSelected,
+    ReadyWon,
+}
+
+enum RuntimeTerminalSelection {
+    CloseSelected(Option<Arc<ResidentRuntime>>),
+    ReadyWon,
+}
+
+#[allow(dead_code)]
+impl ExactChildCleanup {
+    pub(crate) fn new(pid: Pid, generation: DirectoryGeneration, kind: ChildExecutionKind) -> Self {
+        Self {
+            pid,
+            generation,
+            kind,
+            ticket: Arc::new(StartupCloseTicket::new()),
+            runtime: None,
+        }
+    }
+
+    /// Mint the one receipt-side request handle for this terminal.
+    pub(crate) fn request(
+        &self,
+        sender: std::sync::mpsc::Sender<SpawnChildRequest>,
+    ) -> ChildCleanupRequest {
+        ChildCleanupRequest {
+            pid: self.pid.clone(),
+            generation: self.generation,
+            kind: self.kind,
+            sender,
+            ticket: Arc::clone(&self.ticket),
+        }
+    }
+
+    pub(crate) fn matches_request(&self, request: &ChildCleanupRequest) -> bool {
+        self.pid == request.pid
+            && self.generation == request.generation
+            && self.kind == request.kind
+            && Arc::ptr_eq(&self.ticket, &request.ticket)
+    }
+
+    pub(crate) fn matches(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+    ) -> bool {
+        self.pid == *pid && self.generation == generation && self.kind == kind
+    }
+
+    pub(crate) fn complete(self) {
+        self.ticket.complete();
+    }
+
+    /// Select the matching runtime-slot terminal before the PID close claim.
+    ///
+    /// The exact cleanup remains the sole terminal owner. This only consumes
+    /// the receipt-side request and any installed runtime so no waiter can
+    /// remain `Armed` after the resident begins its one-way close.
+    pub(crate) fn select_runtime_terminal(
+        &mut self,
+        reason: dreamvm_process::ExitReason,
+    ) -> Result<StartupTerminalSelection, ()> {
+        let mut binding = self
+            .ticket
+            .runtime_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let selected = ChildCloseReason::from_exit_reason(reason);
+        let slot = binding.slot.as_ref().and_then(std::sync::Weak::upgrade);
+        let Some(slot) = slot else {
+            binding.selected.get_or_insert(selected);
+            return Ok(StartupTerminalSelection::CloseSelected);
+        };
+        match slot.select_exact_cleanup_terminal(&self.ticket, selected.clone())? {
+            RuntimeTerminalSelection::CloseSelected(runtime) => {
+                binding.selected.get_or_insert(selected);
+                self.runtime = runtime;
+                Ok(StartupTerminalSelection::CloseSelected)
+            }
+            RuntimeTerminalSelection::ReadyWon => Ok(StartupTerminalSelection::ReadyWon),
+        }
+    }
+
+    pub(crate) fn drop_runtime_contained(&mut self) -> std::thread::Result<()> {
+        let runtime = self.runtime.take();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(runtime)))
+    }
+}
+
+/// Move-only request handle for the resident-owned startup terminal.
+pub(crate) struct ChildCleanupRequest {
     pid: Pid,
     generation: DirectoryGeneration,
     kind: ChildExecutionKind,
@@ -2191,7 +2352,7 @@ struct ExactChildCleanup {
     ticket: Arc<StartupCloseTicket>,
 }
 
-impl ExactChildCleanup {
+impl ChildCleanupRequest {
     fn close(self) {
         self.close_with_reason(ChildCloseReason::Kill);
     }
@@ -2261,6 +2422,84 @@ impl Drop for ResidentRuntimeInstallation {
 }
 
 impl ResidentRuntimeSlot {
+    /// Take this slot's half of the one-shot startup terminal for `ticket`.
+    ///
+    /// The resident owner calls this before its PID close claim. A slot that
+    /// already reached `Ready` wins, and the resident keeps the process alive
+    /// through the ordinary exit path instead.
+    fn select_exact_cleanup_terminal(
+        &self,
+        ticket: &Arc<StartupCloseTicket>,
+        reason: ChildCloseReason,
+    ) -> Result<RuntimeTerminalSelection, ()> {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let StartupTerminalState::Closing(selected) = &slot.terminal {
+            return Arc::ptr_eq(&selected.ticket, ticket)
+                .then_some(RuntimeTerminalSelection::CloseSelected(None))
+                .ok_or(());
+        }
+        if matches!(slot.terminal, StartupTerminalState::Ready) {
+            return Ok(RuntimeTerminalSelection::ReadyWon);
+        }
+        if !slot.is_armed()
+            || slot
+                .cleanup
+                .as_ref()
+                .is_none_or(|cleanup| !Arc::ptr_eq(&cleanup.ticket, ticket))
+        {
+            return Err(());
+        }
+        let runtime = match std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Closed) {
+            ResidentRuntimePhase::Installed { runtime, .. }
+            | ResidentRuntimePhase::Released { runtime } => Some(runtime),
+            ResidentRuntimePhase::Waiting
+            | ResidentRuntimePhase::Taken
+            | ResidentRuntimePhase::Closed => None,
+        };
+        let cleanup = slot
+            .cleanup
+            .take()
+            .expect("an exact runtime terminal retains its request handle");
+        slot.terminal = StartupTerminalState::Closing(SelectedChildClose {
+            reason,
+            ticket: Arc::clone(ticket),
+        });
+        drop(slot);
+        drop(cleanup);
+        Ok(RuntimeTerminalSelection::CloseSelected(runtime))
+    }
+
+    /// Release slot-held startup state once the resident finished cleanup.
+    fn complete_cleanup_ticket(&self, ticket: &StartupCloseTicket) {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = matches!(
+            &slot.terminal,
+            StartupTerminalState::Closing(selected)
+                if std::ptr::eq(Arc::as_ptr(&selected.ticket), ticket)
+        );
+        if !matches {
+            return;
+        }
+        let runtime = match std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Closed) {
+            ResidentRuntimePhase::Installed { runtime, .. }
+            | ResidentRuntimePhase::Released { runtime } => Some(runtime),
+            ResidentRuntimePhase::Waiting
+            | ResidentRuntimePhase::Taken
+            | ResidentRuntimePhase::Closed => None,
+        };
+        slot.cleanup.take();
+        drop(slot);
+        drop(runtime);
+        self.changed.notify_one();
+        self.blocked.notify_all();
+    }
+
     fn matches_exact(&self, pid: &Pid, generation: DirectoryGeneration) -> bool {
         let slot = self
             .state
@@ -2271,7 +2510,8 @@ impl ResidentRuntimeSlot {
             .is_some_and(|cleanup| cleanup.pid == *pid && cleanup.generation == generation)
     }
 
-    fn bind_cleanup(&self, cleanup: ExactChildCleanup) -> Result<(), ChildReadyError> {
+    fn bind_cleanup(self: &Arc<Self>, cleanup: ChildCleanupRequest) -> Result<(), ChildReadyError> {
+        let ticket = Arc::clone(&cleanup.ticket);
         let mut slot = self
             .state
             .lock()
@@ -2281,6 +2521,23 @@ impl ResidentRuntimeSlot {
             && slot.is_armed()
         {
             slot.cleanup = Some(cleanup);
+            drop(slot);
+            let selected = ticket.bind_runtime_slot(self);
+            if let Some(reason) = selected {
+                let RuntimeTerminalSelection::CloseSelected(runtime) = self
+                    .select_exact_cleanup_terminal(&ticket, reason)
+                    .expect("a preselected unbound terminal matches its exact cleanup")
+                else {
+                    unreachable!("a preselected close cannot lose to ready before binding")
+                };
+                drop(runtime);
+                if ticket.is_completed() {
+                    self.complete_cleanup_ticket(&ticket);
+                }
+                self.changed.notify_one();
+                self.blocked.notify_all();
+                return Err(ChildReadyError::ActivationFailed);
+            }
             return Ok(());
         }
         let reason = match &slot.terminal {
@@ -2840,7 +3097,7 @@ impl ChildActivationWiring {
 struct ChildReceiptCore {
     pid: Option<Pid>,
     generation: DirectoryGeneration,
-    unbound_cleanup: Option<ExactChildCleanup>,
+    unbound_cleanup: Option<ChildCleanupRequest>,
     ready_link: Option<ReadyLinkAuthority>,
     deferred_fiber_init: bool,
     runtime: Option<Arc<ResidentRuntime>>,
@@ -3282,6 +3539,30 @@ mod tests {
         Arc<ResidentRuntimeSlot>,
         std::sync::mpsc::Receiver<SpawnChildRequest>,
     ) {
+        let (slot, _cleanup, receiver) = armed_slot_and_cleanup(make_kind);
+        (slot, receiver)
+    }
+
+    fn armed_slot_and_cleanup(
+        make_kind: impl FnOnce(&crate::ProcessKernel, &Pid, DirectoryGeneration) -> ChildExecutionKind,
+    ) -> (
+        Arc<ResidentRuntimeSlot>,
+        ExactChildCleanup,
+        std::sync::mpsc::Receiver<SpawnChildRequest>,
+    ) {
+        let (slot, cleanup, request, receiver) = unbound_startup_terminal(make_kind);
+        assert!(slot.bind_cleanup(request).is_ok());
+        (slot, cleanup, receiver)
+    }
+
+    fn unbound_startup_terminal(
+        make_kind: impl FnOnce(&crate::ProcessKernel, &Pid, DirectoryGeneration) -> ChildExecutionKind,
+    ) -> (
+        Arc<ResidentRuntimeSlot>,
+        ExactChildCleanup,
+        ChildCleanupRequest,
+        std::sync::mpsc::Receiver<SpawnChildRequest>,
+    ) {
         let mut kernel = crate::ProcessKernel::new();
         let pid = kernel.process_table_mut().spawn(SpawnOpts::default());
         let generation = kernel
@@ -3291,6 +3572,8 @@ mod tests {
             .expect("a resident test PID has one directory generation");
         let kind = make_kind(&kernel, &pid, generation);
         let (sender, receiver) = std::sync::mpsc::channel();
+        let cleanup = ExactChildCleanup::new(pid, generation, kind);
+        let request = cleanup.request(sender);
         let slot = Arc::new(ResidentRuntimeSlot {
             state: std::sync::Mutex::new(ResidentRuntimeSlotState {
                 phase: ResidentRuntimePhase::Waiting,
@@ -3300,17 +3583,88 @@ mod tests {
             changed: tokio::sync::Notify::new(),
             blocked: std::sync::Condvar::new(),
         });
+        (slot, cleanup, request, receiver)
+    }
+
+    #[test]
+    fn a_ready_startup_wins_the_terminal_over_a_later_resident_close() {
+        let (slot, mut cleanup, _requests) = armed_slot_and_cleanup(|kernel, pid, generation| {
+            ChildExecutionKind::RustHost(
+                HostAttachmentKey::validated(
+                    kernel.process_table().identity_domain(),
+                    pid,
+                    generation,
+                )
+                .expect("the test PID belongs to its kernel"),
+            )
+        });
+        assert!(slot.accept_ready());
+        assert!(matches!(
+            cleanup.select_runtime_terminal(dreamvm_process::ExitReason::Kill),
+            Ok(StartupTerminalSelection::ReadyWon)
+        ));
         assert!(
-            slot.bind_cleanup(ExactChildCleanup {
-                pid,
-                generation,
-                kind,
-                sender,
-                ticket: Arc::new(StartupCloseTicket::new()),
-            })
-            .is_ok()
+            cleanup
+                .ticket
+                .runtime_binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .selected
+                .is_none(),
+            "ready does not arm a second startup terminal"
         );
-        (slot, receiver)
+        assert!(!cleanup.ticket.is_completed());
+    }
+
+    #[test]
+    fn a_resident_close_selection_takes_the_terminal_before_ready() {
+        let (slot, mut cleanup, _requests) = armed_slot_and_cleanup(|kernel, pid, generation| {
+            ChildExecutionKind::RustHost(
+                HostAttachmentKey::validated(
+                    kernel.process_table().identity_domain(),
+                    pid,
+                    generation,
+                )
+                .expect("the test PID belongs to its kernel"),
+            )
+        });
+        assert!(matches!(
+            cleanup.select_runtime_terminal(dreamvm_process::ExitReason::Kill),
+            Ok(StartupTerminalSelection::CloseSelected)
+        ));
+        assert!(
+            !slot.accept_ready(),
+            "a selected close leaves no armed startup for ready"
+        );
+        assert!(!cleanup.ticket.is_completed());
+        cleanup.complete();
+    }
+
+    #[test]
+    fn an_unbound_close_selection_refuses_the_later_runtime_binding() {
+        let (slot, mut cleanup, request, _requests) =
+            unbound_startup_terminal(|kernel, pid, generation| {
+                ChildExecutionKind::RustHost(
+                    HostAttachmentKey::validated(
+                        kernel.process_table().identity_domain(),
+                        pid,
+                        generation,
+                    )
+                    .expect("the test PID belongs to its kernel"),
+                )
+            });
+        assert!(matches!(
+            cleanup.select_runtime_terminal(dreamvm_process::ExitReason::Kill),
+            Ok(StartupTerminalSelection::CloseSelected)
+        ));
+        assert!(matches!(
+            slot.bind_cleanup(request),
+            Err(ChildReadyError::ActivationFailed)
+        ));
+        assert!(
+            !slot.accept_ready(),
+            "a preselected close survives its late binding"
+        );
     }
 
     fn pending_receipt_with_config(
