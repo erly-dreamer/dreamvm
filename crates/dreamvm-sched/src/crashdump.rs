@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use dreamvm_logging::crashdump::{
     EtsTableInfo, MemoryStats, ModuleInfo, PortInfo, ProcessInfo, SchedulerInfo,
 };
-use dreamvm_process::ResidentOps;
 use dreamvm_term::Pid;
 
 use crate::{Environment, Scheduler, SchedulerId};
@@ -395,10 +394,9 @@ impl Scheduler {
     /// The call-scoped capability is dropped before the task pool is read, so
     /// current-function rendering cannot regain resident-table authority.
     fn local_crashdump_snapshot(&mut self) -> LocalSnapshot {
-        let (resident_pids, process_snapshots) = {
-            let residents = ResidentOps::bind(&mut self.kernel.table, None);
-            (residents.resident_pids(), residents.process_snapshots())
-        };
+        let (resident_pids, process_snapshots) = self
+            .kernel
+            .with_resident_ops(|residents| (residents.resident_pids(), residents.process_snapshots()));
         let current_functions = self.crashdump_current_functions(&resident_pids);
         let processes = process_snapshots
             .into_iter()

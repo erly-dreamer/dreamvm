@@ -5,7 +5,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{
-    DistMonitorTarget, ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable, ResidentOps,
+    DistMonitorTarget, ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable,
 };
 use dreamvm_resources::{DistMonitorObject, DistMonitorRecipient};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
@@ -51,17 +51,18 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
 /// process from the table.
 ///
 /// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
-pub(super) fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &DreamPid, reason: Term) {
+pub(super) fn maybe_emit_exit_trace(kernel: &mut crate::process_kernel::ProcessKernel, pid: &DreamPid, reason: Term) {
     use dreamvm_bif_erlang::trace::{emit_exit_event, process_trace_pair};
     use dreamvm_trace::flags::TRACE_PROCS;
 
-    let mut resident_ops = ResidentOps::bind(table, None);
-    let (tf, tracer) = process_trace_pair(&resident_ops, pid);
-    if tf & TRACE_PROCS == 0 {
-        return;
-    }
-    let Some(tracer_pid) = tracer else { return };
-    emit_exit_event(&mut resident_ops, pid, &tracer_pid, reason);
+    kernel.with_resident_ops(|residents| {
+        let (tf, tracer) = process_trace_pair(residents, pid);
+        if tf & TRACE_PROCS == 0 {
+            return;
+        }
+        let Some(tracer_pid) = tracer else { return };
+        emit_exit_event(&mut *residents, pid, &tracer_pid, reason);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -91,7 +92,7 @@ pub(super) fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &DreamPid, re
 ///
 /// OTP: `trace_sched` / `trace_sched_session` in `erl_trace.c:703`.
 pub(super) fn sched_trace_hook(
-    table: &mut ProcessTable,
+    kernel: &mut crate::process_kernel::ProcessKernel,
     pid: &DreamPid,
     module: &DreamModule,
     ip: usize,
@@ -99,8 +100,7 @@ pub(super) fn sched_trace_hook(
     use dreamvm_bif_erlang::trace::process_trace_pair;
     use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
-    let resident_ops = ResidentOps::bind(table, None);
-    let (tf, tracer) = process_trace_pair(&resident_ops, pid);
+    let (tf, tracer) = kernel.with_resident_ops(|residents| process_trace_pair(residents, pid));
     let running = tf & TRACE_SCHED != 0;
     let exiting = tf & TRACE_SCHED_EXIT != 0;
     if !running && !exiting {

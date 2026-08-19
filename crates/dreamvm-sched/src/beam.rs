@@ -105,7 +105,7 @@ use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
 use dreamvm_process::{
-    DistMonitorTarget, ExitReason, ProcessStatus, ProcessTable, RegName, ResidentOps,
+    DistMonitorTarget, ExitReason, ProcessStatus, ProcessTable, RegName,
 };
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
@@ -1798,16 +1798,19 @@ impl Scheduler {
                 ),
             ])
         };
-        let mut residents = ResidentOps::bind(&mut self.kernel.table, None);
-        for pid in subscribers {
-            let Some(local_pid) = residents.resident_pid(&pid) else {
-                continue;
-            };
-            let target = Term::pid(local_pid);
-            if let Err(error) = residents.deliver_send(&pid, &target, &message(), true) {
-                tracing::warn!("failed to deliver {{init, started}} to a parked shell: {error:?}");
+        self.kernel.with_resident_ops(|residents| {
+            for pid in subscribers {
+                let Some(local_pid) = residents.resident_pid(&pid) else {
+                    continue;
+                };
+                let target = Term::pid(local_pid);
+                if let Err(error) = residents.deliver_send(&pid, &target, &message(), true) {
+                    tracing::warn!(
+                        "failed to deliver {{init, started}} to a parked shell: {error:?}"
+                    );
+                }
             }
-        }
+        });
     }
 
     /// BEAM-visible scalar settings owned by this VM.
@@ -2607,8 +2610,7 @@ impl Scheduler {
         // is reported as a BEAM process whose module went missing.
         let native_host_pids = self.kernel.rust_host_pids();
         let fiber_pids = self.kernel.fiber_pids();
-        let mut snapshots = {
-            let residents = ResidentOps::bind(&mut self.kernel.table, None);
+        let mut snapshots = self.kernel.with_resident_ops(|residents| {
             residents
                 .resident_pids()
                 .into_iter()
@@ -2656,7 +2658,7 @@ impl Scheduler {
                     }
                 })
                 .collect::<Vec<_>>()
-        };
+        });
         // Deterministic order so a wedge reproduction reads the same way
         // across runs.
         snapshots.sort_by_key(|row| row.listed_pid.id());
@@ -3076,8 +3078,8 @@ impl Scheduler {
     /// method's backing owner.
     #[doc(hidden)]
     pub fn native_registration_validation_caller(&mut self) -> Option<DreamPid> {
-        let residents = ResidentOps::bind(&mut self.kernel.table, None);
-        residents.resident_pids().into_iter().next()
+        self.kernel
+            .with_resident_ops(|residents| residents.resident_pids().into_iter().next())
     }
 
     /// Borrow the identity domain shared by every component of this VM.
@@ -3865,10 +3867,9 @@ impl Scheduler {
         }
 
         let application_masters = self.running_application_masters();
-        let exit_watch = {
-            let residents = ResidentOps::bind(&mut self.kernel.table, None);
-            residents.resident_exit_watch()
-        };
+        let exit_watch = self
+            .kernel
+            .with_resident_ops(|residents| residents.resident_exit_watch());
         !exit_watch.all_absent(&application_masters)
     }
 

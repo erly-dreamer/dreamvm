@@ -459,7 +459,7 @@ impl Scheduler {
     /// borrows while a `&mut Task` from `self.pool` is live. Gated on an attached
     /// profiler so the no-profiler common case pays one relaxed atomic-bool load.
     fn profile_scheduler_busy_edge(
-        table: &mut dreamvm_process::ProcessTable,
+        kernel: &mut crate::process_kernel::ProcessKernel,
         env: &crate::Environment,
         scheduler_id: u32,
         active_flag: &mut bool,
@@ -473,13 +473,15 @@ impl Scheduler {
             .active_scheduler_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        dreamvm_bif_erlang::system_profile::emit_scheduler(
-            &env.vm_registries,
-            &mut ResidentOps::bind(table, None),
-            scheduler_id,
-            "active",
-            no_scheds,
-        );
+        kernel.with_resident_ops(|residents| {
+            dreamvm_bif_erlang::system_profile::emit_scheduler(
+                &env.vm_registries,
+                residents,
+                scheduler_id,
+                "active",
+                no_scheds,
+            );
+        });
         *active_flag = true;
     }
 
@@ -492,7 +494,7 @@ impl Scheduler {
     /// count: the decrement always pairs with the earlier increment. When no
     /// profiler is attached `emit_scheduler` self-suppresses the message.
     fn profile_scheduler_idle_edge(
-        table: &mut dreamvm_process::ProcessTable,
+        kernel: &mut crate::process_kernel::ProcessKernel,
         env: &crate::Environment,
         scheduler_id: u32,
         active_flag: &mut bool,
@@ -504,13 +506,15 @@ impl Scheduler {
             .active_scheduler_count
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
             .saturating_sub(1);
-        dreamvm_bif_erlang::system_profile::emit_scheduler(
-            &env.vm_registries,
-            &mut ResidentOps::bind(table, None),
-            scheduler_id,
-            "inactive",
-            no_scheds,
-        );
+        kernel.with_resident_ops(|residents| {
+            dreamvm_bif_erlang::system_profile::emit_scheduler(
+                &env.vm_registries,
+                residents,
+                scheduler_id,
+                "inactive",
+                no_scheds,
+            );
+        });
         *active_flag = false;
     }
 
@@ -573,32 +577,31 @@ impl Scheduler {
     /// proxy would silence every later emulator report.
     fn resolve_system_logger(&mut self) -> Option<DreamPid> {
         let atom_table = &self.env.atom_table;
-        let residents = ResidentOps::bind(&mut self.kernel.table, None);
-        let registered_logger = |residents: &ResidentOps<'_>| -> Option<DreamPid> {
-            let logger = atom_table.intern("logger").ok()?;
-            match residents.whereis_name(&logger)? {
-                dreamvm_process::RegName::Pid(pid) => Some(pid),
-                // The emulator enqueues into a mailbox; a port registered under
-                // this name is not a system-logger destination.
-                dreamvm_process::RegName::Port(_) => None,
-            }
-        };
-        let flag = self.env.vm_registries.system_flags.system_logger();
-        match flag.view() {
-            ReprView::Pid(pid) if residents.is_alive_observed(pid) => Some(pid.clone()),
-            ReprView::Pid(_) => {
-                self.env
-                    .vm_registries
-                    .system_flags
-                    .swap_system_logger(&Term::atom(
+        let system_flags = &self.env.vm_registries.system_flags;
+        let flag = system_flags.system_logger();
+        self.kernel.with_resident_ops(|residents| {
+            let registered_logger = |residents: &ResidentOps<'_>| -> Option<DreamPid> {
+                let logger = atom_table.intern("logger").ok()?;
+                match residents.whereis_name(&logger)? {
+                    dreamvm_process::RegName::Pid(pid) => Some(pid),
+                    // The emulator enqueues into a mailbox; a port registered
+                    // under this name is not a system-logger destination.
+                    dreamvm_process::RegName::Port(_) => None,
+                }
+            };
+            match flag.view() {
+                ReprView::Pid(pid) if residents.is_alive_observed(pid) => Some(pid.clone()),
+                ReprView::Pid(_) => {
+                    system_flags.swap_system_logger(&Term::atom(
                         erly_symbols::Atom::from_utf8(b"logger").expect("static atom"),
                     ));
-                registered_logger(&residents)
+                    registered_logger(residents)
+                }
+                ReprView::Atom(a) if a.atom().as_str() == "logger" => registered_logger(residents),
+                // `undefined`, or anything `system_flag` could not have stored.
+                _ => None,
             }
-            ReprView::Atom(a) if a.atom().as_str() == "logger" => registered_logger(&residents),
-            // `undefined`, or anything `system_flag` could not have stored.
-            _ => None,
-        }
+        })
     }
 
     /// Emit the emulator-level uncaught-error log event for a dying process.
@@ -644,15 +647,14 @@ impl Scheduler {
         // The dying process's identity: the `~p` argument, the metadata `pid`,
         // and its group leader. A process that never had one explicitly set is
         // its own group leader, matching `erlang:group_leader/0`'s fallback.
-        let (pid_term, gl_term) = {
-            let residents = ResidentOps::bind(&mut self.kernel.table, None);
-            let Some(pid) = residents.resident_pid(erl_pid) else {
-                return;
-            };
+        let Some((pid_term, gl_term)) = self.kernel.with_resident_ops(|residents| {
+            let pid = residents.resident_pid(erl_pid)?;
             let gl = residents
                 .group_leader(erl_pid)
                 .unwrap_or_else(|| pid.clone());
-            (Term::from(pid), Term::from(gl))
+            Some((Term::from(pid), Term::from(gl)))
+        }) else {
+            return;
         };
 
         // The node-qualified format is not cosmetic: OTP switches on
@@ -713,7 +715,8 @@ impl Scheduler {
             args_list,
             meta,
         ]);
-        ResidentOps::bind(&mut self.kernel.table, None).deliver_routed(&target, message);
+        self.kernel
+            .with_resident_ops(|residents| residents.deliver_routed(&target, message));
     }
 
     /// Spawn a new process that will execute `entry` against `module`.
@@ -944,7 +947,7 @@ impl Scheduler {
         dreamvm_resources::blocking_pool::set_current(Arc::clone(
             &self.env.vm_registries.blocking_pool,
         ));
-        maybe_emit_exit_trace(&mut self.kernel.table, pid, reason);
+        maybe_emit_exit_trace(&mut self.kernel, pid, reason);
         dreamvm_bif_erlang::restore_current_vm(previous);
     }
 
@@ -1931,7 +1934,7 @@ impl Scheduler {
                             // slot. Covers both the Drained park and the halt-drain return
                             // below (a halting scheduler is going permanently idle).
                             Self::profile_scheduler_idle_edge(
-                                &mut self.kernel.table,
+                                &mut self.kernel,
                                 &self.env,
                                 self.id.get(),
                                 &mut self.sched_profile_active,
@@ -2165,24 +2168,17 @@ impl Scheduler {
             // If the slot-boundary shape moves, keep these two emit points at
             // the true schedule-in and schedule-out edges.
             let sched_hook = if task.interp.trace_flags & SCHED_TRACE_FLAGS != 0 {
-                sched_trace_hook(
-                    &mut self.kernel.table,
-                    &erl_pid,
-                    &task.module,
-                    task.interp.ip,
-                )
+                sched_trace_hook(&mut self.kernel, &erl_pid, &task.module, task.interp.ip)
             } else {
                 None
             };
             if let Some((tracer, exiting, mfa)) = sched_hook {
                 let what = if exiting { "in_exiting" } else { "in" };
-                dreamvm_bif_erlang::trace::emit_sched_event(
-                    &mut ResidentOps::bind(&mut self.kernel.table, None),
-                    &erl_pid,
-                    &tracer,
-                    what,
-                    mfa,
-                );
+                self.kernel.with_resident_ops(|residents| {
+                    dreamvm_bif_erlang::trace::emit_sched_event(
+                        residents, &erl_pid, &tracer, what, mfa,
+                    );
+                });
             }
 
             // system_profile(runnable_procs / scheduler) schedule-IN hook.
@@ -2223,13 +2219,16 @@ impl Scheduler {
                     .as_deref()
                     .unwrap_or(&*task.module);
                 let where_term = mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table);
-                dreamvm_bif_erlang::system_profile::emit_runnable_proc(
-                    &self.env.vm_registries,
-                    &mut ResidentOps::bind(&mut self.kernel.table, None),
-                    &erl_pid,
-                    "active",
-                    where_term,
-                );
+                let vm_registries = &self.env.vm_registries;
+                self.kernel.with_resident_ops(|residents| {
+                    dreamvm_bif_erlang::system_profile::emit_runnable_proc(
+                        vm_registries,
+                        residents,
+                        &erl_pid,
+                        "active",
+                        where_term,
+                    );
+                });
                 task.profile_runnable = true;
             }
             // system_profile(_, [scheduler]) busy edge: this scheduler thread is
@@ -2239,7 +2238,7 @@ impl Scheduler {
             // The paired `inactive` fires at the Drained park above.
             if !continuation_slot {
                 Self::profile_scheduler_busy_edge(
-                    &mut self.kernel.table,
+                    &mut self.kernel,
                     &self.env,
                     self.id.get(),
                     &mut self.sched_profile_active,
@@ -2581,16 +2580,14 @@ impl Scheduler {
             // the loop changes.
             if let Some(module) = post_sched_trace_module.as_ref()
                 && let Some((tracer, exiting, mfa)) =
-                    sched_trace_hook(&mut self.kernel.table, &erl_pid, module, post_slot_ip)
+                    sched_trace_hook(&mut self.kernel, &erl_pid, module, post_slot_ip)
             {
                 let what = if exiting { "out_exiting" } else { "out" };
-                dreamvm_bif_erlang::trace::emit_sched_event(
-                    &mut ResidentOps::bind(&mut self.kernel.table, None),
-                    &erl_pid,
-                    &tracer,
-                    what,
-                    mfa,
-                );
+                self.kernel.with_resident_ops(|residents| {
+                    dreamvm_bif_erlang::trace::emit_sched_event(
+                        residents, &erl_pid, &tracer, what, mfa,
+                    );
+                });
             }
 
             // system_profile(runnable_procs / scheduler) schedule-OUT hook.
@@ -2634,13 +2631,16 @@ impl Scheduler {
                         .as_deref()
                         .unwrap_or(&*task.module);
                     let where_term = mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table);
-                    dreamvm_bif_erlang::system_profile::emit_runnable_proc(
-                        &self.env.vm_registries,
-                        &mut ResidentOps::bind(&mut self.kernel.table, None),
-                        &erl_pid,
-                        "inactive",
-                        where_term,
-                    );
+                    let vm_registries = &self.env.vm_registries;
+                    self.kernel.with_resident_ops(|residents| {
+                        dreamvm_bif_erlang::system_profile::emit_runnable_proc(
+                            vm_registries,
+                            residents,
+                            &erl_pid,
+                            "inactive",
+                            where_term,
+                        );
+                    });
                 }
             }
             // The scheduler `inactive` edge is NOT emitted here (per process slot):
@@ -3321,18 +3321,20 @@ impl Scheduler {
                     // recorded; an explicit `erlang:garbage_collect/0,1` or a
                     // pure allocation-pressure trigger has none, so 0 -- the same
                     // value OTP reports for `erts_garbage_collect(p, 0, ...)`.
-                    emit_gc_event(
-                        &mut ResidentOps::bind(&mut self.kernel.table, None),
-                        &erl_pid,
-                        tracer_pid,
-                        if major_sweep {
-                            "gc_major_start"
-                        } else {
-                            "gc_minor_start"
-                        },
-                        heap_capacity_request.unwrap_or(0),
-                        &gc_snapshot.gc_info,
-                    );
+                    self.kernel.with_resident_ops(|residents| {
+                        emit_gc_event(
+                            residents,
+                            &erl_pid,
+                            tracer_pid,
+                            if major_sweep {
+                                "gc_major_start"
+                            } else {
+                                "gc_minor_start"
+                            },
+                            heap_capacity_request.unwrap_or(0),
+                            &gc_snapshot.gc_info,
+                        );
+                    });
                 }
                 // The trace delivery above is a runtime mutation. In
                 // particular, a process tracing itself can gain an on-heap
@@ -3994,18 +3996,20 @@ impl Scheduler {
                         heap_before_gc.saturating_add(gc_snapshot.gc_info.old_heap_size);
                     let live_after = after.heap_size.saturating_add(after.old_heap_size);
                     let reclaimed = live_before.saturating_sub(live_after);
-                    emit_gc_event(
-                        &mut ResidentOps::bind(&mut self.kernel.table, None),
-                        &erl_pid,
-                        tracer_pid,
-                        if major_sweep {
-                            "gc_major_end"
-                        } else {
-                            "gc_minor_end"
-                        },
-                        reclaimed,
-                        &after,
-                    );
+                    self.kernel.with_resident_ops(|residents| {
+                        emit_gc_event(
+                            residents,
+                            &erl_pid,
+                            tracer_pid,
+                            if major_sweep {
+                                "gc_major_end"
+                            } else {
+                                "gc_minor_end"
+                            },
+                            reclaimed,
+                            &after,
+                        );
+                    });
                 }
 
                 // Truncate y_stack latent slots: anything above y_gc_extent is

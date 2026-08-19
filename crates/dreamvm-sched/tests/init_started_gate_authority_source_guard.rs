@@ -89,7 +89,7 @@ fn scheduler_owns_gate_linearization_and_resident_delivery() {
     );
     for required in [
         "self.env.init_started_gate.mark_started()",
-        "ResidentOps::bind(&mut self.kernel.table, None)",
+        "self.kernel.with_resident_ops(",
         "residents.resident_pid(&pid)",
         "residents.deliver_send(&pid, &target, &message(), true)",
         "Term::tuple",
@@ -105,7 +105,7 @@ fn scheduler_owns_gate_linearization_and_resident_delivery() {
     assert!(!complete.contains("process_table_mut()"));
 
     let mark = complete.find("mark_started()").unwrap();
-    let bind = complete.find("ResidentOps::bind").unwrap();
+    let bind = complete.find("with_resident_ops").unwrap();
     let validate = complete.find("residents.resident_pid").unwrap();
     let deliver = complete.find("residents.deliver_send").unwrap();
     assert!(mark < bind && bind < validate && validate < deliver);

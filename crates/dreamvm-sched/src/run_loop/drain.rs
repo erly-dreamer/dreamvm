@@ -25,7 +25,7 @@ use dreamvm_process::{
     OffVmRemoteChannelTarget, OutgoingMonitorTarget, PendingDistDemonitor, PendingDistExit,
     PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSend,
     PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor, PidRouteRelation,
-    ProcessStatus, RegName, ResidentOps, ResolvedPidRoute, ResolvedPidRouteState, RoutedPidSignal,
+    ProcessStatus, RegName, ResolvedPidRoute, ResolvedPidRouteState, RoutedPidSignal,
     SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
@@ -557,11 +557,11 @@ impl Scheduler {
     fn fold_parked_signals(&mut self, pid: &DreamPid) -> ParkedFoldOutcome {
         let mut secondary_wakeups = Vec::new();
         let scheduler_id = self.scheduler_id().get();
-        let result = {
-            let mut residents = ResidentOps::bind(&mut self.kernel.table, None);
+        let atom_table = &self.env.atom_table;
+        let result = self.kernel.with_resident_ops(|residents| {
             let result = dreamvm_interp::service_parked_process_signals(
-                &mut residents,
-                &self.env.atom_table,
+                residents,
+                atom_table,
                 &mut secondary_wakeups,
                 scheduler_id,
                 pid,
@@ -573,7 +573,7 @@ impl Scheduler {
             let _ = residents.take_pending_self_system_task();
             residents.queue_wakeups(secondary_wakeups);
             result
-        };
+        });
 
         match result {
             Ok(()) => ParkedFoldOutcome::Drained,
@@ -585,7 +585,8 @@ impl Scheduler {
             }
             Err(InterpError::DeferredMessageBuildYielded { reductions }) => {
                 self.charge_parked_system_reductions(pid, reductions);
-                ResidentOps::bind(&mut self.kernel.table, None).queue_wakeup(pid.clone());
+                self.kernel
+                    .with_resident_ops(|residents| residents.queue_wakeup(pid.clone()));
                 ParkedFoldOutcome::Yielded
             }
             Err(other) => {
@@ -710,8 +711,9 @@ impl Scheduler {
         pid: &DreamPid,
         resident_pid: &DreamPid,
     ) {
-        let requests = ResidentOps::bind(&mut self.kernel.table, None)
-            .take_pending_system_code_checks(pid)
+        let requests = self
+            .kernel
+            .with_resident_ops(|residents| residents.take_pending_system_code_checks(pid))
             .unwrap_or_default();
         for request in requests {
             let module = Term::atom_indexed(request.module);
@@ -1109,12 +1111,14 @@ impl Scheduler {
                     // ALWAYS_WRAP: `{Key, Value}` (a bare `[]` absence sentinel,
                     // e.g. unregistered `registered_name`, becomes `{Key, []}`); a
                     // dead/absent-target miss becomes `{Key, []}` via the Err arm.
-                    let resolved = match process_info_single_key(
-                        requester,
-                        target_pid_term.clone(),
-                        key.as_term().clone(),
-                        &mut ResidentOps::bind(&mut self.kernel.table, None),
-                    ) {
+                    let resolved = match self.kernel.with_resident_ops(|residents| {
+                        process_info_single_key(
+                            requester,
+                            target_pid_term.clone(),
+                            key.as_term().clone(),
+                            residents,
+                        )
+                    }) {
                         Ok(v) => v,
                         Err(_) => Term::tuple(vec![key.as_term().clone(), Term::nil()]),
                     };
@@ -1143,13 +1147,12 @@ impl Scheduler {
         key: Term,
     ) -> Term {
         use dreamvm_bif_erlang::process_info_single_key;
-        let value = process_info_single_key(
-            requester,
-            target_pid_term,
-            key,
-            &mut ResidentOps::bind(&mut self.kernel.table, None),
-        )
-        .unwrap_or_else(|_| {
+        let value = self
+            .kernel
+            .with_resident_ops(|residents| {
+                process_info_single_key(requester, target_pid_term, key, residents)
+            })
+            .unwrap_or_else(|_| {
             Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"))
         });
         #[cfg(feature = "unsafe-arena")]
@@ -2817,18 +2820,23 @@ impl Scheduler {
                 msg,
                 reply,
             } => {
-                let delivered = dreamvm_bif_erlang::trace::execute_nif_send(
-                    &mut ResidentOps::bind(&mut self.kernel.table, None),
-                    &caller,
-                    &target,
-                    msg.into_term(),
-                );
+                let delivered = self.kernel.with_resident_ops(|residents| {
+                    dreamvm_bif_erlang::trace::execute_nif_send(
+                        residents,
+                        &caller,
+                        &target,
+                        msg.into_term(),
+                    )
+                });
                 let _ = reply.send(delivered);
             }
             SubstrateQuery::IsProcessAlive { pid, reply } => {
                 let alive = pid
                     .local_parts(self.kernel.services.identity_domain())
-                    .is_none_or(|_| ResidentOps::bind(&mut self.kernel.table, None).is_alive(&pid));
+                    .is_none()
+                    || self
+                        .kernel
+                        .with_resident_ops(|residents| residents.is_alive(&pid));
                 // A dropped receiver means the host stopped waiting; ignore.
                 let _ = reply.send(alive);
             }
@@ -2962,7 +2970,9 @@ impl Scheduler {
                 let _ = reply.send(names);
             }
             SubstrateQuery::ProcessSummary { pid, reply } => {
-                let summary = ResidentOps::bind(&mut self.kernel.table, None).process_summary(&pid);
+                let summary = self
+                    .kernel
+                    .with_resident_ops(|residents| residents.process_summary(&pid));
                 let _ = reply.send(summary);
             }
             SubstrateQuery::Memory { reply } => {
@@ -4048,10 +4058,9 @@ impl Scheduler {
                     dreamvm_bif_erlang::restore_current_vm(previous);
                     return;
                 };
-                dreamvm_bif_erlang::trace::remove_module_tracer(
-                    &mut ResidentOps::bind(&mut self.kernel.table, None),
-                    &tracee,
-                );
+                self.kernel.with_resident_ops(|residents| {
+                    dreamvm_bif_erlang::trace::remove_module_tracer(residents, &tracee);
+                });
                 dreamvm_bif_erlang::restore_current_vm(previous);
             }
             // `discard` and any other outcome: no trace generated.
@@ -6671,13 +6680,9 @@ impl Scheduler {
                 // BEAM plain receive-any: take the HEAD of the queue (any
                 // shape), delivering the bare term. The reference-selective
                 // mailbox scan cannot express this receive-any operation.
-                let message = {
-                    let mut residents = ResidentOps::bind(&mut self.kernel.table, None);
-                    dreamvm_rust_process::take_native_message_with_residents(
-                        &mut residents,
-                        &dream_pid,
-                    )
-                };
+                let message = self.kernel.with_resident_ops(|residents| {
+                    dreamvm_rust_process::take_native_message_with_residents(residents, &dream_pid)
+                });
                 match message {
                     Some(term) => {
                         self.kernel.table.clear_fiber_wake(pid);
@@ -6721,12 +6726,14 @@ impl Scheduler {
                         token,
                         ..
                     }) => {
-                        dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                            &mut ResidentOps::bind(&mut self.kernel.table, None),
-                            &dream_pid,
-                            &message,
-                            token,
-                        );
+                        self.kernel.with_resident_ops(|residents| {
+                            dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                                residents,
+                                &dream_pid,
+                                &message,
+                                token,
+                            );
+                        });
                         Some(Resume::Message(unwrap_ok_reply(reply)))
                     }
                     Some(MailboxAwaitResolution::TimedOut { .. }) => Some(Resume::TimedOut),
@@ -6762,12 +6769,14 @@ impl Scheduler {
                         token,
                         ..
                     }) => {
-                        dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                            &mut ResidentOps::bind(&mut self.kernel.table, None),
-                            &dream_pid,
-                            &message,
-                            token,
-                        );
+                        self.kernel.with_resident_ops(|residents| {
+                            dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                                residents,
+                                &dream_pid,
+                                &message,
+                                token,
+                            );
+                        });
                         // OTP `gen:call` demonitors (with flush) once the reply
                         // lands, so a long-lived calling fiber leaks no monitors
                         // (and a racing DOWN is scrubbed). A `DOWN` match already
@@ -6907,12 +6916,14 @@ impl Scheduler {
                 }) = resolution
                 {
                     consumed_match = true;
-                    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                        &mut ResidentOps::bind(&mut self.kernel.table, None),
-                        &dream_pid,
-                        &message,
-                        token,
-                    );
+                    self.kernel.with_resident_ops(|residents| {
+                        dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                            residents,
+                            &dream_pid,
+                            &message,
+                            token,
+                        );
+                    });
                     if let Some((mref, matched)) = split_gen_call_match(&unwrap_ok_reply(reply))
                         && let Some(pos) = pending.iter().position(|(_, r, _)| r == &mref)
                     {
@@ -7306,13 +7317,14 @@ impl Scheduler {
         use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
         use dreamvm_trace::flags::TRACE_SEND;
 
-        let mut resident_ops = ResidentOps::bind(&mut self.kernel.table, None);
-        let (flags, tracer) = process_trace_pair(&resident_ops, sender);
-        if flags & TRACE_SEND != 0
-            && let Some(tracer) = tracer
-        {
-            emit_send_event(&mut resident_ops, sender, &tracer, msg, to);
-        }
+        self.kernel.with_resident_ops(|residents| {
+            let (flags, tracer) = process_trace_pair(residents, sender);
+            if flags & TRACE_SEND != 0
+                && let Some(tracer) = tracer
+            {
+                emit_send_event(residents, sender, &tracer, msg, to);
+            }
+        });
     }
 
     /// The gen_call wire-out for a fiber `call` or `multi_call`, implemented
@@ -7369,14 +7381,17 @@ impl Scheduler {
                     .ok()?;
             }
             FiberCallTarget::RemoteName { name, node } => {
-                dreamvm_bif_erlang::process::setup_remote_name_monitor(
-                    &mut ResidentOps::bind(&mut self.kernel.table, None),
-                    &caller_pid,
-                    name,
-                    node,
-                    &mref_term,
-                )
-                .ok()?;
+                self.kernel
+                    .with_resident_ops(|residents| {
+                        dreamvm_bif_erlang::process::setup_remote_name_monitor(
+                            residents,
+                            &caller_pid,
+                            name,
+                            node,
+                            &mref_term,
+                        )
+                    })
+                    .ok()?;
             }
         }
         // {'$gen_call', {self(), Mref}, Req}
@@ -7943,25 +7958,18 @@ impl Scheduler {
                     token,
                     spec,
                 } => {
-                    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                        &mut ResidentOps::bind(&mut self.kernel.table, None),
-                        pid,
-                        &message,
-                        token,
-                    );
-                    dreamvm_bif_erlang::process::cleanup_mailbox_await(
-                        pid,
-                        &spec,
-                        &mut ResidentOps::bind(&mut self.kernel.table, None),
-                    );
+                    self.kernel.with_resident_ops(|residents| {
+                        dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                            residents, pid, &message, token,
+                        );
+                        dreamvm_bif_erlang::process::cleanup_mailbox_await(pid, &spec, residents);
+                    });
                     spec.finish(dreamvm_error::MailboxAwaitEvent::Message(message), reply)
                 }
                 dreamvm_process::MailboxAwaitResolution::TimedOut { reply, spec } => {
-                    dreamvm_bif_erlang::process::cleanup_mailbox_await(
-                        pid,
-                        &spec,
-                        &mut ResidentOps::bind(&mut self.kernel.table, None),
-                    );
+                    self.kernel.with_resident_ops(|residents| {
+                        dreamvm_bif_erlang::process::cleanup_mailbox_await(pid, &spec, residents);
+                    });
                     spec.finish(dreamvm_error::MailboxAwaitEvent::TimedOut, reply)
                 }
                 // StillWaiting (or a self-healed empty state): force-abandon.
@@ -7975,11 +7983,11 @@ impl Scheduler {
                     });
                     let interrupted = atom(b"interrupted");
                     if let Some(spec) = spec {
-                        dreamvm_bif_erlang::process::cleanup_mailbox_await(
-                            pid,
-                            &spec,
-                            &mut ResidentOps::bind(&mut self.kernel.table, None),
-                        );
+                        self.kernel.with_resident_ops(|residents| {
+                            dreamvm_bif_erlang::process::cleanup_mailbox_await(
+                                pid, &spec, residents,
+                            );
+                        });
                         spec.finish(dreamvm_error::MailboxAwaitEvent::Interrupted, interrupted)
                     } else {
                         Ok(interrupted)

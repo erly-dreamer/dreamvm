@@ -32,7 +32,6 @@ use std::sync::Arc;
 use dreamvm_node_substrate::{
     BreakInfoEntry, BreakInfoKind, ProcessKillEntry, SystemInfoProcessStats, SystemInfoShared,
 };
-use dreamvm_process::ResidentOps;
 
 use crate::Scheduler;
 
@@ -308,8 +307,7 @@ impl Scheduler {
     /// navigation over the tty and routes a `k` back through
     /// [`dreamvm_node_substrate::SubstrateQuery::KillProcess`].
     pub(crate) fn render_break_process_entries(&mut self) -> Vec<ProcessKillEntry> {
-        let (pids, process_snapshots) = {
-            let residents = ResidentOps::bind(&mut self.kernel.table, None);
+        let (pids, process_snapshots) = self.kernel.with_resident_ops(|residents| {
             let pids: HashMap<String, dreamvm_term::Pid> = residents
                 .resident_pids()
                 .into_iter()
@@ -320,7 +318,7 @@ impl Scheduler {
                 })
                 .collect();
             (pids, residents.process_snapshots())
-        };
+        });
         process_snapshots
             .into_iter()
             .filter_map(|snapshot| {

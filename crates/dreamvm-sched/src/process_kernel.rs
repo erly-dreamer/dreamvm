@@ -2782,8 +2782,22 @@ impl FileDeviceServiceContext<'_> {
 
     /// Consume one device message with the native receive trace semantics.
     pub fn take_mailbox_message(&mut self, pid: &DreamPid) -> Option<Term> {
+        self.with_resident_ops(|residents| {
+            dreamvm_rust_process::take_native_message_with_residents(residents, pid)
+        })
+    }
+
+    /// Run one process-aware operation sequence against the device mailboxes.
+    ///
+    /// The file-device service is nonresident: it owns no process and drives
+    /// no slice, so it never has a current resident. Binding here rather than
+    /// at each consumer keeps the storage named once per owner.
+    fn with_resident_ops<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
+    ) -> R {
         let mut residents = ResidentOps::bind(self.table, None);
-        dreamvm_rust_process::take_native_message_with_residents(&mut residents, pid)
+        run(&mut residents)
     }
 }
 
@@ -5630,12 +5644,14 @@ impl ProcessKernel {
                     reply,
                 } => {
                     #[cfg(feature = "beam")]
-                    let delivered = dreamvm_bif_erlang::trace::execute_nif_send(
-                        &mut ResidentOps::bind(&mut self.table, None),
-                        &caller,
-                        &target,
-                        msg.into_term(),
-                    );
+                    let delivered = self.with_resident_ops(|residents| {
+                        dreamvm_bif_erlang::trace::execute_nif_send(
+                            residents,
+                            &caller,
+                            &target,
+                            msg.into_term(),
+                        )
+                    });
                     #[cfg(not(feature = "beam"))]
                     let delivered = {
                         let _ = (caller, target, msg);
@@ -5644,9 +5660,8 @@ impl ProcessKernel {
                     let _ = reply.send(delivered);
                 }
                 SubstrateQuery::IsProcessAlive { pid, reply } => {
-                    let alive = pid
-                        .local_parts(self.services.identity_domain())
-                        .is_some_and(|_| ResidentOps::bind(&mut self.table, None).is_alive(&pid));
+                    let alive = pid.local_parts(self.services.identity_domain()).is_some()
+                        && self.with_resident_ops(|residents| residents.is_alive(&pid));
                     let _ = reply.send(alive);
                 }
                 SubstrateQuery::CanonicalLocalPid { pid, reply } => {
@@ -5667,7 +5682,8 @@ impl ProcessKernel {
                     let _ = reply.send(Vec::new());
                 }
                 SubstrateQuery::ProcessSummary { pid, reply } => {
-                    let summary = ResidentOps::bind(&mut self.table, None).process_summary(&pid);
+                    let summary =
+                        self.with_resident_ops(|residents| residents.process_summary(&pid));
                     let _ = reply.send(summary);
                 }
                 SubstrateQuery::Memory { reply } => {
@@ -6454,6 +6470,26 @@ impl ProcessKernel {
         self.table.get_mut(pid).map(write)
     }
 
+    /// Run one process-aware operation sequence against this owner's
+    /// residents, with no resident of its own executing.
+    ///
+    /// This is the scheduler's own boundary binding: drain, cross-scheduler
+    /// routing, introspection replies, diagnostic rendering, shutdown
+    /// liveness. It is scoped rather than returned because the resident-store
+    /// owner supplies `ResidentOps` through a stack-borrowed callback context
+    /// that cannot outlive its call, and because keeping the binding in one
+    /// place is what stops every consumer from naming the storage.
+    ///
+    /// A resident executing its own slice binds with its exact current pid
+    /// instead; that path stays with the run loop, which owns the lease.
+    pub(crate) fn with_resident_ops<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
+    ) -> R {
+        let mut residents = ResidentOps::bind(&mut self.table, None);
+        run(&mut residents)
+    }
+
     /// Record that `pid` may have become runnable.
     pub(crate) fn queue_wakeup(&mut self, pid: DreamPid) {
         self.table.pending_wakeups.push(pid);
@@ -6839,10 +6875,9 @@ impl ProcessKernel {
                 None
             }
             NativeFiberPark::RecvAny(deadline) => {
-                let message = {
-                    let mut residents = ResidentOps::bind(&mut self.table, None);
-                    dreamvm_rust_process::take_native_message_with_residents(&mut residents, pid)
-                };
+                let message = self.with_resident_ops(|residents| {
+                    dreamvm_rust_process::take_native_message_with_residents(residents, pid)
+                });
                 if let Some(message) = message {
                     Some(Some(Resume::Message(message)))
                 } else if deadline.is_some_and(|deadline| now >= deadline) {

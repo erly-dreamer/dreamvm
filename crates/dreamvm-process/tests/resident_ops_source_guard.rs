@@ -171,16 +171,12 @@ fn scheduler_emulator_logger_uses_semantic_resident_operations() {
     ] {
         let body = function_body(&source, signature);
         assert!(
-            body.contains("ResidentOps::bind"),
+            body.contains("with_resident_ops"),
             "{signature} must enter resident storage through ResidentOps"
         );
-        let raw_table_access = body.replace(
-            "ResidentOps::bind(&mut self.kernel.table, None)",
-            "ResidentOps::bind(<resident-store>, None)",
-        );
         assert!(
-            !raw_table_access.contains("self.kernel.table"),
-            "{signature} must not regain raw resident authority"
+            !body.contains("self.kernel.table") && !body.contains("ResidentOps::bind"),
+            "{signature} must not name resident storage or bind it itself"
         );
     }
 }
@@ -194,19 +190,15 @@ fn scheduler_live_crashdump_uses_owned_semantic_snapshots() {
 
     let snapshot = function_body(&crashdump, "fn local_crashdump_snapshot(&mut self)");
     assert_eq!(
-        snapshot.matches("ResidentOps::bind").count(),
+        snapshot.matches("with_resident_ops").count(),
         1,
-        "one cooperative contribution must bind resident authority once"
+        "one cooperative contribution must enter resident authority once"
     );
     assert!(snapshot.contains("residents.resident_pids()"));
     assert!(snapshot.contains("residents.process_snapshots()"));
-    let raw_snapshot_access = snapshot.replace(
-        "ResidentOps::bind(&mut self.kernel.table, None)",
-        "ResidentOps::bind(<resident-store>, None)",
-    );
     assert!(
-        !raw_snapshot_access.contains("self.kernel.table"),
-        "the live snapshot must not regain raw resident-table authority"
+        !snapshot.contains("self.kernel.table") && !snapshot.contains("ResidentOps::bind"),
+        "the live snapshot must not name resident storage or bind it itself"
     );
 
     let current_functions = function_body(&crashdump, "fn crashdump_current_functions(");
@@ -227,9 +219,9 @@ fn scheduler_live_break_process_lists_use_one_owned_semantic_capture() {
         "pub(crate) fn render_break_process_entries(&mut self)",
     );
     assert_eq!(
-        renderer.matches("ResidentOps::bind").count(),
+        renderer.matches("with_resident_ops").count(),
         1,
-        "one live process-list contribution must bind resident authority once"
+        "one live process-list contribution must enter resident authority once"
     );
     for expected in [
         ".resident_pids()",
@@ -241,13 +233,11 @@ fn scheduler_live_break_process_lists_use_one_owned_semantic_capture() {
             "the live process-list capture must retain {expected}"
         );
     }
-    let raw_renderer = renderer.replace(
-        "ResidentOps::bind(&mut self.kernel.table, None)",
-        "ResidentOps::bind(<resident-store>, None)",
-    );
     assert!(
-        !raw_renderer.contains("self.kernel.table") && !raw_renderer.contains("process_table"),
-        "live process-list rendering must not regain raw resident authority"
+        !renderer.contains("self.kernel.table")
+            && !renderer.contains("process_table")
+            && !renderer.contains("ResidentOps::bind"),
+        "live process-list rendering must not name resident storage or bind it itself"
     );
     let owned_capture_end = renderer
         .find("process_snapshots\n            .into_iter()")
@@ -260,7 +250,7 @@ fn scheduler_live_break_process_lists_use_one_owned_semantic_capture() {
     let one_process = function_body(&source, "fn render_one_process(");
     assert!(one_process.contains("self.pool.get_task(pid)"));
     assert!(!one_process.contains("self.kernel.table"));
-    assert!(!one_process.contains("ResidentOps::bind"));
+    assert!(!one_process.contains("with_resident_ops"));
 
     let drain = read(workspace_root().join("crates/dreamvm-sched/src/run_loop/drain.rs"));
     for (start, end, semantic_call) in [
@@ -299,9 +289,9 @@ fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
     let scheduler = read(workspace_root().join("crates/dreamvm-sched/src/beam.rs"));
     let snapshot = function_body(&scheduler, "pub fn render_process_snapshot(&mut self)");
     assert_eq!(
-        snapshot.matches("ResidentOps::bind").count(),
+        snapshot.matches("with_resident_ops").count(),
         1,
-        "one terminal diagnostic must bind resident authority once"
+        "one terminal diagnostic must enter resident authority once"
     );
     for expected in [
         ".resident_pids()",
@@ -315,13 +305,9 @@ fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
         );
     }
     assert!(snapshot.contains("(\"<gone>\".to_string(), 0, Vec::new(), None)"));
-    let raw_snapshot_access = snapshot.replace(
-        "ResidentOps::bind(&mut self.kernel.table, None)",
-        "ResidentOps::bind(<resident-store>, None)",
-    );
     assert!(
-        !raw_snapshot_access.contains("self.kernel.table"),
-        "owned wedge rendering must not regain raw resident authority"
+        !snapshot.contains("self.kernel.table") && !snapshot.contains("ResidentOps::bind"),
+        "owned wedge rendering must not name resident storage or bind it itself"
     );
     assert!(!snapshot.contains("self.kernel.services"));
     let owned_capture_end = snapshot
@@ -352,9 +338,9 @@ fn graceful_shutdown_uses_one_owned_exit_watch() {
     let source = read(workspace_root().join("crates/dreamvm-sched/src/beam.rs"));
     let pending = function_body(&source, "pub fn graceful_shutdown_pending(&mut self)");
     assert_eq!(
-        pending.matches("ResidentOps::bind").count(),
+        pending.matches("with_resident_ops").count(),
         1,
-        "the shutdown poll must bind resident authority once"
+        "the shutdown poll must enter resident authority once"
     );
     assert!(pending.contains("residents.resident_exit_watch()"));
     assert!(pending.contains("exit_watch.all_absent(&application_masters)"));
@@ -366,16 +352,14 @@ fn graceful_shutdown_uses_one_owned_exit_watch() {
         .find("self.running_application_masters()")
         .expect("the ac_tab snapshot must remain");
     let bind = pending
-        .find("ResidentOps::bind")
-        .expect("the semantic resident bind must remain");
+        .find("with_resident_ops")
+        .expect("the semantic resident entry must remain");
     assert!(controller < snapshot && snapshot < bind);
 
-    let raw_pending = pending.replace(
-        "ResidentOps::bind(&mut self.kernel.table, None)",
-        "ResidentOps::bind(<resident-store>, None)",
-    );
+    let raw_pending = pending.to_owned();
     for forbidden in [
         "self.kernel.table",
+        "ResidentOps::bind",
         ".contains(",
         ".is_alive(",
         ".is_alive_observed(",
@@ -418,13 +402,14 @@ fn substrate_process_summary_uses_one_owned_semantic_snapshot() {
             .unwrap_or_else(|| panic!("{relative} must keep the following Memory arm"));
         let arm = &source[start..end];
         assert_eq!(
-            arm.matches("ResidentOps::bind").count(),
+            arm.matches("with_resident_ops").count(),
             1,
-            "{relative} must bind resident authority once"
+            "{relative} must enter resident authority once"
         );
         assert!(arm.contains(".process_summary(&pid)"));
         assert!(!arm.contains("local_pid_key"));
         assert!(!arm.contains(".table.process_summary"));
+        assert!(!arm.contains("ResidentOps::bind"));
     }
 }
 
@@ -433,11 +418,11 @@ fn substrate_liveness_uses_one_lazy_semantic_observation() {
     for (relative, branch) in [
         (
             "crates/dreamvm-sched/src/run_loop/drain.rs",
-            ".is_none_or(|_| ResidentOps::bind",
+            ".is_none()\n                    || self",
         ),
         (
             "crates/dreamvm-sched/src/process_kernel.rs",
-            ".is_some_and(|_| ResidentOps::bind",
+            ".is_some()\n                        && self",
         ),
     ] {
         let source = read(workspace_root().join(relative));
@@ -450,29 +435,22 @@ fn substrate_liveness_uses_one_lazy_semantic_observation() {
             .unwrap_or_else(|| panic!("{relative} must keep the following identity arm"));
         let arm = &source[start..end];
         assert_eq!(
-            arm.matches("ResidentOps::bind").count(),
+            arm.matches("with_resident_ops").count(),
             1,
-            "{relative} must bind lifecycle observation once for a local pid"
+            "{relative} must enter lifecycle observation once for a local pid"
         );
         assert!(arm.contains(branch));
         assert!(arm.contains(".is_alive(&pid)"));
         assert!(
-            arm.find("ResidentOps::bind")
-                .expect("semantic bind remains")
+            arm.find("with_resident_ops")
+                .expect("semantic entry remains")
                 > arm.find(branch).expect("local-only lazy branch remains"),
-            "{relative} must not construct ResidentOps for its nonlocal branch"
+            "{relative} must not enter ResidentOps for its nonlocal branch"
         );
-        let raw_access = arm
-            .replace(
-                "ResidentOps::bind(&mut self.kernel.table, None)",
-                "ResidentOps::bind(<resident-store>, None)",
-            )
-            .replace(
-                "ResidentOps::bind(&mut self.table, None)",
-                "ResidentOps::bind(<resident-store>, None)",
-            );
         assert!(
-            !raw_access.contains(".table.") && !raw_access.contains("process_table"),
+            !arm.contains(".table.")
+                && !arm.contains("process_table")
+                && !arm.contains("ResidentOps::bind"),
             "{relative} must not reacquire raw table liveness authority"
         );
     }
@@ -507,14 +485,11 @@ fn native_boot_validation_uses_one_owned_resident_snapshot() {
         &scheduler,
         "pub fn native_registration_validation_caller(&mut self)",
     );
-    assert_eq!(scheduler_capture.matches("ResidentOps::bind").count(), 1);
+    assert_eq!(scheduler_capture.matches("with_resident_ops").count(), 1);
     assert!(scheduler_capture.contains("residents.resident_pids().into_iter().next()"));
-    let raw_capture = scheduler_capture.replace(
-        "ResidentOps::bind(&mut self.kernel.table, None)",
-        "ResidentOps::bind(<resident-store>, None)",
-    );
     assert!(
-        !raw_capture.contains("process_table"),
+        !scheduler_capture.contains("process_table")
+            && !scheduler_capture.contains("ResidentOps::bind"),
         "the scheduler capability must not expose raw process-table authority"
     );
 
@@ -533,4 +508,75 @@ fn native_boot_validation_uses_one_owned_resident_snapshot() {
     assert!(capture_end < atoms_start && atoms_start < ets_start);
     assert!(!source.contains("process_table().iter_pids().next()"));
     assert!(!source.contains("ResidentOps::bind"));
+}
+
+/// Strip every `#[cfg(test)]` block from `source`.
+///
+/// Test modules are interleaved with production code in the scheduler's larger
+/// files, so a guard that counts an occurrence has to know which side of the
+/// line it is on. The scan is deliberately literal: it finds a `#[cfg(test)]`
+/// attribute, then removes from there to the end of the item that follows,
+/// tracked by brace depth.
+fn production_only(source: &str) -> String {
+    let mut kept = String::with_capacity(source.len());
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim_start() != "#[cfg(test)]" {
+            kept.push_str(line);
+            kept.push('\n');
+            continue;
+        }
+        // Skip the attributed item. A brace-less item (a field, a `use`) ends
+        // at its first line.
+        let mut depth = 0isize;
+        let mut opened = false;
+        for skipped in lines.by_ref() {
+            let opens = isize::try_from(skipped.matches('{').count()).expect("line fits");
+            let closes = isize::try_from(skipped.matches('}').count()).expect("line fits");
+            if !opened && opens == 0 && !skipped.trim().is_empty() {
+                // A brace-less attributed item: a field, a `use`, a constant.
+                break;
+            }
+            opened |= opens > 0;
+            depth += opens - closes;
+            if opened && depth <= 0 {
+                break;
+            }
+        }
+    }
+    kept
+}
+
+/// The scheduler enters `ResidentOps` at exactly the sanctioned owners.
+///
+/// Every boundary consumer -- drain, cross-scheduler routing, introspection
+/// replies, diagnostic rendering, shutdown liveness -- goes through the
+/// owner's own scoped accessor, so the storage is named once per owner rather
+/// than at each of the forty-odd consumers. That is what makes the resident
+/// store's cutover one body per owner instead of a rewrite of every consumer,
+/// and it is why the count is asserted rather than merely bounded.
+#[test]
+fn the_scheduler_binds_resident_authority_only_at_its_owners() {
+    let root = workspace_root();
+    for (relative, expected) in [
+        // The kernel's boundary accessor, the nonresident file-device
+        // context's, and the Rust-host drive, which hands one host its scope
+        // while the attachment store holds the rest of the kernel.
+        ("crates/dreamvm-sched/src/process_kernel.rs", 3),
+        // One run-slice binding, with the executing resident as its current.
+        ("crates/dreamvm-sched/src/run_loop/mod.rs", 1),
+        ("crates/dreamvm-sched/src/run_loop/drain.rs", 0),
+        ("crates/dreamvm-sched/src/run_loop/helpers.rs", 0),
+        ("crates/dreamvm-sched/src/beam.rs", 0),
+        ("crates/dreamvm-sched/src/break_info.rs", 0),
+        ("crates/dreamvm-sched/src/crashdump.rs", 0),
+        ("crates/dreamvm-sched/src/host_attachment.rs", 0),
+    ] {
+        let production = production_only(&read(root.join(relative)));
+        assert_eq!(
+            production.matches("ResidentOps::bind").count(),
+            expected,
+            "{relative} must bind resident authority exactly {expected} time(s) in production"
+        );
+    }
 }

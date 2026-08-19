@@ -256,6 +256,17 @@ the withdrawal surface through `&mut Self`. There is no interior mutability and
 so no dynamic-borrow failure mode. Nothing in production constructs it yet; the
 switch does.
 
+Consumers do not bind that context themselves. Each owner exposes one scoped
+`with_resident_ops`, and every boundary consumer (drain, cross-scheduler
+routing, introspection replies, break and crashdump rendering, shutdown
+liveness, native receive semantics, the trace and profile emit points) enters
+through it. The storage is therefore named once per owner rather than at each
+of the forty-odd consumers, which is what makes the resident-store cutover one
+body per owner instead of a rewrite of every consumer. A source guard asserts
+the exact production count per file. The one remaining binding with a current
+resident is the run slice's own, which belongs to the run loop because the run
+loop owns the lease.
+
 The resident half is an enum, because a scheduler reaches its residents in two
 structurally different situations and both have to answer the same callbacks.
 Inside a run slice one resident is leased out of the arena, so it is reached
