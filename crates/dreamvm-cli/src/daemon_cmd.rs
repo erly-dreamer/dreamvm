@@ -12199,7 +12199,7 @@ fn pump_on_demand_dist_boot(
         progressed |= tokio::task::block_in_place(|| {
             let mut moved = handle.block_on(service_inbound_listener(&mut dist.runtime));
             moved |= handle.block_on(drain_on_demand_dist_workers(dist, scheduler));
-            moved |= handle.block_on(drive_on_demand_dist_owner_step(dist, scheduler));
+            moved |= handle.block_on(drive_on_demand_dist_boot_step(dist, scheduler));
             moved |= handle.block_on(service_inbound_listener(&mut dist.runtime));
             moved
         });
@@ -12235,24 +12235,73 @@ async fn drain_on_demand_dist_workers(dist: &mut OnDemandDist, scheduler: &mut S
     false
 }
 
-/// Drive one network-owner step for a node started by `net_kernel`.
+/// Drive one network-owner step for a node started by `net_kernel`, at the
+/// ORDINARY serve cadence.
 ///
 /// The reusable node step owns scheduler routing and peer polling. The listener
 /// driver owns the off-scheduler handshake task for this node.
 ///
+/// The peer read uses the ordinary [`POLL_READ_WINDOW`]-equivalent bound, which
+/// is what the outer serve loop wants: that loop has nothing else to do while a
+/// node is idle, so waiting for a quiet socket IS the idle strategy and a
+/// zero-duration read there would busy-spin. The boot idle hook has the
+/// opposite need and calls [`drive_on_demand_dist_boot_step`] instead.
+///
 /// Returns whether the step moved anything: a peer event routed into the
-/// scheduler, or a poll failure worth another slot. A quiet node returns
-/// `false` so the boot idle hook does not report progress it did not make.
+/// scheduler, or a poll failure worth another slot.
+///
+/// [`POLL_READ_WINDOW`]: dreamvm_node::DreamNode::drive_scheduler_once
 async fn drive_on_demand_dist_owner_step(
     dist: &mut OnDemandDist,
     scheduler: &mut Scheduler,
 ) -> bool {
-    match dist
-        .runtime
-        .node_mut()
-        .drive_scheduler_once(scheduler)
-        .await
-    {
+    report_on_demand_dist_step(
+        dist.runtime
+            .node_mut()
+            .drive_scheduler_once(scheduler)
+            .await,
+    )
+}
+
+/// Drive one network-owner step for a node started by `net_kernel`, WITHOUT
+/// waiting on a quiet peer read.
+///
+/// Same step as [`drive_on_demand_dist_owner_step`], but with the zero-duration
+/// read window, for the same reason `serve_master_distribution_boot_step` uses
+/// it: the boot idle hook runs on every drained trip through the boot executor,
+/// so an ordinary 50 ms read here is paid per trip rather than once per idle
+/// period. The transport still performs its tick and dead-peer checks before
+/// the bounded read, so a connection driven only from here stays net-tick-alive.
+///
+/// This costs nothing when the pool is empty -- the concurrent gather over zero
+/// peers returns at once -- so the split only shows up once the node has an
+/// idle connected peer, which is exactly when a boot-eval program is most
+/// likely to be waiting on one.
+///
+/// A quiet node returns `false` so the hook does not report progress it did not
+/// make; the answer preempts the boot driver's own idle handling, timers above
+/// all, so claiming progress would turn every `receive ... after` sleep into a
+/// poll.
+async fn drive_on_demand_dist_boot_step(
+    dist: &mut OnDemandDist,
+    scheduler: &mut Scheduler,
+) -> bool {
+    report_on_demand_dist_step(
+        dist.runtime
+            .node_mut()
+            .drive_scheduler_boot_once(scheduler)
+            .await,
+    )
+}
+
+/// Translate one on-demand node step into the progress answer both cadences
+/// report.
+///
+/// A poll failure counts as progress: it is worth another slot rather than a
+/// nap, because the failure handling itself is work the caller should come back
+/// for.
+fn report_on_demand_dist_step(result: Result<usize, dreamvm_node::NodeCoordError>) -> bool {
+    match result {
         Ok(routed) => routed > 0,
         Err(error) => {
             tracing::debug!(%error, "on-demand distribution poll failed");
