@@ -34,7 +34,7 @@ use dreamvm_process::{
     ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken,
     NameRegError, PendingWorkDefaultsStore, PendingWorkLimits, ProcessLimit, ProcessServices,
     ProcessState, ProcessStatus, ProcessTable, RegName, ResidentCloseClaim,
-    ResidentMessageAdmission, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    ResidentMessageAdmission, ResidentOwner, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::{
     CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
@@ -364,6 +364,13 @@ impl ResidentAccess<'_> {
         match self {
             Self::Current(lease) => lease.commit_pending(prepared),
             Self::Unleased(store) => store.commit_prepared_pending(prepared),
+        }
+    }
+
+    fn pending_pids(&mut self, kind: crate::resident_store::PendingResidentKind) -> Vec<DreamPid> {
+        match self {
+            Self::Current(lease) => lease.pending_pids(kind),
+            Self::Unleased(store) => store.pending_pids(kind),
         }
     }
 
@@ -2947,6 +2954,57 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
 
     fn retire_exited_resident(&mut self, pid: &DreamPid, closing: ResidentCloseClaim) {
         self.residents.retire_resident(pid, closing);
+    }
+
+    fn install_pending_trap(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> bool {
+        // Preflight the publication before the write, exactly as parked
+        // introspection does: the address has to resolve while the resident is
+        // certainly seated, so the mutation cannot be left published against a
+        // slot the store then refuses.
+        let Ok(prepared) = self
+            .residents
+            .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Trap)
+        else {
+            return false;
+        };
+        let parked = self.write_process_by_status(pid, |process| {
+            process.status = ProcessStatus::TrapWaiting;
+            process.pending_trap = Some(future);
+        });
+        if parked.is_none() {
+            return false;
+        }
+        self.residents.commit_pending(prepared);
+        true
+    }
+
+    fn publish_spawn_intent(&mut self, pid: &DreamPid) {
+        let Ok(prepared) = self
+            .residents
+            .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Spawn)
+        else {
+            return;
+        };
+        self.residents.commit_pending(prepared);
+    }
+
+    fn pids_with_pending_traps(&mut self) -> Vec<DreamPid> {
+        self.residents
+            .pending_pids(crate::resident_store::PendingResidentKind::Trap)
+    }
+
+    fn pids_with_pending_introspect(&mut self) -> Vec<DreamPid> {
+        self.residents
+            .pending_pids(crate::resident_store::PendingResidentKind::Introspect)
+    }
+
+    fn pids_with_spawn_intents(&mut self) -> Vec<DreamPid> {
+        self.residents
+            .pending_pids(crate::resident_store::PendingResidentKind::Spawn)
     }
 }
 
@@ -7050,7 +7108,7 @@ impl ProcessKernel {
         pid: &DreamPid,
         future: dreamvm_process::TrapFuture,
     ) -> bool {
-        self.table.install_pending_trap(pid, future)
+        self.with_resident_owner(|owner| owner.install_pending_trap(pid, future))
     }
 
     /// Drain the published trap candidates.
@@ -7059,22 +7117,22 @@ impl ProcessKernel {
     /// harmless; see [`Self::with_resident_ops`]'s `publish_pending_trap` for
     /// the opposite obligation.
     pub(crate) fn pids_with_pending_traps(&mut self) -> Vec<DreamPid> {
-        self.table.pids_with_pending_traps()
+        self.with_resident_owner(ResidentOwner::pids_with_pending_traps)
     }
 
     /// Drain the published parked-introspection candidates.
     pub(crate) fn pids_with_pending_introspect(&mut self) -> Vec<DreamPid> {
-        self.table.pids_with_pending_introspect()
+        self.with_resident_owner(ResidentOwner::pids_with_pending_introspect)
     }
 
     /// Drain the published spawn-intent candidates.
     pub(crate) fn pids_with_spawn_intents(&mut self) -> Vec<DreamPid> {
-        self.table.pids_with_spawn_intents()
+        self.with_resident_owner(ResidentOwner::pids_with_spawn_intents)
     }
 
     /// Re-publish a spawn intent that could not be consumed this pass.
     pub(crate) fn publish_spawn_intent(&mut self, pid: &DreamPid) {
-        self.table.publish_spawn_intent(pid);
+        self.with_resident_owner(|owner| owner.publish_spawn_intent(pid));
     }
 
     /// Take one resident's pending spawn intent.
@@ -7291,6 +7349,22 @@ impl ProcessKernel {
     ) -> R {
         let mut residents = ResidentOps::bind(&mut self.table, None);
         run(&mut residents)
+    }
+
+    /// Run one owner-shaped operation against this kernel's resident owner.
+    ///
+    /// [`Self::with_resident_ops`] is the semantic surface a BIF sees.
+    /// This is the surface the SCHEDULER owns: publication of pending work,
+    /// delivery and distribution variants, timers. Neither is a resident visit
+    /// nor a state read, and both halves are needed at once, so each is a
+    /// [`ResidentOwner`] method whose two implementations the backend
+    /// differential compares.
+    ///
+    /// The closure names no storage. That is the point: the parameter type is
+    /// whichever concrete owner this kernel holds, so the storage flip changes
+    /// this one body and every call site follows.
+    pub(crate) fn with_resident_owner<R>(&mut self, run: impl FnOnce(&mut ProcessTable) -> R) -> R {
+        run(&mut self.table)
     }
 
     /// Whether any resident holds a published trap awaiting a scheduler poll.
@@ -8281,6 +8355,53 @@ mod tests {
         }
     }
 
+    /// One scheduler-owned probe run against BOTH owners after the script.
+    ///
+    /// A `ResidentOps` script cannot reach a scheduler-owned operation:
+    /// publication of pending work, the delivery and distribution variants,
+    /// and the timers are `ResidentOwner` methods rather than semantic ones,
+    /// because each needs both halves at once and none is what a BIF sees.
+    /// Without this tier every one of them gets a store body at the storage
+    /// flip with no backend comparison at all.
+    ///
+    /// It is a trait rather than a closure because the two owners are
+    /// different concrete types and one closure cannot be generic over both.
+    trait OwnerProbe {
+        fn probe<O: ResidentOwner>(
+            &self,
+            owner: &mut O,
+            pids: &[DreamPid],
+            refs: &[DreamRef],
+        ) -> Vec<String>;
+    }
+
+    /// The probe for a fixture whose whole question `ResidentOps` answers.
+    struct NoProbe;
+
+    impl OwnerProbe for NoProbe {
+        fn probe<O: ResidentOwner>(
+            &self,
+            _owner: &mut O,
+            _pids: &[DreamPid],
+            _refs: &[DreamRef],
+        ) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// Render a PID list as fixture indexes, so two VM domains compare.
+    fn pid_indexes(rendered: &[DreamPid], pids: &[DreamPid]) -> String {
+        rendered
+            .iter()
+            .map(|pid| {
+                pids.iter()
+                    .position(|candidate| candidate == pid)
+                    .map_or_else(|| "?".to_owned(), |at| at.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     /// Render one fixture resident, or say it is gone.
     fn observable_or_gone(
         process: Option<&dreamvm_process::Process>,
@@ -8330,6 +8451,28 @@ mod tests {
             tags,
             |_, _, _| {},
             script,
+            &NoProbe,
+            Removal::None,
+        );
+    }
+
+    /// As [`assert_backends_agree`], with a scheduler-owned probe run against
+    /// both owners after the script.
+    fn assert_backends_agree_probed(
+        residents: usize,
+        monitor_refs: usize,
+        prepare: impl Fn(usize, &mut dreamvm_process::Process),
+        script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
+        probe: &impl OwnerProbe,
+    ) {
+        assert_backends_agree_through(
+            residents,
+            monitor_refs,
+            prepare,
+            |_, _| Vec::new(),
+            |_, _, _| {},
+            script,
+            probe,
             Removal::None,
         );
     }
@@ -8343,6 +8486,7 @@ mod tests {
     /// EEP-76 priority monitor, a recorded name-monitor object -- cannot be
     /// established until both exist. It writes through `Process` fields, which
     /// live in the same place under both owners, so it seeds identically.
+    #[allow(clippy::too_many_arguments)]
     fn assert_backends_agree_through(
         residents: usize,
         monitor_refs: usize,
@@ -8350,6 +8494,7 @@ mod tests {
         tags: impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
         seed: impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef]),
         script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
+        probe: &impl OwnerProbe,
         removal: Removal,
     ) {
         assert_binding_backends_agree(
@@ -8360,6 +8505,7 @@ mod tests {
             &tags,
             &seed,
             &script,
+            probe,
             removal,
         );
         assert_binding_backends_agree(
@@ -8370,6 +8516,7 @@ mod tests {
             &tags,
             &seed,
             &script,
+            probe,
             removal,
         );
     }
@@ -8383,6 +8530,7 @@ mod tests {
         tags: &impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
         seed: &impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef]),
         script: &impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
+        probe: &impl OwnerProbe,
         removal: Removal,
     ) {
         // Reference: the production table backend.
@@ -8422,7 +8570,8 @@ mod tests {
             ResidentBinding::Unleased => None,
         };
         let mut residents_ops = ResidentOps::bind(&mut table, table_current);
-        let table_returns = script(&mut residents_ops, &table_pids, &table_refs);
+        let mut table_returns = script(&mut residents_ops, &table_pids, &table_refs);
+        table_returns.extend(probe.probe(&mut table, &table_pids, &table_refs));
         apply_removal(&mut table, removal, &table_pids[0]);
         let mut table_wakes: Vec<String> = table
             .take_pending_wakeups()
@@ -8525,7 +8674,7 @@ mod tests {
                     residents: ResidentAccess::Current(lease),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                 };
-                let returns = ResidentOps::with_callbacks(
+                let mut returns = ResidentOps::with_callbacks(
                     &mut context,
                     &ResidentCallbackContext::CALLBACKS,
                     Some(dreamvm_process::CurrentResident::new(
@@ -8534,6 +8683,7 @@ mod tests {
                     )),
                     |ops| script(ops, &store_pids, &store_refs),
                 );
+                returns.extend(probe.probe(&mut context, &store_pids, &store_refs));
                 // The removal runs on the owner rather than through
                 // `ResidentOps`, and under this binding the resident it
                 // retires is the leased one -- which is the production shape:
@@ -8560,12 +8710,13 @@ mod tests {
                     residents: ResidentAccess::Unleased(&mut store),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                 };
-                let returns = ResidentOps::with_callbacks(
+                let mut returns = ResidentOps::with_callbacks(
                     &mut context,
                     &ResidentCallbackContext::CALLBACKS,
                     None,
                     |ops| script(ops, &store_pids, &store_refs),
                 );
+                returns.extend(probe.probe(&mut context, &store_pids, &store_refs));
                 apply_removal(&mut context, removal, &store_pids[0]);
                 returns
             }
@@ -8739,6 +8890,127 @@ mod tests {
                 out.push(format!("count={}", ops.resident_count()));
                 out
             },
+        );
+    }
+
+    /// `TrapWaiting` is the one status the publication surface exists for,
+    /// and nothing else in this region produces it.
+    ///
+    /// A trap republication that goes missing is the invisible failure: no
+    /// panic, no wrong answer, just a resident that is never polled again. The
+    /// two owners publish through genuinely different mechanisms -- the table
+    /// keys its index by the exact pid, the store by a generation-checked
+    /// resident address -- so there is nothing vacuous about comparing them.
+    #[test]
+    fn backends_agree_on_republishing_a_trap_parked_resident() {
+        struct DrainPublishedTraps;
+
+        impl OwnerProbe for DrainPublishedTraps {
+            fn probe<O: ResidentOwner>(
+                &self,
+                owner: &mut O,
+                pids: &[DreamPid],
+                _refs: &[DreamRef],
+            ) -> Vec<String> {
+                let drained = owner.pids_with_pending_traps();
+                let again = owner.pids_with_pending_traps();
+                vec![
+                    format!("traps={}", pid_indexes(&drained, pids)),
+                    format!("drained={}", pid_indexes(&again, pids)),
+                ]
+            }
+        }
+
+        assert_backends_agree_probed(
+            3,
+            0,
+            |_at, process| {
+                // Every fixture resident is parked on an async trap. Only this
+                // status reaches the republication path at all: a `Waiting`
+                // resident is woken by a delivery, a `TrapWaiting` one only by
+                // its own trap being polled again.
+                process.status = ProcessStatus::TrapWaiting;
+            },
+            |ops, pids, _refs| {
+                vec![
+                    // Resident 0 is the LEASED one under the current binding,
+                    // and that is the production shape: a trap future polled
+                    // inside a slice republishes the resident running it.
+                    format!("p0={}", ops.publish_pending_trap(&pids[0])),
+                    format!("p1={}", ops.publish_pending_trap(&pids[1])),
+                    // A second publication of the same resident must not
+                    // produce a second candidate on either owner.
+                    format!("again1={}", ops.publish_pending_trap(&pids[1])),
+                    format!("p2={}", ops.publish_pending_trap(&pids[2])),
+                ]
+            },
+            &DrainPublishedTraps,
+        );
+    }
+
+    /// Parking a resident on a trap is a scheduling write plus a publication.
+    ///
+    /// The run loop parks the resident whose slice it is, so the leased
+    /// binding is the production shape; the unleased arm covers the boundary
+    /// paths that park a peer. Under the store the status flip names the
+    /// resident's new run-lane membership, which is exactly the pairing a
+    /// single `ProcessTable` field write hides.
+    #[test]
+    fn backends_agree_on_installing_a_trap_and_publishing_a_spawn_intent() {
+        struct ParkOnTrapsAndIntents;
+
+        impl OwnerProbe for ParkOnTrapsAndIntents {
+            fn probe<O: ResidentOwner>(
+                &self,
+                owner: &mut O,
+                pids: &[DreamPid],
+                _refs: &[DreamRef],
+            ) -> Vec<String> {
+                let mut out = Vec::new();
+                for at in [0, 1] {
+                    let future: dreamvm_process::TrapFuture = Box::pin(std::future::pending());
+                    out.push(format!(
+                        "park{at}={}",
+                        owner.install_pending_trap(&pids[at], future)
+                    ));
+                }
+                owner.publish_spawn_intent(&pids[2]);
+                owner.publish_spawn_intent(&pids[2]);
+                out.push(format!(
+                    "traps={}",
+                    pid_indexes(&owner.pids_with_pending_traps(), pids)
+                ));
+                out.push(format!(
+                    "intents={}",
+                    pid_indexes(&owner.pids_with_spawn_intents(), pids)
+                ));
+                out.push(format!(
+                    "introspect={}",
+                    pid_indexes(&owner.pids_with_pending_introspect(), pids)
+                ));
+                out
+            }
+        }
+
+        assert_backends_agree_probed(
+            3,
+            1,
+            |_, _| {},
+            |ops, pids, refs| {
+                vec![format!(
+                    "introspect={}",
+                    ops.push_pending_introspect(
+                        &pids[1],
+                        dreamvm_process::PendingIntrospect {
+                            requester: pids[0].clone(),
+                            req_ref: refs[0].clone(),
+                            items: dreamvm_resources::cross_sched::IntrospectItems::CurrentFunction,
+                            reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+                        },
+                    )
+                )]
+            },
+            &ParkOnTrapsAndIntents,
         );
     }
 
@@ -9047,6 +9319,7 @@ mod tests {
             |_, _| Vec::new(),
             |_, _, _| {},
             exit_relationship_script,
+            &NoProbe,
             Removal::Exit,
         );
     }
@@ -9067,6 +9340,7 @@ mod tests {
             |_, _| Vec::new(),
             |_, _, _| {},
             exit_relationship_script,
+            &NoProbe,
             Removal::Halted,
         );
     }
@@ -9138,6 +9412,7 @@ mod tests {
                 ));
                 out
             },
+            &NoProbe,
             Removal::Exit,
         );
     }

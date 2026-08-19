@@ -234,14 +234,23 @@ The scheduler-owned operations that are neither a resident visit nor a state
 read fall into four groups. Each has an owner entry whose documentation names
 what the store owes it, so the cut redirects one body per operation rather than
 deciding per call site. Publication of pending work (traps, spawn intents,
-parked introspection) is already the store's `PendingResidentKind`, but the
-publication key changes from an exact pid to a generation-checked resident
-address, so a retired slot can no longer be handed back at all while a resident
-that left the work between publication and drain still can: the drains keep
-their own validation either way. The two publishers that also mutate are a
-scheduling write plus a publication rather than one call, and the introspection
-refusal has to stay inside the visit, because refusing an `Exiting` target is
-the acceptance guarantee that closes the exit-after-drain race. Await timers and
+parked introspection) is already the store's `PendingResidentKind`, and both
+owners now answer it through the same seam: publishing, parking a resident on a
+trap, and draining each candidate class are resident-owner operations, so the
+two implementations are compared rather than merely written. The publication key
+changes from an exact pid to a generation-checked resident address, so a retired
+slot can no longer be handed back at all while a resident that left the work
+between publication and drain still can: the drains keep their own validation
+either way. Publication order is preserved on both owners, which is what makes
+the drained candidate lists comparable at all. The two publishers that also
+mutate are a scheduling write plus a publication rather than one call, and the
+introspection refusal has to stay inside the visit, because refusing an
+`Exiting` target is the acceptance guarantee that closes the exit-after-drain
+race. Reserving a publication for the resident whose slice is running has to use
+the LEASE's own authority rather than the store's seated-slot revalidation: the
+leased body is withdrawn from the arena, so re-deriving its address from the
+slot reports it absent, and a publication that silently answers "no such
+resident" leaves a trap-parked resident that is never polled again. Await timers and
 fiber wake arming need no new store primitive at all; they are compositions
 whose order is load-bearing, arming the wheel before retaining the minted ref so
 a vanished resident leaves a lazy tombstone rather than a retained ref for a

@@ -26,7 +26,7 @@ use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{OffHeapTerm, Pid, Ref as DreamRef, Term};
 
 use crate::pid_directory::ResidentCloseClaim;
-use crate::{Process, ProcessState, SendError};
+use crate::{Process, ProcessState, SendError, TrapFuture};
 
 /// The owner of one scheduler's [`ProcessState`] and its resident processes.
 ///
@@ -139,4 +139,34 @@ pub trait ResidentOwner {
     /// `closing`. A destructor panic is contained until the lifecycle
     /// obligation is settled and then resumed.
     fn retire_exited_resident(&mut self, pid: &Pid, closing: ResidentCloseClaim);
+
+    /// Park one resident on an async BIF trap and publish it for the next
+    /// scheduler poll.
+    ///
+    /// Answers whether the pid named a resident of this owner. This is a
+    /// scheduling write plus a publication rather than one operation: the
+    /// status flip to `TrapWaiting` names the resident's new run-lane
+    /// membership, and the publication marks it as a candidate the trap drain
+    /// will revalidate.
+    fn install_pending_trap(&mut self, pid: &Pid, future: TrapFuture) -> bool;
+
+    /// Re-publish one resident's still-unconsumed spawn intent.
+    ///
+    /// A publication only. The intent itself lives on the resident and is
+    /// taken by a plain visit.
+    fn publish_spawn_intent(&mut self, pid: &Pid);
+
+    /// Drain every published async-trap candidate.
+    ///
+    /// The drain revalidates each candidate, so a stale publication is
+    /// harmless; a MISSING one leaves a `TrapWaiting` resident event-idle
+    /// forever, which is why every path returning `Poll::Pending` without an
+    /// event to republish it owes a publication.
+    fn pids_with_pending_traps(&mut self) -> Vec<Pid>;
+
+    /// Drain every published parked-introspection candidate.
+    fn pids_with_pending_introspect(&mut self) -> Vec<Pid>;
+
+    /// Drain every published spawn-intent candidate.
+    fn pids_with_spawn_intents(&mut self) -> Vec<Pid>;
 }

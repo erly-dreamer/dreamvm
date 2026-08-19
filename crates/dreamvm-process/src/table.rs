@@ -4880,6 +4880,26 @@ impl crate::ResidentOwner for ProcessTable {
             std::panic::resume_unwind(payload);
         }
     }
+
+    fn install_pending_trap(&mut self, pid: &Pid, future: TrapFuture) -> bool {
+        Self::install_pending_trap(self, pid, future)
+    }
+
+    fn publish_spawn_intent(&mut self, pid: &Pid) {
+        Self::publish_spawn_intent(self, pid);
+    }
+
+    fn pids_with_pending_traps(&mut self) -> Vec<Pid> {
+        Self::pids_with_pending_traps(self)
+    }
+
+    fn pids_with_pending_introspect(&mut self) -> Vec<Pid> {
+        Self::pids_with_pending_introspect(self)
+    }
+
+    fn pids_with_spawn_intents(&mut self) -> Vec<Pid> {
+        Self::pids_with_spawn_intents(self)
+    }
 }
 
 fn drop_resident_then_finish_close(

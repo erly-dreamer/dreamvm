@@ -2075,6 +2075,25 @@ impl ResidentStore {
         self.pending_index_mut(kind).take()
     }
 
+    /// Drain one publication index into the exact resident PIDs it named.
+    ///
+    /// Publication order is preserved, which is what makes the answer
+    /// comparable with `ProcessTable`'s exact-pid index. The two differ in
+    /// what a STALE candidate does: the table keys by pid and hands every
+    /// published identity back for the drain to revalidate, while a
+    /// generation-checked address whose slot was retired or reseated cannot
+    /// name a resident at all and is dropped here. A resident that merely
+    /// lost the work between publication and drain is still handed back on
+    /// both owners, because the drains do their own validation.
+    pub(crate) fn pending_pids(&mut self, kind: PendingResidentKind) -> Vec<Pid> {
+        let published = self.take_pending(kind);
+        published
+            .into_iter()
+            .filter(|address| self.prevalidate_address(*address).is_ok())
+            .map(|address| self.resident_body(address).process.pid.clone())
+            .collect()
+    }
+
     fn pending_index_mut(&mut self, kind: PendingResidentKind) -> &mut PendingResidentIndex {
         match kind {
             PendingResidentKind::Spawn => &mut self.pending_spawn,
@@ -3582,18 +3601,35 @@ impl<'store> RunLease<'store> {
         self.store().has_pending(kind)
     }
 
+    /// Reserve a pending-index insertion for one resident under this lease.
+    ///
+    /// The two arms cannot share a validation. `ResidentStore::
+    /// prevalidate_address` re-derives the address from the SEATED slot, and
+    /// the leased resident's body is withdrawn from the arena, so asking it
+    /// about the lease's own address always answers `StaleDirectory` -- and
+    /// the caller reads that as "no such resident". The leased arm therefore
+    /// uses the lease's own authority, which is the check that knows a
+    /// withdrawn body is the correct state.
+    ///
+    /// The leased arm is not a rare one: a trap future that returns
+    /// `Poll::Pending` inside a slice republishes the resident running that
+    /// slice, and the failure is silent -- the resident is simply never
+    /// polled again.
     pub(crate) fn prepare_pending_pid(
         &mut self,
         pid: &Pid,
         kind: PendingResidentKind,
     ) -> Result<PreparedPendingResident, ResidentSeatError> {
         let address = if self.addresses_pid(pid) {
+            self.prevalidate();
             self.address
         } else {
-            self.address_by_pid(pid)?
-                .ok_or(ResidentSeatError::StaleDirectory)?
+            let address = self
+                .address_by_pid(pid)?
+                .ok_or(ResidentSeatError::StaleDirectory)?;
+            self.store().prevalidate_address(address)?;
+            address
         };
-        self.store().prevalidate_address(address)?;
         let insert = self
             .store_mut()
             .pending_index_mut(kind)
@@ -3607,6 +3643,30 @@ impl<'store> RunLease<'store> {
 
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
         self.store_mut().commit_prepared_pending(prepared);
+    }
+
+    /// Drain one publication index into the exact resident PIDs it named.
+    ///
+    /// The leased resident can be its own candidate -- a slice that parks
+    /// itself on a trap publishes its own address -- and its body is
+    /// withdrawn from the arena, so the lease answers for its own slot and
+    /// the store answers for every other.
+    pub(crate) fn pending_pids(&mut self, kind: PendingResidentKind) -> Vec<Pid> {
+        let current = self.address;
+        let published = self.store_mut().take_pending(kind);
+        let mut pids = Vec::with_capacity(published.len());
+        for address in published {
+            if address.slot == current.slot {
+                if address == current {
+                    pids.push(self.process().pid.clone());
+                }
+                continue;
+            }
+            if self.store().prevalidate_address(address).is_ok() {
+                pids.push(self.read_peer_body(address).process.pid.clone());
+            }
+        }
+        pids
     }
 
     pub(crate) fn take_pending_wakeups(&mut self) -> Vec<Pid> {

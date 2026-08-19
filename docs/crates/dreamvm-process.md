@@ -91,6 +91,13 @@ directly bypasses the resource-owner revocation the scheduler performs before a
 process is removed, so `check-process-exit-callers` rejects the free-function
 spelling and its import everywhere except the kernel that owns the seam.
 
+The seam also carries the scheduler's own pending-work publication: parking a
+resident on an async trap, republishing a spawn intent, and draining each
+candidate class. None of these is what a BIF sees, so none belongs on the
+semantic surface, and each needs both halves at once. Putting them on the seam
+is what lets the backend comparison reach them at all, because a semantic
+script cannot name an operation the semantic surface does not have.
+
 One seam operation carries an owner the reference implementation does not
 need. A custom monitor DOWN tag belongs to the resident that established the
 monitor. The standalone table keeps one scheduler-global map and finds a tag
