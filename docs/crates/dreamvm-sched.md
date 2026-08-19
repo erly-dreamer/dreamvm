@@ -173,7 +173,15 @@ those lease the dying resident for the close alone.
 Scheduler code reaches a resident through a scoped visit rather than a
 returned `&mut Process`, because that is the shape both owners can serve: a
 store-backed owner leases the resident out of its arena for the visit and no
-borrowed resident state may outlive the call. A write that changes scheduling
+borrowed resident state may outlive the call. A semantic operation reaches the
+same residents through the owner's one `ResidentOps` binding, which is why a
+scheduler-boundary caller binds rather than naming storage. A SHARED read is
+the exception: it needs no lease, and the binding takes a mutable borrow, so a
+question asked from a `&self` context (the drive loops' trap-readiness check,
+the link path's observed-liveness check) is an owner read instead. Forcing a
+mutable binding for a read would make callers take a borrow they do not need,
+and the store's unleased arm reaches every resident through a shared borrow
+anyway. A write that changes scheduling
 state names a separate entry, so the store can derive the resident's new
 run-lane membership from the status transition instead of republishing stale
 membership around a flip. Two shapes cannot become a scoped visit yet, and each

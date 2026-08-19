@@ -129,7 +129,7 @@ impl Scheduler {
                 &local_node,
                 &self.env.atom_table,
             );
-            self.kernel.table.send(&observer, msg);
+            self.kernel.with_resident_ops(|residents| residents.send(&observer, msg));
             if self
                 .kernel
                 .with_resident(&observer, dreamvm_process::Process::wake_eligible)

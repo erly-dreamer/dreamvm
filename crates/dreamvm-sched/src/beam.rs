@@ -2892,7 +2892,7 @@ impl Scheduler {
     /// [`Self::has_pending_traps`] when the question is whether any trap exists,
     /// irrespective of current readiness.
     pub fn has_pollable_traps(&self) -> bool {
-        self.kernel.table.has_pending_trap_candidates()
+        self.kernel.has_pending_trap_candidates()
     }
 
     /// Borrow this scheduler's per-type timing and reduction ledger for native

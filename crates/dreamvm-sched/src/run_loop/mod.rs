@@ -1051,7 +1051,7 @@ impl Scheduler {
         // is the sibling's gate's concern).
         if self.kernel.state().has_due_timer()
             || self.kernel.has_pending_wakeups()
-            || self.kernel.table.has_pending_trap_candidates()
+            || self.kernel.has_pending_trap_candidates()
             // A native `Env::trap_signal` subscription needs its OS watcher armed
             // by the next normal slot's signal drain; block fast-resume
             // until it is (the list drains to empty on that slot, so no busy loop).
@@ -1178,7 +1178,7 @@ impl Scheduler {
                 .record_decline(FastResumeDeclineReason::StagedWakeup);
             return false;
         }
-        if self.kernel.table.has_pending_trap_candidates() {
+        if self.kernel.with_resident_ops(|residents| residents.has_pending_trap_candidates()) {
             #[cfg(feature = "test-observability")]
             self.fast_resume_observation
                 .record_decline(FastResumeDeclineReason::PendingTrap);
@@ -1802,7 +1802,7 @@ impl Scheduler {
                 // must actually be published. `has_pending_trap_candidates` is
                 // the no-drain form of that check, so a scheduler with no
                 // trapped process never builds the candidate list at all.
-                if inbound_signal_applied && self.kernel.table.has_pending_trap_candidates() {
+                if inbound_signal_applied && self.kernel.has_pending_trap_candidates() {
                     self.resume_completed_traps();
                 }
 
@@ -2754,7 +2754,7 @@ impl Scheduler {
                         mon_pid_clone
                             .local_parts(self.kernel.state().identity_domain())
                             .expect("system monitor target must belong to this VM");
-                        self.kernel.table.send(&mon_pid_clone, msg);
+                        self.kernel.with_resident_ops(|residents| residents.send(&mon_pid_clone, msg));
                         // Wake the monitor process if it was parked on receive.
                         if self
                             .kernel.with_resident(&mon_pid_clone, |p| p.wake_eligible())
@@ -2811,7 +2811,7 @@ impl Scheduler {
                         })
                 {
                     let mon_pid_clone = mon_pid.clone();
-                    self.kernel.table.send(&mon_pid_clone, msg);
+                    self.kernel.with_resident_ops(|residents| residents.send(&mon_pid_clone, msg));
                     // Wake the monitor process if it was parked on receive.
                     if self
                         .kernel.with_resident(&mon_pid_clone, |p| p.wake_eligible())
@@ -2865,7 +2865,7 @@ impl Scheduler {
                                 false,
                                 &self.env.atom_table,
                             );
-                            self.kernel.table.send(&mon_pid, msg);
+                            self.kernel.with_resident_ops(|residents| residents.send(&mon_pid, msg));
                         }
                         // Wake the monitor process if it was parked on receive.
                         if self
@@ -3912,12 +3912,12 @@ impl Scheduler {
                         request.request_id.into_term(),
                         Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom")),
                     ]);
-                    let _ = self.kernel.table.deliver_send(
+                    let _ = self.kernel.with_resident_ops(|residents| residents.deliver_send(
                         &erl_pid,
                         &Term::pid(request.requester),
                         &reply,
                         true,
-                    );
+                    ));
                 }
 
                 // system_monitor GC hooks (sm-1: large_heap, sm-2: long_gc).
@@ -6213,9 +6213,9 @@ mod same_process_continuation_tests {
         let suspender = spawn_spinner(&mut sched, "slot_resume_suspender");
 
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&target));
-        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+        assert_eq!(sched.kernel.with_resident_ops(|residents| residents.suspend_target(&suspender, &target)), 1);
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
-        assert_eq!(sched.kernel.table.resume_target(&suspender, &target), Some(0));
+        assert_eq!(sched.kernel.with_resident_ops(|residents| residents.resume_target(&suspender, &target)), Some(0));
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Runnable));
         assert!(!sched.pool.is_in_queue(&target));
 
@@ -7207,7 +7207,7 @@ mod suspended_signal_service_tests {
         let suspender = sched.process_table_mut().spawn(SpawnOpts::default());
         let requester = sched.process_table_mut().spawn(SpawnOpts::default());
 
-        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+        assert_eq!(sched.kernel.with_resident_ops(|residents| residents.suspend_target(&suspender, &target)), 1);
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
 
         let queued = ResidentOps::bind(&mut sched.kernel.table, None).queue_system_task(
@@ -7272,7 +7272,7 @@ mod suspended_signal_service_tests {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "svc_kill_target");
         let suspender = sched.process_table_mut().spawn(SpawnOpts::default());
-        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+        assert_eq!(sched.kernel.with_resident_ops(|residents| residents.suspend_target(&suspender, &target)), 1);
 
         let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
         let from = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 999, 0, 0));
@@ -7315,15 +7315,14 @@ mod suspended_signal_service_tests {
             .expect("mint monitor ref");
         sched
             .kernel
-            .table
-            .monitor(&target, &peer, mref.clone())
+            .with_resident_ops(|residents| residents.monitor(&target, &peer, mref.clone()))
             .expect("place target's monitor on the peer");
         sched
             .kernel.table.get_mut(&target)
             .expect("target is live")
             .flags
             .trap_exit = true;
-        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+        assert_eq!(sched.kernel.with_resident_ops(|residents| residents.suspend_target(&suspender, &target)), 1);
 
         let die = Term::atom_indexed(sched.atom_table().intern("die").expect("intern"));
         let bye = Term::atom_indexed(sched.atom_table().intern("bye").expect("intern"));
@@ -7372,9 +7371,9 @@ mod suspended_signal_service_tests {
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "svc_resume_target");
         let suspender = sched.process_table_mut().spawn(SpawnOpts::default());
-        assert_eq!(sched.kernel.table.suspend_target(&suspender, &target), 1);
+        assert_eq!(sched.kernel.with_resident_ops(|residents| residents.suspend_target(&suspender, &target)), 1);
 
-        assert!(sched.kernel.table.send(&target, Term::from(1_i64)));
+        assert!(sched.kernel.with_resident_ops(|residents| residents.send(&target, Term::from(1_i64))));
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
         assert!(
             !sched.kernel.has_pending_wakeups(),
@@ -7382,7 +7381,7 @@ mod suspended_signal_service_tests {
         );
 
         assert_eq!(
-            sched.kernel.table.resume_target(&suspender, &target),
+            sched.kernel.with_resident_ops(|residents| residents.resume_target(&suspender, &target)),
             Some(0)
         );
         assert_eq!(

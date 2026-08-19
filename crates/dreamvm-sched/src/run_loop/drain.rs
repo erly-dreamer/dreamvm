@@ -707,12 +707,12 @@ impl Scheduler {
                 request.request_id.into_term(),
                 Term::atom(erly_symbols::Atom::known("true")),
             ]);
-            let _ = self.kernel.table.deliver_send(
+            let _ = self.kernel.with_resident_ops(|residents| residents.deliver_send(
                 pid,
                 &Term::pid(request.requester),
                 &reply,
                 true,
-            );
+            ));
         }
     }
 
@@ -734,12 +734,12 @@ impl Scheduler {
                 request.request_id.into_term(),
                 result,
             ]);
-            let _ = self.kernel.table.deliver_send(
+            let _ = self.kernel.with_resident_ops(|residents| residents.deliver_send(
                 pid,
                 &Term::pid(request.requester),
                 &reply,
                 true,
-            );
+            ));
         }
     }
 
@@ -963,12 +963,12 @@ impl Scheduler {
             // values, so it is safe to route cross-scheduler.
             // Local requester -> the poll-cell; sibling requester -> its home.
             let result = Self::frameless_introspect_reply(&req.items);
-            self.kernel.table.route_or_deliver_introspect_reply(
+            self.kernel.with_resident_ops(|residents| residents.route_or_deliver_introspect_reply(
                 &req.requester,
                 &req.req_ref,
                 result,
                 &req.reply,
-            );
+            ));
         }
     }
 
@@ -1327,12 +1327,12 @@ impl Scheduler {
                 // so its trapped BIF resumes. (The off-slot serve term is built
                 // from the SAVED task state, already heap-independent, so it is
                 // safe to ship cross-scheduler.)
-                self.kernel.table.route_or_deliver_introspect_reply(
+                self.kernel.with_resident_ops(|residents| residents.route_or_deliver_introspect_reply(
                     &req.requester,
                     &req.req_ref,
                     result,
                     &req.reply,
-                );
+                ));
             }
         }
     }
@@ -1571,7 +1571,7 @@ impl Scheduler {
         dreamvm_resources::fault_inject::point(
             dreamvm_resources::fault_inject::Point::BeforeWakeIngest,
         );
-        self.kernel.table.ingest(&key);
+        self.kernel.with_resident_ops(|residents| residents.ingest(&key));
         self.kernel.queue_wakeup(target);
     }
 
@@ -2004,8 +2004,7 @@ impl Scheduler {
                     ]);
                     let _ =
                         self.kernel
-                            .table
-                            .deliver_send(&key, &Term::pid(requester), &reply, true);
+                            .with_resident_ops(|residents| residents.deliver_send(&key, &Term::pid(requester), &reply, true));
                 }
             }
 
@@ -2090,7 +2089,7 @@ impl Scheduler {
                             &target_pid_term,
                             list_items,
                         );
-                        if self.kernel.table.push_pending_introspect(
+                        if self.kernel.with_resident_ops(|residents| residents.push_pending_introspect(
                             &key,
                             dreamvm_process::PendingIntrospect {
                                 requester: requester.clone(),
@@ -2098,7 +2097,7 @@ impl Scheduler {
                                 items: IntrospectItems::KeyList(resolved),
                                 reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
                             },
-                        ) {
+                        )) {
                             self.kernel.queue_wakeup(target.clone());
                         } else {
                             let undefined = Term::atom(
@@ -2118,7 +2117,7 @@ impl Scheduler {
                                 erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"),
                             )
                         };
-                        if self.kernel.table.push_pending_introspect(
+                        if self.kernel.with_resident_ops(|residents| residents.push_pending_introspect(
                             &key,
                             dreamvm_process::PendingIntrospect {
                                 requester: requester.clone(),
@@ -2126,7 +2125,7 @@ impl Scheduler {
                                 items,
                                 reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
                             },
-                        ) {
+                        )) {
                             self.kernel.queue_wakeup(target.clone());
                         } else {
                             self.route_introspect_reply_back(&requester, &req_ref, dead_result);
@@ -2191,7 +2190,7 @@ impl Scheduler {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
-                if self.kernel.table.push_pending_introspect(
+                if self.kernel.with_resident_ops(|residents| residents.push_pending_introspect(
                     &key,
                     dreamvm_process::PendingIntrospect {
                         requester: requester.clone(),
@@ -2201,7 +2200,7 @@ impl Scheduler {
                         ),
                         reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
                     },
-                ) {
+                )) {
                     self.kernel.queue_wakeup(target);
                 } else {
                     // The request raced target exit before admission. A dead
@@ -2281,7 +2280,7 @@ impl Scheduler {
                     // origin half (`requester.suspending`) is a no-op here -- the
                     // requester is not resident on this scheduler -- which is
                     // correct: its home tracks the origin side.
-                    self.kernel.table.suspend_target(&requester, &target);
+                    self.kernel.with_resident_ops(|residents| residents.suspend_target(&requester, &target));
                     atom(b"true")
                 };
                 self.route_introspect_reply_back(&requester, &req_ref, result);
@@ -2303,7 +2302,7 @@ impl Scheduler {
                 if self.local_pid_key(&target).is_none() {
                     return;
                 }
-                let result = match self.kernel.table.resume_target(&requester, &target) {
+                let result = match self.kernel.with_resident_ops(|residents| residents.resume_target(&requester, &target)) {
                     Some(_) => atom(b"true"),
                     None => atom(b"badarg"),
                 };
@@ -2323,7 +2322,7 @@ impl Scheduler {
                 if self.local_pid_key(&target).is_none() {
                     return;
                 }
-                self.kernel.table.release_suspend_of(&suspender, &target);
+                self.kernel.with_resident_ops(|residents| residents.release_suspend_of(&suspender, &target));
             }
 
             // For cross-scheduler `cancel_timer` and `read_timer`, the caller
@@ -2375,7 +2374,7 @@ impl Scheduler {
                         // + wakeup the timer-fire path uses. A dead caller drops
                         // the message (BEAM's silent drop).
                         if self.local_pid_key(&requester).is_some() {
-                            self.kernel.table.deliver_routed(&requester, msg);
+                            self.kernel.with_resident_ops(|residents| residents.deliver_routed(&requester, msg));
                         }
                     }
                 } else {
@@ -3130,7 +3129,7 @@ impl Scheduler {
             // admission table without interning peer-supplied bytes.
             HostOp::Register { name, pid } => {
                 if let Ok(name) = self.env.atom_table.intern(name.as_str()) {
-                    let _ = self.kernel.table.register_name(name, pid);
+                    let _ = self.kernel.with_resident_ops(|residents| residents.register_name(name, pid));
                 }
             }
 
@@ -4226,8 +4225,7 @@ impl Scheduler {
                 self.emit_native_send_trace(&fiber, destination.clone(), msg.clone());
                 let _ = self
                     .kernel
-                    .table
-                    .deliver_send(&fiber, &destination, &msg, true);
+                    .with_resident_ops(|residents| residents.deliver_send(&fiber, &destination, &msg, true));
                 self.kernel.with_resident_mut(&fiber, |process| {
                     process.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
                 });
@@ -4409,7 +4407,7 @@ impl Scheduler {
         let msg = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
         // A dropped device (closed before the result arrived) is a benign no-op:
         // `send` returns false and the result is discarded.
-        self.kernel.table.send(&device_pid, msg);
+        self.kernel.with_resident_ops(|residents| residents.send(&device_pid, msg));
     }
 
     /// Apply a [`HostOp::Send`] through the ordinary process-send route.
@@ -4436,8 +4434,7 @@ impl Scheduler {
         self.emit_native_send_trace(&from, target.clone(), msg.clone());
         let _ = self
             .kernel
-            .table
-            .deliver_send(&from_key, &target, &msg, true);
+            .with_resident_ops(|residents| residents.deliver_send(&from_key, &target, &msg, true));
     }
 
     /// Apply an [`EvalHandle`](dreamvm_node_substrate::EvalHandle) send whose
@@ -4552,8 +4549,7 @@ impl Scheduler {
             }
             if self
                 .kernel
-                .table
-                .monitor(watcher, target, ref_.clone())
+                .with_resident_ops(|residents| residents.monitor(watcher, target, ref_.clone()))
                 .is_none()
             {
                 self.kernel
@@ -4645,7 +4641,7 @@ impl Scheduler {
         }
 
         if self.kernel.state().inbox_directory_installed() {
-            self.kernel.table.ingest(to);
+            self.kernel.with_resident_ops(|residents| residents.ingest(to));
         }
         if self.kernel.resident_is_alive(to)
             && self
@@ -4733,8 +4729,7 @@ impl Scheduler {
             }
         }
         self.kernel
-            .table
-            .demonitor_target(&watcher_key, &target, &MonitorRef(ref_), false)
+            .with_resident_ops(|residents| residents.demonitor_target(&watcher_key, &target, &MonitorRef(ref_), false))
     }
 
     fn apply_process_link(
@@ -4764,7 +4759,7 @@ impl Scheduler {
                 });
                 return Ok(ProcessEffectOutcome::Done);
             }
-            return if self.kernel.table.link(&from_key, to) {
+            return if self.kernel.with_resident_ops(|residents| residents.link(&from_key, to)) {
                 Ok(ProcessEffectOutcome::Done)
             } else {
                 Err(ProcessEffectError::NoProcess)
@@ -4804,7 +4799,7 @@ impl Scheduler {
             .local_parts(self.kernel.state().identity_domain())
             .is_some()
         {
-            return if self.kernel.table.is_alive_observed(to) {
+            return if self.kernel.resident_is_alive_observed(to) {
                 let commit = from != to
                     && self
                         .kernel
@@ -4839,7 +4834,7 @@ impl Scheduler {
         if to
             .local_parts(self.kernel.state().identity_domain())
             .is_some()
-            && !self.kernel.table.is_alive_observed(to)
+            && !self.kernel.with_resident_ops(|residents| residents.is_alive_observed(to))
         {
             self.publish_link_noproc(from, to);
             return;
@@ -4927,7 +4922,7 @@ impl Scheduler {
                     return Ok(ProcessEffectOutcome::Done);
                 }
             }
-            let _ = self.kernel.table.unlink(from, to);
+            let _ = self.kernel.with_resident_ops(|residents| residents.unlink(from, to));
             return Ok(ProcessEffectOutcome::Done);
         }
         if !self.kernel.state().has_distribution_identity() {
@@ -5066,8 +5061,7 @@ impl Scheduler {
                     // synchronous noproc DOWN carrying the `{Name, node()}`
                     // object + wake the watcher.
                     self.kernel
-                        .table
-                        .deliver_immediate_named_down(&from_key, &ref_, &name_idx, "noproc");
+                        .with_resident_ops(|residents| residents.deliver_immediate_named_down(&from_key, &ref_, &name_idx, "noproc"));
                 }
             }
         }
@@ -6061,7 +6055,7 @@ impl Scheduler {
                             true,
                             &self.env.atom_table,
                         );
-                        self.kernel.table.send(&mon_key, msg);
+                        self.kernel.with_resident_ops(|residents| residents.send(&mon_key, msg));
                         // Wake the monitor if it was parked on receive (the same
                         // park/unpark contract as the busy_port drain).
                         if self
@@ -6505,7 +6499,7 @@ impl Scheduler {
                         self.intern_atom("notify"),
                         Term::atom_indexed(signal_atom_idx.clone()),
                     ]);
-                    if !self.kernel.table.deliver_routed(&sub, msg) {
+                    if !self.kernel.with_resident_ops(|residents| residents.deliver_routed(&sub, msg)) {
                         self.kernel
                             .state_mut()
                             .prune_signal_subscriber(&event.signal_name, &sub);
@@ -6668,8 +6662,7 @@ impl Scheduler {
             for send in resume_sends {
                 let _ = self
                     .kernel
-                    .table
-                    .deliver_send(&send.from, &send.to, &send.message, true);
+                    .with_resident_ops(|residents| residents.deliver_send(&send.from, &send.to, &send.message, true));
             }
             match poll_result {
                 std::task::Poll::Pending => {
@@ -7279,7 +7272,7 @@ impl Scheduler {
                 // remote distribution, wakeups, and seq-trace token handling
                 // stay identical to a BEAM process executing `!`.
                 self.emit_native_send_trace(&dream_pid, dest.clone(), msg.clone());
-                let _ = self.kernel.table.deliver_send(pid, &dest, &msg, true);
+                let _ = self.kernel.with_resident_ops(|residents| residents.deliver_send(pid, &dest, &msg, true));
                 self.kernel.with_resident_mut(pid, |proc| {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
                 });
@@ -7563,14 +7556,12 @@ impl Scheduler {
                 let target = Term::pid(server_pid.clone());
                 let _ = self
                     .kernel
-                    .table
-                    .deliver_send(caller, &target, &envelope, true);
+                    .with_resident_ops(|residents| residents.deliver_send(caller, &target, &envelope, true));
             }
             FiberCallTarget::Pid(server_pid) => {
                 let target = Term::pid(server_pid.clone());
                 self.kernel
-                    .table
-                    .deliver_send(caller, &target, &envelope, true)
+                    .with_resident_ops(|residents| residents.deliver_send(caller, &target, &envelope, true))
                     .ok()?;
             }
             FiberCallTarget::RemoteName { name, node } => {
@@ -7580,8 +7571,7 @@ impl Scheduler {
                 );
                 let _ = self
                     .kernel
-                    .table
-                    .deliver_send(caller, &target, &envelope, true);
+                    .with_resident_ops(|residents| residents.deliver_send(caller, &target, &envelope, true));
             }
         }
         Some(mref_term)
@@ -7603,7 +7593,7 @@ impl Scheduler {
         if !remote {
             let _ = self.apply_process_demonitor(caller, mref.clone());
             if flush {
-                self.kernel.table.flush_down(caller, &mref);
+                self.kernel.with_resident_ops(|residents| residents.flush_down(caller, &mref));
             }
             return;
         }
@@ -7641,8 +7631,7 @@ impl Scheduler {
                 });
         }
         self.kernel
-            .table
-            .demonitor(caller, &server.monitor_pid(), &MonitorRef(mref), flush);
+            .with_resident_ops(|residents| residents.demonitor(caller, &server.monitor_pid(), &MonitorRef(mref), flush));
     }
 
     /// Install the `mailbox_await` scan for `pid` watching exactly `refs` (no
@@ -8221,8 +8210,7 @@ impl Scheduler {
         for send in resume_sends {
             let _ = self
                 .kernel
-                .table
-                .deliver_send(&send.from, &send.to, &send.message, true);
+                .with_resident_ops(|residents| residents.deliver_send(&send.from, &send.to, &send.message, true));
         }
 
         if let std::task::Poll::Ready(outcome) = poll_result {
@@ -8265,7 +8253,7 @@ impl Scheduler {
     /// A no-op if `pid` is not in the table (already exited): OTP silently drops
     /// a message sent to a dead process.
     pub(super) fn deliver_to_mailbox(&mut self, pid: &DreamPid, msg: Term) {
-        if !self.kernel.table.send(pid, msg) {
+        if !self.kernel.with_resident_ops(|residents| residents.send(pid, msg)) {
             return; // dead/unknown target: message dropped (OTP semantics).
         }
         // Wake a parked owner by making it runnable and re-enqueuing it.

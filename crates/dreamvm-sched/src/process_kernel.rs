@@ -6853,6 +6853,16 @@ impl ProcessKernel {
         self.table.is_alive(pid)
     }
 
+    /// Whether `pid` is observably live in this VM.
+    ///
+    /// Stronger than [`Self::resident_is_alive`]: it also refuses a resident
+    /// holding a queued fatal exit, and falls back to the node-global live set
+    /// for a local pid this owner does not hold. A shared read needs no lease,
+    /// so this is an owner read rather than a `ResidentOps` binding.
+    pub(crate) fn resident_is_alive_observed(&self, pid: &DreamPid) -> bool {
+        self.table.is_alive_observed(pid)
+    }
+
     /// Read one resident held by this owner.
     pub(crate) fn with_resident<R>(
         &self,
@@ -6915,6 +6925,15 @@ impl ProcessKernel {
     ) -> R {
         let mut residents = ResidentOps::bind(&mut self.table, None);
         run(&mut residents)
+    }
+
+    /// Whether any resident holds a published trap awaiting a scheduler poll.
+    ///
+    /// A shared read needs no lease, so this is an owner read rather than a
+    /// `ResidentOps` binding: the drive loops ask it from `&self` contexts to
+    /// decide between parking and interleaving reductions with the reactor.
+    pub(crate) fn has_pending_trap_candidates(&self) -> bool {
+        self.table.has_pending_trap_candidates()
     }
 
     /// Record that `pid` may have become runnable.
