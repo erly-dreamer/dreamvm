@@ -366,6 +366,9 @@ struct InterceptCallEntry {
     caller_module: Arc<DreamModule>,
     /// The call site's instruction pointer within `caller_module`.
     caller_ip: usize,
+    /// `true` when the intercepted call was a TAIL call, so `{caller}` names
+    /// the frame below rather than `caller_module` at `caller_ip`.
+    tail_call: bool,
 }
 
 /// The running process's own caller-frame context, threaded into
@@ -388,31 +391,108 @@ struct TraceCallerContext<'a> {
     cur_ip: usize,
     /// The return-frame call stack below the caller frame (most-recent last).
     call_stack: &'a [ReturnFrame],
+    /// `true` when the traced call is a TAIL call, so the calling function's
+    /// own frame is already gone when the callee's breakpoint fires.
+    ///
+    /// `{caller}` is the one action this changes: a tail call has consumed the
+    /// running function's frame, so the caller OTP reports is the nearest
+    /// ancestor whose frame survives, not the tail-calling function. See
+    /// [`Self::caller_mfa`]. `{process_dump}` is unaffected -- OTP dumps the
+    /// live stack whatever shape the call had.
+    tail_call: bool,
 }
 
 impl TraceCallerContext<'_> {
-    /// Resolve the `{caller}` action's value: the `{M, F, Arity}` of the frame
-    /// making the traced call, or the atom `undefined` when the call site
-    /// resolves to no function.
+    /// Resolve the `{caller}` action's value: the `{M, F, Arity}` OTP names as
+    /// the caller of this traced call, or the atom `undefined` when nothing
+    /// resolves.
     ///
-    /// OTP: `matchCaller` (`erl_db_util.c:2879`) reads the caller's
-    /// return-address CP off the stack and resolves it via
-    /// `erts_find_function_from_pc`, pushing `{Module, Function, Arity}` or
-    /// `am_undefined`. DREAM's running `(cur_module, cur_ip)` IS that caller
-    /// frame at the trace dispatch site, so `function_at_ip` is the analogue of
-    /// `erts_find_function_from_pc`.
+    /// # What OTP actually reports
+    ///
+    /// `matchCaller` (`erts/emulator/beam/erl_db_util.c`) does NOT read the
+    /// running PC. It reads the word on TOP OF THE STACK -- `c_p->stop[0]`, or
+    /// `c_p->stop[1]` under `ERTS_FRAME_LAYOUT_FP_RA` -- and, if it is a CP,
+    /// resolves it with `erts_find_function_from_pc`; a non-CP yields
+    /// `am_undefined`. So the answer is "whatever return address is on top of
+    /// the stack right now", and the call shape decides what that is.
+    ///
+    /// BEAM's frame layout (`erts/emulator/beam/emu/macros.tab`) makes each
+    /// frame's own CP slot its topmost word: `AH` reserves `NeedStack + 1`
+    /// words and blanks the extra one (`*E = NIL`), `SAVE_CONTINUATION_POINTER`
+    /// writes it, and `RETURN` reads it back with `cp_val(*E)`. Against that
+    /// layout (`erts/emulator/beam/emu/instrs.tab`):
+    ///
+    /// * `i_call` / `i_call_ext` run `SAVE_CONTINUATION_POINTER` immediately
+    ///   before dispatching, so at a NON-tail callee's breakpoint `stop[0]` is
+    ///   the return address inside the immediate caller. `{caller}` is that
+    ///   caller -- which is what the running `(cur_module, cur_ip)` names.
+    /// * `i_call_last` / `i_call_ext_last` run `$deallocate` FIRST, which pops
+    ///   the caller's frame including its CP slot; `i_call_only` /
+    ///   `i_call_ext_only` never allocated a frame to begin with. Either way
+    ///   the tail-calling function contributes no return address, and `stop[0]`
+    ///   is the CP of the nearest ancestor whose frame is still there.
+    ///
+    /// So a tail call reports the frame the tail-caller would have returned to,
+    /// and a chain of stacked tail calls collapses to the last function that
+    /// made a non-tail call. Measured on the pinned OTP 29.0.5 and pinned by
+    /// `dream_caller_action_diff`.
+    ///
+    /// DREAM's `call_stack` holds exactly the frames BEAM's stack would: a tail
+    /// call pushes none, so the walk below is the direct analogue of reading
+    /// `stop[0]`. Frames whose `return_ip` names no function are stepped over
+    /// rather than reported -- that is what makes the synthetic
+    /// [`TAIL_TRACE_RETURN_SENTINEL`] frame invisible here, matching OTP, whose
+    /// `{return_trace}` continuation is likewise not what `{caller}` reports.
     fn caller_mfa(&self) -> Term {
-        match self.cur_module.function_at_ip(self.cur_ip) {
-            Some(func) => Term::tuple(vec![
-                Term::atom_indexed(self.cur_module.name.clone()),
-                Term::atom_indexed(func.name.clone()),
-                Term::int(func.arity as i64),
-            ]),
-            None => Term::atom(
+        let resolved = if self.tail_call {
+            self.surviving_caller_frame_mfa()
+        } else {
+            Self::mfa_at(self.cur_module, self.cur_ip)
+        };
+        resolved.unwrap_or_else(|| {
+            Term::atom(
                 erly_symbols::Atom::from_utf8(b"undefined")
                     .expect("undefined is a valid ASCII atom"),
-            ),
+            )
+        })
+    }
+
+    /// `{M, F, Arity}` for the function owning `ip` in `module`, or `None` when
+    /// the offset names no function (a sentinel `return_ip`, or a position
+    /// outside the module's function table).
+    fn mfa_at(module: &DreamModule, ip: usize) -> Option<Term> {
+        let func = module.function_at_ip(ip)?;
+        Some(Term::tuple(vec![
+            Term::atom_indexed(module.name.clone()),
+            Term::atom_indexed(func.name.clone()),
+            Term::int(func.arity as i64),
+        ]))
+    }
+
+    /// The nearest frame a tail call did not consume: DREAM's reading of OTP's
+    /// `stop[0]`.
+    ///
+    /// Walks the return-frame stack most-recent first. Intra-module frames
+    /// carry `return_module: None` and inherit the module from the nearest
+    /// cross-module frame above them, defaulting to `cur_module` -- the same
+    /// walk `build_backtrace_text` and `build_stacktrace_term` use, and it is
+    /// exact because a cross-module TAIL call stamps the pre-call module onto
+    /// the top frame first (`stamp_caller_return_module`).
+    fn surviving_caller_frame_mfa(&self) -> Option<Term> {
+        let mut active: Option<&Arc<DreamModule>> = None;
+        for frame in self.call_stack.iter().rev() {
+            let module: &DreamModule = match &frame.return_module {
+                Some(arc) => {
+                    active = Some(arc);
+                    arc
+                }
+                None => active.map_or(self.cur_module, |arc| arc.as_ref()),
+            };
+            if let Some(mfa) = Self::mfa_at(module, frame.return_ip) {
+                return Some(mfa);
+            }
         }
+        None
     }
 
     /// Build the `{process_dump}` action's value: the live backtrace binary,
@@ -10789,6 +10869,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     cur_module: &caller_module,
                     cur_ip: self.ip,
                     call_stack: &self.call_stack,
+                    // A native higher-order BIF applying this fun pushed no frame of
+                    // its own, so the interpreted frame that called the BIF is still
+                    // the running one and still names the caller.
+                    tail_call: false,
                 };
                 let _ = maybe_emit_call_trace(
                     &mut c.resident_ops,
@@ -11430,6 +11514,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     cur_module: &home,
                     cur_ip: self.ip,
                     call_stack: &self.call_stack,
+                    // Same shape as the `call_fun` arm above: the frame that invoked
+                    // the higher-order BIF is intact underneath us.
+                    tail_call: false,
                 };
                 let _ = maybe_emit_call_trace(
                     &mut c.resident_ops,
@@ -17558,7 +17645,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// is active AND this process has no trace flags -- the `fib`/`sieve`
     /// recursion spine pays nothing. OTP gets this free from its per-code
     /// breakpoint bit; DREAM gates on the VM-level counters.
-    fn local_call_trace(&mut self, target_ip: usize) -> Option<Box<ReturnTraceMark>> {
+    fn local_call_trace(
+        &mut self,
+        target_ip: usize,
+        tail_call: bool,
+    ) -> Option<Box<ReturnTraceMark>> {
         if !(dreamvm_bif_erlang::trace::any_call_profile_active() || self.process.trace_flags != 0)
         {
             return None;
@@ -17566,7 +17657,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // A local `call` lands in `cur_module` by construction, so the callee's
         // module IS the caller's. The `Arc` clone is on the gated path only.
         let callee_module = Arc::clone(&self.cur_module);
-        self.call_entry_trace(&callee_module, target_ip)
+        self.call_entry_trace(&callee_module, target_ip, tail_call)
     }
 
     /// The call-trace seam for a call entering `callee_module` at `target_ip`.
@@ -17577,10 +17668,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// on that lambda's entry in A. The `{caller}` / `{process_dump}` match-spec
     /// actions still read the CALLER's position, so `TraceCallerContext` keeps
     /// using `self.cur_module` and `self.process.ip`.
+    ///
+    /// `tail_call` says whether this call consumed the running function's own
+    /// frame, which is the only thing `{caller}` needs beyond that position.
     fn call_entry_trace(
         &mut self,
         callee_module: &Arc<DreamModule>,
         target_ip: usize,
+        tail_call: bool,
     ) -> Option<Box<ReturnTraceMark>> {
         if !(dreamvm_bif_erlang::trace::any_call_profile_active() || self.process.trace_flags != 0)
         {
@@ -17615,6 +17710,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             cur_module: &self.cur_module,
             cur_ip: self.process.ip,
             call_stack: &self.process.call_stack,
+            tail_call,
         };
         let decision = maybe_emit_call_trace(
             &mut ctx.resident_ops,
@@ -18268,7 +18364,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // O1: local-call trace + call_count/time/memory. Shared with the
         // tail-call form (`op_call_only`). Returns the `{return_trace}` mark
         // (if any) to hang on the frame we push below.
-        let return_trace_mark = self.local_call_trace(target_ip);
+        let return_trace_mark = self.local_call_trace(target_ip, false);
 
         // C16: a local `call` always targets a label IN `cur_module` (the
         // `resolve_label(&self.cur_module, ..)` above), so at push time the
@@ -18411,7 +18507,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        if let Some(mut mark) = self.local_call_trace(target_ip) {
+        if let Some(mut mark) = self.local_call_trace(target_ip, true) {
             // OTP `return_to` collapse: a stacked chain of locally-traced tail
             // calls emits ONE `return_to` for the shared caller, not one per
             // frame. If the chain already carries an armed `return_to`, suppress
@@ -24643,7 +24739,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // advances `ip`. Whether the chain CLAIMS this MFA is only known
             // once it has run, so snapshot first and emit after the claim. The
             // snapshot is taken only while a trace session is live.
-            let entry = self.intercept_entry_snapshot(arg_count);
+            let entry = self.intercept_entry_snapshot(arg_count, is_tail);
             if let Some(outcome) =
                 self.run_intercept_chain(module_name, func_name, dest_arity, arity, is_tail)
             {
@@ -24727,7 +24823,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Chain B (f): OTP's single callee-entry breakpoint, reached
                 // here through the PROCESS-BIF table. `ctx` is reborrowed
                 // afterwards because the seam needs `&mut self`.
-                self.native_call_entry_trace(module_name, func_name, arity, arg_count);
+                self.native_call_entry_trace(module_name, func_name, arity, arg_count, is_tail);
                 let ctx = self.proc_ctx.as_mut().expect("checked above");
                 let result = with_loaded_resource_call_route(loaded_resource_call, || {
                     dispatch_process_bif_slot(idx, self.process, ctx, arg_count)
@@ -24936,7 +25032,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // `ets:F` that lives in `ets.beam` falls through to the
                 // user-module arm, which has its own seam.
                 if ets_idx.is_some() || ets_ho_idx.is_some() {
-                    self.native_call_entry_trace(module_name, func_name, dest_arity, arg_count);
+                    self.native_call_entry_trace(
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        arg_count,
+                        is_tail,
+                    );
                 }
                 let ctx = self.proc_ctx.as_mut().expect("checked above");
                 if let Some(ets_idx) = ets_idx {
@@ -25236,7 +25338,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         record_native_boundary_event(NativeBoundaryEvent::ArgumentMaterialization);
         // Chain B (f): OTP's single callee-entry breakpoint, reached here
         // through the static BIF table.
-        self.native_call_entry_trace(module_name, func_name, dest_arity, arg_count);
+        self.native_call_entry_trace(module_name, func_name, dest_arity, arg_count, is_tail);
         let dispatch_result = match loaded_resource_call {
             Some(route) => self.dispatch_bif_with_loaded_resource(bif_ref, &args, route),
             None => self.dispatch_bif(bif_ref, &args),
@@ -25287,7 +25389,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// before an interpreter intercept can overwrite it, or `None` when no
     /// trace session is live (the overwhelmingly common case, which then pays
     /// only the two relaxed atomic loads behind the gate).
-    fn intercept_entry_snapshot(&self, arg_count: usize) -> Option<InterceptCallEntry> {
+    fn intercept_entry_snapshot(
+        &self,
+        arg_count: usize,
+        tail_call: bool,
+    ) -> Option<InterceptCallEntry> {
         if !(dreamvm_bif_erlang::trace::any_call_profile_active() || self.process.trace_flags != 0)
         {
             return None;
@@ -25298,6 +25404,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .collect(),
             caller_module: Arc::clone(&self.cur_module),
             caller_ip: self.process.ip,
+            tail_call,
         })
     }
 
@@ -25343,6 +25450,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 cur_module: &entry.caller_module,
                 cur_ip: entry.caller_ip,
                 call_stack: &self.process.call_stack,
+                tail_call: entry.tail_call,
             };
             let _ = maybe_emit_call_trace(
                 &mut ctx.resident_ops,
@@ -25388,6 +25496,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         arity: u32,
         arg_count: usize,
+        tail_call: bool,
     ) {
         // call_count fires unconditionally (OTP's code-pointer breakpoint
         // model); call_time / call_memory and the event are gated on the
@@ -25411,6 +25520,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 cur_module: &self.cur_module,
                 cur_ip: self.process.ip,
                 call_stack: &self.process.call_stack,
+                tail_call,
             };
             let _ = maybe_emit_call_trace(
                 &mut ctx.resident_ops,
@@ -25444,7 +25554,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         );
         // Chain B (f): OTP's single callee-entry breakpoint. `erlang:++/2` is
         // arity 2 by construction.
-        self.native_call_entry_trace(module_name, func_name, dest_arity, 2);
+        self.native_call_entry_trace(module_name, func_name, dest_arity, 2, is_tail);
         let dispatch_result = dreamvm_bif_erlang::dispatch_append_op_direct(
             &self.process.x_regs[0],
             &self.process.x_regs[1],
@@ -26097,6 +26207,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         cur_module: &self.cur_module,
                         cur_ip: self.process.ip,
                         call_stack: &self.process.call_stack,
+                        // `call_ext`: a return frame was pushed for this call, so the
+                        // running position is the caller OTP reports.
+                        tail_call: false,
                     };
                     let decision = maybe_emit_call_trace(
                         &mut ctx.resident_ops,
@@ -26426,6 +26539,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         cur_module: &self.cur_module,
                         cur_ip: self.process.ip,
                         call_stack: &self.process.call_stack,
+                        // `call_ext_only`: the tail form pushed no frame, so OTP's
+                        // `stop[0]` is the frame BELOW this function.
+                        tail_call: true,
                     };
                     let decision = maybe_emit_call_trace(
                         &mut ctx.resident_ops,
@@ -30171,6 +30287,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             cur_module: &self.cur_module,
                                             cur_ip: self.process.ip,
                                             call_stack: &self.process.call_stack,
+                                            // `call_fun_last` / `call_fun2_last` deallocate and dispatch in
+                                            // tail position; the non-tail forms pass `None`.
+                                            tail_call: dealloc.is_some(),
                                         };
                                         let _ = maybe_emit_call_trace(
                                             &mut ctx.resident_ops,
@@ -30436,7 +30555,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Run AFTER the env binding: OTP reports the lambda's full argument
             // vector, captured variables included, and that is what
             // `x_regs[0..fi.arity]` holds only once the env is in place.
-            let return_trace_mark = self.call_entry_trace(&target_module, entry_ip);
+            let return_trace_mark =
+                self.call_entry_trace(&target_module, entry_ip, dealloc.is_some());
             match dealloc {
                 Some(d) => {
                     // Tail call: deallocate Y-slots and dispatch without pushing
@@ -30669,7 +30789,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // `M:F(Args)` with a run-time `F` was neither
                             // counted nor reported. Run before the frame push
                             // so `{caller}` resolves the CALLING position.
-                            let return_trace = self.call_entry_trace(&target_mod_arc, entry_ip);
+                            let return_trace =
+                                self.call_entry_trace(&target_mod_arc, entry_ip, false);
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
                                 return_module: if cross_module {
@@ -30868,7 +30989,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // Chain B (f): the tail form of the same callee-entry
                         // breakpoint. Run before `cur_module` and `ip` move so
                         // `{caller}` still resolves the CALLING position.
-                        let mark = self.call_entry_trace(&target_mod_arc, entry_ip);
+                        let mark = self.call_entry_trace(&target_mod_arc, entry_ip, true);
                         if mod_idx != module.name {
                             // Cross-module tail apply: no frame is pushed, so stamp
                             // the current module onto the top frame (C16) before the

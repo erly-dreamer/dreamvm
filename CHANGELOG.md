@@ -591,6 +591,22 @@ failures terminate with status 1 instead of entering the no-shell serve loop,
 including on named/distributed nodes, and diagnostics retain the exact input
 expression bytes. Valid scalar boundaries continue to render byte-identically.
 
+The `{caller}` trace match-spec action now reports the frame a tail call did not
+consume, which is the frame OTP reports. `matchCaller` does not read the traced
+process's running position: it reads the word on top of its stack and resolves
+that as a return address. A tail call has already removed the calling function's
+frame (`call_last` deallocates it, and `call_only` never allocated one), so
+the caller OTP names is the nearest ancestor whose frame survives. A local,
+cross-module or `apply_last` tail call therefore reports the function one level
+further out, a stacked tail chain collapses to the last function that made a
+non-tail call, and a tail call made by a process entry point reports
+`undefined`. DREAM resolved the action from the running position for every call
+shape, which is right for a non-tail call but named the tail-calling function
+everywhere else. Because `fprof` rebuilds its call graph from this action, the
+previous answer attributed callees to a frame that was already gone. Non-tail
+calls are unaffected, and an armed `{return_trace}` does not change the answer
+on either engine.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

@@ -153,6 +153,17 @@ trace already runs where the traced process's current frame and return stack are
 available. The interpreter resolves the caller MFA and builds the process dump
 there, then passes both values to the trace match-spec evaluator.
 
+`{caller}` reports the frame a tail call did not consume. OTP reads the word on
+top of the traced process's stack rather than its running position, so the
+calling function is reported only when it still has a frame. A tail call has
+already removed its own frame, and the reported caller is then the nearest
+ancestor whose frame survives: a stacked tail chain collapses to the last
+function that made a non-tail call, and a tail call issued by a process entry
+point reports `undefined`. The interpreter therefore reads its running position
+for a non-tail call and walks the return-frame stack for a tail call, skipping
+frames whose resume point names no function so that the synthetic tail-call
+return-trace frame stays invisible, as OTP's own return-trace continuation does.
+
 `{process_dump}` shares the backtrace formatter with
 `process_info(Pid, backtrace)`. Both forms are legal only in the trace dialect;
 ordinary ETS match specifications reject them.
