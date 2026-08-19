@@ -59,6 +59,7 @@ scheduler when data arrives, so an idle VM wakes without waiting for a timer.
 The same table also owns:
 
 - the per-port opaque term used by `port_set_data/2`;
+- whether each port's owner still holds the link `open_port` created;
 - VM-local environment and I/O-accounting handles;
 - the configured `+Q` port limit;
 - output-queue busy state and pending `system_monitor` events; and
@@ -219,6 +220,11 @@ the same driver validation and their OTP wrapper-specific error envelopes.
   3/4 communication, or descriptor-level stderr merging. They need
   target-native child-handle implementations and matching OTP or Elixir
   differentials.
+- DREAM models one port link: the owner-to-port link `open_port` establishes.
+  `erlang:unlink(Port)` removes it, and a port's exit then reaches nobody.
+  `erlang:link(Port)` from any process, including the owner re-linking after an
+  unlink, is not modelled and still raises `badarg`; OTP accepts it and adds a
+  further linked pid.
 - `port_info` reports live ownership, registration, byte, OS pid, and queue
   data. `memory` is an explicit estimate because DREAM does not use OTP's port
   allocation layout. `monitored_by` reports the processes currently monitoring

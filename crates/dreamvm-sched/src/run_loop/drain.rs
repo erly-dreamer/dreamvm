@@ -6391,7 +6391,14 @@ impl Scheduler {
                     // mailbox tuple. OTP: `erts_deliver_port_exit(prt,
                     // prt->common.id, am_normal, 0, 0)` (`io.c`).
                     PortMessage::Exit => {
-                        self.deliver_port_exit_signal(&port, &owner, ExitReason::Normal);
+                        // Over a link that is still there, and nowhere else.
+                        // `erts_deliver_port_exit` propagates a port's death by
+                        // walking `ERTS_P_LINKS(prt)`, and `erlang:unlink(Port)`
+                        // empties that tree -- so an owner that unlinked hears
+                        // nothing when the child later reaches EOF.
+                        if self.io.port_table.owner_linked(&port).unwrap_or(true) {
+                            self.deliver_port_exit_signal(&port, &owner, ExitReason::Normal);
+                        }
                         // The terminated port leaves the table (OTP `terminate_port`).
                         let _ = self.kernel.services.unregister_port(&port);
                         let _ = self.io.port_table.remove_port(&port);

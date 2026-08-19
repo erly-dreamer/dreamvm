@@ -691,3 +691,159 @@ fn busy_limit_watermark_band_matches_otp() {
          \x20\x20\x20\x20catch C:E -> {C, E} end.\n",
     );
 }
+
+/// `erlang:unlink/1` and `erlang:exit/2` accept a PORT, and the port's exit
+/// travels over the open-time owner link and nowhere else.
+///
+/// `open_port` links the owner to the port atomically
+/// (`erts/emulator/beam/erl_bif_port.c` lines 92-100 build both halves).
+/// `bif.c::unlink_1` has an `is_internal_port` arm that takes that link back
+/// out and returns `true` -- whether a link was there or not, and whether the
+/// port is alive or not. `bif.c::send_exit_signal_bif` (behind `exit_2`) has an
+/// `is_internal_port(id)` arm that routes the target through `erts_port_exit`
+/// and likewise always answers `true`.
+///
+/// DREAM answered `badarg` to both, because their bodies see only the
+/// `ProcessTable` and fell through to its `_ => badarg` arm.
+///
+/// This is the pair OTP's own test system uses to stop a build it has finished
+/// reading without dying alongside it -- `ts_make:get_port_data/3` answers
+/// `{Port, eof}` with `unlink(Port), exit(Port, die)` -- so the `badarg` failed
+/// `init_per_suite` for every Common Test suite whose data directory ships C
+/// sources.
+///
+/// Three contracts beyond "does not raise":
+///
+/// - **`kill` is rewritten to `killed`** on the way out, once, for both the
+///   link and the monitor walk (`io.c:3850`,
+///   `modified_reason = (reason == am_kill) ? am_killed : reason;`). A port
+///   exit is therefore always trappable, unlike `exit(Pid, kill)`.
+/// - **`normal` is not special.** `exit_2` reaches `erts_deliver_port_exit`
+///   with `drop_normal` clear, so `exit(Port, normal)` kills the port and
+///   delivers `normal` over the link.
+/// - **A port monitor observes the same reason as the link**, because
+///   `pectxt.reason` is assigned once before both walks.
+///
+/// `exit_signal/2` is the same call for a port: `exit_2` and `exit_signal_2`
+/// both reach `send_exit_signal_bif`, differing only in the `exit2` flag,
+/// which the port branch never reads.
+#[test]
+fn unlink_and_exit_accept_a_port_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: unlink_and_exit_accept_a_port_like_otp requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "port-signal",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20process_flag(trap_exit, true),\n\
+         \x20\x20\x20\x20U = open(),\n\
+         \x20\x20\x20\x20io:format(\"links_open=~p~n\", [erlang:port_info(U, links) =:= {links, [self()]}]),\n\
+         \x20\x20\x20\x20io:format(\"unlink=~p~n\", [erlang:unlink(U)]),\n\
+         \x20\x20\x20\x20io:format(\"links_unlinked=~p~n\", [erlang:port_info(U, links)]),\n\
+         \x20\x20\x20\x20io:format(\"exit_unlinked=~p~n\", [erlang:exit(U, die)]),\n\
+         \x20\x20\x20\x20io:format(\"unlinked_mail=~p dead=~p~n\", [drain(U), erlang:port_info(U)]),\n\
+         \x20\x20\x20\x20L = open(),\n\
+         \x20\x20\x20\x20io:format(\"exit_linked=~p~n\", [erlang:exit(L, die)]),\n\
+         \x20\x20\x20\x20io:format(\"linked_mail=~p dead=~p~n\", [drain(L), erlang:port_info(L)]),\n\
+         \x20\x20\x20\x20K = open(),\n\
+         \x20\x20\x20\x20io:format(\"exit_kill=~p~n\", [erlang:exit(K, kill)]),\n\
+         \x20\x20\x20\x20io:format(\"kill_mail=~p~n\", [drain(K)]),\n\
+         \x20\x20\x20\x20N = open(),\n\
+         \x20\x20\x20\x20io:format(\"exit_normal=~p~n\", [erlang:exit(N, normal)]),\n\
+         \x20\x20\x20\x20io:format(\"normal_mail=~p dead=~p~n\", [drain(N), erlang:port_info(N)]),\n\
+         \x20\x20\x20\x20M = open(),\n\
+         \x20\x20\x20\x20_ = erlang:monitor(port, M),\n\
+         \x20\x20\x20\x20io:format(\"exit_monitored=~p~n\", [erlang:exit(M, boom)]),\n\
+         \x20\x20\x20\x20io:format(\"monitored_mail=~p~n\", [drain(M)]),\n\
+         \x20\x20\x20\x20D = open(),\n\
+         \x20\x20\x20\x20true = erlang:port_close(D),\n\
+         \x20\x20\x20\x20_ = drain(D),\n\
+         \x20\x20\x20\x20io:format(\"exit_dead=~p unlink_dead=~p mail=~p~n\",\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[erlang:exit(D, die), erlang:unlink(D), drain(D)]),\n\
+         \x20\x20\x20\x20io:format(\"unlink_twice=~p~n\", [[erlang:unlink(open_and_close()) || _ <- [1, 2]]]),\n\
+         \x20\x20\x20\x20S = open(),\n\
+         \x20\x20\x20\x20io:format(\"exit_signal2=~p~n\", [erlang:exit_signal(S, die)]),\n\
+         \x20\x20\x20\x20io:format(\"exit_signal2_mail=~p dead=~p~n\", [drain(S), erlang:port_info(S)]),\n\
+         \x20\x20\x20\x20halt(0).\n\
+         open() -> open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio]).\n\
+         open_and_close() ->\n\
+         \x20\x20\x20\x20P = open(),\n\
+         \x20\x20\x20\x20true = erlang:port_close(P),\n\
+         \x20\x20\x20\x20P.\n\
+         drain(P) -> lists:sort(drain(P, [])).\n\
+         drain(P, Acc) ->\n\
+         \x20\x20\x20\x20receive\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{'EXIT', Q, R} when Q =:= P -> drain(P, [{'EXIT', thePort, R} | Acc]);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{'DOWN', _, port, Q, R} when Q =:= P -> drain(P, [{'DOWN', thePort, R} | Acc]);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{'EXIT', Q, R} when is_port(Q) -> drain(P, [{'EXIT', aPort, R} | Acc]);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20Other -> drain(P, [Other | Acc])\n\
+         \x20\x20\x20\x20after 400 -> Acc\n\
+         \x20\x20\x20\x20end.\n\
+         ",
+    );
+}
+
+/// A port exit reaches a process only over a link that is still there.
+///
+/// The half a `badarg` probe cannot see: DREAM delivered the natural-EOF port
+/// exit to the owner unconditionally, with no link check, so a fix that only
+/// taught `unlink/1` to accept a port would have left the `unlink(Port)` half
+/// of `ts_make`'s idiom cosmetic. OTP propagates a port's death by walking
+/// `ERTS_P_LINKS(prt)` in `erts_deliver_port_exit`, and `unlink/1` emptied that
+/// tree.
+///
+/// The non-trapping arms pin the other side of the same signal: an owner that
+/// does not trap dies of the reason its own port carried (`killed` for a
+/// `kill`), and an owner that unlinked first survives.
+#[test]
+fn port_exit_reaches_only_a_live_link_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: port_exit_reaches_only_a_live_link_like_otp requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "port-signal-link",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20process_flag(trap_exit, true),\n\
+         \x20\x20\x20\x20E = eof_port(),\n\
+         \x20\x20\x20\x20io:format(\"eof_linked=~p~n\", [drain(E)]),\n\
+         \x20\x20\x20\x20U = eof_port(),\n\
+         \x20\x20\x20\x20true = erlang:unlink(U),\n\
+         \x20\x20\x20\x20io:format(\"eof_unlinked=~p~n\", [drain(U)]),\n\
+         \x20\x20\x20\x20io:format(\"untrapped_linked=~p~n\", [owner_fate(fun(P) -> erlang:exit(P, boom) end)]),\n\
+         \x20\x20\x20\x20io:format(\"untrapped_kill=~p~n\", [owner_fate(fun(P) -> erlang:exit(P, kill) end)]),\n\
+         \x20\x20\x20\x20io:format(\"untrapped_unlinked=~p~n\",\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[owner_fate(fun(P) -> true = erlang:unlink(P), erlang:exit(P, boom) end)]),\n\
+         \x20\x20\x20\x20halt(0).\n\
+         eof_port() -> open_port({spawn_executable, \"/bin/echo\"}, [binary, use_stdio]).\n\
+         owner_fate(Act) ->\n\
+         \x20\x20\x20\x20Parent = self(),\n\
+         \x20\x20\x20\x20{_, Ref} = spawn_monitor(fun() ->\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio]),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20Act(P),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20Parent ! {alive, self()},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20receive after 400 -> ok end\n\
+         \x20\x20\x20\x20end),\n\
+         \x20\x20\x20\x20receive\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{'DOWN', Ref, process, _, R} -> {died, R}\n\
+         \x20\x20\x20\x20after 1500 -> {survived, receive {alive, _} -> yes after 0 -> no end}\n\
+         \x20\x20\x20\x20end.\n\
+         drain(P) -> lists:sort(drain(P, [])).\n\
+         drain(P, Acc) ->\n\
+         \x20\x20\x20\x20receive\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{'EXIT', Q, R} when Q =:= P -> drain(P, [{'EXIT', thePort, R} | Acc]);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{Q, {data, D}} when Q =:= P -> drain(P, [{data, D} | Acc]);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{Q, X} when Q =:= P -> drain(P, [{thePort, X} | Acc]);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20Other -> drain(P, [Other | Acc])\n\
+         \x20\x20\x20\x20after 600 -> Acc\n\
+         \x20\x20\x20\x20end.\n\
+         ",
+    );
+}

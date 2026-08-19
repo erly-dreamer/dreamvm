@@ -4345,6 +4345,53 @@ impl<'a> ResidentOps<'a> {
         delivered
     }
 
+    /// Enqueue a port's exit signal on the process still linked to it.
+    ///
+    /// A port exit is its own signal kind, not a process exit: the drain reads
+    /// the receiver's `trap_exit` at the point of observation and either
+    /// delivers `{'EXIT', Port, Reason}` or terminates the receiver, keeping
+    /// signal/message arrival order intact either way. Both arms are needed --
+    /// `erlang:exit(Port, Reason)` carries an arbitrary reason, so unlike the
+    /// natural-EOF path it can be lethal to a non-trapping owner.
+    ///
+    /// `reason` arrives already rewritten: `kill` reaches this function as
+    /// `killed`, per `erts/emulator/beam/io.c:3850`.
+    ///
+    /// `sender` is the process that raised the signal, so a process killing the
+    /// port it owns drains the result before running on rather than outliving
+    /// its own death -- the same self-signal rule
+    /// [`Self::deliver_port_badsig`] applies.
+    ///
+    /// Returns whether the signal was enqueued; a dead target takes nothing.
+    ///
+    /// OTP: `erts_port_exit` -> `erts_deliver_port_exit`'s `link_port_exit`
+    /// walk over the port's link tree (`erts/emulator/beam/io.c`).
+    pub fn enqueue_port_exit_signal(
+        &mut self,
+        target: &Pid,
+        sender: &Pid,
+        from: DreamPort,
+        reason: crate::ExitReason,
+    ) -> bool {
+        if !self.backend.is_alive(target) {
+            return false;
+        }
+        let delivered = self.write_process(target, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.push_signal(crate::Signal::PortExit { from, reason });
+            if process.status == ProcessStatus::Waiting {
+                process.status = ProcessStatus::Runnable;
+            }
+            true
+        });
+        if delivered && target == sender {
+            self.backend.arm_pending_self_signal_drain();
+        }
+        delivered
+    }
+
     /// Enqueue one link-propagated exit and publish its wake obligation.
     pub fn enqueue_link_exit_signal(
         &mut self,

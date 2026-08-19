@@ -11,6 +11,18 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`erlang:unlink/1` and `erlang:exit/2` accept a port. Both take one on every OTP
+release, and both used to raise `badarg` because their bodies see only the
+process table. The pair matters more than it looks: OTP's own test system stops
+a build it has finished reading with `unlink(Port), exit(Port, die)`, so the
+`badarg` failed `init_per_suite` for every Common Test suite whose data
+directory ships C sources. A port exit now travels over the owner link
+`open_port` creates and nowhere else, so an owner that unlinked first neither
+receives an `'EXIT'` nor dies when the port later does; `port_info(Port, links)`
+empties with it. `exit(Port, kill)` arrives as `killed`, leaving a port exit
+trappable where `exit(Pid, kill)` is not, and a port's monitors now observe the
+reason it actually died of instead of `normal`.
+
 `io:format/2` from a process running under an OTP application returns again.
 Every such process has that application's `application_master` as its group
 leader, and the master does not write: it resolves `group_leader() ==

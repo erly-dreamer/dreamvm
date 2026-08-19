@@ -24,7 +24,7 @@
 //! ports and returns them as `(DreamPort, DreamPid, PortMessage)` triples. The
 //! caller (scheduler) converts each to a mailbox term and delivers to the owner.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,6 +75,11 @@ pub struct PortInfoSnapshot {
     pub id: DreamPort,
     /// Process currently connected to the port.
     pub owner: DreamPid,
+    /// Whether that owner is still linked to the port.
+    ///
+    /// `open_port` links them; `erlang:unlink(Port)` drops the link, and
+    /// `port_info(Port, links)` then answers `[]` as OTP's does.
+    pub owner_linked: bool,
     /// Driver or spawned-command name.
     pub name: String,
     /// Bytes delivered from the port to BEAM.
@@ -174,6 +179,20 @@ pub struct PortTable {
     /// OTP source: `erts_init_port_data` (init), `port_set_data_2`,
     /// `port_get_data_1`.
     port_data: HashMap<u64, OffHeapTerm>,
+
+    /// Port keys whose owner has dropped the open-time link
+    /// (`erlang:unlink(Port)`).
+    ///
+    /// Absence means linked: `open_port` links the owner to the port
+    /// atomically (`erts/emulator/beam/erl_bif_port.c` lines 92-100 create both
+    /// halves), so every port starts linked and only `unlink/1` can change
+    /// that. The mark is keyed rather than stored on [`Port`] so that
+    /// `ram_file` and IP-tracer ports -- which are not `Port` values -- answer
+    /// the same question the same way.
+    ///
+    /// Every removal path that drops `port_data` drops this too, so a mark can
+    /// never outlive the port it names.
+    owner_unlinked: HashSet<u64>,
     id_gen: PortIdGenerator,
     /// Pending owner-delivery messages across OS and linked-in ports.
     ///
@@ -378,6 +397,7 @@ impl PortTable {
             ip_tracers: HashMap::new(),
             ram_files: HashMap::new(),
             port_data: HashMap::new(),
+            owner_unlinked: HashSet::new(),
             id_gen,
             pending_messages: Arc::new(AtomicUsize::new(0)),
             data_notify: Arc::new(Notify::new()),
@@ -892,6 +912,7 @@ impl PortTable {
             return Ok(Some(PortInfoSnapshot {
                 id: port.id.clone(),
                 owner: port.owner_pid.clone(),
+                owner_linked: !self.owner_unlinked.contains(&id),
                 name: port.name.clone(),
                 input_bytes: port.bytes_in.load(Ordering::Relaxed),
                 output_bytes: port.bytes_out.load(Ordering::Relaxed),
@@ -903,6 +924,7 @@ impl PortTable {
             return Ok(Some(PortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
+                owner_linked: !self.owner_unlinked.contains(&id),
                 name: "ram_file_drv".to_string(),
                 input_bytes: 0,
                 output_bytes: 0,
@@ -916,6 +938,7 @@ impl PortTable {
             .map(|(tracer, port, owner, name)| PortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
+                owner_linked: !self.owner_unlinked.contains(&id),
                 name: name.clone(),
                 input_bytes: 0,
                 output_bytes: 0,
@@ -1031,6 +1054,52 @@ impl PortTable {
         Ok(write)
     }
 
+    /// Whether the port's owner is still linked to it.
+    ///
+    /// `true` for every port `open_port` created and has not been unlinked
+    /// from, including a port key this table does not know -- the question is
+    /// about a link, and an absent port has none to have kept.
+    ///
+    /// A port exit propagates over this link and nowhere else, so a `false`
+    /// answer means the port's death reaches no process.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
+    pub fn owner_linked(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
+        Ok(!self
+            .owner_unlinked
+            .contains(&self.require_local_port(port)?))
+    }
+
+    /// Drop the open-time owner link, so the port's later exit reaches nobody.
+    ///
+    /// Idempotent, and defined for a port this table no longer holds: OTP's
+    /// `bif.c::unlink_1` port arm returns `true` whether or not a link was
+    /// there to remove.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
+    pub fn drop_owner_link(&mut self, port: &DreamPort) -> Result<(), PortIdentityError> {
+        let id = self.require_local_port(port)?;
+        // A port this table never held, or has already dropped, would leave a
+        // mark behind that no removal path can reach.
+        if self.contains_key(id) {
+            self.owner_unlinked.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Whether any port kind holds this key.
+    fn contains_key(&self, id: u64) -> bool {
+        self.ports.contains_key(&id)
+            || self.ram_files.contains_key(&id)
+            || self.ip_tracers.contains_key(&id)
+    }
+
     /// Close a specific port by ID.
     ///
     /// Returns the closed port and owner wrappers so the caller can
@@ -1049,19 +1118,45 @@ impl PortTable {
         port: &DreamPort,
         handle: &tokio::runtime::Handle,
     ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
+        self.close_port_with_reason(port, handle, &normal_down_reason())
+    }
+
+    /// Close a port and give its monitors the reason it actually died of.
+    ///
+    /// [`Self::close_port`] is this with `normal`, which is what
+    /// `erlang:port_close/1` sends (`erl_bif_port.c::erts_internal_port_close_1`
+    /// calls `erts_port_exit(BIF_P, 0, prt, prt->common.id, am_normal, NULL)`).
+    /// `erlang:exit(Port, Reason)` carries an arbitrary reason instead, and OTP
+    /// hands the same `modified_reason` to the port's monitors that it hands to
+    /// its links -- `pectxt.reason = modified_reason` before both
+    /// `link_port_exit` and `monitor_port_exit` in
+    /// `erts/emulator/beam/io.c::erts_deliver_port_exit` -- so
+    /// `exit(Port, die)` answers a port monitor `{'DOWN', Ref, port, Port, die}`,
+    /// not `normal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
+    pub fn close_port_with_reason(
+        &mut self,
+        port: &DreamPort,
+        handle: &tokio::runtime::Handle,
+        reason: &Term,
+    ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         // ram_file ports have no child to reap: just drop the entry. OTP's
         // `ll_close` calls `port_close/1` then expects the owner to receive
         // `{Port, closed}` (caller-delivered, as for spawn ports).
         self.port_data.remove(&port_id);
-        let reason = normal_down_reason();
+        self.owner_unlinked.remove(&port_id);
         if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
-            self.drain_monitors_to_downs(port_id, &id, &reason);
+            self.drain_monitors_to_downs(port_id, &id, reason);
             return Ok(Some((id, owner)));
         }
         if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
-            self.drain_monitors_to_downs(port_id, &id, &reason);
+            self.drain_monitors_to_downs(port_id, &id, reason);
             return Ok(Some((id, owner)));
         }
         let Some(mut port) = self.ports.remove(&port_id) else {
@@ -1069,7 +1164,7 @@ impl PortTable {
         };
         subtract_pending_messages(&self.pending_messages, port.pending_message_count());
         port.close(handle);
-        self.drain_monitors_to_downs(port_id, &port.id, &reason);
+        self.drain_monitors_to_downs(port_id, &port.id, reason);
         Ok(Some((port.id, port.owner_pid)))
     }
 
@@ -1113,6 +1208,7 @@ impl PortTable {
         let mut closed = Vec::with_capacity(owned.len());
         for key in owned {
             self.port_data.remove(&key);
+            self.owner_unlinked.remove(&key);
             if let Some(mut port) = self.ports.remove(&key) {
                 subtract_pending_messages(&self.pending_messages, port.pending_message_count());
                 port.close(handle);
@@ -1131,6 +1227,7 @@ impl PortTable {
             .collect();
         for key in ram_owned {
             self.port_data.remove(&key);
+            self.owner_unlinked.remove(&key);
             if let Some((ram, id, o)) = self.ram_files.remove(&key) {
                 subtract_pending_messages(&self.pending_messages, ram.pending_len());
                 self.drain_monitors_to_downs(key, &id, reason);
@@ -1145,6 +1242,7 @@ impl PortTable {
             .collect();
         for key in tracer_owned {
             self.port_data.remove(&key);
+            self.owner_unlinked.remove(&key);
             if let Some((_tracer, id, tracer_owner, _name)) = self.ip_tracers.remove(&key) {
                 self.drain_monitors_to_downs(key, &id, reason);
                 closed.push((id, tracer_owner));
@@ -1246,6 +1344,7 @@ impl PortTable {
     pub fn remove_port(&mut self, port: &DreamPort) -> Result<bool, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         self.port_data.remove(&port_id);
+        self.owner_unlinked.remove(&port_id);
         let reason = normal_down_reason();
         if let Some(port) = self.ports.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, port.pending_message_count());

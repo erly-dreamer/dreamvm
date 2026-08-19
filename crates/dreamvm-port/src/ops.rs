@@ -1075,6 +1075,102 @@ pub fn port_close(
 }
 
 // ---------------------------------------------------------------------------
+// unlink/1 and exit/2, port arms
+// ---------------------------------------------------------------------------
+
+/// `erlang:unlink(Port) -> true` -- drop the caller's link to a port.
+///
+/// Always `true`, as OTP is: `bif.c::unlink_1`'s `is_internal_port` arm looks
+/// the link up in the caller's own link tree, removes it if it is there, and
+/// `BIF_RET(am_true)` either way. Unlinking from something never linked is a
+/// no-op, not an error, and neither is unlinking a port that has already died.
+///
+/// DREAM models the one link `open_port` establishes -- owner to port
+/// (`erts/emulator/beam/erl_bif_port.c` lines 92-100) -- so the removal takes
+/// effect when the caller is the port's owner, and a caller that is not the
+/// owner changes nothing. That matches OTP for every link DREAM has: OTP reads
+/// the *caller's* link tree, so a stranger's `unlink/1` leaves the owner link
+/// alone too.
+///
+/// # Errors
+///
+/// Returns `Exception::badarg` if `port_term` is not a port term local to this
+/// table's identity domain. A merely dead port is not an error.
+pub fn port_unlink(
+    port_term: Term,
+    caller: &DreamPid,
+    table: &mut PortTable,
+) -> Result<Term, Exception> {
+    let port = extract_port(table, &port_term)?;
+    let owner = table
+        .info_snapshot(&port)
+        .map_err(|_| badarg())?
+        .map(|info| info.owner);
+    if owner.as_ref() == Some(caller) {
+        table.drop_owner_link(&port).map_err(|_| badarg())?;
+    }
+    Ok(atom_term("true"))
+}
+
+/// `erlang:exit(Port, Reason) -> true` -- send an exit signal to a port.
+///
+/// Terminates the port and reports the owner the exit still has to reach, so
+/// the caller can raise the signal on the process side. `None` when the port
+/// was already dead or its owner has unlinked -- OTP propagates a port exit
+/// over the port's link tree and nowhere else
+/// (`erts/emulator/beam/io.c::erts_deliver_port_exit` walks
+/// `ERTS_P_LINKS(prt)`), and `unlink/1` emptied it.
+///
+/// The reason is rewritten exactly once, here, and the same rewritten value
+/// goes to the port's links and to its monitors -- `io.c:3850`,
+/// `modified_reason = (reason == am_kill) ? am_killed : reason;`, assigned to
+/// `pectxt.reason` before either walk. So `exit(Port, kill)` leaves a trapping
+/// owner holding `{'EXIT', Port, killed}`, an ordinary trappable reason, where
+/// `exit(Pid, kill)` on a process is untrappable.
+///
+/// `normal` is not special on this path: `exit_2` reaches
+/// `erts_deliver_port_exit` with `drop_normal` clear
+/// (`send_exit_signal_bif` -> `erts_port_exit(c_p, 0, ...)` -> flags `0`), so
+/// `exit(Port, normal)` kills the port and delivers `normal` over the link,
+/// unlike `exit(Pid, normal)` on a live process.
+///
+/// Returns `true` whether or not the port was alive: `exit/2` is a signal
+/// send, and OTP reports no delivery.
+///
+/// # Errors
+///
+/// Returns `Exception::badarg` if `port_term` is not a port term local to this
+/// table's identity domain.
+pub fn port_exit(
+    port_term: Term,
+    reason: &Term,
+    table: &mut PortTable,
+    handle: &tokio::runtime::Handle,
+) -> Result<(Term, Option<DreamPid>), Exception> {
+    let port = extract_port(table, &port_term)?;
+    let linked = table.owner_linked(&port).map_err(|_| badarg())?;
+    let propagated = port_exit_reason(reason);
+    let closed = table
+        .close_port_with_reason(&port, handle, &propagated)
+        .map_err(|_| badarg())?;
+    let target = closed.filter(|_| linked).map(|(_, owner)| owner);
+    Ok((atom_term("true"), target))
+}
+
+/// The reason a port's exit carries onward to its links and monitors.
+///
+/// `kill` becomes `killed`; everything else travels verbatim.
+/// OTP `erts/emulator/beam/io.c:3850`:
+/// `modified_reason = (reason == am_kill) ? am_killed : reason;`
+#[must_use]
+pub fn port_exit_reason(reason: &Term) -> Term {
+    match reason.view() {
+        ReprView::Atom(atom) if atom.atom().as_str() == "kill" => atom_term("killed"),
+        _ => reason.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // port_set_data/2 + port_get_data/1
 // ---------------------------------------------------------------------------
 
@@ -1271,17 +1367,22 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         // OTP: `erl_bif_info.c` line 3676: traverses `ERTS_P_LINKS(prt)`.
         // The owner process is atomically linked to the port at open time
         // (`erts/emulator/beam/erl_bif_port.c` lines 92-100: `erts_add_link`
-        // on both the process and port link sets). Additional calls to
-        // `erlang:link(Port)` add further pids, but DREAM does not track those
-        // extra links yet. Return the owner pid so `port_info(P, links)` is
-        // non-empty and the {links, [Pid]} shape matches OTP for the common case.
+        // on both the process and port link sets), and `erlang:unlink(Port)`
+        // takes that link back out. Additional calls to `erlang:link(Port)` add
+        // further pids, which DREAM does not track (see the parity register).
         //
         // OTP 29.0.5 probe:
         //   P = open_port({spawn, "cat"}, []),
-        //   erlang:port_info(P, links) -> {links, [<0.10.0>]}
+        //   erlang:port_info(P, links)                  -> {links, [<0.10.0>]}
+        //   erlang:unlink(P), erlang:port_info(P, links) -> {links, []}
         "links" => {
-            let owner_term = local_pid_term(&port.owner);
-            Term::cons(owner_term, Term::nil())
+            if port.owner_linked {
+                Term::cons(local_pid_term(&port.owner), Term::nil())
+            } else {
+                // The owner unlinked. OTP reads the port's own link tree, and
+                // `bif.c::unlink_1` emptied it.
+                Term::nil()
+            }
         }
 
         // `monitors` -- the ports/processes THIS port monitors (the origin

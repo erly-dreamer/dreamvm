@@ -2796,6 +2796,11 @@ fn bif_unlink(
 ) -> Result<Term, Exception> {
     let (target_pid, target_is_local) = match target.view() {
         ReprView::Pid(p) => (p.clone(), p.local_parts(table.identity_domain()).is_some()),
+        // A PORT target never reaches here: `bif.c::unlink_1` has an
+        // `is_internal_port` arm, and answering it needs the `PortTable` this
+        // signature cannot see, so the interpreter's dispatch seam
+        // (`try_intercept_port_signal`) takes it first -- the same split
+        // `monitor(port, _)` uses. Everything else is `badarg`.
         _ => return Err(Exception::badarg_no_interner()),
     };
     let target_erl = target_pid.clone();
@@ -9370,6 +9375,10 @@ fn shim_exit_2(
                 table.queue_wakeups(local_wakeups);
                 return result.map(NativeOutcome::Return);
             }
+            // A PORT target never reaches here either: `send_exit_signal_bif`
+            // routes `is_internal_port(id)` through `erts_port_exit`, which
+            // needs the `PortTable`, so the same interpreter seam takes it
+            // first. Everything else is `badarg`.
             _ => return Err(Exception::badarg_no_interner()),
         };
         let result = do_exit_2(

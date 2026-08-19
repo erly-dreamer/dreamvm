@@ -21310,6 +21310,136 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Intercept `erlang:unlink(Port)`, `erlang:exit(Port, Reason)` and
+    /// `erlang:exit_signal(Port, Reason)`.
+    ///
+    /// All three take a port on every OTP release. `bif.c::unlink_1` has an
+    /// `is_internal_port` arm that removes the link and returns `true`, and
+    /// `bif.c::send_exit_signal_bif` -- which both `exit_2` and
+    /// `exit_signal_2` call -- has an `is_internal_port(id)` arm that routes
+    /// the target through `erts_port_exit`. The two differ only in the
+    /// `exit2` flag, which is read exclusively by the
+    /// `is_internal_pid(id) || is_internal_ref(id)` branch for the self-exit
+    /// quirk, so a port target makes them the same call.
+    ///
+    /// `exit/3` and `exit_signal/3` are NOT here. Their option list is
+    /// validated before the target is looked at (`send_exit_signal_bif`'s
+    /// leading `while (is_list(opts))` loop raises `badopt` first), and that
+    /// parsing lives with the generic BIFs, so a port still reaches their
+    /// `badarg`. Recorded in the parity register.
+    ///
+    /// The port arms live here rather than in dreamvm-bif-erlang because a
+    /// `ProcessBifFn` physically cannot answer them: its signature is
+    /// `fn(&Pid, &[Term], &mut ResidentOps)`, which reaches the process side
+    /// alone, while deciding a port `unlink`/`exit` needs the `PortTable` (is
+    /// the owner still linked? terminate the port) and the `ProcessTable` (whose
+    /// signal queue does the exit land in?) in the same frame.
+    /// [`ProcessBifCtx`] is the only frame holding both, which is why
+    /// [`Self::try_intercept_monitor_port`] already lives here for
+    /// `monitor(port, _)` -- this extends that seam rather than inventing one.
+    /// Plumbing a port table into `ResidentOps` would be the alternative, and
+    /// that is a change to the resident-operation boundary, not a port fix.
+    ///
+    /// The pair is what OTP's own test system uses to shut down a build it has
+    /// finished reading: `ts_make:get_port_data/3` answers `{Port, eof}` with
+    /// `unlink(Port), exit(Port, die)`, and on DREAM the first of those raised
+    /// `badarg`, which failed `init_per_suite` for every Common Test suite
+    /// whose data directory ships C sources.
+    ///
+    /// Returns `None` for a non-port first argument (the pid, ref and alias
+    /// arms stay with the generic BIFs) and for the no-port-table scheduler
+    /// configuration, which falls through to the pre-port-table `badarg`.
+    fn try_intercept_port_signal(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erlang"
+            || !matches!(
+                (func_name, arity),
+                ("unlink", 1) | ("exit", 2) | ("exit_signal", 2)
+            )
+        {
+            return None;
+        }
+        let target = self.process.x_regs[0].clone();
+        if !matches!(target.view(), ReprView::Port(_)) {
+            return None;
+        }
+        // Needs a live port table; without one, fall through to the generic BIF.
+        let ctx = self.proc_ctx.as_ref()?;
+        ctx.port_table.as_ref()?;
+
+        let outcome = if func_name == "unlink" {
+            self.do_unlink_port(target)
+        } else {
+            self.do_exit_port(target, self.process.x_regs[1].clone())
+        };
+        match outcome {
+            Ok(value) => Some(self.finish_intercept_value(value, is_tail)),
+            Err(exc) => Some(Err(InterpError::Exception(exc))),
+        }
+    }
+
+    /// Drop the caller's link to a port, per `bif.c::unlink_1`'s port arm.
+    ///
+    /// Always `true`: unlinking something never linked is a no-op in OTP, not
+    /// an error, and DREAM models only the owner link `open_port` establishes.
+    fn do_unlink_port(&mut self, target: Term) -> Result<Term, Exception> {
+        let caller = self.process.pid.clone();
+        let ctx = self
+            .proc_ctx
+            .as_mut()
+            .expect("unlink(port) intercept verified proc_ctx");
+        let port_table = ctx
+            .port_table
+            .as_mut()
+            .expect("unlink(port) intercept verified port table");
+        dreamvm_port::ops::port_unlink(target, &caller, port_table)
+    }
+
+    /// Terminate a port and propagate its exit to a still-linked owner.
+    ///
+    /// An owner that has already unlinked receives nothing, which is the whole
+    /// point of the `unlink(Port), exit(Port, die)` idiom. The reason travels
+    /// as OTP sends it: `io.c:3850` rewrites `kill` to `killed` before either
+    /// the link walk or the monitor walk, so a trapping owner sees
+    /// `{'EXIT', Port, killed}` and a non-trapping one dies of `killed` -- an
+    /// ordinary trappable reason rather than the untrappable `kill` the caller
+    /// named.
+    fn do_exit_port(&mut self, target: Term, reason: Term) -> Result<Term, Exception> {
+        let caller = self.process.pid.clone();
+        let handle = tokio::runtime::Handle::current();
+        let ReprView::Port(port) = target.view() else {
+            return Err(Exception::badarg_no_interner());
+        };
+        let port = port.clone();
+        let ctx = self
+            .proc_ctx
+            .as_mut()
+            .expect("exit(port) intercept verified proc_ctx");
+        let port_table = ctx
+            .port_table
+            .as_mut()
+            .expect("exit(port) intercept verified port table");
+        let (value, linked_owner) =
+            dreamvm_port::ops::port_exit(target, &reason, port_table, &handle)?;
+
+        let _ = ctx.services.unregister_port(&port);
+        if let Some(owner) = linked_owner {
+            let reason = port_exit_reason(&reason);
+            if ctx
+                .resident_ops
+                .enqueue_port_exit_signal(&owner, &caller, port, reason)
+            {
+                ctx.wakeups.push(Wake::plain(owner));
+            }
+        }
+        Ok(value)
+    }
+
     /// Intercept `erlang:monitor(port, PortOrName)`.
     ///
     /// A port monitor needs both tables in `ProcessBifCtx`: the `PortTable` (to
@@ -24825,6 +24955,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(Handled(res));
         }
         if let Some(res) = self.try_intercept_monitor_port(module_name, func_name, arity, is_tail) {
+            return Some(Handled(res));
+        }
+        if let Some(res) = self.try_intercept_port_signal(module_name, func_name, arity, is_tail) {
             return Some(Handled(res));
         }
         if let Some(res) = self.try_intercept_demonitor_port(module_name, func_name, arity, is_tail)
@@ -56647,5 +56780,22 @@ mod tests {
         let rendered = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
         assert!(rendered.contains("loaded module breaks native imports"));
         assert!(rendered.contains("Elixir.Example.Policy:weight/1"));
+    }
+}
+
+/// The exit reason a port's death carries to the process linked to it.
+///
+/// `kill` has already become `killed` by the time it reaches a link
+/// (`erts/emulator/beam/io.c:3850`), so a port exit is always trappable --
+/// there is no [`ExitReason::Kill`] arm here, unlike `exit(Pid, kill)`.
+/// `normal` maps to [`ExitReason::Normal`], which a non-trapping owner ignores
+/// and a trapping one receives as `{'EXIT', Port, normal}`.
+fn port_exit_reason(reason: &Term) -> dreamvm_process::ExitReason {
+    let propagated = dreamvm_port::ops::port_exit_reason(reason);
+    match propagated.view() {
+        ReprView::Atom(atom) if atom.atom().as_str() == "normal" => {
+            dreamvm_process::ExitReason::Normal
+        }
+        _ => dreamvm_process::ExitReason::Abnormal(propagated),
     }
 }
