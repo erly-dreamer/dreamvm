@@ -123,6 +123,24 @@ Layer + integrity gates (wired into `just gate`):
   another module, is still invisible, so the sum is a floor on the inversions
   present rather than a bound. Wired into `just gate`.
 
+- `check-build-locks`: reject a committed `dream.build.lock` whose resolution no
+  longer matches the workspace's. The committed build locks are generated
+  artifacts that `dreamvm build --locked` seeds an assembly with, so one moved
+  dependency edge anywhere in the runtime invalidates every one of them at once.
+  For each lock it writes a throwaway crate mirroring the `[dependencies]` and
+  `[patch.crates-io]` that `dreamvm-cli`'s `generate_cargo_toml` emits, seeds it
+  with the committed lock, and runs `cargo metadata --locked --offline`: the
+  assembly's own verification, minus the compile. Enumerates from `git ls-files`
+  rather than walking `examples/`, because the three locks under `acceptance/`
+  go stale on the same edges and only `just acceptance` assembles them. Compares
+  the whole graph, not just the package set: `--locked` rejects a moved
+  dependency edge between two unchanged versions, and such an edge is invisible
+  to a package-set comparison. The probe manifest and `build_cmd.rs` describe
+  the same generated crate and must change together; drift cannot report a
+  stale lock as fresh, because `--locked` rejects surplus and missing entries
+  alike, so it surfaces as a stale report that regenerating does not clear.
+  Wired into `just gate`.
+
 External example gates (wired into preflight and exposed as `just` recipes):
 
 - `check-sdk-consumer`: compile and test the public Rust facade from

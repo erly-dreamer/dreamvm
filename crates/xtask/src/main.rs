@@ -249,6 +249,11 @@
 //! - `check-toolchain-resolution`: reject bare-name BEAM engine spawns,
 //!   which can silently resolve to DREAM's own compatibility entries. Wired
 //!   into `just gate`.
+//! - `check-build-locks`: reject a committed `dream.build.lock` whose
+//!   resolution no longer matches the workspace's. Resolves each assembled
+//!   dependency graph without assembling it, so a moved dependency edge fails
+//!   in seconds instead of one worked-example stage at a time. Wired into
+//!   `just gate`.
 //! - `prune-worktrees`     : remove stale `.claude/worktrees/agent-*`
 //!   worktrees and their `/tmp/dream-wt-*` build caches. Default strategy:
 //!   merged-into-main detection (zero unmerged commits). Optional TTL mode via
@@ -271,6 +276,7 @@ mod bif_gap_sweep;
 mod boot_aot_inventory;
 mod capture_native_code;
 mod check_bif_duplicates;
+mod check_build_locks;
 mod check_compat_matrix;
 mod check_doc_links;
 mod check_doc_style;
@@ -412,6 +418,7 @@ fn main() {
         Some("check-toolchain-resolution") => {
             exit_on_err(check_toolchain_resolution::cmd_check_toolchain_resolution())
         }
+        Some("check-build-locks") => exit_on_err(check_build_locks::cmd_check_build_locks()),
         Some("ecosystem") => {
             let action = args.next();
             let name = args.next();
@@ -625,6 +632,10 @@ fn usage() {
     );
     eprintln!(
         "  check-toolchain-resolution reject bare-name engine spawns that can resolve to DREAM"
+    );
+    eprintln!(
+        "  check-build-locks     reject a committed dream.build.lock that no longer matches \
+         the current dependency resolution"
     );
     eprintln!(
         "  upstream-corpus <refresh|path NAME> fetch upstream conformance suites by pinned commit"
@@ -1074,6 +1085,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-toolchain-resolution",
             &["xtask", "check-toolchain-resolution"],
+            None,
+        ),
+        (
+            "xtask check-build-locks",
+            &["xtask", "check-build-locks"],
             None,
         ),
         (

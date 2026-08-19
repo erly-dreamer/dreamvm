@@ -875,36 +875,6 @@ flake means the isolation is incomplete.
   cargo build and they contend. Each passes in isolation. Either serialize them
   behind a test group or give them a shared build lock, so a real failure there
   is distinguishable from contention.
-- Catch stale `dream.build.lock` files before the late preflight stages do.
-  The nine committed build locks (`examples/*/dream.build.lock`,
-  `examples/ported-nif/dream.build.rustler.lock`, and one per manifest under
-  `acceptance/`) are generated artifacts whose
-  content is a function of the live erly checkout, so one erly dependency edge
-  that moves invalidates all of them at once. Assembly passes `--locked`, so a
-  stale lock is a hard failure, and the six under `examples/` are each checked
-  by a separate late preflight stage -- meaning they fail one at a time, a full
-  assembly apart. Two rounds of this happened in one day: `ported-nif`'s two,
-  then the other five, all missing the same `erly-erpc-host-core` entry.
-  Nothing in `just gate` looks at them, and neither does anything early in
-  preflight. Wanted: one check that assembles nothing and just compares each
-  lock's package set against the current workspace resolution, early enough to
-  fail in seconds rather than after the full test stage. Note the second round
-  only surfaced because the pg quarantine let preflight reach those stages at
-  all; before that it always died in `test (nextest)` first, which is exactly
-  the kind of masking that lets a whole class go stale unnoticed.
-  Two constraints on the check. It must enumerate from the repo root
-  (`git ls-files | grep 'dream\.build.*\.lock$'`) rather than walking
-  `examples/`: the three under `acceptance/` go stale on the same erly edges,
-  and preflight never reaches them because Tokenboard assembles under
-  `just acceptance`. It also needs its own message.
-  A stale lock surfaces today as Cargo's bare `cannot update the lock file
-  <scratch>/build/assembled/Cargo.lock because --locked was passed`, which
-  names the generated, gitignored copy and says nothing about the committed
-  one; the first hypothesis it suggests is leftover build state, which is
-  wrong. The missing-lock path already gets this right -- `--locked requires a
-  readable <path>` names the committed file and the remedy -- so the stale path
-  should say the matching thing.
-
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.
