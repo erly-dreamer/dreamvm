@@ -18017,6 +18017,190 @@ mod tests {
         assert_eq!(names, vec!["alpha", "beta"]);
     }
 
+    /// Render every BEAM-observable effect one exit had on the survivors.
+    ///
+    /// PIDs and refs are normalised to fixture indexes so the snapshot is
+    /// stable, and signals are rendered by kind and origin rather than by
+    /// `Debug`, so the pin survives a field being added to a signal but fails
+    /// when a signal stops arriving, arrives twice, or arrives in a different
+    /// order.
+    fn exit_survivor_snapshot(
+        table: &ProcessTable,
+        pids: &[Pid],
+        refs: &[DreamRef],
+    ) -> Vec<String> {
+        let index = |pid: &Pid| {
+            pids.iter()
+                .position(|candidate| candidate == pid)
+                .map_or_else(|| "?".to_owned(), |at| at.to_string())
+        };
+        let ref_index = |value: &DreamRef| {
+            refs.iter()
+                .position(|candidate| candidate == value)
+                .map_or_else(|| "?".to_owned(), |at| at.to_string())
+        };
+        let mut rows = Vec::new();
+        for (at, pid) in pids.iter().enumerate() {
+            let Some(process) = table.get(pid) else {
+                rows.push(format!("{at}: gone"));
+                continue;
+            };
+            let signals: Vec<String> = process
+                .inbox
+                .signal_iter()
+                .map(|signal| match signal {
+                    Signal::Exit {
+                        from, link_exit, ..
+                    } => format!("Exit(from={},link={link_exit})", index(from)),
+                    Signal::Down { ref_id, .. } => format!("Down({})", ref_index(ref_id)),
+                    Signal::Link { from } => format!("Link({})", index(from)),
+                    Signal::Unlink { from, .. } => format!("Unlink({})", index(from)),
+                    Signal::UnlinkAck { from, .. } => format!("UnlinkAck({})", index(from)),
+                    Signal::Monitor { ref_id, .. } => format!("Monitor({})", ref_index(ref_id)),
+                    Signal::Demonitor { .. } => "Demonitor".to_owned(),
+                    other => format!("{}", signal_kind_name(other)),
+                })
+                .collect();
+            let rare = process.rare_opt();
+            let mut links: Vec<String> = rare
+                .map(|rare| rare.links.iter().map(&index).collect())
+                .unwrap_or_default();
+            links.sort();
+            let mut monitors_out: Vec<String> = rare
+                .map(|rare| rare.monitors_out.keys().map(&ref_index).collect())
+                .unwrap_or_default();
+            monitors_out.sort();
+            let mut monitors_in: Vec<String> = rare
+                .map(|rare| rare.monitors_in.keys().map(&ref_index).collect())
+                .unwrap_or_default();
+            monitors_in.sort();
+            let mut suspenders: Vec<String> = rare
+                .map(|rare| rare.suspenders.iter().map(|(pid, _)| index(pid)).collect())
+                .unwrap_or_default();
+            suspenders.sort();
+            let mut suspending: Vec<String> = rare
+                .map(|rare| rare.suspending.iter().map(&index).collect())
+                .unwrap_or_default();
+            suspending.sort();
+            rows.push(format!(
+                "{at}: status={:?} mailbox={} signals=[{}] links=[{}] mon_out=[{}] \
+                 mon_in=[{}] suspenders=[{}] suspending=[{}]",
+                process.status,
+                process.inbox.peek_all().len(),
+                signals.join(","),
+                links.join(","),
+                monitors_out.join(","),
+                monitors_in.join(","),
+                suspenders.join(","),
+                suspending.join(","),
+            ));
+        }
+        rows
+    }
+
+    fn signal_kind_name(signal: &Signal) -> &'static str {
+        match signal {
+            Signal::Exit { .. } => "Exit",
+            Signal::Down { .. } => "Down",
+            Signal::Link { .. } => "Link",
+            Signal::Unlink { .. } => "Unlink",
+            Signal::UnlinkAck { .. } => "UnlinkAck",
+            Signal::Monitor { .. } => "Monitor",
+            Signal::Demonitor { .. } => "Demonitor",
+            _ => "Other",
+        }
+    }
+
+    /// Pin what one exit does to every relationship it participates in.
+    ///
+    /// `exit_process` is the largest and most interleaved function in the
+    /// crate, and the resident-store switch has to run its effects under a
+    /// different owner. Whatever shape that takes - re-threading the walk over
+    /// a disjoint `(state, residents)` split, or capturing effects and
+    /// applying them through `ResidentOps` - the observable result must not
+    /// move. This is the ratchet for that: a rich fixture where the dying
+    /// process is simultaneously a linker, a monitored target, a watcher, a
+    /// suspender, a suspend target, and a registered name.
+    ///
+    /// It is deliberately a whole-survivor-state snapshot rather than a set of
+    /// narrow assertions. A refactor that drops one DOWN, delivers an EXIT
+    /// twice, or reorders two signals into one mailbox fails here, and those
+    /// are exactly the divergences a 2000-line re-thread can introduce
+    /// silently.
+    #[test]
+    fn exit_process_effects_on_every_relationship_are_pinned() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atoms));
+        // 0 dies. 1 links and traps. 2 links without trapping. 3 watches 0.
+        // 0 watches 4. 5 suspends 0. 0 suspends 6.
+        let pids: Vec<Pid> = (0..7).map(|_| table.spawn(SpawnOpts::default())).collect();
+        let refs: Vec<DreamRef> = (0..2).map(|_| table.mint_ref()).collect();
+
+        table.get_mut(&pids[1]).unwrap().flags.trap_exit = true;
+        table.get_mut(&pids[3]).unwrap().status = ProcessStatus::Waiting;
+        assert!(table.link(&pids[0], &pids[1]));
+        assert!(table.link(&pids[0], &pids[2]));
+        assert!(table.monitor(&pids[3], &pids[0], refs[0].clone()).is_some());
+        assert!(table.monitor(&pids[0], &pids[4], refs[1].clone()).is_some());
+        assert_eq!(table.suspend_target(&pids[5], &pids[0]), 1);
+        assert_eq!(table.suspend_target(&pids[0], &pids[6]), 1);
+        let name = atoms.intern("dying").expect("atom table capacity");
+        table.register_name(name.clone(), pids[0].clone()).unwrap();
+        let _ = table.take_pending_wakeups();
+
+        table.exit_process(
+            &pids[0],
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+        );
+
+        let mut wakes: Vec<String> = table
+            .take_pending_wakeups()
+            .iter()
+            .map(|pid| {
+                pids.iter()
+                    .position(|candidate| candidate == pid)
+                    .map_or_else(|| "?".to_owned(), |at| at.to_string())
+            })
+            .collect();
+        wakes.sort();
+        wakes.dedup();
+
+        assert_eq!(table.whereis_name(&name), None, "the name is released");
+        assert_eq!(
+            exit_survivor_snapshot(&table, &pids, &refs),
+            vec![
+                "0: gone".to_owned(),
+                // The trapping linker keeps the link half until it drains the
+                // queued EXIT; the signal is what it observes.
+                "1: status=Runnable mailbox=0 signals=[Exit(from=0,link=true)] links=[0] \
+                 mon_out=[] mon_in=[] suspenders=[] suspending=[]"
+                    .to_owned(),
+                "2: status=Runnable mailbox=0 signals=[Exit(from=0,link=true)] links=[0] \
+                 mon_out=[] mon_in=[] suspenders=[] suspending=[]"
+                    .to_owned(),
+                // The watcher was parked in receive and is woken by its DOWN.
+                "3: status=Runnable mailbox=0 signals=[Down(0)] links=[] mon_out=[0] \
+                 mon_in=[] suspenders=[] suspending=[]"
+                    .to_owned(),
+                // The dying process was watching 4: that half is retired, so no
+                // stale monitors_in survives to be walked on 4's own exit.
+                "4: status=Runnable mailbox=0 signals=[] links=[] mon_out=[] mon_in=[] \
+                 suspenders=[] suspending=[]"
+                    .to_owned(),
+                // 5 was suspending the dead process: its origin half is dropped.
+                "5: status=Runnable mailbox=0 signals=[] links=[] mon_out=[] mon_in=[] \
+                 suspenders=[] suspending=[]"
+                    .to_owned(),
+                // 6 was suspended BY the dead process and must be released, or
+                // it is wedged off the run queue forever.
+                "6: status=Runnable mailbox=0 signals=[] links=[] mon_out=[] mon_in=[] \
+                 suspenders=[] suspending=[]"
+                    .to_owned(),
+            ],
+            "wakes={wakes:?}"
+        );
+    }
+
     #[test]
     fn exit_process_frees_registered_name() {
         // OTP: erts_continue_exit_process calls unregister_process which clears
