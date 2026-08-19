@@ -356,6 +356,18 @@ pub fn build_updated_record(
 // Chain B -- call trace emission helper (part f)
 // ---------------------------------------------------------------------------
 
+/// What the interpreter's intercept call-entry seam needs about a call,
+/// captured before an intercept body can overwrite the argument registers or
+/// advance the instruction pointer.
+struct InterceptCallEntry {
+    /// The argument registers as they stood at the call site.
+    args: SmallVec<[Term; 4]>,
+    /// The module making the call, for the `{caller}` / `{process_dump}` actions.
+    caller_module: Arc<DreamModule>,
+    /// The call site's instruction pointer within `caller_module`.
+    caller_ip: usize,
+}
+
 /// The running process's own caller-frame context, threaded into
 /// [`maybe_emit_call_trace`] so the `{caller}` and `{process_dump}` trace
 /// match-spec actions can resolve against the live call stack.
@@ -10730,8 +10742,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                if let Err(error) =
-                                    self.splice_autoloaded_module(ctx, Arc::clone(&dm))
+                                if let Err(error) = self
+                                    .splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
                                 {
                                     tracing::error!(%error, "strict native import validation rejected autoload");
                                     return Ok(None);
@@ -10756,6 +10768,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             else {
                 return Ok(None);
             };
+
+            // The `call` trace MESSAGE for the callee entry. OTP's breakpoint
+            // sits on the callee's labelled entry and fires however control
+            // reached it, so `lists:foreach(fun M:F/1, L)` reports `M:F/1`
+            // exactly as a direct call does. The COUNT for this entry is
+            // already charged on the resume side; only the event was missing,
+            // which left the target visible to `cprof` and invisible to `dbg` /
+            // `fprof`. Emitted before `self.ip` moves to the callee so the
+            // `{caller}` action still resolves the CALLING position.
+            if self.trace_flags != 0
+                && let Some(c) = ctx
+            {
+                let caller_module = self
+                    .module
+                    .as_ref()
+                    .map_or_else(|| Arc::clone(&target_module), Arc::clone);
+                let cur_pid = self.pid.clone();
+                let trace_ctx = TraceCallerContext {
+                    cur_module: &caller_module,
+                    cur_ip: self.ip,
+                    call_stack: &self.call_stack,
+                };
+                let _ = maybe_emit_call_trace(
+                    &mut c.resident_ops,
+                    &cur_pid,
+                    closure.module.atom().as_str(),
+                    closure.function.atom().as_str(),
+                    closure.arity,
+                    args,
+                    trace_ctx,
+                );
+            }
 
             // Lay out args (external funs carry no captured environment).
             if !args.is_empty() {
@@ -11354,6 +11398,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 closure.function.atom().as_str(),
                 closure.arity,
             );
+            // ... and the `call` MESSAGE for the same entry. OTP has ONE
+            // breakpoint per function: the counter and the event are two
+            // classes hanging off it, so a `[local]` pattern on the target
+            // reports `lists:foreach(fun M:F/1, L)` exactly as it reports a
+            // direct call. Counting here without emitting made the target
+            // visible to `cprof` but invisible to `dbg` / `fprof`.
+            if self.trace_flags != 0
+                && let Some(c) = ctx.as_deref_mut()
+                && let Some(home) = self.module.clone()
+            {
+                let cur_pid = self.pid.clone();
+                let trace_ctx = TraceCallerContext {
+                    cur_module: &home,
+                    cur_ip: self.ip,
+                    call_stack: &self.call_stack,
+                };
+                let _ = maybe_emit_call_trace(
+                    &mut c.resident_ops,
+                    &cur_pid,
+                    closure.module.atom().as_str(),
+                    closure.function.atom().as_str(),
+                    closure.arity,
+                    args,
+                    trace_ctx,
+                );
+            }
             // Lay out args. External funs from make_fun3 carry no captured
             // environment so env binding is a no-op.
             if !args.is_empty() {
@@ -24388,16 +24458,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // so a module missing from `module_may_intercept` fails loudly in the
         // test suite instead of silently losing its intercept in release.
         let intercepts_admitted = Self::module_may_intercept(module_name);
-        if (intercepts_admitted || cfg!(debug_assertions))
-            && let Some(outcome) =
+        if intercepts_admitted || cfg!(debug_assertions) {
+            // The call-entry seam needs the arguments and the caller position,
+            // and an intercept body overwrites the argument registers and
+            // advances `ip`. Whether the chain CLAIMS this MFA is only known
+            // once it has run, so snapshot first and emit after the claim. The
+            // snapshot is taken only while a trace session is live.
+            let entry = self.intercept_entry_snapshot(arg_count);
+            if let Some(outcome) =
                 self.run_intercept_chain(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            debug_assert!(
-                intercepts_admitted,
-                "intercept chain claimed {module_name}:{func_name}/{arity}, \
+            {
+                debug_assert!(
+                    intercepts_admitted,
+                    "intercept chain claimed {module_name}:{func_name}/{arity}, \
                      which module_may_intercept excludes"
-            );
-            return outcome;
+                );
+                if let Some(entry) = entry {
+                    self.intercept_call_entry_trace(module_name, func_name, dest_arity, entry);
+                }
+                return outcome;
+            }
         }
 
         // --- Static BIF table ---
@@ -24465,6 +24545,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     &self.process.x_regs[..arg_count],
                 );
                 discard_pending_pdict_writes(self.process, ctx);
+                // Chain B (f): OTP's single callee-entry breakpoint, reached
+                // here through the PROCESS-BIF table. `ctx` is reborrowed
+                // afterwards because the seam needs `&mut self`.
+                self.native_call_entry_trace(module_name, func_name, arity, arg_count);
+                let ctx = self.proc_ctx.as_mut().expect("checked above");
                 let result = with_loaded_resource_call_route(loaded_resource_call, || {
                     dispatch_process_bif_slot(idx, self.process, ctx, arg_count)
                 });
@@ -24655,6 +24740,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else if module_name == "ets" {
                 // Fallback 2d: ETS BIF table (A5; ets:new, ets:insert, ...).
                 let ets_idx = ctx.ets_bif_table.and_then(|t| t.lookup(func_name, arity));
+                let ets_ho_idx = ctx
+                    .ets_ho_bif_table
+                    .and_then(|t| t.lookup(func_name, arity));
+                // Chain B (f): OTP's single callee-entry breakpoint, reached
+                // here through the ETS or ETS higher-order table. Both indices
+                // are resolved first so the seam (which needs `&mut self`) runs
+                // before the dispatch borrow is re-taken, and so it runs only
+                // for an MFA one of the two tables actually claims -- an
+                // `ets:F` that lives in `ets.beam` falls through to the
+                // user-module arm, which has its own seam.
+                if ets_idx.is_some() || ets_ho_idx.is_some() {
+                    self.native_call_entry_trace(module_name, func_name, dest_arity, arg_count);
+                }
+                let ctx = self.proc_ctx.as_mut().expect("checked above");
                 if let Some(ets_idx) = ets_idx {
                     if let Some(ets) = ctx.ets_registry.as_ref() {
                         trace_dispatch(
@@ -24736,10 +24835,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // it, then fold with the full ctx so the fold fun can re-enter
                 // dispatch. OTP treats concurrent modification during a foldl as
                 // unspecified (erl_db.c), so a fold-start snapshot is valid.
-                let ho_idx = ctx
-                    .ets_ho_bif_table
-                    .and_then(|t| t.lookup(func_name, arity));
-                if let Some(ho_idx) = ho_idx {
+                if let Some(ho_idx) = ets_ho_idx {
                     let ho_table = ctx.ets_ho_bif_table.unwrap();
                     // Capture the resume IP before the fold (the fold's
                     // setup_closure_entry overwrites `ip`).
@@ -24953,35 +25049,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .collect();
         #[cfg(feature = "test-observability")]
         record_native_boundary_event(NativeBoundaryEvent::ArgumentMaterialization);
-        // Chain B (f): call_count + call trace event (unconditional count
-        // per OTP's code-pointer breakpoint model; emit gated on TRACE_CALLS).
-        dreamvm_bif_erlang::trace::call_profile_enter(
-            &self.process.pid,
-            self.process.trace_flags,
-            self.process.alloc_words,
-            module_name,
-            func_name,
-            dest_arity,
-        );
-        if self.process.trace_flags != 0
-            && let Some(ctx) = self.proc_ctx.as_deref_mut()
-        {
-            let cur_pid = self.process.pid.clone();
-            let trace_ctx = TraceCallerContext {
-                cur_module: &self.cur_module,
-                cur_ip: self.process.ip,
-                call_stack: &self.process.call_stack,
-            };
-            let _ = maybe_emit_call_trace(
-                &mut ctx.resident_ops,
-                &cur_pid,
-                module_name,
-                func_name,
-                dest_arity,
-                &args,
-                trace_ctx,
-            );
-        }
+        // Chain B (f): OTP's single callee-entry breakpoint, reached here
+        // through the static BIF table.
+        self.native_call_entry_trace(module_name, func_name, dest_arity, arg_count);
         let dispatch_result = match loaded_resource_call {
             Some(route) => self.dispatch_bif_with_loaded_resource(bif_ref, &args, route),
             None => self.dispatch_bif(bif_ref, &args),
@@ -25028,6 +25098,147 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Capture what [`Self::intercept_call_entry_trace`] needs about a call
+    /// before an interpreter intercept can overwrite it, or `None` when no
+    /// trace session is live (the overwhelmingly common case, which then pays
+    /// only the two relaxed atomic loads behind the gate).
+    fn intercept_entry_snapshot(&self, arg_count: usize) -> Option<InterceptCallEntry> {
+        if !(dreamvm_bif_erlang::trace::any_call_profile_active() || self.process.trace_flags != 0)
+        {
+            return None;
+        }
+        Some(InterceptCallEntry {
+            args: (0..arg_count)
+                .map(|i| self.process.x_regs[i].clone())
+                .collect(),
+            caller_module: Arc::clone(&self.cur_module),
+            caller_ip: self.process.ip,
+        })
+    }
+
+    /// The call-entry breakpoint seam for an MFA served by an interpreter
+    /// INTERCEPT rather than by one of the native dispatch tables --
+    /// `erlang:put/2`, `erlang:system_info/1`, `persistent_term:get/1`,
+    /// `code:which/1`, `file:read_file/1`, `io:format/2` and the rest of the
+    /// ordered chain in [`Self::run_intercept_chain`].
+    ///
+    /// OTP does not distinguish these: an intercepted MFA is a function with an
+    /// export entry, and `erts_set_trace_pattern` arms it like any other, so
+    /// `dbg:tp({erlang, put, 2}, [])` and `cprof` both report it. DREAM served
+    /// them through a chain with no seam at all, which made the whole process
+    /// dictionary, persistent-term, code, file and io surface invisible to
+    /// every tracer.
+    ///
+    /// **Fires after the intercept body, not before.** Which arm (if any)
+    /// claims an MFA is only decidable by running the chain, and a claim
+    /// predicate duplicated from ~40 arms is exactly the divided knowledge that
+    /// produced this gap. The consequences are bounded and deliberate:
+    ///
+    /// * `call_count` and the `call` event carry the right MFA and the right
+    ///   arguments, because both come from the pre-chain snapshot.
+    /// * `call_time` / `call_memory` are NOT charged here. Their accounting is
+    ///   a per-process cursor opened at entry, so opening it after the body ran
+    ///   would attribute this call's cost to the caller and the caller's next
+    ///   span to this MFA. Absent beats misattributed; that is a separate gap.
+    /// * The event reaches the tracer after any event the body itself produced,
+    ///   where OTP would order it first.
+    fn intercept_call_entry_trace(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        entry: InterceptCallEntry,
+    ) {
+        dreamvm_bif_erlang::trace::maybe_increment_call_count(module_name, func_name, arity);
+        if self.process.trace_flags != 0
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            let cur_pid = self.process.pid.clone();
+            let trace_ctx = TraceCallerContext {
+                cur_module: &entry.caller_module,
+                cur_ip: entry.caller_ip,
+                call_stack: &self.process.call_stack,
+            };
+            let _ = maybe_emit_call_trace(
+                &mut ctx.resident_ops,
+                &cur_pid,
+                module_name,
+                func_name,
+                arity,
+                &entry.args,
+                trace_ctx,
+            );
+        }
+    }
+
+    /// The call-entry breakpoint seam for a NATIVE callee resolved by MFA:
+    /// `call_count` / `call_time` / `call_memory` plus the `call` trace event.
+    ///
+    /// OTP has ONE breakpoint and it sits on the callee's code entry, so it
+    /// fires however control arrived. A traced BIF export is not called
+    /// directly; the call instruction re-dispatches through the export entry
+    /// (`erts/emulator/beam/emu/bif_instrs.tab`: `if
+    /// (ERTS_UNLIKELY(export->is_bif_traced)) { $SAVE_CONTINUATION_POINTER(...);
+    /// $DISPATCH_EXPORT(export); }`), and `erts_set_trace_pattern` maintains the
+    /// bit that selects it (`erl_bif_trace.c`: `ep->is_bif_traced =
+    /// erts_export_is_bif_traced(ep);`).
+    ///
+    /// DREAM has no single export entry: an MFA resolves through several
+    /// independent native dispatch tables -- the static BIF table, the
+    /// process-BIF table, the ETS table, and the higher-order tables -- and each
+    /// is a separate arrival at the same callee. They are one breakpoint from
+    /// the tracer's point of view, so every one of them runs this seam.
+    /// `erlang:term_to_binary/1` and `/2` living in different DREAM tables is
+    /// not something a tracer can be asked to know about:
+    /// `binary_SUITE:rinse_and_repeat/2` sets
+    /// `erlang:trace_pattern({erlang, term_to_binary, 2}, true, [])` and waits
+    /// for the event.
+    ///
+    /// `arg_count` rather than a materialised slice: the arguments are only
+    /// needed to build the trace MESSAGE, so an untraced process never pays for
+    /// the clones. The counting half needs no arguments at all.
+    fn native_call_entry_trace(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        arg_count: usize,
+    ) {
+        // call_count fires unconditionally (OTP's code-pointer breakpoint
+        // model); call_time / call_memory and the event are gated on the
+        // process's TRACE_CALLS flag inside.
+        dreamvm_bif_erlang::trace::call_profile_enter(
+            &self.process.pid,
+            self.process.trace_flags,
+            self.process.alloc_words,
+            module_name,
+            func_name,
+            arity,
+        );
+        if self.process.trace_flags != 0
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            let args: SmallVec<[Term; 4]> = (0..arg_count)
+                .map(|i| self.process.x_regs[i].clone())
+                .collect();
+            let cur_pid = self.process.pid.clone();
+            let trace_ctx = TraceCallerContext {
+                cur_module: &self.cur_module,
+                cur_ip: self.process.ip,
+                call_stack: &self.process.call_stack,
+            };
+            let _ = maybe_emit_call_trace(
+                &mut ctx.resident_ops,
+                &cur_pid,
+                module_name,
+                func_name,
+                arity,
+                &args,
+                trace_ctx,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn dispatch_static_append_call(
@@ -25046,37 +25257,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest_arity,
             DispatchOutcome::Bif,
         );
-        dreamvm_bif_erlang::trace::call_profile_enter(
-            &self.process.pid,
-            self.process.trace_flags,
-            self.process.alloc_words,
-            module_name,
-            func_name,
-            dest_arity,
-        );
-        if self.process.trace_flags != 0
-            && let Some(ctx) = self.proc_ctx.as_deref_mut()
-        {
-            let args = [
-                self.process.x_regs[0].clone(),
-                self.process.x_regs[1].clone(),
-            ];
-            let cur_pid = self.process.pid.clone();
-            let trace_ctx = TraceCallerContext {
-                cur_module: &self.cur_module,
-                cur_ip: self.process.ip,
-                call_stack: &self.process.call_stack,
-            };
-            let _ = maybe_emit_call_trace(
-                &mut ctx.resident_ops,
-                &cur_pid,
-                module_name,
-                func_name,
-                dest_arity,
-                &args,
-                trace_ctx,
-            );
-        }
+        // Chain B (f): OTP's single callee-entry breakpoint. `erlang:++/2` is
+        // arity 2 by construction.
+        self.native_call_entry_trace(module_name, func_name, dest_arity, 2);
         let dispatch_result = dreamvm_bif_erlang::dispatch_append_op_direct(
             &self.process.x_regs[0],
             &self.process.x_regs[1],
@@ -29784,6 +29967,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         arity,
                                     );
                                     let target = Arc::clone(target_mod);
+                                    // ... and the `call` MESSAGE for the same
+                                    // entry. One OTP breakpoint carries both
+                                    // classes, so counting without emitting left
+                                    // every function reached only as
+                                    // `fun M:F/A` through a higher-order caller
+                                    // visible to `cprof` and invisible to `dbg`
+                                    // / `fprof`. `lists:foreach/2` is the common
+                                    // route: its own `F(H)` is a `call_fun2`,
+                                    // so `lists:foreach(fun M:f/1, L)` arrives
+                                    // here rather than at a `call_ext` site.
+                                    if self.process.trace_flags != 0 {
+                                        let call_args: SmallVec<[Term; 4]> = (0..arity_usize)
+                                            .map(|i| self.process.x_regs[i].clone())
+                                            .collect();
+                                        let cur_pid = self.process.pid.clone();
+                                        let trace_ctx = TraceCallerContext {
+                                            cur_module: &self.cur_module,
+                                            cur_ip: self.process.ip,
+                                            call_stack: &self.process.call_stack,
+                                        };
+                                        let _ = maybe_emit_call_trace(
+                                            &mut ctx.resident_ops,
+                                            &cur_pid,
+                                            &mod_name,
+                                            &fun_name,
+                                            arity,
+                                            &call_args,
+                                            trace_ctx,
+                                        );
+                                    }
                                     match dealloc {
                                         Some(d) => {
                                             // Tail call: deallocate Y-slots, push

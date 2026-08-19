@@ -46,6 +46,27 @@ holder count that crosses OTP's outstanding-kill bound so the kill phase takes
 more than one batch, are locked by a real-BEAM differential against pinned OTP
 29.0.5.
 
+A traced function is now reported however DREAM's dispatch reached it. OTP has
+ONE breakpoint per function, on the callee's code entry, and it fires whatever
+route control took; a traced BIF export is re-dispatched through the export
+entry rather than called directly. DREAM resolves an MFA through several
+independent routes and only some ran the call-entry seam, so whether a function
+could be traced at all depended on which internal table happened to own it:
+`erlang:term_to_binary/1` was reported and `/2` was not. The process-BIF table,
+the ETS and ETS higher-order tables, the interpreter's whole intercept chain
+(the process dictionary, `erlang:system_info/1`, `persistent_term`, `code`,
+`file`), and a function reached only as `fun M:F/A` through a higher-order
+caller produced neither a `call` event nor a `call_count`. `trace_pattern/3`
+still answered with a match count, so the silence read as "this code never ran"
+rather than "this VM does not trace it": `binary_SUITE:rinse_and_repeat/2` waits
+on exactly the `erlang:term_to_binary/2` event that never arrived. All of those
+routes now run the seam, verified across roughly sixty MFAs against pinned OTP
+29.0.5 and locked by a real-BEAM differential covering one case per route. Two
+residual divergences are recorded in the parity register: a module DREAM serves
+natively without loading its `.beam` (`io`) is still invisible to
+`trace_pattern/3`, and `call_time` / `call_memory` remain uncharged for an MFA
+served by an intercept.
+
 An installed trace pattern no longer reaches into code that was loaded after it
 ran. OTP resolves a pattern once, against the code that is current when
 `trace_pattern/3` executes, and the breakpoint it installs lives inside each
