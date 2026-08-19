@@ -675,7 +675,15 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     fn process_snapshots(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
-        let state = &*self.state;
+        // Keyed by the packed local coordinate rather than the PID: one
+        // registry read for the whole snapshot, and no interior-mutable key.
+        let domain = self.state.identity_domain();
+        let names: HashMap<(u32, u32), AtomIndex> = self
+            .state
+            .registered_process_names()
+            .into_iter()
+            .filter_map(|(pid, name)| Some((pid.local_parts(domain)?, name)))
+            .collect();
         let mut snapshots = Vec::new();
         self.lease.visit_residents(|process| {
             let status = match process.status {
@@ -691,8 +699,10 @@ impl ResidentCallbackContext<'_, '_> {
             };
             snapshots.push(dreamvm_process::ProcessSnapshot {
                 pid: process.pid.to_erly().to_string(),
-                registered_name: state
-                    .name_of_pid(&process.pid)
+                registered_name: process
+                    .pid
+                    .local_parts(domain)
+                    .and_then(|key| names.get(&key))
                     .map(|name| name.atom().as_str().to_owned()),
                 state: status.to_owned(),
                 message_queue_len: process.inbox.message_len() as u64,
