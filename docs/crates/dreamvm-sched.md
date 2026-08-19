@@ -249,12 +249,21 @@ selector, unsafe erased pointer, or per-call allocation. The table-backed
 population path and every production bind to it are deleted in the same direct
 cut.
 
-The scheduler-facing `DriveRustProcess::drive` signature now receives concrete
-`&mut ResidentOps`. The current table-backed scheduler completes drive gating,
-the deferred-builder barrier, and PID attribution before one lexical semantic
-bind, then passes no raw table authority into the host callback. At the store
-switch, the lease-scoped constructor replaces that bind without changing the
-host contract.
+That context exists. Every semantic callback is derived against a
+`&mut ProcessState` beside an owned `RunLease`, which are disjoint fields, so
+shared callbacks reach the lease's read surface through `&Self` and mutating
+ones reach its withdrawal surface through `&mut Self`. There is no interior
+mutability and so no dynamic-borrow failure mode. Nothing in production
+constructs it yet; the switch does.
+
+The scheduler-facing `DriveRustProcess::drive` signature receives concrete
+`&mut ResidentOps`. Resident authority for a host drive belongs to the kernel:
+it completes drive gating, the deferred-builder barrier, and PID attribution,
+then binds once and hands the scope to the attachment store for one host. The
+store owns opaque payloads, their exact keys, and the insertion-order drive
+policy, and names no resident storage at all. At the store switch the kernel's
+closure binds from a lease instead of the table, and the host contract does not
+move.
 
 Opaque Rust hosts now have one concrete scheduler-local
 `HostAttachmentStore`. The store retains the VM domain and full PID, derives a
