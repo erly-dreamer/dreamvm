@@ -24740,9 +24740,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else if module_name == "ets" {
                 // Fallback 2d: ETS BIF table (A5; ets:new, ets:insert, ...).
                 let ets_idx = ctx.ets_bif_table.and_then(|t| t.lookup(func_name, arity));
-                let ets_ho_idx = ctx
-                    .ets_ho_bif_table
-                    .and_then(|t| t.lookup(func_name, arity));
+                // Resolved only on an ETS-table miss, preserving the
+                // original lookup order: the ETS table is the hot one and must
+                // not pay a second probe per call.
+                let ets_ho_idx = if ets_idx.is_none() {
+                    ctx.ets_ho_bif_table
+                        .and_then(|t| t.lookup(func_name, arity))
+                } else {
+                    None
+                };
                 // Chain B (f): OTP's single callee-entry breakpoint, reached
                 // here through the ETS or ETS higher-order table. Both indices
                 // are resolved first so the seam (which needs `&mut self`) runs
