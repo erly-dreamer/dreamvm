@@ -8085,6 +8085,27 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         return;
     }
 
+    // Deadline ordering. This test runs by default, so nextest's whole-test cap
+    // applies, and the cap must never fire before one of the deadlines below:
+    // the cap SIGKILLs and prints "test timed out", where these panic with the
+    // child's stdout and stderr. The four legs are sequential, so what has to
+    // fit under the 180s cap is their SUM, not the largest one.
+    //
+    // Measured in a debug build -- the profile every ordinary sweep runs -- on
+    // a host under parallel load: C BEAM 351ms and 300ms, DREAM 2.81s and
+    // 2.96s, 6.46s for the whole test. The previous 120/300/120/300 budgets
+    // summed to 840s, more than four times the cap, so no leg's diagnostic
+    // could ever fire.
+    //
+    // The two kinds of leg are sized differently on purpose. The C BEAM legs
+    // shell out to the pinned OTP escript, so DREAM's build profile does not
+    // touch them and a flat constant is the honest description. The DREAM legs
+    // run rebar3 on DREAM's interpreter and do pay the debug penalty, so they
+    // take `scaled`. That lands at 140s in a debug build and 68s in a release
+    // one, leaving the cap a real bound with room for process startup.
+    let otp_eunit_timeout = std::time::Duration::from_secs(30);
+    let dream_eunit_timeout = scaled(std::time::Duration::from_secs(4));
+
     // Hand-write the tiniest viable rebar3 project. We do NOT `rebar3 new` --
     // that pulls bbmustache templates and is slower; a literal project is
     // canonical and keeps the build tiny.
@@ -8161,7 +8182,7 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         .env("PATH", path_with_prepended(otp_root.join("bin").as_path()));
     let otp = command_output_with_timeout_drained(
         otp_eunit,
-        std::time::Duration::from_secs(120),
+        otp_eunit_timeout,
         "C BEAM rebar3 eunit (green)",
     );
     assert!(
@@ -8190,7 +8211,7 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         .env("REBAR_OFFLINE", "1");
     let dream = command_output_with_timeout_drained(
         dream_eunit,
-        std::time::Duration::from_secs(300),
+        dream_eunit_timeout,
         "DREAM rebar3 eunit (green)",
     );
     assert!(
@@ -8247,7 +8268,7 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         .env("PATH", path_with_prepended(otp_root.join("bin").as_path()));
     let otp_fail = command_output_with_timeout_drained(
         otp_fail,
-        std::time::Duration::from_secs(120),
+        otp_eunit_timeout,
         "C BEAM rebar3 eunit (failing)",
     );
     assert!(
@@ -8275,7 +8296,7 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         .env("REBAR_OFFLINE", "1");
     let dream_fail = command_output_with_timeout_drained(
         dream_fail,
-        std::time::Duration::from_secs(300),
+        dream_eunit_timeout,
         "DREAM rebar3 eunit (failing)",
     );
     assert!(

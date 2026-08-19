@@ -162,6 +162,20 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 filter = 'test(dream_mix_symlink_cold_test_requires_test_helper_bytes_intact) | test(dream_mix_compile_fresh_project_succeeds)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
+# dream_protocol_consolidation_matches_otp is the same inversion with a live
+# edge: it runs an Elixir protocol-consolidation build on both engines, and it
+# measured 97s in a debug build while ten other heavy differentials ran beside
+# it. That is only 1.9x under the default 180s cap, so this one is not merely
+# undiagnosable on a wedge -- it is close enough to the cap that host load alone
+# can end it, and a SIGKILL reports "test timed out" rather than which engine
+# diverged. Its own deadlines are 60s for the stock-OTP leg and 120s for the
+# DREAM leg, summing to exactly the cap, so the internal deadline could never
+# fire first either. 60s x 5 clears that 180s sum and leaves 3x over the
+# measured time without hiding a genuine wedge.
+[[profile.default.overrides]]
+filter = 'test(dream_protocol_consolidation_matches_otp)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # closing_a_tls_socket_ends_its_receives_like_otp runs eight close/recv shapes,
 # each in its OWN VM invocation on both engines, because batching them into one
 # escript let a wedged shape mask the next one's hang. Sixteen process launches

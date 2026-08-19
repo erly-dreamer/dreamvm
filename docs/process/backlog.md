@@ -676,6 +676,45 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
+- **Nine tests keep an internal deadline that nextest's cap can never let
+  fire.** When a test's sequential internal budgets sum past the cap that
+  applies to it, the cap wins: nextest SIGKILLs and prints "test timed out",
+  where the test's own deadline panics with the child's stdout and stderr. The
+  diagnostic is unreachable code, and it is unreachable exactly when it would
+  be most useful. `dream_rebar3_compile_and_eunit_matches_otp` (840s of budget
+  against 6.5s of measured work) and `dream_protocol_consolidation_matches_otp`
+  (a live case: 97s measured under a 180s cap) are fixed; a scan of all 5375
+  non-`#[ignore]` tests found these nine left, none of which has a nextest
+  override, all against the 180s default cap. Measured in a debug build with
+  all eleven running together:
+
+  | test | measured | summed budget |
+  | --- | --- | --- |
+  | `dream_plug_bandit_http_cycle_matches_oracle` | 59.3s | 300s |
+  | `dream_mix_test_exunit_suite_matches_otp` | 37.6s | 630s |
+  | `dream_concurrent_stderr_capture_matches_oracle` | 31.2s | 240s |
+  | `code_reload_matches_otp` | 19.3s | 180s |
+  | `dream_elixirc_doctest_matches_oracle` | 15.6s | 360s |
+  | `dream_exunit_assertion_failures_match_oracle` | 14.8s | 180s |
+  | `r6_distributed_app_failover_and_takeover_matching_c_beam` | 8.1s | 181s |
+  | `dream_mix_keeps_eex_on_code_path_matching_oracle` | 5.8s | 180s |
+  | `session_cookie_round_trip_returns_200` | 0.4s | 245s |
+
+  Fix each the way the rebar3 one was fixed: size the legs that shell out to
+  the pinned OTP as flat constants, since DREAM's build profile does not touch
+  them, and put `scaled` on the legs that run BEAM code on DREAM's interpreter,
+  since those pay the debug penalty. Raise the cap with a scoped override only
+  where measurement says the work needs it, as
+  `dream_protocol_consolidation_matches_otp` did. `session_cookie_round_trip_returns_200`
+  wants a look before it is sized: 0.4s against a 245s budget suggests it is
+  returning early rather than doing the work its deadlines describe.
+
+  The scan is a per-`#[test]` walk summing `Duration::from_secs` in each body
+  and dropping `#[ignore]`d tests, which run through `cargo test -- --ignored`
+  in the acceptance suite under no cap at all. It belongs in `cargo xtask` as a
+  check so the class cannot return; that crate was held by another lane when
+  this was found.
+
 - **Two `process_kernel` HTTP-builder tests are red, and they are not ours.**
   `on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy` asserts
   512 young-heap words and gets 0;
