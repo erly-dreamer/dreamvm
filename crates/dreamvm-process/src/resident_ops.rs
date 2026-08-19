@@ -599,11 +599,11 @@ impl ResidentBackend for ProcessTable {
     }
 
     fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
-        ProcessTable::trace_match_spec_validator(self)
+        crate::ProcessState::trace_match_spec_validator(self)
     }
 
     fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
-        ProcessTable::trace_code_barrier(self)
+        crate::ProcessState::trace_code_barrier(self)
     }
 
     fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>> {

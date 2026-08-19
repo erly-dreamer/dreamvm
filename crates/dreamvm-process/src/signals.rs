@@ -456,6 +456,30 @@ impl SignalDispatch {
         }
     }
 
+    /// Retire only the observer half of a monitor whose target is absent or is
+    /// not represented by a local process record.
+    ///
+    /// This has the same mailbox and signal flush behavior as [`Self::demonitor`]
+    /// and exposes no registry or resident storage authority.
+    pub fn demonitor_observer(observer: &mut Process, mref: &MonitorRef, flush: bool) {
+        let monitor_ref = &mref.0;
+        let rare = observer.rare_mut();
+        rare.monitors_out.remove(monitor_ref);
+        rare.priority_monitors_out.remove(monitor_ref);
+        rare.alias_monitors_out.remove(monitor_ref);
+        if flush {
+            flush_down_message(observer, monitor_ref);
+            observer.inbox.flush_down_signal(monitor_ref);
+        }
+    }
+
+    /// Remove pending DOWN message and signal forms without changing monitor
+    /// relationship ownership.
+    pub fn flush_down(observer: &mut Process, monitor_ref: &Ref) {
+        flush_down_message(observer, monitor_ref);
+        observer.inbox.flush_down_signal(monitor_ref);
+    }
+
     // -----------------------------------------------------------------------
     // Send
     // -----------------------------------------------------------------------

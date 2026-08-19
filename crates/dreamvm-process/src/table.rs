@@ -3116,6 +3116,35 @@ impl ProcessState {
         self.export_lookup.as_ref()
     }
 
+    /// Install the sole trace-dialect match-spec compiler capability.
+    #[doc(hidden)]
+    pub fn set_trace_match_spec_validator(&mut self, validator: TraceMatchSpecValidator) {
+        self.trace_match_spec_validator = Some(validator);
+    }
+
+    /// Return the installed trace-dialect match-spec compiler capability.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
+        self.trace_match_spec_validator
+    }
+
+    /// Install the post-publication trace code barrier (the VM's
+    /// code-generation bump). Installed by the layer-7 scheduler alongside the
+    /// match-spec compiler capability; see
+    /// [`dreamvm_bif_traits::TraceCodeBarrier`].
+    #[doc(hidden)]
+    pub fn set_trace_code_barrier(&mut self, barrier: TraceCodeBarrier) {
+        self.trace_code_barrier = Some(barrier);
+    }
+
+    /// Return the installed post-publication trace code barrier.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
+        self.trace_code_barrier.clone()
+    }
+
     #[doc(hidden)]
     pub fn set_native_spawner(&mut self, spawner: Arc<dyn NativeSpawner>) {
         self.native_spawner = Some(spawner);
@@ -4259,9 +4288,9 @@ impl ProcessState {
         posted
     }
 
-    /// Route one scheduler-owned placement record to an exact home.
+    /// Route one scheduler-owned control record to an exact home.
     #[doc(hidden)]
-    pub fn route_migration_to(&self, home: usize, signal: CrossSchedSignal) -> bool {
+    pub fn route_control_to_home(&self, home: usize, signal: CrossSchedSignal) -> bool {
         let Some(outbox) = &self.cross_sched else {
             return false;
         };
@@ -5929,35 +5958,6 @@ impl ProcessTable {
     /// The installed export-lookup hook, if any.
     pub fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
         self.export_lookup.as_ref()
-    }
-
-    /// Install the sole trace-dialect match-spec compiler capability.
-    #[doc(hidden)]
-    pub fn set_trace_match_spec_validator(&mut self, validator: TraceMatchSpecValidator) {
-        self.trace_match_spec_validator = Some(validator);
-    }
-
-    /// Return the installed trace-dialect match-spec compiler capability.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
-        self.trace_match_spec_validator
-    }
-
-    /// Install the post-publication trace code barrier (the VM's
-    /// code-generation bump). Installed by the layer-7 scheduler alongside the
-    /// match-spec compiler capability; see
-    /// [`dreamvm_bif_traits::TraceCodeBarrier`].
-    #[doc(hidden)]
-    pub fn set_trace_code_barrier(&mut self, barrier: TraceCodeBarrier) {
-        self.trace_code_barrier = Some(barrier);
-    }
-
-    /// Return the installed post-publication trace code barrier.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
-        self.trace_code_barrier.clone()
     }
 
     /// Install this scheduler's native child-spawn seam (the reachability
@@ -9171,21 +9171,7 @@ impl ProcessTable {
     /// Pokes the destination's `wake_home` waker after enqueuing through the same
     /// always-installed wakeup edge [`Self::try_route_cross_sched`] uses.
     pub(crate) fn route_control_to_home(&self, home: usize, signal: CrossSchedSignal) -> bool {
-        let Some(outbox) = &self.cross_sched else {
-            return false;
-        };
-        let Some(sender) = outbox.senders.get(home) else {
-            return false;
-        };
-        outbox.record_activity();
-        sender.send(signal);
-        // Wake the destination on the proven, always-installed cross-scheduler edge
-        // (enqueue-then-signal). `wake_home` is `None` only in the R2 routing unit
-        // test (which polls the inbox directly); production (R6) always installs it.
-        if let Some(wake) = &outbox.wake_home {
-            wake(home);
-        }
-        true
+        self.state.route_control_to_home(home, signal)
     }
 
     /// Install a newly minted runtime-helper process at an existing pid.
