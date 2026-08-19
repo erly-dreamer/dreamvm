@@ -250,25 +250,33 @@ race. Reserving a publication for the resident whose slice is running has to use
 the LEASE's own authority rather than the store's seated-slot revalidation: the
 leased body is withdrawn from the arena, so re-deriving its address from the
 slot reports it absent, and a publication that silently answers "no such
-resident" leaves a trap-parked resident that is never polled again. Await timers and
-fiber wake arming need no new store primitive at all; they are compositions
-whose order is load-bearing, arming the wheel before retaining the minted ref so
-a vanished resident leaves a lazy tombstone rather than a retained ref for a
-timer that was never armed. Clearing a fiber wake, taking a fired receive
-timer's resume IP, and taking a spawn intent turn out not to be scheduler-owned
-at all: all three are plain resident writes and are already expressed as visits.
-Pending-work limits are mostly present as `limited_residents`, but the store
-still owes a membership-emptiness predicate: the obvious substitute allocates a
-pid vector on the path the table deliberately keeps allocation-free, and
-resolving one effective limit has to read the cached defaults and answer from
-them before reaching any resident. Resident enumeration splits deliberately in
-two, an owned pid vector for a caller that keeps identities past the walk and an
-allocation-free scan for a per-iteration question. Wake nomination and the
-fiber-apply cancel queue are present except for the drained buffer's return,
-which exists inside the store's own drain but not as an operation the run loop
-can call; and that run-loop drain stays where it is, because the store's
-same-named drain queues any parked nominee without the eligibility translation
-the pool applies.
+resident" leaves a trap-parked resident that is never polled again. The whole timer group is now written once on the owner seam and both owners run
+it, which needed only a narrow addition to the state half: one payload-free
+resident deadline. Three of the four fired kinds deliver no message at all and
+act on the resident directly, which is exactly why they are owner work rather
+than a state call, and each carries a stale-ref guard because the wheel keeps
+lazy tombstones. The arming order is load-bearing and preserved: the wheel is
+armed before the minted ref is retained, so a resident that vanished in between
+leaves a tombstone rather than a retained ref for a timer that was never armed.
+The one restructuring the visitor forced is the fiber-wake republication, which
+now leaves the visit rather than sitting inside it; it touches only the
+publication index and never the resident, so hoisting it changes the borrow and
+nothing else. Clearing a fiber wake, taking a fired receive timer's resume IP,
+and taking a spawn intent turn out not to be scheduler-owned at all: all three
+are plain resident writes and are already expressed as visits.
+Pending-work limits are mostly present as `limited_residents`, and the store now
+carries the membership-emptiness predicate they needed, kept separate from the
+pid listing because the scheduler asks it once per drive pass and the obvious
+substitute would allocate a vector on a path both owners keep allocation-free.
+Resolving one effective limit still has to read the cached defaults and answer
+from them before reaching any resident. Resident enumeration splits deliberately
+in two, an owned pid vector for a caller that keeps identities past the walk and
+an allocation-free scan for a per-iteration question. Wake nomination and the
+fiber-apply cancel queue are complete: the store now also returns a drained wake
+buffer, which previously existed only inside its own drain and not as an
+operation the run loop could call. That run-loop drain stays where it is,
+because the store's same-named drain queues any parked nominee without the
+eligibility translation the pool applies.
 
 Delivery and distribution are a fifth group, and none of them splits into
 halves. Each needs the state half's directory, routing, alias or name registry

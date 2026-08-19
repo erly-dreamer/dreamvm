@@ -1457,6 +1457,34 @@ impl ResidentStore {
             .collect()
     }
 
+    /// Whether any resident carries an explicit pending-work constraint.
+    ///
+    /// A membership-emptiness question, not a listing. The obvious substitute
+    /// -- asking [`Self::pending_work_limited_pids`] whether it is empty --
+    /// allocates a pid vector on a path both owners deliberately keep
+    /// allocation-free, because the scheduler asks it once per drive pass and
+    /// the common answer is `false`.
+    pub(crate) fn has_pending_work_limited_residents(&self) -> bool {
+        !self.limited_residents.is_empty()
+    }
+
+    /// Hand a drained wake buffer back so the steady state reuses one
+    /// allocation.
+    ///
+    /// [`Self::drain_pending_wakeups`] restores its own buffer, but that drain
+    /// is the membership half only and the run loop owns the eligibility
+    /// translation, so the run loop drains through
+    /// [`Self::take_pending_wakeups`] and returns the buffer here.
+    pub(crate) fn restore_wakeups_buffer(&mut self, buffer: Vec<Pid>) {
+        debug_assert!(
+            buffer.is_empty(),
+            "a restored wake buffer is already drained"
+        );
+        if self.pending_wakeups.is_empty() {
+            self.pending_wakeups = buffer;
+        }
+    }
+
     pub(crate) fn pending_work_limited_pids(&self) -> Result<Vec<Pid>, ResidentSeatError> {
         self.limited_residents
             .iter()

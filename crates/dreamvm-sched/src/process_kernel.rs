@@ -3025,15 +3025,19 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             .pending_pids(crate::resident_store::PendingResidentKind::Spawn)
     }
 
-    fn deliver_off_vm_send(&mut self, target: &DreamPid, message: &Term) -> bool {
-        self.deliver_local_pid_routed(
-            target.clone(),
-            message,
-            MsgToken::from_user_send(None),
-            true,
-            false,
-        )
-        .is_some()
+    fn route_local_delivery(
+        &mut self,
+        target: DreamPid,
+        message: &Term,
+        token: MsgToken,
+        wake_target: bool,
+        priority: bool,
+    ) -> Option<DreamPid> {
+        self.deliver_local_pid_routed(target, message, token, wake_target, priority)
+    }
+
+    fn publish_pending_trap(&mut self, pid: &DreamPid) -> bool {
+        Self::publish_pending_trap(self, pid)
     }
 
     fn send_msg_token_prio(
@@ -7270,12 +7274,12 @@ impl ProcessKernel {
 
     /// Fire every timer due at `now`, answering how many fired.
     pub(crate) fn expire_timers(&mut self, now: u64) -> usize {
-        self.table.expire_timers(now)
+        self.with_resident_owner(|owner| owner.expire_timers(now))
     }
 
     /// Arm one resident's `receive ... after` timer and retain its resume IP.
     pub(crate) fn arm_receive_timer(&mut self, pid: &DreamPid, deadline: u64, resume_ip: usize) {
-        self.table.arm_receive_timer(pid, deadline, resume_ip);
+        self.with_resident_owner(|owner| owner.arm_receive_timer(pid, deadline, resume_ip));
     }
 
     /// Take the post-`receive` resume IP a fired receive timer left behind.
@@ -7293,12 +7297,12 @@ impl ProcessKernel {
     /// not on `receive_timer`, which the bytecode `receive ... after` path
     /// owns.
     pub(crate) fn arm_await_timeout(&mut self, pid: &DreamPid, deadline: u64) -> Option<DreamRef> {
-        self.table.arm_await_timeout(pid, deadline)
+        self.with_resident_owner(|owner| owner.arm_await_timeout(pid, deadline))
     }
 
     /// Arm a timer that republishes one resident's fiber trap at `deadline`.
     pub(crate) fn arm_fiber_wake(&mut self, pid: &DreamPid, deadline: u64) -> Option<DreamRef> {
-        self.table.arm_fiber_wake(pid, deadline)
+        self.with_resident_owner(|owner| owner.arm_fiber_wake(pid, deadline))
     }
 
     /// Disarm one resident's fiber wake.
@@ -9305,6 +9309,144 @@ mod tests {
             },
             |_ops, _pids, _refs| Vec::new(),
             &BusyPortCycle,
+        );
+    }
+
+    /// The scheduler's own timer wheel, armed and expired through the owner.
+    ///
+    /// Three of the four kinds deliver no message at all: they act on the
+    /// resident directly, which is precisely why they are owner work rather
+    /// than a state call. Each carries a stale-ref guard, because the wheel
+    /// keeps lazy tombstones and firing a resolved deadline would resume a
+    /// resident parked on something else. The fourth resolves a registered
+    /// name at FIRE time and delivers.
+    #[test]
+    fn backends_agree_on_arming_and_expiring_scheduler_deadlines() {
+        struct DeadlineCycle;
+
+        impl OwnerProbe for DeadlineCycle {
+            fn probe<O: ResidentOwner>(
+                &self,
+                owner: &mut O,
+                pids: &[DreamPid],
+                _refs: &[DreamRef],
+            ) -> Vec<String> {
+                let named =
+                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("timer_target"), 0, 0);
+                let mut out = Vec::new();
+                // Everything is armed in the past so one expiry pass fires it.
+                owner.arm_receive_timer(&pids[1], 0, 4242);
+                // The await ref is retained by the CALLER on the await state,
+                // not by the arming call, and the expiry guard compares
+                // against exactly that field. Retaining it here is the
+                // production shape and the only way the await arm fires at
+                // all.
+                let await_ref = owner.arm_await_timeout(&pids[2], 0);
+                out.push(format!("await={}", await_ref.is_some()));
+                owner.with_resident_mut(&pids[2], |process| {
+                    if let Some(state) = process.mailbox_await.as_mut() {
+                        state.timeout_ref = await_ref;
+                    }
+                });
+                out.push(format!(
+                    "fiber={}",
+                    owner.arm_fiber_wake(&pids[3], 0).is_some()
+                ));
+                // A deadline for a pid this owner does not hold arms nothing.
+                out.push(format!(
+                    "await_gone={}",
+                    owner
+                        .arm_await_timeout(&unseated_pid(owner, 9_999), 0)
+                        .is_some()
+                ));
+                // A registered-name timer resolves its destination at fire
+                // time, so it reaches 1 even though the name was bound after
+                // the wheel entry existed.
+                //
+                // Deliberately the BARE form. The wrapped form embeds the
+                // timer's own ref in the delivered message, and the two
+                // fixtures mint refs from independent counters that have
+                // advanced by different amounts, so the rendered mailboxes
+                // would differ by an artefact rather than by behaviour. The
+                // wrapping itself is one shared state function and cannot
+                // diverge; the fire-time destination resolution is what is
+                // worth comparing here, and both forms take the same path to
+                // it.
+                owner
+                    .state_mut()
+                    .arm_native_timer_abs(
+                        &Term::atom_indexed(named.clone()),
+                        0,
+                        Term::from(99_i64),
+                        false,
+                    )
+                    .expect("the fixture timer destination is valid");
+                out.push(format!("fired={}", owner.expire_timers(1)));
+                out.push(format!("fired_again={}", owner.expire_timers(1)));
+                for (at, pid) in pids.iter().enumerate().take(4).skip(1) {
+                    let rendered = owner
+                        .with_resident(pid, |process| {
+                            format!(
+                                "status={:?} timed_out={:?} armed={} awaiting={:?} fiber_wake={}",
+                                process.status,
+                                process.receive_timed_out,
+                                process.receive_timer.is_some(),
+                                process.mailbox_await.as_ref().map(|state| state.timed_out),
+                                process.fiber_wake_timer().is_some(),
+                            )
+                        })
+                        .unwrap_or_else(|| "gone".to_owned());
+                    out.push(format!("r{at}={rendered}"));
+                }
+                out
+            }
+        }
+
+        /// One PID from this VM that no resident of either owner holds.
+        fn unseated_pid<O: ResidentOwner>(owner: &O, id: u32) -> DreamPid {
+            owner
+                .state()
+                .identity_domain()
+                .mint_pid(id, 0)
+                .expect("the fixture pid belongs to this VM")
+        }
+
+        assert_backends_agree_probed(
+            4,
+            0,
+            |at, process| {
+                // 1 is parked at a receive with a resume IP already stashed,
+                // 2 is a native mailbox await, 3 is a fiber parked on a trap.
+                match at {
+                    1 => process.status = ProcessStatus::Waiting,
+                    2 => {
+                        process.status = ProcessStatus::Waiting;
+                        process.mailbox_await =
+                            Some(Box::new(dreamvm_process::MailboxAwaitState {
+                                spec: dreamvm_error::MailboxAwait::new(Vec::new(), Some(0)),
+                                watermark: 0,
+                                removals_snapshot: 0,
+                                timeout_ref: None,
+                                timed_out: false,
+                            }));
+                    }
+                    3 => {
+                        process.status = ProcessStatus::TrapWaiting;
+                        process.flags.is_fiber = true;
+                        process.pending_trap = Some(Box::pin(std::future::pending()));
+                    }
+                    _ => {}
+                }
+            },
+            |ops, pids, _refs| {
+                let named =
+                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("timer_target"), 0, 0);
+                vec![format!(
+                    "reg={:?}",
+                    ops.register_name(named, pids[1].clone())
+                )]
+            },
+            &DeadlineCycle,
         );
     }
 

@@ -170,13 +170,43 @@ pub trait ResidentOwner {
     /// Drain every published spawn-intent candidate.
     fn pids_with_spawn_intents(&mut self) -> Vec<Pid>;
 
+    /// Deliver one message to a local resident, or route it to the sibling
+    /// owner that holds the target.
+    ///
+    /// Answers the exact resident PID the delivery reached, or `None` for a
+    /// target this VM has no owner for at all, which is BEAM's silent drop.
+    /// Physical residency is the complete same-owner test: only a resident
+    /// miss consults the shared directory.
+    fn route_local_delivery(
+        &mut self,
+        target: Pid,
+        message: &Term,
+        token: MsgToken,
+        wake_target: bool,
+        priority: bool,
+    ) -> Option<Pid>;
+
     /// Deliver one runtime-originated message to an exact local resident.
     ///
     /// An off-VM operation has no executing BEAM process whose seq-trace state
     /// could be read, so this is an ordinary tokenless user send: it resets the
     /// receiver's token, routes across owner boundaries, and wakes the target
     /// without pretending the synthetic wire pid is resident.
-    fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool;
+    fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool {
+        self.route_local_delivery(
+            target.clone(),
+            message,
+            MsgToken::from_user_send(None),
+            true,
+            false,
+        )
+        .is_some()
+    }
+
+    /// Re-publish one resident's parked async trap for the next scheduler poll.
+    ///
+    /// Answers whether the pid named a resident of this owner.
+    fn publish_pending_trap(&mut self, pid: &Pid) -> bool;
 
     /// Deliver one already-staged message with an explicit token and priority.
     ///
@@ -266,6 +296,215 @@ pub trait ResidentOwner {
         if trace_receive {
             self.trace_message_enqueued(observer, &down);
         }
+    }
+
+    /// Fire every timer due at `now`, answering how many fired.
+    ///
+    /// Written once for both owners. Four kinds, and only one of them delivers
+    /// a message at all:
+    ///
+    /// - a `receive ... after` deadline resumes the parked resident past its
+    ///   receive block, promoting the stashed resume IP so the scheduler
+    ///   restarts it at the `after` clause rather than the `LoopRec`;
+    /// - a native mailbox-await deadline flags the await state so slot-entry
+    ///   resolution writes `timeout` into X[0];
+    /// - a fiber wake republishes the fiber's trap so the scheduler checks the
+    ///   parked condition once;
+    /// - everything else resolves its destination AT FIRE TIME and delivers,
+    ///   which may route to a sibling owner.
+    ///
+    /// Each of the first three carries a stale-ref guard, because the wheel
+    /// keeps lazy tombstones: an entry whose ref no longer matches what the
+    /// resident retains belongs to a deadline that was already resolved, and
+    /// firing it would resume a resident that is parked on something else.
+    ///
+    /// OTP: `erl_hl_timer.c`'s callback resolves a registered name through
+    /// `erts_whereis_name_to_id` at fire time and delivers through the ordinary
+    /// message-send path, so the target may be on any scheduler.
+    fn expire_timers(&mut self, now: u64) -> usize {
+        let fired = self.state_mut().take_expired_timers(now);
+        let count = fired.len();
+        for dreamvm_timer::FiredTimer {
+            dest,
+            msg,
+            timer_ref,
+            kind,
+        } in fired
+        {
+            match kind {
+                dreamvm_timer::DeliveryKind::ReceiveTimeout => {
+                    let Some(target) = self.local_timer_target(&dest) else {
+                        continue;
+                    };
+                    let fired = self.with_resident_mut(&target, |process| {
+                        if process.receive_timer.as_ref() != Some(&timer_ref) {
+                            return false;
+                        }
+                        process.receive_timer = None;
+                        process.receive_timed_out = process.receive_timeout_ip.take();
+                        if process.wake_eligible() {
+                            process.status = ProcessStatus::Runnable;
+                        }
+                        true
+                    });
+                    if fired == Some(true) {
+                        self.queue_wakeup(target);
+                    }
+                }
+                dreamvm_timer::DeliveryKind::AwaitTimeout => {
+                    let Some(target) = self.local_timer_target(&dest) else {
+                        continue;
+                    };
+                    let fired = self.with_resident_mut(&target, |process| {
+                        let Some(state) = process.mailbox_await.as_mut() else {
+                            return false;
+                        };
+                        if state.timeout_ref.as_ref() != Some(&timer_ref) {
+                            return false;
+                        }
+                        state.timed_out = true;
+                        if process.wake_eligible() {
+                            process.status = ProcessStatus::Runnable;
+                        }
+                        true
+                    });
+                    if fired == Some(true) {
+                        self.queue_wakeup(target);
+                    }
+                }
+                dreamvm_timer::DeliveryKind::FiberWake => {
+                    let Some(target) = self.local_timer_target(&dest) else {
+                        continue;
+                    };
+                    // The republication leaves the visit rather than sitting
+                    // inside it: it touches only the publication index, never
+                    // the resident, so hoisting it changes nothing but the
+                    // borrow.
+                    let republish = self.with_resident_mut(&target, |process| {
+                        if process.fiber_wake_timer() != Some(&timer_ref) {
+                            return false;
+                        }
+                        process.take_fiber_wake_timer();
+                        process.flags.is_fiber && process.pending_trap.is_some()
+                    });
+                    if republish == Some(true) {
+                        self.publish_pending_trap(&target);
+                    }
+                }
+                dreamvm_timer::DeliveryKind::Wrapped | dreamvm_timer::DeliveryKind::Bare => {
+                    let Some(target) = self.fired_timer_destination(&dest) else {
+                        continue;
+                    };
+                    let delivered = if matches!(kind, dreamvm_timer::DeliveryKind::Wrapped) {
+                        self.state().timeout_tuple(timer_ref, msg)
+                    } else {
+                        msg
+                    };
+                    // A timer message is a SYSTEM delivery, so it PRESERVES the
+                    // receiver's active seq-trace token.
+                    if self
+                        .route_local_delivery(
+                            target.clone(),
+                            &delivered,
+                            MsgToken::Undefined,
+                            true,
+                            false,
+                        )
+                        .is_some()
+                    {
+                        // A sibling-owned target was already woken on its own
+                        // owner and is not resident here, so this is a no-op
+                        // for it.
+                        self.with_resident_mut(&target, |process| {
+                            if process.wake_eligible() {
+                                process.status = ProcessStatus::Runnable;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Narrow one fired timer's destination to a resident of this VM.
+    ///
+    /// The payload-free deadlines always carry a PID: nothing else can be a
+    /// resident.
+    fn local_timer_target(&self, dest: &Term) -> Option<Pid> {
+        let dreamvm_term::ReprView::Pid(pid) = dest.view() else {
+            return None;
+        };
+        self.state().project_local_pid(pid)
+    }
+
+    /// Resolve one fired timer's destination at FIRE time.
+    ///
+    /// A PID names its target directly; an atom is a registered name resolved
+    /// now rather than when the timer was armed. A name bound to a port has no
+    /// mailbox, and an unregistered name has no target at all: both are the
+    /// dead-destination silent drop.
+    fn fired_timer_destination(&self, dest: &Term) -> Option<Pid> {
+        match dest.view() {
+            dreamvm_term::ReprView::Pid(pid) => self.state().project_local_pid(pid),
+            dreamvm_term::ReprView::Atom(name) => match self.state().whereis_name(name) {
+                Some(crate::RegName::Pid(pid)) => Some(pid),
+                Some(crate::RegName::Port(_)) | None => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Arm one resident's `receive ... after` deadline and retain its resume IP.
+    ///
+    /// Written once for both owners. A no-op for a pid this owner does not
+    /// hold, and the wheel entry it leaves behind in that case is a lazy
+    /// tombstone the expiry pass ignores.
+    fn arm_receive_timer(&mut self, pid: &Pid, deadline: u64, resume_ip: usize) {
+        let Some(resident) = self.resident_pid(pid) else {
+            return;
+        };
+        let timer_ref = self.state_mut().arm_resident_deadline(
+            &resident,
+            deadline,
+            dreamvm_timer::DeliveryKind::ReceiveTimeout,
+        );
+        self.with_resident_mut(pid, |process| {
+            process.receive_timer = Some(timer_ref);
+            process.receive_timeout_ip = Some(resume_ip);
+        });
+        self.state_mut().record_receive_timer_arm();
+    }
+
+    /// Arm one resident's native mailbox-await deadline and return its ref.
+    ///
+    /// The ref is retained by the CALLER on the resident's await state, not on
+    /// `receive_timer`, which the bytecode `receive ... after` path owns.
+    fn arm_await_timeout(&mut self, pid: &Pid, deadline: u64) -> Option<DreamRef> {
+        let resident = self.resident_pid(pid)?;
+        Some(self.state_mut().arm_resident_deadline(
+            &resident,
+            deadline,
+            dreamvm_timer::DeliveryKind::AwaitTimeout,
+        ))
+    }
+
+    /// Arm a deadline that republishes one resident's fiber trap.
+    ///
+    /// Arming precedes retaining the ref, so a resident that vanished in
+    /// between leaves a tombstone rather than a retained ref for a timer that
+    /// was never armed.
+    fn arm_fiber_wake(&mut self, pid: &Pid, deadline: u64) -> Option<DreamRef> {
+        let resident = self.resident_pid(pid)?;
+        let timer_ref = self.state_mut().arm_resident_deadline(
+            &resident,
+            deadline,
+            dreamvm_timer::DeliveryKind::FiberWake,
+        );
+        self.with_resident_mut(pid, |process| {
+            process.set_fiber_wake_timer(timer_ref.clone());
+        })?;
+        Some(timer_ref)
     }
 
     /// Deliver `{'DOWN', Ref, process, Pid, noproc}` for a monitor whose local

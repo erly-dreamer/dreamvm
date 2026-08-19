@@ -4405,6 +4405,77 @@ impl ProcessState {
         self.timers.expire(now)
     }
 
+    /// Arm one payload-free scheduler-owned deadline against a resident.
+    ///
+    /// The three scheduler deadlines -- a `receive ... after`, a native
+    /// mailbox await, and a fiber wake -- deliver no term at all: expiry acts
+    /// on the resident directly. The wheel still needs a destination and a
+    /// payload, so the pid goes in the destination slot and the payload is the
+    /// placeholder every one of those expiry branches ignores. Both terms are
+    /// immediates, so the off-heap detach the wheel requires is a word copy.
+    ///
+    /// Arming precedes retaining the ref on the resident, so a resident that
+    /// vanished in between leaves a lazy wheel tombstone rather than a
+    /// retained ref for a timer that was never armed.
+    #[doc(hidden)]
+    pub fn arm_resident_deadline(
+        &mut self,
+        resident: &Pid,
+        deadline: u64,
+        kind: dreamvm_timer::DeliveryKind,
+    ) -> DreamRef {
+        debug_assert!(
+            matches!(
+                kind,
+                dreamvm_timer::DeliveryKind::ReceiveTimeout
+                    | dreamvm_timer::DeliveryKind::AwaitTimeout
+                    | dreamvm_timer::DeliveryKind::FiberWake
+            ),
+            "a resident deadline carries no payload and delivers no message"
+        );
+        self.timers.start_abs(
+            deadline,
+            OffHeapTerm::detach(&Term::pid(resident.clone())),
+            OffHeapTerm::detach(&Term::nil()),
+            kind,
+        )
+    }
+
+    /// Wrap one fired timer payload as `{timeout, Ref, Msg}`.
+    ///
+    /// `erlang:start_timer` wraps; `erlang:send_after` delivers the bare term.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interning the static atom `timeout` fails, which needs the
+    /// VM's atom table to be at capacity.
+    #[doc(hidden)]
+    pub fn timeout_tuple(&self, timer_ref: DreamRef, msg: Term) -> Term {
+        let timeout_atom = self
+            .atom_table
+            .intern("timeout")
+            .expect("interning the static atom \"timeout\" must succeed");
+        Term::tuple(vec![
+            Term::atom_indexed(timeout_atom),
+            Term::reference(timer_ref),
+            msg,
+        ])
+    }
+
+    /// Narrow one PID to this VM's identity domain.
+    #[doc(hidden)]
+    pub fn project_local_pid(&self, pid: &Pid) -> Option<Pid> {
+        pid.local_parts(&self.identity_domain)?;
+        Some(pid.clone())
+    }
+
+    /// Count one armed `receive ... after` deadline.
+    #[doc(hidden)]
+    pub fn record_receive_timer_arm(&mut self) {
+        #[cfg(feature = "test-observability")]
+        self.message_observation.record_receive_timer_arm();
+    }
+
     fn validate_native_timer_destination(&self, dest: &Term) -> Result<(), SendError> {
         match dest.view() {
             ReprView::Pid(pid) if pid.local_parts(&self.identity_domain).is_some() => Ok(()),
@@ -4926,6 +4997,25 @@ impl crate::ResidentOwner for ProcessTable {
 
     fn pids_with_spawn_intents(&mut self) -> Vec<Pid> {
         Self::pids_with_spawn_intents(self)
+    }
+
+    fn route_local_delivery(
+        &mut self,
+        target: Pid,
+        message: &Term,
+        token: MsgToken,
+        wake_target: bool,
+        priority: bool,
+    ) -> Option<Pid> {
+        self.deliver_to_local_pid_routed(target, message, token, wake_target, priority)
+    }
+
+    fn publish_pending_trap(&mut self, pid: &Pid) -> bool {
+        if Self::get(self, pid).is_none() {
+            return false;
+        }
+        Self::publish_pending_trap(self, pid);
+        true
     }
 
     fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool {
@@ -8438,11 +8528,6 @@ impl ProcessTable {
     /// seam. Matching visible node/id/serial fields never recover authority.
     pub fn canonical_local_pid(&self, pid: &Pid) -> Option<Pid> {
         process_services::canonical_local_pid(&self.identity_domain, pid)
-    }
-
-    fn project_local_pid(&self, pid: &Pid) -> Option<Pid> {
-        pid.local_parts(&self.identity_domain)?;
-        Some(pid.clone())
     }
 
     /// Whether this table has a node identity that can route distribution work.
@@ -12548,171 +12633,8 @@ impl ProcessTable {
     /// (`tmr->btm.message` is enqueued to the destination on expiry, then the
     /// destination is scheduled via the normal message-arrival path).
     pub fn expire_timers(&mut self, now: u64) -> usize {
-        let fired = self.timers.expire(now);
-        let count = fired.len();
-        for dreamvm_timer::FiredTimer {
-            dest,
-            msg,
-            timer_ref,
-            kind,
-        } in fired
-        {
-            // A receive-after timer (`receive ... after T`) delivers NO message:
-            // it just resumes the waiting process past its receive block. The
-            // resume IP was stashed on the process when the timer was armed
-            // (`receive_timeout_resume_ip`); the scheduler reads it when it
-            // re-enqueues the woken process. OTP: the proc-timer callback writes
-            // `c_p->def_arg_reg[0]` (the instruction after `wait_timeout`) into
-            // `c_p->i` and reschedules -- no mailbox append (`emu/msg_instrs.tab`
-            // `wait.src`/`wait.int`).
-            if kind == dreamvm_timer::DeliveryKind::ReceiveTimeout {
-                let ReprView::Pid(p) = dest.view() else {
-                    continue;
-                };
-                let Some(target) = self.project_local_pid(p) else {
-                    continue;
-                };
-                if let Some(proc) = self.get_mut(&target) {
-                    // Only fire if this is still the armed timer: a message that
-                    // arrived first (and matched) cancels `receive_timer`, so a
-                    // stale tombstone here must not resume the process.
-                    if proc.receive_timer.as_ref() == Some(&timer_ref) {
-                        proc.receive_timer = None;
-                        // Promote the candidate resume IP into the fired signal
-                        // so the scheduler resumes the process at the `after`
-                        // clause (and a message wakeup, which never sets this,
-                        // resumes at the LoopRec).
-                        proc.receive_timed_out = proc.receive_timeout_ip.take();
-                        if proc.wake_eligible() {
-                            proc.status = ProcessStatus::Runnable;
-                        }
-                        self.pending_wakeups.push(target);
-                    }
-                }
-                continue;
-            }
-            // A native selective-receive deadline (`NativeOutcome::AwaitMailbox`
-            // with a timeout, v0.8 A5): deliver NO message. Set the await state's
-            // `timed_out` flag and wake, so slot-entry resolution writes the atom
-            // `timeout` into X[0]. STALE-REF GUARD: fire ONLY when the target is
-            // still mailbox-awaiting WITH this exact timer ref recorded -- a
-            // resolved earlier await left its wheel entry as a lazy tombstone, and
-            // a later await mints a fresh ref, so a stale fire finds a mismatched
-            // (or absent) `timeout_ref` and no-ops. Mirrors the `ReceiveTimeout`
-            // stale-guard, but keyed on the await state's OWN ref field rather
-            // than `receive_timer`.
-            if kind == dreamvm_timer::DeliveryKind::AwaitTimeout {
-                let ReprView::Pid(p) = dest.view() else {
-                    continue;
-                };
-                let Some(target) = self.project_local_pid(p) else {
-                    continue;
-                };
-                if let Some(proc) = self.get_mut(&target)
-                    && let Some(state) = proc.mailbox_await.as_mut()
-                    && state.timeout_ref.as_ref() == Some(&timer_ref)
-                {
-                    state.timed_out = true;
-                    if proc.wake_eligible() {
-                        proc.status = ProcessStatus::Runnable;
-                    }
-                    self.pending_wakeups.push(target);
-                }
-                continue;
-            }
-            // A scheduler-owned fiber deadline delivers no term. It merely
-            // republishes the fiber's trap so the scheduler checks the parked
-            // condition once. The ref guard makes a timer cleared by an early
-            // message a harmless stale wheel entry.
-            if kind == dreamvm_timer::DeliveryKind::FiberWake {
-                let ReprView::Pid(p) = dest.view() else {
-                    continue;
-                };
-                let Some(target) = self.project_local_pid(p) else {
-                    continue;
-                };
-                if let Some(proc) = self.get_mut(&target)
-                    && proc.fiber_wake_timer() == Some(&timer_ref)
-                {
-                    proc.take_fiber_wake_timer();
-                    if proc.flags.is_fiber && proc.pending_trap.is_some() {
-                        self.pending_work.traps.publish(&target);
-                    }
-                }
-                continue;
-            }
-            // Resolve the destination at FIRE time (matching OTP
-            // `erl_hl_timer.c:1168` `erts_whereis_name_to_id`): a pid Term
-            // targets that pid directly; an atom Term is a registered name
-            // resolved via the local registry. Anything else, or an
-            // unregistered name, drops silently (dead-dest send is a no-op).
-            let target = match dest.view() {
-                ReprView::Pid(p) => self.project_local_pid(p),
-                // A registered name resolves to its target at fire time. Only a
-                // pid target has a process mailbox; a name bound to a port has
-                // no mailbox here, so the timeout drops silently (dead-dest
-                // send is a no-op).
-                ReprView::Atom(name) => match self.whereis_name(name) {
-                    Some(RegName::Pid(p)) => Some(p),
-                    Some(RegName::Port(_)) | None => None,
-                },
-                _ => None,
-            };
-            let Some(target) = target else { continue };
-            // `start_timer` wraps as `{timeout, Ref, Msg}`; `send_after`
-            // delivers the bare `Msg`. OTP: `erl_hl_timer.c setup_bif_timer`
-            // `is_head_in_value` flag controls wrapping at fire time.
-            let delivered = match kind {
-                dreamvm_timer::DeliveryKind::Wrapped => self.timeout_tuple(timer_ref, msg),
-                dreamvm_timer::DeliveryKind::Bare => msg,
-                // Handled (and `continue`d) above before any dest resolution.
-                dreamvm_timer::DeliveryKind::ReceiveTimeout => unreachable!(
-                    "ReceiveTimeout is handled before message delivery in expire_timers"
-                ),
-                dreamvm_timer::DeliveryKind::AwaitTimeout => {
-                    unreachable!("AwaitTimeout is handled before message delivery in expire_timers")
-                }
-                dreamvm_timer::DeliveryKind::FiberWake => {
-                    unreachable!("FiberWake is handled before message delivery in expire_timers")
-                }
-            };
-            // Cross-scheduler timer delivery (multi-scheduler K-A cluster sweep):
-            // the timer wheel is per-scheduler (the timer fires on whatever
-            // scheduler armed it), but the target may be owned by a SIBLING -- a
-            // bare `self.send(&target)` resolves the destination against THIS
-            // scheduler's table and MISSES, silently dropping the timeout. Two ways
-            // this happens at N>1 when `erlang:send_after/start_timer` targets a
-            // non-self pid or registered name whose process is homed on another
-            // scheduler. Route through the same `deliver_to_local_pid_routed` seam
-            // `!` / `op_send` use: a sibling-owned target gets the message via
-            // `CrossSchedSignal::Send` onto its home inbox (the owning scheduler
-            // wakes its own target on drain). At N=1 (no outbox) this is the
-            // byte-identical local `send_with_token` + Waiting->Runnable wakeup.
-            // OTP's `erl_hl_timer.c` callback delivers via the normal message-send
-            // path, which reaches the target on any scheduler.
-            let target_for_wake = target.clone();
-            // A timer message is a SYSTEM delivery (OTP `erl_hl_timer.c` ->
-            // `erts_queue_message` with `am_undefined`): it PRESERVES the
-            // receiver's active seq_trace token, so `MsgToken::Undefined`.
-            if self
-                .deliver_to_local_pid_routed(target, &delivered, MsgToken::Undefined, true, false)
-                .is_some()
-            {
-                // A timeout message just landed. If the (locally-owned) target is
-                // parked on a `receive ... after`, flip it Waiting -> Runnable
-                // (mirroring the message-arrival wakeup the scheduler performs for
-                // `!`). `deliver_to_local_pid_routed` already pushed the target onto
-                // `pending_wakeups` for the local case. For a sibling-owned target
-                // the routed delivery already woke it on the owning scheduler, and it
-                // is absent from `self.processes` here, so this `get_mut` is a no-op.
-                if let Some(proc) = self.get_mut(&target_for_wake)
-                    && proc.wake_eligible()
-                {
-                    proc.status = ProcessStatus::Runnable;
-                }
-            }
-        }
-        count
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::expire_timers(self, now)
     }
 
     /// Monotonic-ms deadline of the soonest live timer, or `None` if no timers
@@ -12733,27 +12655,8 @@ impl ProcessTable {
     /// OTP: `erts_set_proc_timer_*` armed from `wait.src`/`wait.int`, which
     /// also stashes `$NEXT_INSTRUCTION` in `c_p->def_arg_reg[0]`.
     pub fn arm_receive_timer(&mut self, pid: &Pid, deadline: u64, resume_ip: usize) {
-        let pid_term = match self.get(pid) {
-            Some(proc) => Term::pid(proc.pid.clone()),
-            None => return,
-        };
-        // The receive-after timer carries no payload; `Term::nil()` is a
-        // placeholder the `ReceiveTimeout` branch of `expire_timers` ignores.
-        // The wheel takes `OffHeapTerm` (the compile-enforced off-heap boundary);
-        // both terms here are immediates so the detach is a word-copy, but the
-        // wrap is what the type requires.
-        let timer_ref = self.timers.start_abs(
-            deadline,
-            dreamvm_term::OffHeapTerm::detach(&pid_term),
-            dreamvm_term::OffHeapTerm::detach(&Term::nil()),
-            dreamvm_timer::DeliveryKind::ReceiveTimeout,
-        );
-        if let Some(proc) = self.get_mut(pid) {
-            proc.receive_timer = Some(timer_ref);
-            proc.receive_timeout_ip = Some(resume_ip);
-        }
-        #[cfg(feature = "test-observability")]
-        self.message_observation.record_receive_timer_arm();
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::arm_receive_timer(self, pid, deadline, resume_ip);
     }
 
     /// Arm a native selective-receive (`NativeOutcome::AwaitMailbox`) deadline
@@ -12767,16 +12670,8 @@ impl ProcessTable {
     /// `expire_timers` `AwaitTimeout` arm consults for the stale-ref guard.
     /// Returns `None` if the pid is not in the table.
     pub fn arm_await_timeout(&mut self, pid: &Pid, deadline: u64) -> Option<DreamRef> {
-        let pid_term = Term::pid(self.get(pid)?.pid.clone());
-        // The await timer carries no payload; `Term::nil()` is a placeholder the
-        // `AwaitTimeout` branch of `expire_timers` ignores. Both terms are
-        // immediates, so the off-heap detach the wheel requires is a word-copy.
-        Some(self.timers.start_abs(
-            deadline,
-            dreamvm_term::OffHeapTerm::detach(&pid_term),
-            dreamvm_term::OffHeapTerm::detach(&Term::nil()),
-            dreamvm_timer::DeliveryKind::AwaitTimeout,
-        ))
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::arm_await_timeout(self, pid, deadline)
     }
 
     /// Arm a timer that republishes a scheduler-owned fiber trap at `deadline`.
@@ -12785,15 +12680,8 @@ impl ProcessTable {
     /// and checked at expiry, so clearing it after an early mailbox match makes
     /// the old wheel entry stale rather than waking a later park.
     pub fn arm_fiber_wake(&mut self, pid: &Pid, deadline: u64) -> Option<DreamRef> {
-        let pid_term = Term::pid(self.get(pid)?.pid.clone());
-        let timer_ref = self.timers.start_abs(
-            deadline,
-            dreamvm_term::OffHeapTerm::detach(&pid_term),
-            dreamvm_term::OffHeapTerm::detach(&Term::nil()),
-            dreamvm_timer::DeliveryKind::FiberWake,
-        );
-        self.get_mut(pid)?.set_fiber_wake_timer(timer_ref.clone());
-        Some(timer_ref)
+        // The body lives on the owner seam, so both physical owners run it.
+        crate::ResidentOwner::arm_fiber_wake(self, pid, deadline)
     }
 
     /// Disarm the current fiber wake logically. The timer wheel uses lazy
@@ -12861,22 +12749,6 @@ impl ProcessTable {
     pub fn take_receive_timeout_resume_ip(&mut self, pid: &Pid) -> Option<usize> {
         self.get_mut(pid)
             .and_then(|proc| proc.receive_timed_out.take())
-    }
-
-    /// Build the `{timeout, Ref, Msg}` message delivered on timer expiry.
-    ///
-    /// `timeout` is interned in the shared atom table so the receiving
-    /// process's pattern match (which compares canonical `AtomId`s) succeeds.
-    fn timeout_tuple(&self, timer_ref: DreamRef, msg: Term) -> Term {
-        let timeout_atom = self
-            .atom_table
-            .intern("timeout")
-            .expect("interning the static atom \"timeout\" must succeed");
-        Term::tuple(vec![
-            Term::atom_indexed(timeout_atom),
-            Term::reference(timer_ref),
-            msg,
-        ])
     }
 }
 
