@@ -11,6 +11,20 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`io:format/2` from a process running under an OTP application returns again.
+Every such process has that application's `application_master` as its group
+leader, and the master does not write: it resolves `group_leader() ==
+whereis(init)` once, at its own start, and relays every later io_request to what
+that resolution recorded. DREAM registered `init` after the applications had
+already started, so each master recorded the transient boot driver's pid
+instead, and once the driver exited an io_request relayed through an
+application's own group leader was delivered to a dead process, producing no
+output, no `io_reply`, and a caller parked forever on an otherwise idle VM. `init` now
+comes up before the boot script, and the boot driver adopts it as its group
+leader while `user` is still unregistered, which is the order OTP boots in.
+Application masters therefore record the atom, so their io follows whichever
+process holds `user` when the request arrives.
+
 The modern socket's kernel options moved into a declarative table, and the
 table brought thirty more options with it. `{socket, bindtodevice | debug |
 dontroute | oobinline | passcred | peek_off | priority | rcvlowat | sndlowat |

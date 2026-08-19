@@ -56,6 +56,7 @@
          start_user_process/1,
          start_iex_shell/0,
          start_user_drv/0,
+         ensure_init_relay/0,
          start_init_sink/0,
          loop/2, user_drv_loop/1, init_sink_loop/0]).
 
@@ -334,6 +335,27 @@ start_user_drv() ->
 %%
 %% OTP authority: `erts/preloaded/src/init.erl` (PID assignment, registration,
 %% message shapes, and the io_request relay). OTP 29.0.5.
+
+%% Bring the `init` relay up if it is not already registered.
+%%
+%% Called before the `.boot` script and before `run_start_apps`, because
+%% `application_master:init/3` resolves `group_leader() == whereis(init)` ONCE,
+%% at its own start, and relays every later io_request to whatever that
+%% resolution recorded (`lib/kernel/src/application_master.erl`). A master that
+%% starts while `init` is unregistered records a raw pid instead of the atom,
+%% and never re-reads `whereis(user)` again.
+%%
+%% `ensure_kernel_io/0` and `ensure_kernel_io_no_user/0` guard the same name the
+%% same way; this entry point exists because those run after the boot script and
+%% additionally claim `user`, `standard_error`, and `user_drv`, which OTP's boot
+%% script owns.
+-spec ensure_init_relay() -> ok.
+ensure_init_relay() ->
+    case whereis(init) of
+        undefined -> _ = start_init_sink(), ok;
+        _InitPid -> ok
+    end.
+
 -spec start_init_sink() -> pid().
 start_init_sink() ->
     Pid = spawn(?MODULE, init_sink_loop, []),

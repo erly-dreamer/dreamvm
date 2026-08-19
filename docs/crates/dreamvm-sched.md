@@ -405,8 +405,9 @@ scheduler, interpreter, native-host, and port paths use it for reference
 minting, node identity, local-PID canonicalization, and registered-name reads or
 removals. Named-node boot and the CLI's native-host collision checks borrow the
 same rooted handle instead of resident storage. Boot-driver setup also
-validates its new PID through the service-backed VM identity and resolves the
-optional `user` group leader through the shared name registry. The scheduler's
+validates its new PID through the service-backed VM identity and resolves its
+optional group leader through the shared name registry, taking `user` when it is
+registered and `init` otherwise. The scheduler's
 VM-identity projection is backed by the handle as well. The handle cannot
 perform resident lookup, liveness, arrival admission, routing, wake, queue
 membership, close, or transfer.
@@ -1168,8 +1169,16 @@ BEAM-visible asynchronous `undef` remains on the SpawnIntent path.
 
 The embedded boot driver follows that same direct-admission transaction. The
 scheduler snapshots its fixed `erlang:apply/2` initial-call observation and
-optional registered `user` group leader immediately before admission, then
-installs both on the private process token. Only afterward does the existing
+optional registered group leader immediately before admission, then installs
+both on the private process token. That group leader is `user` when it is
+registered and `init` otherwise, which is the state OTP boots into: `init`
+registers itself before it reads the boot script, so everything the script
+starts inherits it. The inheritance is observable, because
+`application_master:init/3` records the atom `init` only when
+`group_leader() == whereis(init)` holds at its start, and only that atom makes
+it re-read `whereis(user)` for each io_request it relays. Without the fallback
+every application master instead recorded the transient driver's pid and relayed
+into a dead process once boot finished. Only afterward does the existing
 no-error tail publish joined liveness and the owner-only run-queue token.
 `BootExecutor` cannot borrow the process table or construct `ResidentOps` for
 this setup, and ordinary direct spawn carries no

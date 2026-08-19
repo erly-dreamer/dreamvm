@@ -105,16 +105,35 @@ impl BootDriverPreparation {
             (Ok(module), Ok(function)) => Some((module, function)),
             _ => None,
         };
-        // Kernel I/O bring-up runs before `user` exists. A missing name or a
-        // port registration retains the process's self group-leader fallback.
-        let group_leader =
+        // Kernel I/O bring-up runs before `user` exists. `init` stands in for
+        // that window, which is the arrangement OTP boots into: `init` is pid
+        // `<0.0.0>`, it registers itself before it reads the boot script
+        // (`erts/preloaded/src/init.erl` `boot/1`), it is its own group leader
+        // (`erl_process.c` gives a process created without one its own pid),
+        // and it relays io_requests to `whereis(user)` per request. A missing
+        // name or a port registration retains the process's self group-leader
+        // fallback.
+        //
+        // The fallback is load-bearing because the boot driver is transient and
+        // what it starts is not. `application_master:init/3` resolves
+        // `group_leader() == whereis(init)` exactly once and records the atom
+        // `init` when it holds and the raw pid when it does not; only the atom
+        // form makes `relay_to_group_leader/2` re-read `whereis(user)` per
+        // request (`lib/kernel/src/application_master.erl`). With the boot
+        // driver as its own group leader that test failed, so every application
+        // master recorded the driver's pid and relayed every later io_request
+        // to a process that had already exited: no output, no `io_reply`, and
+        // an `io:format/2` from anything under an application never returned.
+        let resolve = |name: &str| {
             atom_table
-                .intern("user")
+                .intern(name)
                 .ok()
                 .and_then(|name| match services.whereis_name(&name) {
                     Some(RegName::Pid(pid)) => Some(pid),
                     _ => None,
-                });
+                })
+        };
+        let group_leader = resolve("user").or_else(|| resolve("init"));
         Self {
             initial_call,
             group_leader,

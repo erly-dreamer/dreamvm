@@ -299,22 +299,20 @@ dummy_device(Error) ->
 "##;
 
 /// The verdict lines DREAM is not yet expected to match, keyed by the tag the
-/// probe stamps on them. Both are recorded in `docs/process/backlog.md` with
-/// their mechanism; naming them here keeps the rest of the enumeration a hard
-/// equality rather than a partial one.
+/// probe stamps on them. It is recorded in
+/// `docs/reference/otp-parity-gaps.md` with its mechanism; naming it here keeps
+/// the rest of the enumeration a hard equality rather than a partial one.
 ///
-/// - `ApplicationMasterDev` is the group leader of a started application.
-///   OTP's `application_master:init/3` stores the ATOM `init` as its relay
-///   target when its group leader is the `init` process, and
-///   `relay_to_group_leader/2` then resolves `whereis(user)` per request.
-///   DREAM registers its `init` stub AFTER `run_start_apps`, so every
-///   application master froze a boot pid that is dead by the time anyone
-///   writes through it, and the relay goes nowhere. Fixing that is a boot
-///   ORDERING change, not an io-device one.
 /// - A process that made ITSELF its own group leader and then writes through
 ///   it: OTP's `execute_request/3` refuses with `calling_self`, DREAM's
 ///   `resolve_gl_device` fast-paths a self group leader to host stdout.
-const KNOWN_DIVERGENT_MARKERS: [&str; 2] = ["{dev=application_master}", "{gl=self}"];
+///
+/// `{dev=application_master}` used to sit here too: DREAM registered its `init`
+/// relay after the applications had started, so every application master froze
+/// a boot pid that was dead by the time anyone wrote through it. That was a boot
+/// ORDERING defect rather than an io-device one, and closing it made these rows
+/// hard equality again.
+const KNOWN_DIVERGENT_MARKERS: [&str; 1] = ["{gl=self}"];
 
 fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
     let path = dir.join(format!("{name}.erl"));

@@ -1527,7 +1527,7 @@ mod tests {
     /// *before* `user` exists -- it is what registers it. The GL resolution must
     /// gracefully no-op in that window (leave the boot driver's GL unset so the
     /// self-fallback / stdout fast path holds) rather than failing. This proves
-    /// the `None` branch of `resolve_user_io_server`.
+    /// the neither-`user`-nor-`init` branch of `BootDriverPreparation::snapshot`.
     #[test]
     fn kernel_io_bring_up_boot_succeeds_with_no_user_yet() {
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
@@ -1550,6 +1550,77 @@ mod tests {
             ),
             "ensure_kernel_io must register user"
         );
+    }
+
+    /// Before `user` exists the boot driver adopts `init` as its group leader,
+    /// which is the state OTP boots into: `init:boot/1` registers `init` before
+    /// it reads the boot script (`erts/preloaded/src/init.erl`), so everything
+    /// the script starts already has `init` as its group leader.
+    ///
+    /// That inheritance is what `application_master:init/3` tests -- it records
+    /// the atom `init` only when `group_leader() == whereis(init)` holds at its
+    /// start, and only that atom makes `relay_to_group_leader/2` re-read
+    /// `whereis(user)` per request (`lib/kernel/src/application_master.erl`).
+    /// With no fallback the driver stays its own group leader, that test fails,
+    /// and every application master relays io to a pid that dies with the
+    /// driver.
+    ///
+    /// The fixture exits with `{gl_mismatch, GL, Init, User}` if the driver's
+    /// group leader is not the registered `init`, turning the BEAM invariant
+    /// into an executor failure.
+    #[test]
+    fn boot_process_group_leader_falls_back_to_init_before_user_exists() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("gl-is-init");
+
+        compile(
+            &erlc,
+            &dir,
+            "gltest_gl_init",
+            "-module(gltest_gl_init).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 GL = group_leader(),\n\
+                 Init = whereis(init),\n\
+                 User = whereis(user),\n\
+                 case GL =:= Init andalso User =:= undefined of\n\
+                     true -> ok;\n\
+                     false -> exit({gl_mismatch, GL, Init, User})\n\
+                 end.\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        BootExecutor::new(&mut sched)
+            .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
+            .expect("ensure_init_relay must register init without registering user");
+        let init_idx = sched.atom_table().intern("init").expect("intern init");
+        let init_pid = match sched.process_table().whereis_name(&init_idx) {
+            Some(dreamvm_process::RegName::Pid(pid)) => pid,
+            other => panic!("init must be registered to a pid after bring-up, got {other:?}"),
+        };
+
+        let module = load_beam(&mut sched, &dir, "gltest_gl_init");
+        sched.register_module(Arc::new(module));
+
+        BootExecutor::new(&mut sched)
+            .run(&apply_script("gltest_gl_init", "go"))
+            .expect("boot-process group_leader() must equal whereis(init) before user exists");
+
+        // Idempotence: the later kernel-io bring-up guards the same name, so a
+        // second pass must keep the identity the application masters recorded.
+        BootExecutor::new(&mut sched)
+            .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
+            .expect("ensure_init_relay must be idempotent");
+        assert_eq!(
+            sched.process_table().whereis_name(&init_idx),
+            Some(dreamvm_process::RegName::Pid(init_pid)),
+            "a second ensure_init_relay must not replace the registered init"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

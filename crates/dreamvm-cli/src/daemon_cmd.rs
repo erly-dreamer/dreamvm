@@ -4428,6 +4428,11 @@ async fn run_node(
         None
     };
 
+    // `init` first, because every application master started below decides once
+    // and for all what to relay its io_requests to and never revisits it. See
+    // `register_init_relay`.
+    register_init_relay(&mut scheduler, early_master_distribution.as_mut())?;
+
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
@@ -9424,6 +9429,52 @@ fn distributed_app_names(env_tuples: &[EnvTuple]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Register the `init` io relay before any application master can start.
+///
+/// `application_master:init/3` resolves `group_leader() == whereis(init)` once,
+/// at its own start, recording the atom `init` when it holds and the raw group
+/// leader pid when it does not. `relay_to_group_leader/2` then forwards every
+/// later io_request to what it recorded, and only the atom form is re-resolved
+/// to `whereis(user)` per request (`lib/kernel/src/application_master.erl`).
+///
+/// The boot driver that runs the `.boot` script and the start-apps batch is
+/// transient. With `init` unregistered, that test was false for every
+/// application master, each recorded the driver's pid, and once the driver
+/// exited an io_request relayed through an application's own group leader was
+/// delivered to a dead process: no output, no `io_reply`, and a caller parked
+/// forever on an otherwise idle VM. `io:format/2` from any process under an
+/// application is such a caller.
+///
+/// Registering `init` here restores OTP's order: `init:boot/1` registers itself
+/// before it reads the boot script (`erts/preloaded/src/init.erl`), so it is
+/// already the group leader of everything boot starts, it outlives boot, and it
+/// relays io_requests to whichever process holds `user` when the request
+/// arrives. `dreamvm_user_io`'s `init` sink already performs that relay; before
+/// this it was simply never anyone's group leader.
+///
+/// Idempotent: `ensure_init_relay/0` is `whereis` guarded, and the later
+/// `register_kernel_io_processes` bring-up guards the same name.
+fn register_init_relay(
+    scheduler: &mut Scheduler,
+    boot_distribution: Option<&mut DistributionRuntime>,
+) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use erly_symbols::Atom;
+
+    let script = BootScript {
+        name: "init_relay".into(),
+        version: "1.0".into(),
+        instructions: vec![BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"dreamvm_user_io").expect("static atom"),
+            function: Atom::from_utf8(b"ensure_init_relay").expect("static atom"),
+            args: vec![],
+        })],
+    };
+
+    run_boot_executor_with_distribution(scheduler, &script, boot_distribution)
+        .map_err(|e| DaemonError::load(format!("init relay bring-up: {e}")))
 }
 
 /// Register the kernel I/O processes used before user startup.
