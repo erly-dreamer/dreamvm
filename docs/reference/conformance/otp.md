@@ -20,11 +20,11 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6241 cases. **5394 actually compared**, of which 3997 agree with C BEAM. 76 suites are fully compared and fully agreeing.
+268 suites, 6217 cases. **5393 actually compared**, of which 3996 agree with C BEAM. 76 suites are fully compared and fully agreeing.
 
-**847 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**824 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**30 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
+**31 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -250,7 +250,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `id_transform_SUITE.erl` | `lib/stdlib/test/id_transform_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `io_SUITE.erl` | `lib/stdlib/test/io_SUITE.erl` | 59 | 59 | 54 | 5 | 0 |
 | `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 8 | 0 | 8 | 0 |
-| `io_proto_SUITE.erl` | `lib/stdlib/test/io_proto_SUITE.erl` | 30 | 1 | 1 | 0 | 29 |
+| `io_proto_SUITE.erl` (did not finish) | `lib/stdlib/test/io_proto_SUITE.erl` | 6 | 0 | 0 | 0 | 6 |
 | `json_SUITE.erl` | `lib/stdlib/test/json_SUITE.erl` | 32 | 32 | 32 | 0 | 0 |
 | `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 82 | 80 | 2 | 0 |
 | `lists_property_test_SUITE.erl` | `lib/stdlib/test/lists_property_test_SUITE.erl` | 109 | 109 | 109 | 0 | 0 |
@@ -664,6 +664,45 @@ three other build lanes, so this does not establish how much of the 45 minutes
 is DREAM's own cost. ADDRESS: re-measure on an idle host before drawing a
 conclusion, and classify the ceiling separately from the enumeration defect it
 replaced.
+### `io_proto_SUITE.erl`
+
+`lib/stdlib/test/io_proto_SUITE.erl`
+
+- `dream` stopped: **exit**, after 6 case(s).
+
+**ADDRESS.** This replaces a baseline where `init_per_suite` FAILED on both engines and all
+28 cases auto-skipped. That file described a host with no usable
+pseudo-terminal rather than anything about either VM: `init_per_suite` calls
+`rtnode:get_default_shell/0`, which starts a real shell through `run_erl` /
+`to_erl`, and every case in the suite hangs off it. Where that works the suite
+really runs and the two engines part company at once, so the old file was
+agreement about nothing and would have gone on hiding this.
+
+Pinned OTP finishes it: 28 ok, 0 failed, 75.5 seconds, ending on Common Test's
+`=elapsed_time` trailer. DREAM gets `init_per_suite` and `unicode_options_gen`,
+fails `setopts_getopts` and `binary_options` on `{badmatch,{error,timeout}}`
+and `unicode_options` on `{badmatch,eof}`, skips `read_modes_gl` with Common
+Test's own "No new shell", and then exits non-zero inside `read_modes_ogl`.
+
+Those five verdicts and the abort are two findings, not one. Four of the five
+are the same complaint — a shell DREAM opened through `to_erl` that does not
+answer, or answers `eof` — and belong to the interactive-shell surface rather
+than to the io protocol.
+
+The abort is the posture `docs/reference/otp-parity-gaps.md` already records
+for this suite under the io-protocol read-throughput row: the dump below has
+every process `Waiting` with an empty mailbox, including a live
+`test_server_sup:timetrap/4` and the test process parked in
+`io_proto_SUITE:read_modes_gl_1/2`. What has moved is WHERE it stops. That row
+was measured with DREAM still grinding through `unicode_options_gen` after four
+minutes; this run passes that case and reaches the next group, so throughput on
+that one case no longer explains the abort by itself.
+
+ADDRESS, and the cheap next step is the one that already separated the two
+possibilities once on this suite: re-run it and read
+`/proc/<pid>/task/*/stat`. Threads in `R` at full CPU mean the reader side is
+still working and this is throughput; threads parked mean the missing wakeup
+the posture looks like.
 ### `proc_lib_SUITE.erl`
 
 `lib/stdlib/test/proc_lib_SUITE.erl`
