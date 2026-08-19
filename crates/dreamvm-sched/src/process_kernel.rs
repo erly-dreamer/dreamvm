@@ -7578,6 +7578,26 @@ mod tests {
         let current_key =
             dreamvm_process::LocalPidKey::validated(state.identity_domain(), &store_pids[0])
                 .expect("the fixture pid is local");
+        // A resident the store leaves runnable while scheduling nothing for it
+        // sits on no run lane and nothing will ever pick it up. The comparison
+        // below cannot see one: its status row matches the reference exactly
+        // (both owners say `Runnable`), and a store that scheduled nothing
+        // trivially satisfies the containment check. So the set is measured
+        // before and after and required not to grow. The fixture seats every
+        // resident parked while its status is still the `Runnable` a fresh
+        // reservation carries, which is why this is a delta rather than an
+        // absolute.
+        let runnable_before: Vec<usize> = store_pids
+            .iter()
+            .enumerate()
+            .filter(|(_, pid)| {
+                store
+                    .with_resident(pid, |process| process.status == ProcessStatus::Runnable)
+                    .expect("the fixture store observes its own resident")
+                    .expect("the fixture resident is seated")
+            })
+            .map(|(at, _)| at)
+            .collect();
         let store_returns = match binding {
             ResidentBinding::Current => {
                 let lease = store
@@ -7658,15 +7678,21 @@ mod tests {
             store_returns, table_returns,
             "the store backend answered differently from the table backend under {binding:?}"
         );
-        // The two owners express a wake differently, and only one direction of
-        // that is an invariant. `ProcessTable` records a wake CANDIDATE and lets
-        // the pool resolve eligibility at drain time, so its list
-        // over-approximates and repeats. The store decides eagerly and encodes
-        // the answer as queue membership. So the behavioural facts are the
-        // status transitions compared below - a lost wake leaves a resident
-        // `Waiting` where the reference left it `Runnable` - plus this
-        // containment: the store must never schedule a resident the table would
-        // not have considered at all.
+        // The two owners express a wake differently, and the difference is by
+        // design rather than an artefact. `ProcessTable` records a wake
+        // CANDIDATE and lets the pool resolve eligibility at drain time, so
+        // its list over-approximates, repeats, and leaves the resident's own
+        // status untouched until the drain runs. The store decides eagerly:
+        // the delivery that owes a wake flips the resident and names queued
+        // membership in the same visit, because under the store the run lanes
+        // ARE the membership. So the raw lists cannot be compared, and neither
+        // can the raw status of a resident whose wake is in flight.
+        //
+        // What IS asserted is that each owner's answer is complete on its own
+        // terms, in all four directions the switch can get wrong.
+
+        // 1. The store must never schedule a resident the reference would not
+        //    have considered at all.
         for scheduled in &store_wakes {
             assert!(
                 table_wakes.contains(scheduled),
@@ -7675,10 +7701,66 @@ mod tests {
                  table={table_wakes:?})"
             );
         }
+
+        // 2. A `Waiting` resident under the store is one that nothing woke.
+        //    The reference nominating it means a delivery owed it a wake, and
+        //    an owed wake the store did not encode as membership is simply
+        //    lost: the resident holds a message it will never be scheduled to
+        //    read. This is invisible to the row comparison below, because a
+        //    lost wake leaves BOTH owners showing `Waiting`.
+        for (at, store_row) in store_state.iter().enumerate() {
+            let at = at.to_string();
+            assert!(
+                !(store_row.starts_with("status=Waiting ") && table_wakes.contains(&at)),
+                "resident {at} is still waiting under {binding:?} while the table nominated a \
+                 wake for it, so the store owes it a schedule it never took \
+                 (store={store_wakes:?} table={table_wakes:?})"
+            );
+        }
+
+        // 3. Rows compare exactly, except for the eager flip itself: where the
+        //    reference nominated a wake and the store took it, the store has
+        //    already made the transition the pool's drain would make. Nothing
+        //    else about the row may differ, and the allowance is granted per
+        //    resident rather than globally.
         for (at, (table_row, store_row)) in table_state.iter().zip(&store_state).enumerate() {
+            let key = at.to_string();
+            let table_row = if table_wakes.contains(&key)
+                && store_wakes.contains(&key)
+                && table_row.starts_with("status=Waiting ")
+            {
+                table_row.replacen("status=Waiting ", "status=Runnable ", 1)
+            } else {
+                table_row.clone()
+            };
             assert_eq!(
-                store_row, table_row,
+                *store_row, table_row,
                 "resident {at} differs after the same operation sequence under {binding:?}"
+            );
+        }
+
+        // 4. The converse of (2): a resident the store left runnable without
+        //    scheduling sits on no run lane, and nothing will ever pick it up.
+        //    Three exclusions, each a fixture fact rather than a weakening:
+        //    the leased resident, whose disposition the run loop owns at the
+        //    end of its own slice; a resident that was already runnable and
+        //    parked before the sequence, which the fixture's own seating
+        //    produces; and a resident the reference never nominated either,
+        //    which is what a script that drains the wake buffer itself leaves
+        //    behind on both sides.
+        for (at, store_row) in store_state.iter().enumerate() {
+            if (matches!(binding, ResidentBinding::Current) && at == 0)
+                || runnable_before.contains(&at)
+                || !store_row.starts_with("status=Runnable ")
+                || store_wakes.contains(&at.to_string())
+                || !table_wakes.contains(&at.to_string())
+            {
+                continue;
+            }
+            panic!(
+                "resident {at} became runnable under {binding:?} without the store scheduling \
+                 it, so it holds no run-lane membership and no nomination and nothing will \
+                 ever pick it up (store={store_wakes:?} table={table_wakes:?})"
             );
         }
     }
@@ -7748,6 +7830,37 @@ mod tests {
     /// The delivery family is the largest hand-derived region of the lease
     /// context and the one whose divergence would be worst: a lost or
     /// misordered message is BEAM-visible and silent.
+    #[test]
+    fn backends_agree_on_one_wake_to_a_waiting_peer() {
+        // The narrowest wake there is: one delivery to a peer parked in
+        // `receive`, with nothing else in the sequence to schedule it. Under
+        // the table the wake is a nomination the pool resolves later; under
+        // the store the delivery itself has to name queued membership. If it
+        // names `Restore` instead, this resident ends runnable on no lane and
+        // only the stranded-resident check notices.
+        assert_backends_agree(
+            2,
+            0,
+            |at, process| {
+                if at == 1 {
+                    process.status = ProcessStatus::Waiting;
+                }
+            },
+            |ops, pids, _refs| {
+                vec![format!(
+                    "send={:?}",
+                    ops.deliver_send(
+                        &pids[0],
+                        &Term::pid(pids[1].clone()),
+                        &Term::from(1_i64),
+                        true,
+                    )
+                    .map(|delivered| delivered.is_some())
+                )]
+            },
+        );
+    }
+
     #[test]
     fn backends_agree_on_the_delivery_family() {
         assert_backends_agree(

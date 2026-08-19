@@ -281,6 +281,23 @@ the three one-shot self requests) lives in the current resident's body and is
 produced only by a BIF running in that resident, so an unleased context
 reaching one panics rather than inventing an owner.
 
+The two owners encode a wake differently, and the difference is a design
+choice rather than an artefact. The table records a wake CANDIDATE and leaves
+the resident's own status alone until the pool's drain resolves eligibility;
+the store decides at the delivery that owes the wake, flipping the resident
+and naming queued membership in the same visit, because under the store the
+run lanes are the membership. Neither the raw wake lists nor the raw status of
+a resident whose wake is in flight can therefore be compared directly. What
+holds on both sides is that each owner's answer is complete on its own terms,
+and the differential asserts that in four directions: the store never
+schedules a resident the reference did not nominate; a resident the reference
+nominated is never left `Waiting` by the store, since under the store waiting
+means nothing woke it; rows are otherwise identical, with the eager flip
+allowed only for a resident both owners agree was woken; and a resident the
+store leaves runnable is never left off every run lane with no nomination,
+which is the one failure a status comparison cannot see because it makes both
+owners agree.
+
 `assert_backends_agree` runs every script through both bindings against the
 same table reference, which is what makes the boundary path as covered as the
 run-slice path. It also seeds a custom monitor DOWN tag on a named resident,

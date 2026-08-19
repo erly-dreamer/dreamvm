@@ -1000,6 +1000,18 @@ impl ResidentStore {
     /// Duplicate or already-queued residents retain their existing queue
     /// position. The reusable buffer is restored after the pass, so a busy
     /// scheduler does not allocate a new wake vector per slot.
+    ///
+    /// This is the MEMBERSHIP half only. It queues every parked nominee, and
+    /// deliberately applies no eligibility rule: a `Suspended` resident, a
+    /// plain-trap `TrapWaiting` resident with nothing to receive, and a
+    /// resident whose task the scheduler has not seated are all queued here
+    /// just like a `Waiting` receiver. The scheduler's own wake drain owns
+    /// that translation (`run_loop::drain`'s classification of each nominee
+    /// before it enqueues), and the run loop must keep owning it when the
+    /// store becomes the resident owner. Calling this in its place schedules
+    /// residents BEAM says are not runnable, which the backend differential
+    /// cannot see: it compares against the table's wake NOMINATIONS, which
+    /// over-approximate for exactly this reason.
     pub(crate) fn drain_pending_wakeups(&mut self) -> Result<usize, ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {

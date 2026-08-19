@@ -3220,17 +3220,29 @@ impl ProcessState {
     }
 
     /// Register one admitted child while retaining the exact collision owner.
+    ///
+    /// `observed_alive` is the whole liveness question, and the caller must
+    /// answer it because this half cannot. Consulting the PID directory's live
+    /// set here would be weaker, not merely different: a pid leaves the live
+    /// set only at the exit walk's close, so a resident that is already
+    /// `Exiting`, or that holds a queued fatal exit, is still in it. OTP
+    /// refuses a registration on such a process (`erts_register_name` sets
+    /// `c_p->fvalue = am_notalive`), which is what the resident-owning caller
+    /// answers with `is_alive_observed`. The parameter exists so that an owner
+    /// rebinding this operation has to supply that answer rather than silently
+    /// inherit a weaker check.
     #[doc(hidden)]
     pub fn register_child_name(
         &mut self,
         name: AtomIndex,
         pid: Pid,
+        observed_alive: bool,
     ) -> Result<(), NameRegistrationFailure> {
         let mut registry = self
             .name_registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.pid_directory.live_set().contains(&pid) {
+        if !observed_alive {
             return Err(NameRegistrationFailure {
                 reason: NameRegError::ProcessNotAlive,
                 existing: None,
@@ -4008,6 +4020,13 @@ impl ProcessState {
     }
 
     /// Cancel every inbound registered-name monitor for one peer.
+    ///
+    /// The scheduler-local pending binds are scrubbed BEFORE the shared
+    /// inbound index, so no window exists in which this owner still holds a
+    /// bind whose shared entry has already gone. The opposite order is also
+    /// safe (`take_pending_dist_name_monitor_binds` filters a bind against the
+    /// shared index), but only one of the two is the owner's order and this is
+    /// it.
     #[doc(hidden)]
     pub fn cancel_inbound_dist_name_monitors_for_peer(
         &mut self,
@@ -6641,27 +6660,8 @@ impl ProcessTable {
         &mut self,
         peer_node: &NodeName,
     ) -> Vec<(DreamRef, Pid)> {
-        let mut monitors = self
-            .inbound_dist_name_monitors
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refs = monitors
-            .iter()
-            .filter(|((peer, _), _)| peer == peer_node)
-            .map(|((_, ref_), _)| ref_.clone())
-            .collect::<Vec<_>>();
-        let cancelled = refs
-            .into_iter()
-            .filter_map(|ref_| {
-                monitors
-                    .remove(&(peer_node.clone(), ref_.clone()))
-                    .map(|target| (ref_, target))
-            })
-            .collect::<Vec<_>>();
-        drop(monitors);
-        self.pending_dist_name_monitor_binds
-            .retain(|binding| &binding.peer_node != peer_node);
-        cancelled
+        self.state
+            .cancel_inbound_dist_name_monitors_for_peer(peer_node)
     }
 
     /// Drain resolved inbound registered-name monitor bindings for the daemon.
@@ -11975,25 +11975,8 @@ impl ProcessTable {
         name: AtomIndex,
         pid: Pid,
     ) -> Result<(), NameRegistrationFailure> {
-        let mut registry = self
-            .name_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.is_alive_observed(&pid) {
-            return Err(NameRegistrationFailure {
-                reason: NameRegError::ProcessNotAlive,
-                existing: None,
-            });
-        }
-        registry
-            .register_capturing_owner(name, RegisteredId::Pid(pid))
-            .map_err(|(reason, existing)| NameRegistrationFailure {
-                reason,
-                existing: existing.map(|owner| match owner {
-                    RegisteredId::Pid(pid) => RegName::Pid(pid),
-                    RegisteredId::Port(port) => RegName::Port(port),
-                }),
-            })
+        let observed_alive = self.is_alive_observed(&pid);
+        self.state.register_child_name(name, pid, observed_alive)
     }
 
     /// Register `name` -> `port` in the local name table.
