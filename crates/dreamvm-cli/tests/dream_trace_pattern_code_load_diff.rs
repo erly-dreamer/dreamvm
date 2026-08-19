@@ -47,6 +47,26 @@
 //! separate "no breakpoint" (`false`) from "counting" (`{call_count, N}`)
 //! without depending on OTP's third answer for a function that does not exist
 //! at all (`undefined`), which is a different gap.
+//!
+//! ## The other ordering
+//!
+//! Everything above arms a pattern and then loads. The second test here runs
+//! the reverse -- load, THEN arm -- because that ordering is the one a rule
+//! expressed at the load seam can get wrong, and no amount of pattern-then-load
+//! coverage can see it.
+//!
+//! A pattern armed after a load is installed against the generation that is
+//! already current, so it must simply stay installed. What makes it worth
+//! pinning is that a load in DREAM is not one event: a module can be published
+//! for the running slot and then reconciled into the scheduler-wide registry
+//! afterwards, and a "forget this module's breakpoints" rule attached to a
+//! publication seam retracts a live pattern if it runs a second time for the
+//! same generation. So each route below leaves the slot the load ran in --
+//! by yielding, by suspending on a timer, and by waiting for another process --
+//! and then keeps counting.
+//!
+//! It walks every `code:*` entry point that publishes a module, plus a plain
+//! module-miss autoload, because they do not share one publication path.
 
 mod support;
 
@@ -134,6 +154,117 @@ collect(Acc) ->
     end.
 "#;
 
+/// The routes a module can become current by, in the order the probe walks
+/// them. Each is a distinct entry point rather than a rename of one path.
+const LOAD_ROUTES: [&str; 6] = [
+    "b_load_binary",
+    "c_load_file",
+    "d_ensure_loaded",
+    "e_load_abs",
+    "f_atomic_load",
+    "g_autoload",
+];
+
+/// The reverse-ordering probe: load first, arm the pattern second, then leave
+/// the slot the load ran in and keep counting.
+const ORDER_PROBE_SRC: &str = r#"-module(dream_codeload_order_probe).
+-export([main/1]).
+
+line(Label, Value) -> io:format("~s -> ~p~n", [Label, Value]).
+
+cc() -> erlang:trace_info({dream_late_mod, f, 0}, call_count).
+
+%% Return at once so `init` finishes booting. The worker then runs under the
+%% ordinary post-boot scheduler, where a load and the bookkeeping that follows
+%% it at the end of the slot are separate events. Driving the probe from the
+%% boot evaluator instead would exercise a different loop.
+main([Dir]) ->
+    Worker = spawn(fun() -> worker(Dir) end),
+    _ = spawn(fun() -> watchdog(Worker) end),
+    ok.
+
+%% The worker halts on success, so arriving here means it died or wedged.
+%% Turn either into a failed comparison rather than a hung test run.
+watchdog(Worker) ->
+    Ref = erlang:monitor(process, Worker),
+    receive
+        {'DOWN', Ref, _, _, Reason} -> line("watchdog", {worker_died, Reason})
+    after 30000 -> line("watchdog", timeout)
+    end,
+    halt(1).
+
+worker(Dir) ->
+    await_boot(),
+    Beam = filename:join(Dir, "dream_late_mod.beam"),
+    {ok, Bin} = file:read_file(Beam),
+    line("a_not_loaded_yet", code:is_loaded(dream_late_mod) =:= false),
+    Rows =
+        route("b_load_binary",
+              fun() ->
+                  {module, dream_late_mod} =
+                      code:load_binary(dream_late_mod, "dream_late_mod.beam", Bin)
+              end) ++
+        route("c_load_file",
+              fun() -> {module, dream_late_mod} = code:load_file(dream_late_mod) end) ++
+        route("d_ensure_loaded",
+              fun() -> {module, dream_late_mod} = code:ensure_loaded(dream_late_mod) end) ++
+        route("e_load_abs",
+              fun() -> {module, dream_late_mod} = code:load_abs(filename:rootname(Beam)) end) ++
+        route("f_atomic_load",
+              fun() ->
+                  ok = code:atomic_load([{dream_late_mod, "dream_late_mod.beam", Bin}])
+              end) ++
+        %% No `code:*` call at all -- the module miss autoloads it.
+        route("g_autoload", fun() -> ok = dream_late_mod:f() end),
+    [line(Label, Value) || {Label, Value} <- Rows],
+    io:format("done -> ok~n"),
+    halt(0).
+
+await_boot() ->
+    case init:get_status() of
+        {started, _} -> ok;
+        _ -> receive after 10 -> ok end, await_boot()
+    end.
+
+%% Load by one route, THEN arm a pattern over the module, then leave the slot
+%% the load ran in. The count must keep climbing across the boundary: the
+%% pattern was installed against the generation that is current, so nothing the
+%% load's own bookkeeping does afterwards may retract it.
+route(Name, Load) ->
+    unload(),
+    _ = Load(),
+    Matched = erlang:trace_pattern({dream_late_mod, f, 0}, true, [call_count]),
+    ok = dream_late_mod:f(),
+    Same = cc(),
+    cross_a_slot_boundary(),
+    ok = dream_late_mod:f(),
+    After = cc(),
+    Off = erlang:trace_pattern({dream_late_mod, f, 0}, false, [call_count]),
+    [{Name ++ "_matched", Matched},
+     {Name ++ "_same_slot", Same},
+     {Name ++ "_after_boundary", After},
+     {Name ++ "_disarm_matched", Off},
+     {Name ++ "_after_disarm", cc()}].
+
+unload() ->
+    case code:is_loaded(dream_late_mod) of
+        false -> ok;
+        _ ->
+            true = code:delete(dream_late_mod),
+            _ = code:purge(dream_late_mod),
+            ok
+    end.
+
+%% Three different ways to leave the slot: a voluntary yield, a timer suspend,
+%% and a wait on another process.
+cross_a_slot_boundary() ->
+    erlang:yield(),
+    receive after 10 -> ok end,
+    Me = self(),
+    spawn(fun() -> Me ! crossed end),
+    receive crossed -> ok end.
+"#;
+
 fn compile(erlc: &Path, out_dir: &Path, name: &str, source: &str) {
     let path = out_dir.join(format!("{name}.erl"));
     std::fs::write(&path, source).expect("write probe source");
@@ -146,18 +277,23 @@ fn compile(erlc: &Path, out_dir: &Path, name: &str, source: &str) {
     assert!(status.success(), "the pinned erlc must compile {name}.erl");
 }
 
-fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
+fn erl_command(
+    binary: PathBuf,
+    dream: bool,
+    otp_root: &Path,
+    code_path: &Path,
+    probe: &str,
+    probe_arg: &Path,
+) -> Command {
     let mut command = Command::new(binary);
     if dream {
         command.arg("erl");
     }
     command
         .args(["-noshell", "-pa"])
-        .arg(dir)
-        .args(["-run", "dream_codeload_probe", "main"])
-        // The late module's directory, passed as an argument rather than added
-        // to the code path, so nothing can load it before the pattern is set.
-        .arg(dir.join("late"))
+        .arg(code_path)
+        .args(["-run", probe, "main"])
+        .arg(probe_arg)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off");
@@ -196,11 +332,16 @@ fn trace_pattern_covers_only_code_loaded_when_it_ran() {
     compile(&erlc, &late_dir, "dream_late_mod", LATE_SRC);
     compile(&erlc, &dir, "dream_codeload_probe", PROBE_SRC);
 
+    // The late module's directory is passed as an argument rather than added to
+    // the code path, so nothing can load it before the pattern is set.
+    let probe_arg = dir.join("late");
     let oracle_text = run(erl_command(
         otp_root.join("bin").join("erl"),
         false,
         &otp_root,
         &dir,
+        "dream_codeload_probe",
+        &probe_arg,
     ));
     let oracle = verdicts(&oracle_text);
 
@@ -228,11 +369,84 @@ fn trace_pattern_covers_only_code_loaded_when_it_ran() {
         );
     }
 
-    let dream = run(erl_command(support::dream_bin(), true, &otp_root, &dir));
+    let dream = run(erl_command(
+        support::dream_bin(),
+        true,
+        &otp_root,
+        &dir,
+        "dream_codeload_probe",
+        &probe_arg,
+    ));
     assert_eq!(
         verdicts(&dream),
         oracle,
         "a trace pattern must cover exactly the code that was loaded when it ran\
+         \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"
+    );
+}
+
+/// The reverse ordering: arm the pattern AFTER the load, then cross a slot
+/// boundary.
+///
+/// The module lives on the code path here, because the subject is the ordering
+/// rather than the discovery -- `g_autoload` needs a module a miss can find,
+/// and the probe still asserts nothing loaded it before the walk starts.
+#[test]
+fn a_pattern_armed_after_a_load_survives_the_slot_boundary() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("trace-pattern-code-load-order");
+
+    let erlc = otp_root.join("bin").join("erlc");
+    compile(&erlc, &dir, "dream_late_mod", LATE_SRC);
+    compile(&erlc, &dir, "dream_codeload_order_probe", ORDER_PROBE_SRC);
+
+    let oracle_text = run(erl_command(
+        otp_root.join("bin").join("erl"),
+        false,
+        &otp_root,
+        &dir,
+        "dream_codeload_order_probe",
+        &dir,
+    ));
+    let oracle = verdicts(&oracle_text);
+
+    // State the oracle's own claim in full, so a future OTP that changed any of
+    // this fails here rather than letting the comparison below pass while
+    // silently testing something else.
+    let mut expected = vec!["a_not_loaded_yet -> true".to_string()];
+    for route in LOAD_ROUTES {
+        expected.push(format!("{route}_matched -> 1"));
+        // Armed against the generation the load made current, so it counts.
+        expected.push(format!("{route}_same_slot -> {{call_count,1}}"));
+        // Still armed one slot later: the load is finished, and finishing it
+        // does not retract a pattern installed against the code it published.
+        expected.push(format!("{route}_after_boundary -> {{call_count,2}}"));
+        // Disarming is observable, so the reads above were real answers rather
+        // than a surface that had already been emptied.
+        expected.push(format!("{route}_disarm_matched -> 1"));
+        expected.push(format!("{route}_after_disarm -> {{call_count,false}}"));
+    }
+    expected.push("done -> ok".to_string());
+    let expected = expected.join("\n");
+    assert_eq!(
+        oracle, expected,
+        "OTP oracle drifted\nOTP said:\n{oracle_text}"
+    );
+
+    let dream = run(erl_command(
+        support::dream_bin(),
+        true,
+        &otp_root,
+        &dir,
+        "dream_codeload_order_probe",
+        &dir,
+    ));
+    assert_eq!(
+        verdicts(&dream),
+        oracle,
+        "a pattern armed after a load must survive the rest of the load\
          \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"
     );
 }

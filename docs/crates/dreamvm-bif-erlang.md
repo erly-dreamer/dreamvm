@@ -418,6 +418,20 @@ existing one are the same event here, and both leave the module uncovered until
 a NEW pattern operation names it. Covering future loads is a separate subject
 (`trace_pattern(on_load, ...)`), accepted and not yet acted on.
 
+That prune retracts a pattern, so it must run exactly once per generation that
+becomes current, and never again for the same one. It is reached from the export
+registry, which two seams could in principle both drive for a single load: the
+interpreter's in-slot splice and the scheduler's registry publication. They do
+not, because a scheduler-built process context always carries a code service, so
+every `code:*` load traps to it and publishes through the registry alone; the
+splice arms belong to the context that has no code service, which is also the
+context with no slot-end reconciliation. One publication, one prune, on every
+route. `a_pattern_armed_after_a_load_survives_the_slot_boundary` holds that
+open: it arms a pattern after the load and keeps counting across a slot
+boundary, over each `code:*` entry point plus a plain module-miss autoload. A
+change that gave one load two publications would fail there rather than silently
+disarming a live profiler.
+
 `trace_info/2` on an `{M,F,A}` target answers with three states, not two.
 `undefined` means there is no such function, `false` means it exists and carries
 no breakpoint, and a value means it is armed. Existence spans two tables: some
