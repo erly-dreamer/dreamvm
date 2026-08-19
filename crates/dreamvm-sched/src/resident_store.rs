@@ -5080,8 +5080,25 @@ mod tests {
         );
     }
 
+    /// The recorded per-resident store cost, named by collector arm.
+    ///
+    /// `unsafe-arena` widens `Process` by eight bytes, and it is the arm the
+    /// shipped binaries build, so a density figure without its arm named is
+    /// ambiguous by exactly that much. Both arms are pinned rather than one,
+    /// because the safe arm is what `cargo test -p dreamvm-sched` runs and the
+    /// arena arm is what the VM actually costs.
+    #[cfg(feature = "unsafe-arena")]
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1240;
+    #[cfg(not(feature = "unsafe-arena"))]
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1232;
+
     /// D1's density reading, taken with the switch fresh rather than only at
     /// the density slice.
+    ///
+    /// A live resident is one arena slot plus one boxed body; a vacant slot
+    /// costs only the slot, which is what makes geometric growth headroom
+    /// cheap. The numbers are printed as well as asserted so a regression
+    /// report carries the breakdown rather than only the total.
     #[test]
     fn one_live_resident_costs_one_slot_plus_one_boxed_body() {
         let slot = size_of::<ResidentSlot>();
@@ -5094,9 +5111,10 @@ mod tests {
             slot + body,
         );
         assert!(
-            slot + body <= 1232,
+            slot + body <= RECORDED_LIVE_RESIDENT_BYTES,
             "a live resident costs {} bytes of store structure, over the \
-             recorded 1232-byte baseline",
+             recorded {RECORDED_LIVE_RESIDENT_BYTES}-byte baseline for this \
+             collector arm",
             slot + body
         );
         assert!(

@@ -216,7 +216,9 @@ impl Scheduler {
             })
             .collect();
         for pid in fibers {
-            let overflow = self.kernel.table.get(&pid).and_then(|process| {
+            let overflow = self
+                .kernel
+                .with_resident(&pid, |process| {
                 let limits = defaults.tightened_with(process.pending_work_limits());
                 let signal_limit = limits.pending_signals();
                 let message_limit = limits.pending_messages();
@@ -228,7 +230,8 @@ impl Scheduler {
                             .filter(|limit| process.pending_message_len() as u64 >= limit.get())
                             .map(|limit| ("message_queue_overflow", limit))
                     })
-            });
+                })
+                .flatten();
             let Some((reason_name, cap)) = overflow else {
                 continue;
             };
@@ -292,9 +295,9 @@ impl Scheduler {
             // mailbox and becomes event-idle forever with the DOWN still
             // queued as a signal.
             self.drain_native_process_signals(pid);
-            if let Some(process) = self.kernel.table.get_mut(pid) {
+            self.kernel.with_rescheduled_resident_mut(pid, |process| {
                 process.status = ProcessStatus::TrapWaiting;
-            }
+            });
             if self
                 .kernel.with_resident(pid, dreamvm_process::Process::has_deferred_message_builders).unwrap_or(false)
             {
@@ -381,14 +384,20 @@ impl Scheduler {
             let Some(resident_pid) = self.kernel.resident_pid(&pid) else {
                 continue;
             };
-            let Some(process) = self.kernel.table.get(&pid) else {
+            let Some((pending_spawn, status, wake_eligible)) =
+                self.kernel.with_resident(&pid, |process| {
+                    (
+                        Self::is_pending_spawn_process(process),
+                        process.status.clone(),
+                        process.wake_eligible(),
+                    )
+                })
+            else {
                 continue;
             };
-            if Self::is_pending_spawn_process(process) {
+            if pending_spawn {
                 continue;
             }
-            let status = process.status.clone();
-            let wake_eligible = process.wake_eligible();
 
             if self.pool.get_task(&resident_pid).is_none() {
                 self.drain_taskless_process_work(&pid);
@@ -415,9 +424,9 @@ impl Scheduler {
                 _ if wake_eligible => {
                     // Status not pre-flipped. Flip here so pool.wake sees
                     // Runnable and can enqueue.
-                    if let Some(proc) = self.kernel.table.get_mut(&pid) {
+                    self.kernel.with_rescheduled_resident_mut(&pid, |proc| {
                         proc.status = ProcessStatus::Runnable;
-                    }
+                    });
                     // Fault-injection seam (test-only, compiled OUT in the default
                     // build via the `fault-inject` feature): stall between the
                     // Waiting -> Runnable flip and the pool.wake enqueue, so a
@@ -687,8 +696,9 @@ impl Scheduler {
         };
 
         let completed = self
-            .kernel.table.get_mut(pid)
-            .map_or_else(Vec::new, dreamvm_process::Process::drain_pending_system_gc);
+            .kernel
+            .with_resident_mut(pid, dreamvm_process::Process::drain_pending_system_gc)
+            .unwrap_or_default();
         self.env.vm_registries.gc_accounting.record(&stats);
         self.charge_parked_system_reductions(pid, gc_reductions);
         for request in completed {
@@ -763,9 +773,9 @@ impl Scheduler {
         if !has_work {
             return false;
         }
-        if let Some(proc) = self.kernel.table.get_mut(pid) {
+        self.kernel.with_rescheduled_resident_mut(pid, |proc| {
             proc.status = ProcessStatus::Runnable;
-        }
+        });
         let Some(resident_pid) = self.kernel.resident_pid(pid) else {
             return false;
         };
@@ -939,13 +949,15 @@ impl Scheduler {
     /// Called from `run_one` when a dequeued pid turns out to be a ghost (no
     /// task). Every parked request is served and removed; none is left inert.
     pub(super) fn reap_taskless_introspect(&mut self, pid: &DreamPid) {
-        let Some(proc) = self.kernel.table.get_mut(pid) else {
-            return;
-        };
-        if proc.pending_introspect_is_empty() {
-            return;
-        }
-        let parked = proc.drain_pending_introspect();
+        let parked = self
+            .kernel
+            .with_resident_mut(pid, |proc| {
+                if proc.pending_introspect_is_empty() {
+                    return Vec::new();
+                }
+                proc.drain_pending_introspect()
+            })
+            .unwrap_or_default();
         for req in parked {
             // The frame-less fallback is built from constant atoms and empty
             // values, so it is safe to route cross-scheduler.
@@ -1001,11 +1013,10 @@ impl Scheduler {
         kind: dreamvm_process::PendingWorkKind,
     ) -> Option<dreamvm_process::PendingWorkLimit> {
         let limit = self.kernel.table.effective_pending_work_limit(pid, kind)?;
-        let process = self.kernel.table.get(pid)?;
-        let pending = match kind {
+        let pending = self.kernel.with_resident(pid, |process| match kind {
             dreamvm_process::PendingWorkKind::PendingMessages => process.pending_message_len(),
             dreamvm_process::PendingWorkKind::PendingSignals => process.pending_signal_len(),
-        };
+        })?;
         (pending as u64 >= limit.get()).then_some(limit)
     }
 
@@ -1198,10 +1209,14 @@ impl Scheduler {
         {
             return;
         }
-        if let Some(proc) = self.kernel.table.get_mut(requester)
-            && let Some(slot) = proc
-                .rare_opt_mut()
-                .and_then(|r| r.introspect_reply_waiters.remove(req_ref))
+        let slot = self
+            .kernel
+            .with_resident_mut(requester, |proc| {
+                proc.rare_opt_mut()
+                    .and_then(|r| r.introspect_reply_waiters.remove(req_ref))
+            })
+            .flatten();
+        if let Some(slot) = slot
             && let Ok(mut guard) = slot.lock()
         {
             *guard = Some(dreamvm_term::OffHeapTerm::detach(&result));
@@ -1256,12 +1271,9 @@ impl Scheduler {
                 )
             );
 
-            let parked = {
-                let Some(proc) = self.kernel.table.get_mut(&pid) else {
-                    continue;
-                };
+            let parked = self.kernel.with_resident_mut(&pid, |proc| {
                 if proc.pending_introspect_is_empty() {
-                    continue;
+                    return Vec::new();
                 }
 
                 let mut parked = Vec::new();
@@ -1277,6 +1289,9 @@ impl Scheduler {
                 }
                 proc.pending_introspect_mut().extend(retained);
                 parked
+            });
+            let Some(parked) = parked.filter(|parked| !parked.is_empty()) else {
+                continue;
             };
 
             let Some(resident_pid) = self.kernel.resident_pid(&pid) else {
@@ -1350,28 +1365,26 @@ impl Scheduler {
             .get_task(pid)
             .map(|t| t.interp.hibernating)
             .unwrap_or(false);
-        let (gc_info, live_reductions, sensitive) = match self.kernel.table.get(pid) {
-            Some(p) => {
-                let gc = p.gc_info_snapshot();
-                // Live reductions: cumulative folded counter + in-flight spend
-                // of the current slot (`SLOT_BUDGET - fcalls`, clamped), the
-                // OTP-faithful `erts_current_reductions`. The fcalls come from
-                // the saved task; a task-less target has no in-flight spend.
-                let in_flight = self
-                    .pool
-                    .get_task(pid)
-                    .map(|t| {
-                        (<LatencyPolicy as SchedulingPolicy>::SLOT_BUDGET as i64
-                            - t.interp.fcalls as i64)
-                            .max(0) as u64
-                    })
-                    .unwrap_or(0);
-                (
-                    Some(gc),
-                    Some(p.reductions.saturating_add(in_flight)),
-                    p.flags.sensitive,
-                )
-            }
+        // Live reductions: cumulative folded counter + in-flight spend
+        // of the current slot (`SLOT_BUDGET - fcalls`, clamped), the
+        // OTP-faithful `erts_current_reductions`. The fcalls come from
+        // the saved task; a task-less target has no in-flight spend.
+        let in_flight = self
+            .pool
+            .get_task(pid)
+            .map(|t| {
+                (<LatencyPolicy as SchedulingPolicy>::SLOT_BUDGET as i64 - t.interp.fcalls as i64)
+                    .max(0) as u64
+            })
+            .unwrap_or(0);
+        let (gc_info, live_reductions, sensitive) = match self.kernel.with_resident(pid, |p| {
+            (
+                p.gc_info_snapshot(),
+                p.reductions.saturating_add(in_flight),
+                p.flags.sensitive,
+            )
+        }) {
+            Some((gc, reductions, sensitive)) => (Some(gc), Some(reductions), sensitive),
             None => (None, None, false),
         };
 
@@ -1689,8 +1702,11 @@ impl Scheduler {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    proc.push_signal(Signal::Link { from });
+                if self
+                    .kernel
+                    .with_resident_mut(&key, |proc| proc.push_signal(Signal::Link { from }))
+                    .is_some()
+                {
                     self.kernel.queue_wakeup(target);
                 }
             }
@@ -1699,13 +1715,16 @@ impl Scheduler {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    // Carry the initiator's real unlink-id (NOT 0): the target
-                    // echoes it in its `UnlinkAck`, and the initiator matches it
-                    // against its `links_unlinking[from]` entry to clear its own
-                    // link half. A zeroed id never matches the initiator's real
-                    // id, so the cross-scheduler unlink would never complete.
-                    proc.push_signal(Signal::Unlink { from, id });
+                // Carry the initiator's real unlink-id (NOT 0): the target
+                // echoes it in its `UnlinkAck`, and the initiator matches it
+                // against its `links_unlinking[from]` entry to clear its own
+                // link half. A zeroed id never matches the initiator's real
+                // id, so the cross-scheduler unlink would never complete.
+                if self
+                    .kernel
+                    .with_resident_mut(&key, |proc| proc.push_signal(Signal::Unlink { from, id }))
+                    .is_some()
+                {
                     self.kernel.queue_wakeup(target);
                 }
             }
@@ -1720,8 +1739,13 @@ impl Scheduler {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    proc.push_signal(Signal::UnlinkAck { from, id });
+                if self
+                    .kernel
+                    .with_resident_mut(&key, |proc| {
+                        proc.push_signal(Signal::UnlinkAck { from, id });
+                    })
+                    .is_some()
+                {
                     self.kernel.queue_wakeup(target);
                 }
             }
@@ -1730,10 +1754,15 @@ impl Scheduler {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    proc.push_signal(Signal::Monitor {
-                        ref_id: mref.clone(),
-                        by: from,
+                // Residency is tested before the write rather than through
+                // it, because the dead-target arm below still needs the
+                // observer this signal names.
+                if self.kernel.resident_pid(&key).is_some() {
+                    self.kernel.with_resident_mut(&key, |proc| {
+                        proc.push_signal(Signal::Monitor {
+                            ref_id: mref.clone(),
+                            by: from,
+                        });
                     });
                     self.kernel.queue_wakeup(target);
                 } else {
@@ -1805,14 +1834,19 @@ impl Scheduler {
                         let Some(wkey) = self.local_pid_key(&from) else {
                             return;
                         };
-                        if let Some(proc) = self.kernel.table.get_mut(&wkey) {
-                            // See `Process::settle_io_reply_on_down`.
-                            proc.settle_io_reply_on_down(&mref);
-                            proc.push_signal(Signal::Down {
-                                ref_id: mref,
-                                object: MonitorObject::Pid(target),
-                                reason: noproc,
-                            });
+                        if self
+                            .kernel
+                            .with_resident_mut(&wkey, |proc| {
+                                // See `Process::settle_io_reply_on_down`.
+                                proc.settle_io_reply_on_down(&mref);
+                                proc.push_signal(Signal::Down {
+                                    ref_id: mref,
+                                    object: MonitorObject::Pid(target),
+                                    reason: noproc,
+                                });
+                            })
+                            .is_some()
+                        {
                             self.kernel.queue_wakeup(from);
                         }
                     }
@@ -1823,8 +1857,13 @@ impl Scheduler {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    proc.push_signal(Signal::Demonitor { ref_id: mref });
+                if self
+                    .kernel
+                    .with_resident_mut(&key, |proc| {
+                        proc.push_signal(Signal::Demonitor { ref_id: mref });
+                    })
+                    .is_some()
+                {
                     self.kernel.queue_wakeup(target);
                 }
             }
@@ -1838,16 +1877,21 @@ impl Scheduler {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    // Same trap-slot settle as the resident DOWN path: a
-                    // watcher parked on a synchronous io_request to the dead
-                    // io-server never drains this signal.
-                    proc.settle_io_reply_on_down(&mref);
-                    proc.push_signal(Signal::Down {
-                        ref_id: mref,
-                        object: MonitorObject::Pid(watched),
-                        reason: reason.into_term(),
-                    });
+                if self
+                    .kernel
+                    .with_resident_mut(&key, |proc| {
+                        // Same trap-slot settle as the resident DOWN path: a
+                        // watcher parked on a synchronous io_request to the dead
+                        // io-server never drains this signal.
+                        proc.settle_io_reply_on_down(&mref);
+                        proc.push_signal(Signal::Down {
+                            ref_id: mref,
+                            object: MonitorObject::Pid(watched),
+                            reason: reason.into_term(),
+                        });
+                    })
+                    .is_some()
+                {
                     self.kernel.queue_wakeup(target);
                 }
             }
@@ -1871,18 +1915,23 @@ impl Scheduler {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    proc.push_signal(Signal::Exit {
-                        from,
-                        reason: exit_reason,
-                        link_exit,
-                        normal_kills: false,
-                        trace_token: None,
-                        // Rides the cross-scheduler envelope: `true` only for a
-                        // `[priority]` exit through an active priority alias whose
-                        // owner is homed on a sibling scheduler.
-                        priority,
-                    });
+                if self
+                    .kernel
+                    .with_resident_mut(&key, |proc| {
+                        proc.push_signal(Signal::Exit {
+                            from,
+                            reason: exit_reason,
+                            link_exit,
+                            normal_kills: false,
+                            trace_token: None,
+                            // Rides the cross-scheduler envelope: `true` only for
+                            // a `[priority]` exit through an active priority alias
+                            // whose owner is homed on a sibling scheduler.
+                            priority,
+                        });
+                    })
+                    .is_some()
+                {
                     self.kernel.queue_wakeup(target);
                 }
             }
@@ -1894,10 +1943,15 @@ impl Scheduler {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    proc.push_signal(Signal::SetGroupLeader {
-                        new_leader: group_leader,
-                    });
+                if self
+                    .kernel
+                    .with_resident_mut(&key, |proc| {
+                        proc.push_signal(Signal::SetGroupLeader {
+                            new_leader: group_leader,
+                        });
+                    })
+                    .is_some()
+                {
                     self.kernel.queue_wakeup(target);
                 }
             }
@@ -1925,11 +1979,16 @@ impl Scheduler {
                         SystemTaskKind::CheckProcessCode { module }
                     }
                 };
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    proc.push_signal(Signal::SystemTask {
-                        request_id: request_id.into_term(),
-                        requester,
-                        kind,
+                // Residency is tested before the write rather than through
+                // it, because the dead-target arm below still needs the
+                // request this signal carries.
+                if self.kernel.resident_pid(&key).is_some() {
+                    self.kernel.with_resident_mut(&key, |proc| {
+                        proc.push_signal(Signal::SystemTask {
+                            request_id: request_id.into_term(),
+                            requester,
+                            kind,
+                        });
                     });
                     self.kernel.queue_wakeup(target);
                 } else {
@@ -2101,10 +2160,14 @@ impl Scheduler {
                 {
                     return;
                 }
-                if let Some(proc) = self.kernel.table.get_mut(&key)
-                    && let Some(slot) = proc
-                        .rare_opt_mut()
-                        .and_then(|r| r.introspect_reply_waiters.remove(&req_ref))
+                let slot = self
+                    .kernel
+                    .with_resident_mut(&key, |proc| {
+                        proc.rare_opt_mut()
+                            .and_then(|r| r.introspect_reply_waiters.remove(&req_ref))
+                    })
+                    .flatten();
+                if let Some(slot) = slot
                     && let Ok(mut guard) = slot.lock()
                 {
                     *guard = Some(result);
@@ -2405,15 +2468,17 @@ impl Scheduler {
         let overloaded: Vec<_> = signal_candidates
             .into_iter()
             .filter_map(|pid| {
-                self.kernel.table.get(&pid).and_then(|process| {
-                    let limit = self
-                        .kernel
-                        .state()
-                        .pending_work_defaults()
-                        .effective(process.pending_work_limits())
-                        .pending_signals()?;
-                    (process.pending_signal_len() as u64 >= limit.get()).then_some((pid, limit))
-                })
+                let defaults = self.kernel.state().pending_work_defaults();
+                self.kernel
+                    .with_resident(&pid, |process| {
+                        let limit = defaults
+                            .effective(process.pending_work_limits())
+                            .pending_signals()?;
+                        (process.pending_signal_len() as u64 >= limit.get())
+                            .then_some(limit)
+                    })
+                    .flatten()
+                    .map(|limit| (pid, limit))
             })
             .collect();
         for (pid, limit) in overloaded {
@@ -2441,15 +2506,17 @@ impl Scheduler {
         let overloaded: Vec<_> = message_candidates
             .into_iter()
             .filter_map(|pid| {
-                self.kernel.table.get(&pid).and_then(|process| {
-                    let limit = self
-                        .kernel
-                        .state()
-                        .pending_work_defaults()
-                        .effective(process.pending_work_limits())
-                        .pending_messages()?;
-                    (process.pending_message_len() as u64 >= limit.get()).then_some((pid, limit))
-                })
+                let defaults = self.kernel.state().pending_work_defaults();
+                self.kernel
+                    .with_resident(&pid, |process| {
+                        let limit = defaults
+                            .effective(process.pending_work_limits())
+                            .pending_messages()?;
+                        (process.pending_message_len() as u64 >= limit.get())
+                            .then_some(limit)
+                    })
+                    .flatten()
+                    .map(|limit| (pid, limit))
             })
             .collect();
         for (pid, limit) in overloaded {
@@ -3199,10 +3266,15 @@ impl Scheduler {
                     ack.complete(Err(ProcessEffectError::ProcessGone));
                     return;
                 };
-                if let Some(process) = self.kernel.table.get_mut(&subscriber_key) {
-                    process
-                        .flags
-                        .arm_kernel(dreamvm_process::KernelMask::SIGNALS);
+                if self
+                    .kernel
+                    .with_resident_mut(&subscriber_key, |process| {
+                        process
+                            .flags
+                            .arm_kernel(dreamvm_process::KernelMask::SIGNALS);
+                    })
+                    .is_some()
+                {
                     self.kernel
                         .state_mut()
                         .subscribe_signal(subscriber, signal.atom_name());
@@ -4137,11 +4209,13 @@ impl Scheduler {
         result: Term,
     ) {
         let crate::io::FiberResolverPayload { fiber, operation } = payload;
-        if !matches!(
-            self.kernel.table.get(&fiber)
-                .and_then(|process| process.fiber_park()),
-            Some(FiberPark::ResolverPending { .. })
-        ) {
+        if self
+            .kernel
+            .with_resident(&fiber, |process| {
+                matches!(process.fiber_park(), Some(FiberPark::ResolverPending { .. }))
+            })
+            != Some(true)
+        {
             return;
         }
         let resolved = match result.view() {
@@ -4267,10 +4341,12 @@ impl Scheduler {
     }
 
     fn fiber_eval_deadline(&self, fiber: &DreamPid) -> Option<u64> {
-        match self.kernel.table.get(fiber)?.fiber_park()? {
-            FiberPark::EvalPending { deadline_ms, .. } => Some(*deadline_ms),
-            _ => None,
-        }
+        self.kernel.with_resident(fiber, |process| {
+            match process.fiber_park()? {
+                FiberPark::EvalPending { deadline_ms, .. } => Some(*deadline_ms),
+                _ => None,
+            }
+        })?
     }
 
     /// Deliver an eval runner's outcome `{Ref, Outcome}` through its channel
@@ -4574,16 +4650,20 @@ impl Scheduler {
             self.kernel.table.ingest(to);
         }
         if self.kernel.resident_is_alive(to)
-            && let Some(process) = self.kernel.table.get_mut(to)
+            && self
+                .kernel
+                .with_resident_mut(to, |process| {
+                    process.push_signal(Signal::Exit {
+                        from: from.clone(),
+                        reason: term_to_exit_reason_sched(reason_term),
+                        link_exit: false,
+                        normal_kills,
+                        trace_token: None,
+                        priority: false,
+                    });
+                })
+                .is_some()
         {
-            process.push_signal(Signal::Exit {
-                from: from.clone(),
-                reason: term_to_exit_reason_sched(reason_term),
-                link_exit: false,
-                normal_kills,
-                trace_token: None,
-                priority: false,
-            });
             self.kernel.queue_wakeup(to.clone());
         }
         Ok(ProcessEffectOutcome::Done)
@@ -4596,11 +4676,14 @@ impl Scheduler {
         if !self.is_local_ref(&ref_) {
             return false;
         }
-        let target = self.kernel.table.get(&watcher_key).and_then(|process| {
-            process
-                .rare_opt()
-                .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
-        });
+        let target = self
+            .kernel
+            .with_resident(&watcher_key, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
+            })
+            .flatten();
         let Some(target) = target else {
             return false;
         };
@@ -4726,9 +4809,13 @@ impl Scheduler {
             return if self.kernel.table.is_alive_observed(to) {
                 let commit = from != to
                     && self
-                        .kernel.table.get(&from_key)
-                        .and_then(|process| process.rare_opt())
-                        .is_none_or(|rare| !rare.links.contains(to));
+                        .kernel
+                        .with_resident(&from_key, |process| {
+                            process
+                                .rare_opt()
+                                .is_none_or(|rare| !rare.links.contains(to))
+                        })
+                        .unwrap_or(true);
                 Ok(ProcessEffectOutcome::LinkPrepared { commit })
             } else {
                 Err(ProcessEffectError::NoProcess)
@@ -4736,9 +4823,13 @@ impl Scheduler {
         }
         if self.kernel.state().has_distribution_identity() {
             let commit = self
-                .kernel.table.get(&from_key)
-                .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| !rare.links.contains(to));
+                .kernel
+                .with_resident(&from_key, |process| {
+                    process
+                        .rare_opt()
+                        .is_none_or(|rare| !rare.links.contains(to))
+                })
+                .unwrap_or(true);
             Ok(ProcessEffectOutcome::LinkPrepared { commit })
         } else {
             Err(ProcessEffectError::RemoteUnsupported)
@@ -4773,19 +4864,23 @@ impl Scheduler {
         let Some(from_key) = self.local_pid_key(from) else {
             return;
         };
-        if let Some(process) = self.kernel.table.get_mut(&from_key) {
-            process.rare_mut().links.insert(to.clone());
-            process.push_signal(Signal::Exit {
-                from: to.clone(),
-                reason: ExitReason::Abnormal(Term::atom(Atom::known("noproc"))),
-                link_exit: true,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-            if process.wake_eligible() || process.status == ProcessStatus::TrapWaiting {
-                self.kernel.queue_wakeup(from.clone());
-            }
+        if self
+            .kernel
+            .with_resident_mut(&from_key, |process| {
+                process.rare_mut().links.insert(to.clone());
+                process.push_signal(Signal::Exit {
+                    from: to.clone(),
+                    reason: ExitReason::Abnormal(Term::atom(Atom::known("noproc"))),
+                    link_exit: true,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+                process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
+            })
+            == Some(true)
+        {
+            self.kernel.queue_wakeup(from.clone());
         }
     }
 
@@ -4804,19 +4899,22 @@ impl Scheduler {
             .local_parts(self.kernel.state().identity_domain())
             .is_some()
         {
-            let linked = self
-                .kernel.table.get(&from_key)
-                .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.links.contains(to));
-            let unlinking = self
-                .kernel.table.get(&from_key)
-                .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.links_unlinking.contains_key(to));
+            let (linked, unlinking) = self
+                .kernel
+                .with_resident(&from_key, |process| {
+                    process.rare_opt().map_or((false, false), |rare| {
+                        (
+                            rare.links.contains(to),
+                            rare.links_unlinking.contains_key(to),
+                        )
+                    })
+                })
+                .unwrap_or((false, false));
             if linked && !unlinking && !self.kernel.table.home_is_local(to) {
                 let id = self
-                    .kernel.table.get(&from_key)
-                    .expect("live process has a table entry")
-                    .next_unlink_id();
+                    .kernel
+                    .with_resident(&from_key, dreamvm_process::Process::next_unlink_id)
+                    .expect("a linked resident retains its unlink counter");
                 if self
                     .kernel
                     .try_route_cross_sched(CrossSchedSignal::Unlink {
@@ -4838,16 +4936,26 @@ impl Scheduler {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 
-        let Some(process) = self.kernel.table.get(&from_key) else {
+        let Some(link_state) = self.kernel.with_resident(&from_key, |process| {
+            process.rare_opt().map(|rare| {
+                (
+                    rare.links.contains(to),
+                    rare.links_unlinking.contains_key(to),
+                )
+            })
+        }) else {
             return Err(ProcessEffectError::ProcessGone);
         };
-        let Some(rare) = process.rare_opt() else {
+        let Some((linked, unlinking)) = link_state else {
             return Ok(ProcessEffectOutcome::Done);
         };
-        if !rare.links.contains(to) || rare.links_unlinking.contains_key(to) {
+        if !linked || unlinking {
             return Ok(ProcessEffectOutcome::Done);
         }
-        let id = process.next_unlink_id();
+        let id = self
+            .kernel
+            .with_resident(&from_key, dreamvm_process::Process::next_unlink_id)
+            .expect("a linked resident retains its unlink counter");
         self.kernel.with_resident_mut(&from_key, |process| {
             process.rare_mut().links_unlinking.insert(to.clone(), id);
         });
@@ -5115,8 +5223,11 @@ impl Scheduler {
                     let Some(key) = self.local_pid_key(&to) else {
                         continue;
                     };
-                    if let Some(proc) = self.kernel.table.get_mut(&key) {
-                        proc.push_signal(signal);
+                    if self
+                        .kernel
+                        .with_resident_mut(&key, |proc| proc.push_signal(signal))
+                        .is_some()
+                    {
                         self.kernel.queue_wakeup(to);
                     }
                 }
@@ -5133,11 +5244,12 @@ impl Scheduler {
                     if routed {
                         continue;
                     }
-                    let local = self
-                        .local_pid_key(&to)
-                        .and_then(|key| self.kernel.table.get_mut(&key));
-                    if let Some(proc) = local {
-                        proc.push_signal(Signal::Link { from: from.clone() });
+                    let delivered = self.local_pid_key(&to).and_then(|key| {
+                        self.kernel.with_resident_mut(&key, |proc| {
+                            proc.push_signal(Signal::Link { from: from.clone() });
+                        })
+                    });
+                    if delivered.is_some() {
                         self.kernel.queue_wakeup(to.clone());
                     } else {
                         // OTP `dist.c`'s DOP_LINK arm replies with `noproc` when
@@ -5172,16 +5284,18 @@ impl Scheduler {
                     if routed {
                         continue;
                     }
-                    let local = self
-                        .local_pid_key(&to)
-                        .and_then(|key| self.kernel.table.get_mut(&key));
-                    if let Some(proc) = local {
-                        // Live target: deliver Signal::Monitor.
-                        let signal = Signal::Monitor {
-                            ref_id: ref_.clone(),
-                            by,
-                        };
-                        proc.push_signal(signal);
+                    // Live target: deliver Signal::Monitor. The by-pid is
+                    // cloned rather than moved because the noproc arm below
+                    // still names the watcher.
+                    let delivered = self.local_pid_key(&to).and_then(|key| {
+                        self.kernel.with_resident_mut(&key, |proc| {
+                            proc.push_signal(Signal::Monitor {
+                                ref_id: ref_.clone(),
+                                by: by.clone(),
+                            });
+                        })
+                    });
+                    if delivered.is_some() {
                         self.kernel.queue_wakeup(to);
                     } else {
                         // Noproc: target is absent.  OTP replies immediately with
@@ -5211,16 +5325,17 @@ impl Scheduler {
                     if routed {
                         continue;
                     }
-                    let local = self
-                        .local_pid_key(&to)
-                        .and_then(|key| self.kernel.table.get_mut(&key));
-                    if let Some(proc) = local {
-                        // Keep monitor and demonitor in the target's signal
-                        // order. The monitor may still be queued even though
-                        // its wire event was drained first; mutating
-                        // `monitors_in` here would let that older signal
-                        // recreate the relationship after cancellation.
-                        proc.push_signal(Signal::Demonitor { ref_id: ref_ });
+                    // Keep monitor and demonitor in the target's signal
+                    // order. The monitor may still be queued even though its
+                    // wire event was drained first; mutating `monitors_in`
+                    // here would let that older signal recreate the
+                    // relationship after cancellation.
+                    let delivered = self.local_pid_key(&to).and_then(|key| {
+                        self.kernel.with_resident_mut(&key, |proc| {
+                            proc.push_signal(Signal::Demonitor { ref_id: ref_ });
+                        })
+                    });
+                    if delivered.is_some() {
                         self.kernel.queue_wakeup(to);
                     }
                 }
@@ -5265,27 +5380,26 @@ impl Scheduler {
                     let Some(key) = self.local_pid_key(&to) else {
                         continue;
                     };
-                    if let Some(proc) = self.kernel.table.get_mut(&key) {
+                    let delivered = self.kernel.with_resident_mut(&key, |proc| {
                         let object = match from {
                             DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
                             DistMonitorObject::Name(_) => {
-                                let Some((name, node)) = proc
+                                let (name, node) = proc
                                     .rare_opt()
                                     .and_then(|rare| rare.monitors_out.get(&ref_))
                                     .and_then(OutgoingMonitorTarget::name_object)
-                                    .map(|(name, node)| (name.clone(), node.clone()))
-                                else {
-                                    continue;
-                                };
+                                    .map(|(name, node)| (name.clone(), node.clone()))?;
                                 MonitorObject::Name { name, node }
                             }
                         };
-                        let signal = Signal::Down {
+                        proc.push_signal(Signal::Down {
                             ref_id: ref_,
                             object,
                             reason,
-                        };
-                        proc.push_signal(signal);
+                        });
+                        Some(())
+                    });
+                    if delivered == Some(Some(())) {
                         self.kernel.queue_wakeup(to);
                     }
                 }
@@ -5300,8 +5414,11 @@ impl Scheduler {
                     let Some(key) = self.local_pid_key(&to) else {
                         continue;
                     };
-                    if let Some(proc) = self.kernel.table.get_mut(&key) {
-                        proc.push_signal(signal);
+                    if self
+                        .kernel
+                        .with_resident_mut(&key, |proc| proc.push_signal(signal))
+                        .is_some()
+                    {
                         self.kernel.queue_wakeup(to);
                         if id != 0 {
                             // The distribution owner is responsible for the
@@ -5321,8 +5438,11 @@ impl Scheduler {
                     let Some(key) = self.local_pid_key(&to) else {
                         continue;
                     };
-                    if let Some(proc) = self.kernel.table.get_mut(&key) {
-                        proc.push_signal(signal);
+                    if self
+                        .kernel
+                        .with_resident_mut(&key, |proc| proc.push_signal(signal))
+                        .is_some()
+                    {
                         self.kernel.queue_wakeup(to);
                     }
                     // Initiator gone: silent drop.
@@ -5338,8 +5458,11 @@ impl Scheduler {
                     let Some(key) = self.local_pid_key(&to) else {
                         continue;
                     };
-                    if let Some(proc) = self.kernel.table.get_mut(&key) {
-                        proc.push_signal(signal);
+                    if self
+                        .kernel
+                        .with_resident_mut(&key, |proc| proc.push_signal(signal))
+                        .is_some()
+                    {
                         self.kernel.queue_wakeup(to);
                     }
                     // Dead pid: silent drop per OTP.
@@ -5401,12 +5524,16 @@ impl Scheduler {
                                     ref_.clone(),
                                     target,
                                 );
-                            } else if let Some(proc) = self.kernel.table.get_mut(&target) {
-                                let signal = Signal::Monitor {
-                                    ref_id: ref_.clone(),
-                                    by: by.clone(),
-                                };
-                                proc.push_signal(signal);
+                            } else if self
+                                .kernel
+                                .with_resident_mut(&target, |proc| {
+                                    proc.push_signal(Signal::Monitor {
+                                        ref_id: ref_.clone(),
+                                        by: by.clone(),
+                                    });
+                                })
+                                .is_some()
+                            {
                                 self.kernel.queue_wakeup(target.clone());
                                 self.kernel.state_mut().bind_inbound_dist_name_monitor(
                                     peer_node.clone(),
@@ -5466,8 +5593,11 @@ impl Scheduler {
                         // bit is not read for a name-targeted exit.
                         priority: false,
                     };
-                    if let Some(proc) = self.kernel.table.get_mut(&target) {
-                        proc.push_signal(signal);
+                    if self
+                        .kernel
+                        .with_resident_mut(&target, |proc| proc.push_signal(signal))
+                        .is_some()
+                    {
                         self.kernel.queue_wakeup(target);
                     }
                 }
@@ -5511,8 +5641,11 @@ impl Scheduler {
                         trace_token: decoded_token,
                         priority: is_prio,
                     };
-                    if let Some(proc) = self.kernel.table.get_mut(&owner) {
-                        proc.push_signal(signal);
+                    if self
+                        .kernel
+                        .with_resident_mut(&owner, |proc| proc.push_signal(signal))
+                        .is_some()
+                    {
                         self.kernel.queue_wakeup(owner);
                     }
                 }
@@ -5940,9 +6073,9 @@ impl Scheduler {
                             .kernel.with_resident(&mon_key, |p| p.wake_eligible())
                             .unwrap_or(false)
                         {
-                            if let Some(proc) = self.kernel.table.get_mut(&mon_key) {
+                            self.kernel.with_rescheduled_resident_mut(&mon_key, |proc| {
                                 proc.status = ProcessStatus::Runnable;
-                            }
+                            });
                             self.pool.wake(mon_pid);
                         }
                     }
@@ -6008,8 +6141,13 @@ impl Scheduler {
         if routed {
             return;
         }
-        if let Some(proc) = self.kernel.table.get_mut(&target) {
-            proc.push_signal(Signal::Demonitor { ref_id: mref });
+        if self
+            .kernel
+            .with_resident_mut(&target, |proc| {
+                proc.push_signal(Signal::Demonitor { ref_id: mref });
+            })
+            .is_some()
+        {
             self.kernel.queue_wakeup(target);
         }
     }
@@ -6167,8 +6305,8 @@ impl Scheduler {
             // transient, exactly as the trap-resume path does.
             #[cfg(feature = "unsafe-arena")]
             #[allow(unsafe_code)]
-            let arena_guard = self.kernel.table.get_mut(&owner).map(|process| {
-                // SAFETY: the parked owner remains table-owned through this
+            let arena_guard = self.kernel.with_resident_mut(&owner, |process| {
+                // SAFETY: the parked owner remains owner-held through this
                 // message build and the guard drops before delivery can exit it.
                 unsafe { process.heap.install_arena() }
             });
@@ -6295,8 +6433,8 @@ impl Scheduler {
                         // race-free; cleared right after the build.
                         #[cfg(feature = "unsafe-arena")]
                         #[allow(unsafe_code)]
-                        let arena_guard = self.kernel.table.get_mut(&owner).map(|process| {
-                            // SAFETY: the parked owner remains table-owned
+                        let arena_guard = self.kernel.with_resident_mut(&owner, |process| {
+                            // SAFETY: the parked owner remains owner-held
                             // through this message build.
                             unsafe { process.heap.install_arena() }
                         });
@@ -6471,7 +6609,7 @@ impl Scheduler {
             // state. `is_fiber` is set only on fiber processes, so this one
             // flag read routes it and the plain I/O trap path below is
             // untouched (zero overhead on the non-fiber path).
-            if matches!(self.kernel.table.get(&pid), Some(p) if p.flags.is_fiber) {
+            if self.kernel.with_resident(&pid, |p| p.flags.is_fiber) == Some(true) {
                 // A `FiberFuture` pins to the thread of its first poll. While
                 // this scheduler is deferring (it has been
                 // driven, but is not yet on the OS thread it will die on -- the
@@ -6499,10 +6637,6 @@ impl Scheduler {
                 continue;
             }
 
-            let Some(proc) = self.kernel.table.get_mut(&pid) else {
-                continue;
-            };
-
             // Install the resuming process's young `Region` as the current
             // arena for the poll. A trap future whose outer body builds
             // its result term during this poll then allocates into that region
@@ -6514,22 +6648,28 @@ impl Scheduler {
             // parked receiver's region. `young_region_ptr` addresses the move-
             // stable `Region` struct (not a slab), so it stays valid across a
             // mid-poll slab growth. Read before borrowing `pending_trap`.
-            #[cfg(feature = "unsafe-arena")]
-            // SAFETY: the parked process remains exclusively table-owned
-            // through this poll; the guard drops before lifecycle changes.
-            let arena_guard = unsafe { proc.heap.install_arena() };
-
-            let Some(fut) = proc.pending_trap.as_mut() else {
-                continue;
-            };
-            // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
-            // `Pin<&mut dyn Future>`, which implements `Future::poll`.
-            let (poll_result, resume_sends, result_residency) =
-                dreamvm_resources::native_trap::collect_resume_effects(|| {
+            //
+            // The whole poll runs inside one scoped resident visit: the future
+            // never touches the owner, and the effects it staged are applied
+            // after the visit returns.
+            let polled = self.kernel.with_resident_mut(&pid, |proc| {
+                #[cfg(feature = "unsafe-arena")]
+                // SAFETY: the parked process remains exclusively owner-held
+                // through this poll; the guard drops before lifecycle changes.
+                let arena_guard = unsafe { proc.heap.install_arena() };
+                let fut = proc.pending_trap.as_mut()?;
+                // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
+                // `Pin<&mut dyn Future>`, which implements `Future::poll`.
+                let polled = dreamvm_resources::native_trap::collect_resume_effects(|| {
                     fut.as_mut().poll(&mut noop_cx)
                 });
-            #[cfg(feature = "unsafe-arena")]
-            drop(arena_guard);
+                #[cfg(feature = "unsafe-arena")]
+                drop(arena_guard);
+                Some(polled)
+            });
+            let Some(Some((poll_result, resume_sends, result_residency))) = polled else {
+                continue;
+            };
             for send in resume_sends {
                 let _ = self
                     .kernel
@@ -6578,20 +6718,15 @@ impl Scheduler {
         };
 
         let reply_scope = self.kernel.reply_scope();
-        let (poll_result, desire) = {
-            let Some(proc) = self.kernel.table.get_mut(pid) else {
-                return;
-            };
+        let polled = self.kernel.with_resident_mut(pid, |proc| {
             // Same #47 arena discipline as the I/O trap path: a body that
             // builds its result term during THIS poll cons-allocates into the
             // resuming process's young region, not off-slot.
             #[cfg(feature = "unsafe-arena")]
-            // SAFETY: the parked process remains exclusively table-owned
+            // SAFETY: the parked process remains exclusively owner-held
             // through this poll.
             let arena_guard = unsafe { proc.heap.install_arena() };
-            let Some(fut) = proc.pending_trap.as_mut() else {
-                return;
-            };
+            let fut = proc.pending_trap.as_mut()?;
             // The poller installs the ambient per-poll channel (the sibling of
             // the #47 arena mechanism): the resume payload travels IN, the
             // fiber's next park DESIRE travels OUT. The future never touches
@@ -6606,7 +6741,10 @@ impl Scheduler {
             // `FiberFuture::poll` catches body panics (returning `Ready(Err)`),
             // so the poll always returns normally and this always runs.
             let desire = dreamvm_fiber::channel::take_down();
-            (poll_result, desire)
+            Some((poll_result, desire))
+        });
+        let Some(Some((poll_result, desire))) = polled else {
+            return;
         };
 
         match poll_result {
@@ -6655,26 +6793,31 @@ impl Scheduler {
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn resolve_fiber_wake(&mut self, pid: &DreamPid) -> Option<Resume> {
         let dream_pid = self.kernel.resident_pid(pid)?;
-        let park = match self.kernel.table.get_mut(pid)?.take_fiber_park() {
+        let park = match self
+            .kernel
+            .with_resident_mut(pid, dreamvm_process::Process::take_fiber_park)?
+        {
             None => return Some(Resume::Start),
             Some(park) => park,
         };
         let now = dreamvm_timer::now_ms();
         match park {
             FiberPark::StartupWaiting => {
-                self.kernel.table.get_mut(pid)?
-                    .set_fiber_park(FiberPark::StartupWaiting);
+                self.kernel.with_resident_mut(pid, |proc| {
+                    proc.set_fiber_park(FiberPark::StartupWaiting);
+                })?;
                 None
             }
             FiberPark::StartupReleased => Some(Resume::StartupReleased),
             FiberPark::Sleep { deadline_ms } => {
-                let proc = self.kernel.table.get_mut(pid)?;
-                if now >= deadline_ms {
-                    Some(Resume::TimerFired)
-                } else {
+                let fired = self.kernel.with_resident_mut(pid, |proc| {
+                    if now >= deadline_ms {
+                        return true;
+                    }
                     proc.set_fiber_park(FiberPark::Sleep { deadline_ms });
-                    None
-                }
+                    false
+                })?;
+                fired.then_some(Resume::TimerFired)
             }
             FiberPark::RecvAny { deadline_ms } => {
                 // BEAM plain receive-any: take the HEAD of the queue (any
@@ -6699,8 +6842,9 @@ impl Scheduler {
                             });
                             Some(Resume::TimedOut)
                         } else {
-                            self.kernel.table.get_mut(pid)?
-                                .set_fiber_park(FiberPark::RecvAny { deadline_ms });
+                            self.kernel.with_resident_mut(pid, |proc| {
+                                proc.set_fiber_park(FiberPark::RecvAny { deadline_ms });
+                            })?;
                             None
                         }
                     }
@@ -6711,14 +6855,16 @@ impl Scheduler {
                 // `mailbox_await`. The `{ok, Msg}` resolution wrapper is
                 // unwrapped here so the fiber's `recv_refs` verb delivers the
                 // bare reply its contract names.
-                let proc = self.kernel.table.get_mut(pid)?;
-                #[cfg(feature = "unsafe-arena")]
-                // SAFETY: the parked process remains table-owned while its
-                // mailbox-await state is resolved.
-                let arena_guard = unsafe { proc.heap.install_arena() };
-                let resolution = proc.resolve_mailbox_await();
-                #[cfg(feature = "unsafe-arena")]
-                drop(arena_guard);
+                let resolution = self.kernel.with_resident_mut(pid, |proc| {
+                    #[cfg(feature = "unsafe-arena")]
+                    // SAFETY: the parked process remains owner-held while its
+                    // mailbox-await state is resolved.
+                    let arena_guard = unsafe { proc.heap.install_arena() };
+                    let resolution = proc.resolve_mailbox_await();
+                    #[cfg(feature = "unsafe-arena")]
+                    drop(arena_guard);
+                    resolution
+                })?;
                 match resolution {
                     Some(MailboxAwaitResolution::Matched {
                         reply,
@@ -6740,7 +6886,9 @@ impl Scheduler {
                     // StillWaiting (state re-installed by resolve) or a
                     // self-healed empty state: re-park.
                     _ => {
-                        proc.set_fiber_park(FiberPark::RecvRefs);
+                        self.kernel.with_resident_mut(pid, |proc| {
+                            proc.set_fiber_park(FiberPark::RecvRefs);
+                        })?;
                         None
                     }
                 }
@@ -6751,17 +6899,16 @@ impl Scheduler {
                 // the await on the single correlation ref at wire-out).
                 // Interpret it into a typed call outcome rather than delivering
                 // it bare.
-                let resolution = {
-                    let proc = self.kernel.table.get_mut(pid)?;
+                let resolution = self.kernel.with_resident_mut(pid, |proc| {
                     #[cfg(feature = "unsafe-arena")]
-                    // SAFETY: the parked process remains table-owned while its
+                    // SAFETY: the parked process remains owner-held while its
                     // mailbox-await state is resolved.
                     let arena_guard = unsafe { proc.heap.install_arena() };
                     let resolution = proc.resolve_mailbox_await();
                     #[cfg(feature = "unsafe-arena")]
                     drop(arena_guard);
                     resolution
-                };
+                })?;
                 match resolution {
                     Some(MailboxAwaitResolution::Matched {
                         reply,
@@ -6799,15 +6946,17 @@ impl Scheduler {
                     }
                     // Still waiting: re-park unchanged.
                     _ => {
-                        self.kernel.table.get_mut(pid)?
-                            .set_fiber_park(FiberPark::GenCall { reply_ref, server });
+                        self.kernel.with_resident_mut(pid, |proc| {
+                            proc.set_fiber_park(FiberPark::GenCall { reply_ref, server });
+                        })?;
                         None
                     }
                 }
             }
             FiberPark::ResolverPending { runner } => {
-                self.kernel.table.get_mut(pid)?
-                    .set_fiber_park(FiberPark::ResolverPending { runner });
+                self.kernel.with_resident_mut(pid, |proc| {
+                    proc.set_fiber_park(FiberPark::ResolverPending { runner });
+                })?;
                 None
             }
             FiberPark::EvalPending {
@@ -6827,11 +6976,12 @@ impl Scheduler {
                 runner,
                 deadline_ms,
             } => {
-                self.kernel.table.get_mut(pid)?
-                    .set_fiber_park(FiberPark::EvalPending {
+                self.kernel.with_resident_mut(pid, |proc| {
+                    proc.set_fiber_park(FiberPark::EvalPending {
                         runner,
                         deadline_ms,
                     });
+                })?;
                 None
             }
             FiberPark::Deliver(deliver) => Some(match deliver {
@@ -6896,17 +7046,16 @@ impl Scheduler {
                     ));
                 }
                 // Drain the next matched reply / DOWN off the shared await.
-                let resolution = {
-                    let proc = self.kernel.table.get_mut(pid)?;
+                let resolution = self.kernel.with_resident_mut(pid, |proc| {
                     #[cfg(feature = "unsafe-arena")]
-                    // SAFETY: the parked process remains table-owned while its
+                    // SAFETY: the parked process remains owner-held while its
                     // mailbox-await state is resolved.
                     let arena_guard = unsafe { proc.heap.install_arena() };
                     let resolution = proc.resolve_mailbox_await();
                     #[cfg(feature = "unsafe-arena")]
                     drop(arena_guard);
                     resolution
-                };
+                })?;
                 let mut consumed_match = false;
                 if let Some(MailboxAwaitResolution::Matched {
                     reply,
@@ -6959,8 +7108,8 @@ impl Scheduler {
                     // re-park; the deadline stays the same absolute instant.
                     let refs = pending.iter().map(|(_, r, _)| r.clone()).collect();
                     self.install_fiber_ref_await(pid, refs);
-                    self.kernel.table.get_mut(pid)?
-                        .set_fiber_park(FiberPark::MultiCall {
+                    self.kernel.with_resident_mut(pid, |proc| {
+                        proc.set_fiber_park(FiberPark::MultiCall {
                             servers,
                             pending,
                             replies,
@@ -6969,6 +7118,7 @@ impl Scheduler {
                             timed_out,
                             deadline_abs,
                         });
+                    })?;
                     // More than one reply may already be queued. A consumed
                     // match changes the watched-ref set, so schedule one
                     // immediate rescan before going event-idle. If no queued
@@ -7074,8 +7224,13 @@ impl Scheduler {
                 });
             }
             Desire::TrapSignal { signal } => {
-                if let Some(proc) = self.kernel.table.get_mut(pid) {
-                    proc.flags.arm_kernel(dreamvm_process::KernelMask::SIGNALS);
+                if self
+                    .kernel
+                    .with_resident_mut(pid, |proc| {
+                        proc.flags.arm_kernel(dreamvm_process::KernelMask::SIGNALS);
+                    })
+                    .is_some()
+                {
                     self.kernel
                         .state_mut()
                         .subscribe_signal(dream_pid.clone(), signal.atom_name());
@@ -7093,12 +7248,16 @@ impl Scheduler {
                 let deadline_ms = now.saturating_add(deadline_ms);
                 let _ = self.kernel.table.arm_fiber_wake(pid, deadline_ms);
                 self.schedule_timer_wake(deadline_ms.saturating_sub(now));
-                if let Some(process) = self.kernel.table.get_mut(pid) {
-                    process.set_fiber_park(FiberPark::EvalPending {
-                        runner: None,
-                        deadline_ms,
-                    });
-                } else {
+                if self
+                    .kernel
+                    .with_resident_mut(pid, |process| {
+                        process.set_fiber_park(FiberPark::EvalPending {
+                            runner: None,
+                            deadline_ms,
+                        });
+                    })
+                    .is_none()
+                {
                     return;
                 }
                 let runner = self.spawn_apply_trampoline(
@@ -7109,13 +7268,14 @@ impl Scheduler {
                         fiber: dream_pid.clone(),
                     },
                 );
-                if let Some(runner) = runner
-                    && let Some(process) = self.kernel.table.get_mut(pid)
-                    && matches!(process.fiber_park(), Some(FiberPark::EvalPending { .. }))
-                {
-                    process.set_fiber_park(FiberPark::EvalPending {
-                        runner: Some(runner),
-                        deadline_ms,
+                if let Some(runner) = runner {
+                    self.kernel.with_resident_mut(pid, |process| {
+                        if matches!(process.fiber_park(), Some(FiberPark::EvalPending { .. })) {
+                            process.set_fiber_park(FiberPark::EvalPending {
+                                runner: Some(runner),
+                                deadline_ms,
+                            });
+                        }
                     });
                 }
             }
@@ -7279,9 +7439,13 @@ impl Scheduler {
         let Some(fiber_pid) = self.kernel.resident_pid(fiber) else {
             return;
         };
-        if let Some(process) = self.kernel.table.get_mut(fiber) {
-            process.set_fiber_park(FiberPark::ResolverPending { runner: None });
-        } else {
+        if self
+            .kernel
+            .with_resident_mut(fiber, |process| {
+                process.set_fiber_park(FiberPark::ResolverPending { runner: None });
+            })
+            .is_none()
+        {
             return;
         }
         let argument = name.as_term().clone();
@@ -7294,15 +7458,16 @@ impl Scheduler {
                 operation,
             })),
         );
-        if let Some(runner) = runner
-            && let Some(process) = self.kernel.table.get_mut(fiber)
-            && matches!(
-                process.fiber_park(),
-                Some(FiberPark::ResolverPending { .. })
-            )
-        {
-            process.set_fiber_park(FiberPark::ResolverPending {
-                runner: Some(runner),
+        if let Some(runner) = runner {
+            self.kernel.with_resident_mut(fiber, |process| {
+                if matches!(
+                    process.fiber_park(),
+                    Some(FiberPark::ResolverPending { .. })
+                ) {
+                    process.set_fiber_park(FiberPark::ResolverPending {
+                        runner: Some(runner),
+                    });
+                }
             });
         }
     }
@@ -7359,11 +7524,12 @@ impl Scheduler {
         };
         match server {
             FiberCallTarget::Pid(server_pid) if remote => {
-                let caller_proc = self.kernel.table.get_mut(caller)?;
-                caller_proc.rare_mut().monitors_out.insert(
-                    mref_term.clone(),
-                    OutgoingMonitorTarget::Pid(server_pid.clone()),
-                );
+                self.kernel.with_resident_mut(caller, |caller_proc| {
+                    caller_proc.rare_mut().monitors_out.insert(
+                        mref_term.clone(),
+                        OutgoingMonitorTarget::Pid(server_pid.clone()),
+                    );
+                })?;
                 self.kernel
                     .state_mut()
                     .pending_dist_monitors
@@ -7687,11 +7853,16 @@ impl Scheduler {
                 process.reductions = process.reductions.saturating_add(scaled);
             });
         }
-        let Some(proc) = self.kernel.table.get_mut(pid) else {
+        if self
+            .kernel
+            .with_rescheduled_resident_mut(pid, |proc| {
+                proc.pending_trap = None;
+                proc.status = ProcessStatus::Runnable;
+            })
+            .is_none()
+        {
             return;
-        };
-        proc.pending_trap = None;
-        proc.status = ProcessStatus::Runnable;
+        }
         match outcome {
             Ok(result) => {
                 // A process-local completion builder ran under this parked
@@ -7708,22 +7879,34 @@ impl Scheduler {
                         result
                     }
                     dreamvm_resources::native_trap::TrapResultResidency::NeedsHomeCopy => {
+                        let (result, copied) = self
+                            .kernel
+                            .with_resident_mut(pid, |proc| {
+                                // The young-length delta is measured
+                                // unconditionally: it is one field read, and
+                                // making it conditional would leave `proc`
+                                // unused in the build that neither installs an
+                                // arena nor observes the copy.
+                                let young_before = proc.heap.young_len();
+                                let result = {
+                                    #[cfg(feature = "unsafe-arena")]
+                                    // SAFETY: the copied result is installed in x0 of this
+                                    // same parked process before it can run or collect. The
+                                    // intervening socket-mode check cannot schedule a
+                                    // collection, and the register bank is part of this
+                                    // heap's GC root set.
+                                    let mut dest = unsafe { proc.heap.young_arena() };
+                                    #[cfg(not(feature = "unsafe-arena"))]
+                                    let mut dest = dreamvm_term::Arena::off_heap();
+                                    result.copy_into(&mut dest)
+                                };
+                                let copied = proc.heap.young_len().saturating_sub(young_before);
+                                (result, copied)
+                            })
+                            .expect("a resuming trap retains its resident process");
+                        let _ = copied;
                         #[cfg(feature = "test-observability")]
-                        let young_before = proc.heap.young_len();
-                        let result = {
-                            #[cfg(feature = "unsafe-arena")]
-                            // SAFETY: the copied result is installed in x0 of this same
-                            // parked process before it can run or collect. The intervening
-                            // socket-mode check cannot schedule a collection, and the
-                            // register bank is part of this heap's GC root set.
-                            let mut dest = unsafe { proc.heap.young_arena() };
-                            #[cfg(not(feature = "unsafe-arena"))]
-                            let mut dest = dreamvm_term::Arena::off_heap();
-                            result.copy_into(&mut dest)
-                        };
-                        #[cfg(feature = "test-observability")]
-                        self.trap_result_observation
-                            .record_home_copy(proc.heap.young_len().saturating_sub(young_before));
+                        self.trap_result_observation.record_home_copy(copied);
                         result
                     }
                 };
@@ -7931,22 +8114,18 @@ impl Scheduler {
         // resumes, hits its next receive, and drains the exit signal there.
         // A resolvable await delivers its real
         // result; only an unresolved one is abandoned for signal promptness.
-        let mailbox_resolution = {
-            let Some(proc) = self.kernel.table.get_mut(pid) else {
-                return;
-            };
-            if proc.mailbox_await.is_some() {
-                #[cfg(feature = "unsafe-arena")]
-                // SAFETY: the parked process remains table-owned while its
-                // mailbox-await state is resolved.
-                let arena_guard = unsafe { proc.heap.install_arena() };
-                let resolution = proc.resolve_mailbox_await();
-                #[cfg(feature = "unsafe-arena")]
-                drop(arena_guard);
-                resolution
-            } else {
-                None
-            }
+        let Some(mailbox_resolution) = self.kernel.with_resident_mut(pid, |proc| {
+            proc.mailbox_await.as_ref()?;
+            #[cfg(feature = "unsafe-arena")]
+            // SAFETY: the parked process remains owner-held while its
+            // mailbox-await state is resolved.
+            let arena_guard = unsafe { proc.heap.install_arena() };
+            let resolution = proc.resolve_mailbox_await();
+            #[cfg(feature = "unsafe-arena")]
+            drop(arena_guard);
+            resolution
+        }) else {
+            return;
         };
         let mailbox_result = mailbox_resolution.map(|resolution| {
             let atom =
@@ -7976,11 +8155,14 @@ impl Scheduler {
                 // `resolve_mailbox_await` left the state installed on
                 // StillWaiting, so clear it here.
                 dreamvm_process::MailboxAwaitResolution::StillWaiting => {
-                    let spec = self.kernel.table.get_mut(pid).and_then(|proc| {
-                        let state = proc.mailbox_await.take();
-                        proc.trap_wants_mailbox = false;
-                        state.map(|state| state.spec)
-                    });
+                    let spec = self
+                        .kernel
+                        .with_resident_mut(pid, |proc| {
+                            let state = proc.mailbox_await.take();
+                            proc.trap_wants_mailbox = false;
+                            state.map(|state| state.spec)
+                        })
+                        .flatten();
                     let interrupted = atom(b"interrupted");
                     if let Some(spec) = spec {
                         self.kernel.with_resident_ops(|residents| {
@@ -7994,9 +8176,9 @@ impl Scheduler {
                     }
                 }
             };
-            if let Some(proc) = self.kernel.table.get_mut(pid) {
+            self.kernel.with_rescheduled_resident_mut(pid, |proc| {
                 proc.status = ProcessStatus::Runnable;
-            }
+            });
             result
         });
         if let Some(result) = mailbox_result {
@@ -8015,31 +8197,34 @@ impl Scheduler {
             return;
         }
 
-        let Some(proc) = self.kernel.table.get_mut(pid) else {
-            return;
-        };
         // Poll once under the same arena discipline as
         // `resume_completed_traps` (#47): a completed future's outer body
         // builds its result term during this poll, so it must allocate
         // into the resuming process's young region, not off-slot.
-        #[cfg(feature = "unsafe-arena")]
-        // SAFETY: the parked process remains exclusively table-owned through
-        // this poll; the guard drops before lifecycle changes.
-        let arena_guard = unsafe { proc.heap.install_arena() };
-        let (poll_result, resume_sends, result_residency) =
-            dreamvm_resources::native_trap::collect_resume_effects(|| {
-                if let Some(fut) = proc.pending_trap.as_mut() {
-                    fut.as_mut().poll(&mut noop_cx)
-                } else {
-                    // No trap installed (a `TrapWaiting` park owned by the
-                    // apply_fun seam): nothing to poll; take the abandon arm
-                    // below, which resumes the process through the normal
-                    // abandon path.
-                    std::task::Poll::Pending
-                }
-            });
-        #[cfg(feature = "unsafe-arena")]
-        drop(arena_guard);
+        let Some((poll_result, resume_sends, result_residency)) =
+            self.kernel.with_resident_mut(pid, |proc| {
+                #[cfg(feature = "unsafe-arena")]
+                // SAFETY: the parked process remains exclusively owner-held
+                // through this poll; the guard drops before lifecycle changes.
+                let arena_guard = unsafe { proc.heap.install_arena() };
+                let polled = dreamvm_resources::native_trap::collect_resume_effects(|| {
+                    if let Some(fut) = proc.pending_trap.as_mut() {
+                        fut.as_mut().poll(&mut noop_cx)
+                    } else {
+                        // No trap installed (a `TrapWaiting` park owned by the
+                        // apply_fun seam): nothing to poll; take the abandon arm
+                        // below, which resumes the process through the normal
+                        // abandon path.
+                        std::task::Poll::Pending
+                    }
+                });
+                #[cfg(feature = "unsafe-arena")]
+                drop(arena_guard);
+                polled
+            })
+        else {
+            return;
+        };
         for send in resume_sends {
             let _ = self
                 .kernel
@@ -8057,11 +8242,16 @@ impl Scheduler {
         }
 
         // Still pending: abandon the op and resume with `{error, closed}`.
-        let Some(proc) = self.kernel.table.get_mut(pid) else {
+        if self
+            .kernel
+            .with_rescheduled_resident_mut(pid, |proc| {
+                proc.pending_trap = None;
+                proc.status = ProcessStatus::Runnable;
+            })
+            .is_none()
+        {
             return;
-        };
-        proc.pending_trap = None;
-        proc.status = ProcessStatus::Runnable;
+        }
 
         let atom =
             |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom fits"));
@@ -8090,9 +8280,9 @@ impl Scheduler {
             .kernel.with_resident(pid, |p| p.wake_eligible())
             .unwrap_or(false)
         {
-            if let Some(proc) = self.kernel.table.get_mut(pid) {
+            self.kernel.with_rescheduled_resident_mut(pid, |proc| {
                 proc.status = ProcessStatus::Runnable;
-            }
+            });
             self.sync_task_priority(pid);
             if let Some(pid) = self.kernel.resident_pid(pid) {
                 self.pool.wake(pid);
@@ -8382,10 +8572,9 @@ impl Scheduler {
 
                     // Build the pid term from the process table.
                     let pid_term = self
-                        .kernel.table.get(&pid)
-                        .expect("a consumed spawn intent retains its resident process")
-                        .pid
-                        .clone();
+                        .kernel
+                        .resident_pid(&pid)
+                        .expect("a consumed spawn intent retains its resident process");
 
                     // Build the ProcessImpl for the spawned process.
                     let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term.clone());
@@ -8486,10 +8675,6 @@ impl Scheduler {
                         None
                     };
 
-                    let proc =
-                        self.kernel.table.get_mut(&pid).expect(
-                            "a prepared pending-spawn activation retains its resident process",
-                        );
                     // Persist the spawn MFA as `initial_call` for
                     // `process_info(Pid, initial_call)`. OTP records
                     // this in `rp->u.initial` at spawn time
@@ -8506,9 +8691,15 @@ impl Scheduler {
                     // child lands on the fun body, so only adopt the
                     // dispatch MFA when no OTP-visible initial_call was
                     // pre-seeded.
-                    if proc.initial_call.is_none() {
-                        proc.initial_call = Some(initial_call_mfa);
-                    }
+                    self.kernel
+                        .with_resident_mut(&pid, |proc| {
+                            if proc.initial_call.is_none() {
+                                proc.initial_call = Some(initial_call_mfa);
+                            }
+                        })
+                        .expect(
+                            "a prepared pending-spawn activation retains its resident process",
+                        );
                     // Seat the Task privately while the exact directory cell is
                     // still PendingSpawn. The process status is already
                     // observable in this window: a live suspend hold must stay
@@ -8535,6 +8726,14 @@ impl Scheduler {
                     //
                     // Regression pinned by:
                     // `spawn_intent_child_precedes_existing_runnable_process`.
+                    //
+                    // The seat holds a `&mut Process` for as long as the
+                    // seated task lives, so this one borrow cannot become a
+                    // scoped visit until the task map moves into the resident
+                    // body. It is the pool-task-map slice's, not this one's.
+                    let proc = self.kernel.table.get_mut(&pid).expect(
+                        "a prepared pending-spawn activation retains its resident process",
+                    );
                     let starts_suspended = proc.status == ProcessStatus::Suspended;
                     let seated_task = if starts_suspended {
                         task_admission.seat_suspended(proc, task)

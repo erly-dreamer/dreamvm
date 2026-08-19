@@ -6699,6 +6699,27 @@ impl ProcessKernel {
         self.table.get_mut(pid).map(write)
     }
 
+    /// Mutate one resident held by this owner, deriving its run-queue
+    /// membership from the status the write leaves behind.
+    ///
+    /// [`Self::with_resident_mut`] deliberately cannot express a scheduling
+    /// change. Under the resident store the run lanes *are* the membership,
+    /// so a write that flips a resident to `Runnable` and then republishes its
+    /// prior parked membership strands it on no lane, and the store's
+    /// membership-preserving primitive rejects such a write outright. This is
+    /// the entry for a site that does change status: the store derives the new
+    /// membership from the transition, exactly as the removal walks do.
+    ///
+    /// It is not a wake. A caller that owes the resident a scheduler slot
+    /// still nominates it; the two are idempotent.
+    pub(crate) fn with_rescheduled_resident_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        write: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.table.get_mut(pid).map(write)
+    }
+
     /// Run one process-aware operation sequence against this owner's
     /// residents, with no resident of its own executing.
     ///
